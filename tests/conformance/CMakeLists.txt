@@ -33,10 +33,12 @@ if (NOT SOVEREIGN_ENABLE_ASAN)
                        --golden "${CMAKE_CURRENT_SOURCE_DIR}/golden/${case}.hex")
     endif()
   endforeach()
-  # The harness isn't vacuous: REALITY's ClientHello checked against the plain
-  # TLS golden one must fail (no X25519MLKEM768 group and share - see #5).
+  # The harness isn't vacuous. Since sing-box 1.14.5 a REALITY chrome hello
+  # matches plain TLS chrome (X25519MLKEM768 is no longer stripped), so that
+  # pair cannot be the negative check. Firefox against the chrome TLS golden
+  # must still fail.
   add_test(NAME conformance-gocore-detects-a-difference
-           COMMAND conformance-harness anytls-reality-chrome
+           COMMAND conformance-harness vless-reality-firefox
                    --gocore "${CMAKE_BINARY_DIR}/src/service/sovereign-gocore.dll"
                    --golden "${CMAKE_CURRENT_SOURCE_DIR}/golden/anytls-tls-chrome.hex")
   # Its specific verdict, not just any failure (a crash would pass WILL_FAIL).

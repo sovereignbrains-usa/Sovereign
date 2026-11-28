@@ -152,12 +152,16 @@ void TestOrderIsComparedUnlessRandomized() {
   CHECK(anyOrderDifference);
 }
 
-// REALITY and plain TLS with the same fingerprint differ where they really do.
+// Since sing-box 1.14.5 REALITY keeps the fingerprint: chrome REALITY and plain
+// TLS chrome are one canonical ClientHello (X25519MLKEM768 stays, ALPN is not
+// overridden). Firefox against that chrome hello still differs, so Diff is not
+// vacuous.
 void TestRealityVersusTls() {
-  const auto diff = Diff(CanonicalOf(Tls()[0]).hello, CanonicalOf(Reality()[0]).hello);
+  const auto same = Diff(CanonicalOf(Tls()[0]).hello, CanonicalOf(Reality()[0]).hello);
+  CHECK(same.empty());
+  const auto diff = Diff(CanonicalOf(Tls()[0]).hello, CanonicalOf(Firefox()[0], kFirefox).hello);
   CHECK(!diff.empty());
   CHECK(Mentions(diff, "supported_groups"));
-  CHECK(Mentions(diff, "key_share"));
 }
 
 // Flip every byte of a capture, one at a time. The flips that go unnoticed

@@ -4,6 +4,10 @@
 
 What changed for someone using Sovereign, release by release. The release workflow puts a version's section into its GitHub release. Releases up to 0.5.130 are at the project's first address, [github.com/sovereignbrains/Sovereign](https://github.com/sovereignbrains/Sovereign/releases).
 
+## 0.6.49 — 28.11.2026
+
+- Ядро sing-box 1.14.5. REALITY больше не срезает группу X25519MLKEM768 у отпечатка Chrome: приветствие совпадает с обычным TLS, как у самого sing-box. Починены гонки DNS и UDP, обфускация Hysteria и ассоциации Shadowsocks.
+
 ## 0.6.48 — 20.11.2026
 
 - «Серверы»: способы внутри сервера идут по времени открытия, по колонке «Открытие». Раньше они стояли по другому замеру, которого на странице нет, и порядок цифр в колонке выглядел случайным.

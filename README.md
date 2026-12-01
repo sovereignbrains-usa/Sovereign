@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sovereignbrains-usa/Sovereign)](https://github.com/sovereignbrains-usa/Sovereign/releases/latest)
-[![sing-box](https://img.shields.io/badge/sing--box-1.14.5-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.5)
+[![sing-box](https://img.shields.io/badge/sing--box-1.14.7-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.7)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Experimental, still being finished.** Sovereign is under active development; the releases are not recommended for anyone else to download yet. Expect rough edges and changes without notice.
@@ -153,7 +153,7 @@ Needs Windows 10/11 x64, and:
 - Visual Studio 2022 Build Tools (C++ workload; the Clang tools component for clang-tidy), CMake ≥ 3.28, Ninja;
 - vcpkg at `C:\vcpkg`;
 - Go (see `gocore/go.mod`) and a MinGW-w64 `gcc` on `PATH` — cgo needs it for the DLL;
-- the pinned sources: `git clone --depth 1 --branch v1.14.5 https://github.com/SagerNet/sing-box vendor/sing-box` (tag from `tools/codegen/sing-box.version`), and `vendor/wintun/amd64/wintun.dll` from the zip pinned in `tools/codegen/wintun.version`.
+- the pinned sources: `git clone --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box vendor/sing-box` (tag from `tools/codegen/sing-box.version`), and `vendor/wintun/amd64/wintun.dll` from the zip pinned in `tools/codegen/wintun.version`.
 
 From a Developer Command Prompt:
 

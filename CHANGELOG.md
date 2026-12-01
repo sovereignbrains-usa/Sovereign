@@ -4,6 +4,10 @@
 
 What changed for someone using Sovereign, release by release. The release workflow puts a version's section into its GitHub release. Releases up to 0.5.130 are at the project's first address, [github.com/sovereignbrains/Sovereign](https://github.com/sovereignbrains/Sovereign/releases).
 
+## 0.6.50 — 01.12.2026
+
+- Ядро sing-box 1.14.7. DNS по TCP и TLS больше не зависает, если прежнее соединение умерло. Смена чужого сетевого интерфейса больше не рвёт сеть. REALITY при неудачной проверке сервера не держит рукопожатие. У Hysteria починен ритм Brutal.
+
 ## 0.6.49 — 28.11.2026
 
 - Ядро sing-box 1.14.5. REALITY больше не срезает группу X25519MLKEM768 у отпечатка Chrome: приветствие совпадает с обычным TLS, как у самого sing-box. Починены гонки DNS и UDP, обфускация Hysteria и ассоциации Shadowsocks.

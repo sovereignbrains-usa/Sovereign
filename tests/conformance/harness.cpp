@@ -49,6 +49,9 @@
 // Not under ASan: the Go runtime and ASan's interceptors can't share a process
 // (issue #9).
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>

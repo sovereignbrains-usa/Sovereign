@@ -89,7 +89,9 @@ driven through the client's real path: the importer, the effective config, the s
 `ControlHandler`, the shipped DLL.
 
 Cases in CI: `anytls-reality-chrome`, `anytls-tls-chrome`, `vless-reality-firefox` (Firefox on
-purpose: an importer that dropped `fp` would still pass a Chrome case). The reference self-test
+purpose: an importer that dropped `fp` would still pass a Chrome case), `vless-tls-chrome-http11`
+(a link's `alpn` without h2: since sing-box 1.14.7 Chrome's ALPS goes with it; 1.14.5 fails it).
+The reference self-test
 caught a mask missing at first: Firefox's ECH GREASE picks its AEAD per connection.
 
 Also P3's: the fuzz job (libFuzzer, on every push and nightly, the corpus kept in the repository)

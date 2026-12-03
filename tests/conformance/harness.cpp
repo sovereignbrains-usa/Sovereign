@@ -105,6 +105,8 @@ struct Case {
   bool reality = false;
   std::string_view fingerprint;
   CanonicalOptions canonical;
+  // The link's alpn; empty leaves uTLS's own.
+  std::string_view alpn;
 };
 
 // uTLS HelloFirefox_120's GREASE ECH (u_parrots.go): CandidatePayloadLens
@@ -132,6 +134,15 @@ constexpr std::array kCases{
          .canonical = {.extensionOrderRandomized = false,
                        .echPayloadLengths = kFirefoxEchPayloads,
                        .echAeads = kFirefoxEchAeads}},
+    // A link's alpn without h2 (ws and grpc links carry http/1.1): since
+    // sing-box 1.14.7 chrome's ALPS goes with it, before it still offered h2.
+    // The link's alpn has to reach the wire through our importer.
+    Case{.name = "vless-tls-chrome-http11",
+         .protocol = Protocol::Vless,
+         .reality = false,
+         .fingerprint = "chrome",
+         .canonical = {.extensionOrderRandomized = true},
+         .alpn = "http/1.1"},
 };
 
 class Winsock {
@@ -257,6 +268,9 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
   if (c.reality) {
     tls["reality"] = {{"enabled", true}, {"public_key", kRealityPublicKey}, {"short_id", kShortId}};
   }
+  if (!c.alpn.empty()) {
+    tls["alpn"] = Json::array({c.alpn});
+  }
   Json outbound = Json::object();
   outbound["tag"] = "out";
   outbound["server"] = "127.0.0.1";
@@ -277,10 +291,12 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
 // The outbound the way it reaches Sovereign (see the top of the file).
 Json SovereignOutbound(const Case& c, std::uint16_t capturePort) {
   if (c.protocol == Protocol::Vless) {
+    const std::string security =
+        c.reality ? std::format("security=reality&pbk={}&sid={}", kRealityPublicKey, kShortId) : "security=tls";
+    const std::string alpn = c.alpn.empty() ? "" : std::format("&alpn={}", c.alpn);
     const std::string link = std::format(
-        "vless://{}@127.0.0.1:{}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp={}&pbk={}&sid={}"
-        "&type=tcp#conformance",
-        kVlessUuid, capturePort, kServerName, c.fingerprint, kRealityPublicKey, kShortId);
+        "vless://{}@127.0.0.1:{}?encryption=none&flow=xtls-rprx-vision&{}&sni={}&fp={}{}&type=tcp#conformance",
+        kVlessUuid, capturePort, security, kServerName, c.fingerprint, alpn);
     const auto parsed = sovereign::tray::ParseShareLink(link);
     if (!parsed.outbound) {
       throw std::runtime_error("the share link didn't import: " + parsed.error);

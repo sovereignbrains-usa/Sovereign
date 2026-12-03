@@ -19,7 +19,7 @@ add_dependencies(conformance-harness sovereign_gocore_dll)
 
 set(SOVEREIGN_REFERENCE_SINGBOX "" CACHE FILEPATH
     "The pinned official sing-box release binary, the conformance reference; empty skips its tests")
-set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox)
+set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox vless-tls-chrome-http11)
 if (NOT SOVEREIGN_ENABLE_ASAN)
   foreach(case IN LISTS conformanceCases)
     add_test(NAME conformance-gocore-${case}
@@ -44,4 +44,13 @@ if (NOT SOVEREIGN_ENABLE_ASAN)
   # Its specific verdict, not just any failure (a crash would pass WILL_FAIL).
   set_tests_properties(conformance-gocore-detects-a-difference PROPERTIES
                        PASS_REGULAR_EXPRESSION "supported_groups.*FAIL: 5 of 5 ClientHellos differ from the golden one")
+  # A link's alpn reaches the wire and takes chrome's ALPS (h2) with it: against
+  # chrome's default hello only http/1.1 is offered and ALPS is gone.
+  add_test(NAME conformance-gocore-alpn-drops-alps
+           COMMAND conformance-harness vless-tls-chrome-http11
+                   --gocore "${CMAKE_BINARY_DIR}/src/service/sovereign-gocore.dll"
+                   --golden "${CMAKE_CURRENT_SOURCE_DIR}/golden/anytls-tls-chrome.hex")
+  set_tests_properties(conformance-gocore-alpn-drops-alps PROPERTIES
+                       PASS_REGULAR_EXPRESSION
+                       "ours 0908687474702f31.*application_settings: missing in ours.*FAIL: 5 of 5 ClientHellos differ")
 endif()

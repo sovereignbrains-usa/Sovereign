@@ -13,6 +13,9 @@
 namespace {
 
 using namespace sovereign::tray;
+using sovereign::ParseVersion;
+using sovereign::ToString;
+using sovereign::Version;
 
 void TestVersions() {
   CHECK((ParseVersion("1.2.3") == Version{1, 2, 3}));

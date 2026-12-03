@@ -78,7 +78,7 @@ bool WriteFileAll(const std::wstring& path, const std::string& data) {
 
 }  // namespace
 
-SelfUpdate::SelfUpdate(tray::Version current, std::wstring directory, std::wstring userAgent)
+SelfUpdate::SelfUpdate(Version current, std::wstring directory, std::wstring userAgent)
     : current_(current), directory_(std::move(directory)), userAgent_(std::move(userAgent)) {
   // The installers of the updates before: the last one ran from here and was
   // still running when this service was started again, so it goes now.
@@ -96,11 +96,11 @@ SelfUpdate::SelfUpdate(tray::Version current, std::wstring directory, std::wstri
 
 std::string SelfUpdate::Install(const std::string& version, const std::string& installer, std::uint32_t session,
                                 const std::string& signedRelease) {
-  const auto wanted = tray::ParseVersion(version);
+  const auto wanted = ParseVersion(version);
   if (!wanted) {
     return "непонятная версия";
   }
-  if (tray::IsDevelopmentBuild(current_)) {
+  if (IsDevelopmentBuild(current_)) {
     return "сборка для разработки не обновляется";
   }
   // The same version again is a repair: an update cut short (Windows

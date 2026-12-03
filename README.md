@@ -28,7 +28,7 @@ The client works and is in daily use, released as an experimental build (0.6.19,
 | P2 | Hybrid MVP: sing-box as a DLL inside the service, TUN, tray | done: accepted on a clean Windows 11, 02.10.2026 |
 | P2.5 | Per-UA subscription, ETW logging, system DNS left alone | done |
 | P3 | Conformance harness against the pinned reference | done (G3): byte-identical ClientHello for AnyTLS + REALITY, AnyTLS + TLS and VLESS + REALITY in CI; fuzzing and ThreadSanitizer in CI |
-| P6 | Subscribers, the provider's support, self-hosted, God Mode | in progress: the first three are in, God Mode is not |
+| P6 | Subscribers, the provider's support, self-hosted, a JSON editor in the client | in progress: the first three are in; God Mode cancelled for the editor, not started |
 | P4 | NativeCore (own TLS/transport), optional | not started |
 | P5 | The harness offered upstream | not started |
 

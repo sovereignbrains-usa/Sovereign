@@ -12,7 +12,7 @@
 #include <string>
 
 #include "self_update.h"
-#include "update.h"
+#include "version.h"
 
 namespace sovereign::service {
 
@@ -23,7 +23,7 @@ namespace sovereign::service {
 class SelfUpdate final : public IUpdateRunner {
  public:
   // Clears the installers an update before left in `directory`.
-  SelfUpdate(tray::Version current, std::wstring directory, std::wstring userAgent);
+  SelfUpdate(Version current, std::wstring directory, std::wstring userAgent);
   [[nodiscard]] std::string Install(const std::string& version, const std::string& installer, std::uint32_t session,
                                     const std::string& signedRelease) override;
   // A file `held` in `directory` (the installer leaves the folder alone):
@@ -32,7 +32,7 @@ class SelfUpdate final : public IUpdateRunner {
   void Hold(bool on) override;
 
  private:
-  const tray::Version current_;
+  const Version current_;
   const std::wstring directory_;
   const std::wstring userAgent_;
 };

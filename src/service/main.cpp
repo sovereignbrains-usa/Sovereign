@@ -190,7 +190,7 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
   auto& bootStore =
       state.bootStore.emplace(sovereign::service::BootStorePath(), sovereign::service::kBootStoreSddl);
   auto& selfUpdate = state.selfUpdate.emplace(
-      sovereign::tray::ParseVersion(SOVEREIGN_VERSION_A).value_or(sovereign::tray::Version{}),
+      sovereign::ParseVersion(SOVEREIGN_VERSION_A).value_or(sovereign::Version{}),
       sovereign::service::UpdateDirectory(), L"Sovereign/" SOVEREIGN_VERSION_W);
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,

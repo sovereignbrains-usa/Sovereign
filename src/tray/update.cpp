@@ -16,7 +16,6 @@
 #include <cctype>
 #include <charconv>
 #include <cstring>
-#include <format>
 #include <limits>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -101,35 +100,6 @@ std::optional<std::int64_t> DescriptionSize(const nlohmann::json& object) {
 }
 
 }  // namespace
-std::optional<Version> ParseVersion(std::string_view text) {
-  if (text.starts_with('v')) {
-    text.remove_prefix(1);
-  }
-  Version version;
-  int* const parts[] = {&version.major, &version.minor, &version.patch};
-  for (std::size_t i = 0; i < 3; ++i) {
-    if (text.empty() || !std::isdigit(static_cast<unsigned char>(text.front())) ||
-        (text.size() > 1 && text.front() == '0' && std::isdigit(static_cast<unsigned char>(text[1])))) {
-      return std::nullopt;
-    }
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *parts[i]);
-    if (error != std::errc{} || *parts[i] > 99999) {
-      return std::nullopt;
-    }
-    text.remove_prefix(static_cast<std::size_t>(end - text.data()));
-    if (i < 2) {
-      if (!text.starts_with('.')) {
-        return std::nullopt;
-      }
-      text.remove_prefix(1);
-    }
-  }
-  return text.empty() ? std::optional(version) : std::nullopt;
-}
-
-std::string ToString(const Version& version) {
-  return std::format("{}.{}.{}", version.major, version.minor, version.patch);
-}
 
 std::string_view UpdateModeName(UpdateMode mode) {
   switch (mode) {

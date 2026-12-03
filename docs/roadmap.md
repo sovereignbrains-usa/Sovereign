@@ -101,7 +101,8 @@ Left for later: Hysteria 2 and TUIC in the harness (QUIC needs a UDP listener).
 ## P6 — three kinds of users
 
 Agreed 06.10.2026: one engine, three layers; each person sees only theirs, and every screen has one
-main action with the rest on demand.
+main action with the rest on demand. Changed 16.10.2026: everyone sees the same client; the layers
+stay as the jobs to be done, not as separate modes.
 
 1. **Subscribers** — paste a subscription, switch on, forget it. *Done:* the subscription's rules
    and DNS give way to the client's own; routing by services (30 of them), each through the VPN,
@@ -114,8 +115,8 @@ main action with the rest on demand.
 3. **Self-hosted** — *done:* the client checks a server of the user's own over ssh and installs
    [packetlab](https://github.com/sovereignbrains-usa/packetlab) on it (Hysteria 2, REALITY, AnyTLS + REALITY).
    *Not yet:* a report for an AI about the server.
-4. **God Mode** — the effective config in full, debug logs, `sing-box check` in place, hidden from
-   the other two. *Not started.*
+4. ~~**God Mode**~~ — *cancelled (16.10.2026):* no hidden mode for some users. Instead, everyone
+   gets a JSON editor for the config in the client itself. *Not started.*
 5. **The interface** — the cube switch and the live traffic around it are in; the layout checked
    in CI (`tests/ui`: nothing clickable overlapping or past the edge). *Not yet:* a control budget
    per screen as a CI check.

@@ -5947,8 +5947,8 @@ UiContent ContentFrom(const View& v) {
       c.updateSecondsLeft =
           sovereign::tray::DownloadSecondsLeft(update.downloaded, update.total, update.bytesPerSecond);
     }
-    const auto inside = sovereign::tray::ParseVersion(Narrow(c.boxVersion));
-    if (const auto newest = sovereign::tray::ParseVersion(update.boxLatest); inside && newest) {
+    const auto inside = sovereign::ParseVersion(Narrow(c.boxVersion));
+    if (const auto newest = sovereign::ParseVersion(update.boxLatest); inside && newest) {
       c.boxIsLatest = *inside >= *newest;
       c.boxLatest = Widen(update.boxLatest);
     }
@@ -7841,7 +7841,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   g_updateMode = settings.updates;
   g_updateQuietMinutes = sovereign::tray::ClampQuietMinutes(settings.updateQuietMinutes);
   sovereign::tray::Updater updater(
-      sovereign::tray::ParseVersion(Narrow(SOVEREIGN_VERSION_W)).value_or(sovereign::tray::Version{}), kUserAgent,
+      sovereign::ParseVersion(Narrow(SOVEREIGN_VERSION_W)).value_or(sovereign::Version{}), kUserAgent,
       g_updateMode != sovereign::tray::UpdateMode::Off, (sovereign::tray::DataDir() / L"update.json").wstring(),
       [window] { PostMessageW(window, kUpdateChangedMessage, 0, 0); });
   g_updater = &updater;

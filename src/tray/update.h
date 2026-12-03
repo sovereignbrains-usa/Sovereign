@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "version.h"
+
 // The updater's pure rules, apart from WinHTTP and the installer launch
 // (updater.h) so they can be unit-tested (tests/unit/update_test.cpp): which
 // release is newer, whether its description is ours (signed), what its installer must be.
@@ -34,16 +36,6 @@ inline constexpr std::array<std::string_view, 2> kUpdateKeys{
 // against (ChecksumUrl).
 inline constexpr std::string_view kReleaseDownloads = "https://github.com/sovereignbrains-usa/Sovereign/releases/download/";
 
-struct Version {
-  int major = 0;
-  int minor = 0;
-  int patch = 0;
-  auto operator<=>(const Version&) const = default;
-};
-
-// 0.0.0: a build for development (CMakeLists.txt) - no updates for it.
-inline bool IsDevelopmentBuild(const Version& v) { return v == Version{}; }
-
 // What the updater does unasked (tray.json "updates", the settings' row):
 // Check looks a minute after start and every 12 hours and says what it
 // found; Install also downloads it and has the service install it once the
@@ -52,11 +44,6 @@ inline bool IsDevelopmentBuild(const Version& v) { return v == Version{}; }
 enum class UpdateMode : std::uint8_t { Off, Check, Install };
 std::string_view UpdateModeName(UpdateMode mode);  // "off" / "check" / "install"
 UpdateMode ParseUpdateMode(std::string_view name);  // unknown -> Check
-
-// "1.2.3" or "v1.2.3"; nullopt for anything else (pre-release suffixes
-// included - the updater only follows plain releases).
-std::optional<Version> ParseVersion(std::string_view text);
-std::string ToString(const Version& version);
 
 // The installer a release carries: Sovereign-Setup-1.2.3.exe, and next to it
 // its checksum, Sovereign-Setup-1.2.3.exe.sha256.

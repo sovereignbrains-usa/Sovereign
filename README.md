@@ -117,11 +117,12 @@ SECURITY.md       how to report a vulnerability privately
 
 ## How quality is checked
 
-Every push (and a nightly run) goes through eight jobs:
+Every push (and a nightly run) goes through nine jobs:
 
 - **build** — Debug build with warnings as errors, all tests, the real GoCore smoke test, the ETW flight-recorder test under the real SCM, the conformance harness against the official sing-box release (downloaded and sha256-pinned), the window's pages drawn to PNG (the `ui-snapshots` artifact) and laid out as text (clickable things overlapping or past the edge fail), and typing in the real window driven by keys;
 - **analyze** — the whole tree under MSVC `/analyze`;
 - **asan** — everything under AddressSanitizer (the Go runtime can't share an ASan process, so GoCore's C++ side is exercised against a stub DLL with the same C ABI — [why](docs/roadmap.md#why-the-asan-job-runs-a-stub-core));
+- **gocore-test** — the core's Go side (`gocore`): `go vet`, then its tests, built with the pinned sing-box's tags; they start real sing-box boxes on loopback — the direct-or-VPN race of the bypass mode, the automatic server choice, the DNS guard that unmasks trackers hidden behind CNAMEs, the connections tracker (`tools/ci/go-test.ps1` runs the same locally);
 - **tsan** — the service's control plane and the tray's logic, built on Linux with clang, raced by threads under ThreadSanitizer;
 - **clang-tidy** — with the clang-tidy bundled with the runner's Visual Studio;
 - **fuzz** — four libFuzzer targets (MSVC `/fsanitize=fuzzer` with ASan), a minute each per push and twenty minutes each nightly: the ClientHello parser, the generated config structs and adapters, everything the tray reads that it didn't write (subscriptions, service answers), and the service's control protocol — what any local user can send a SYSTEM service. Besides "no crash" each checks properties: exact round trips, exactly one JSON answer per request. Seeds live in `tests/fuzz/corpus`, every past finding among them;

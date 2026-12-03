@@ -157,6 +157,39 @@ jobs:
         shell: pwsh
         run: pwsh tests/smoke/autologger_smoke.ps1 -Exe build/ci/src/service/sovereign-core.exe
 
+  # gocore's Go tests (tools/ci/go-test.ps1: go vet, then go test with the
+  # pinned sing-box's build tags): real sing-box boxes on loopback - the smart
+  # race, sov-auto, the DNS guard, the flows tracker. ctest drives the C++ side
+  # against a stub DLL, so before this job the Go side was tested only by hand.
+  gocore-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: gocore/go.mod
+          cache-dependency-path: gocore/go.sum
+
+      - name: Locate MinGW-w64 gcc (cgo - main.go's //export is compiled into the tests too)
+        shell: pwsh
+        run: |
+          $gcc = Get-Command gcc -ErrorAction SilentlyContinue
+          if (-not $gcc) {
+            $gcc = Get-ChildItem "C:\mingw64\bin\gcc.exe" -ErrorAction SilentlyContinue
+            if ($gcc) { Add-Content -Path $env:GITHUB_PATH -Value "C:\mingw64\bin" }
+          }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue) -and -not $gcc) {
+            throw "no gcc found on PATH or at C:\mingw64\bin"
+          }
+
+      - name: Fetch pinned sing-box (gocore depends on it via go.mod replace)
+        shell: pwsh
+        run: pwsh tools/ci/fetch-singbox.ps1
+
+      - name: go vet + go test
+        shell: pwsh
+        run: pwsh tools/ci/go-test.ps1
+
   # The installer as a release ships it (installer/build.ps1: Release build,
   # Inno Setup), then installed, updated in place and uninstalled on the
   # runner the way a user and the tray's updater would (installer/smoke.ps1).

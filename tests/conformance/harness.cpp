@@ -31,8 +31,19 @@
 // A slip anywhere on that way that reshapes the TLS options shows up on the
 // wire while the connection would still work.
 //
+// Hysteria 2 runs over QUIC: its ClientHello travels in the CRYPTO frames of
+// the first flight's Initial packets (RFC 9001), behind salamander when the
+// case has obfs. The listener is then a UDP socket that never answers; the
+// harness takes the salamander off, opens the Initial packets with the keys
+// anyone can derive from their connection ID (quic_initial.h), reassembles
+// the ClientHello and compares it like a TCP one - and also the flight's
+// shape: datagram and packet sizes, header fields, which frames carry it.
+// A QUIC client keeps one connection and retransmits into the silence, so
+// each run starts the core afresh for one connection.
+//
 // --record writes one raw capture as the golden file (after checking that all
-// captures agree with each other), --save also writes every capture as
+// captures agree with each other): a TLS record, or a QUIC flight's datagrams
+// one per line. --save also writes every capture's ClientHello record as
 // <dir>/<case>.<n>.hex - the fixtures of conformance-client-hello.
 //
 // Not under ASan: the Go runtime and ASan's interceptors can't share a process
@@ -45,6 +56,7 @@
 #include <nlohmann/json.hpp>
 #include <wil/resource.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -52,6 +64,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -70,6 +83,7 @@
 #include "effective_config.h"
 #include "go_core.h"
 #include "log_ring.h"
+#include "quic_initial.h"
 #include "share_links.h"
 
 namespace {
@@ -81,7 +95,7 @@ using sovereign::conformance::Canonicalize;
 using sovereign::conformance::ClientHello;
 using sovereign::conformance::Diff;
 using sovereign::conformance::ParseClientHello;
-using sovereign::conformance::Serialize;
+using sovereign::conformance::ReadFirstFlight;
 using AnyTLSOutbound = sovereign::adapters::Outbound<sovereign::codegen::option::AnyTLSOutboundOptions>;
 using Bytes = std::vector<std::uint8_t>;
 using Json = nlohmann::json;
@@ -97,17 +111,21 @@ constexpr std::string_view kServerName = "www.ebay.com";
 constexpr std::string_view kShortId = "0123abcd";
 constexpr std::string_view kVlessUuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-enum class Protocol : std::uint8_t { AnyTLS, Vless };
+enum class Protocol : std::uint8_t { AnyTLS, Vless, Hysteria2 };
 
 struct Case {
   std::string_view name;
   Protocol protocol = Protocol::AnyTLS;
   bool reality = false;
-  std::string_view fingerprint;
-  CanonicalOptions canonical;
+  std::string_view fingerprint{};
+  CanonicalOptions canonical{};
   // The link's alpn; empty leaves uTLS's own.
-  std::string_view alpn;
+  std::string_view alpn{};
+  // Hysteria 2's salamander password; empty: no obfuscation.
+  std::string_view obfs{};
 };
+
+bool OverQuic(const Case& c) { return c.protocol == Protocol::Hysteria2; }
 
 // uTLS HelloFirefox_120's GREASE ECH (u_parrots.go): CandidatePayloadLens
 // {223} plus the 16-byte tag, AES-128-GCM or ChaCha20-Poly1305 per connection.
@@ -143,6 +161,18 @@ constexpr std::array kCases{
          .fingerprint = "chrome",
          .canonical = {.extensionOrderRandomized = true},
          .alpn = "http/1.1"},
+    // Hysteria 2: sing-box's quic-go parrots Chrome's QUIC (ChromeParrot, on
+    // by default) - uTLS's Chrome QUIC ClientHello with its extension order
+    // and transport parameter order drawn per connection, Chrome's Initial
+    // packet size, its CRYPTO frames cut up and mixed with PINGs and padding.
+    // No fingerprint option: hysteria2 has no utls.
+    Case{.name = "hysteria2",
+         .protocol = Protocol::Hysteria2,
+         .canonical = {.extensionOrderRandomized = true, .quicParameterOrderRandomized = true}},
+    Case{.name = "hysteria2-salamander",
+         .protocol = Protocol::Hysteria2,
+         .canonical = {.extensionOrderRandomized = true, .quicParameterOrderRandomized = true},
+         .obfs = "conformance-obfs"},
 };
 
 class Winsock {
@@ -176,6 +206,19 @@ wil::unique_socket Listen(std::uint16_t& port) {
   if (!s || bind(s.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0 ||
       listen(s.get(), SOMAXCONN) != 0 || getsockname(s.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
     throw std::runtime_error(std::format("cannot listen on loopback: {}", WSAGetLastError()));
+  }
+  port = ntohs(address.sin_port);
+  return s;
+}
+
+// A UDP socket on a loopback port the system picks.
+wil::unique_socket ListenUdp(std::uint16_t& port) {
+  wil::unique_socket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  sockaddr_in address = Loopback(0);
+  int length = sizeof address;
+  if (!s || bind(s.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0 ||
+      getsockname(s.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    throw std::runtime_error(std::format("cannot bind a UDP socket on loopback: {}", WSAGetLastError()));
   }
   port = ntohs(address.sin_port);
   return s;
@@ -229,17 +272,32 @@ std::optional<Bytes> FirstRecord(SOCKET s) {
   return data;
 }
 
+// What one connection of the client sent first: the TCP record or the QUIC
+// datagrams as they went out, the QUIC flight's shape (quic_initial.h), and
+// the ClientHello as a TLS record either way.
+struct Flight {
+  std::vector<Bytes> wire;
+  std::vector<std::string> shape;
+  Bytes record;
+};
+
+// A connection through the mixed inbound, asking for a tunnel.
+wil::unique_socket ConnectThrough(std::uint16_t inboundPort) {
+  auto client = Connect(inboundPort);
+  if (!client) {
+    throw std::runtime_error("the inbound refused a connection");
+  }
+  constexpr std::string_view request = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+  send(client->get(), request.data(), static_cast<int>(request.size()), 0);
+  return std::move(*client);
+}
+
 // One connection through the inbound per run; the outbound under test dials
 // the listener, which keeps its first record and hangs up.
-std::vector<Bytes> Capture(SOCKET listener, std::uint16_t inboundPort, int runs) {
-  std::vector<Bytes> records;
+std::vector<Flight> CaptureTls(SOCKET listener, std::uint16_t inboundPort, int runs) {
+  std::vector<Flight> flights;
   for (int n = 0; n < runs; ++n) {
-    auto client = Connect(inboundPort);
-    if (!client) {
-      throw std::runtime_error("the inbound refused a connection");
-    }
-    constexpr std::string_view request = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
-    send(client->get(), request.data(), static_cast<int>(request.size()), 0);
+    const wil::unique_socket client = ConnectThrough(inboundPort);
     WSAPOLLFD poll{.fd = listener, .events = POLLRDNORM, .revents = 0};
     if (WSAPoll(&poll, 1, kWaitMs) != 1) {
       throw std::runtime_error(std::format("run {}: the outbound never dialed the listener", n + 1));
@@ -249,9 +307,51 @@ std::vector<Bytes> Capture(SOCKET listener, std::uint16_t inboundPort, int runs)
     if (!record) {
       throw std::runtime_error(std::format("run {}: the first record isn't a TLS handshake", n + 1));
     }
-    records.push_back(std::move(*record));
+    flights.push_back({.wire = {*record}, .shape = {}, .record = std::move(*record)});
   }
-  return records;
+  return flights;
+}
+
+constexpr std::size_t kMaxDatagram = 65536;
+
+// Whatever an earlier connection left in the socket (its retransmissions, a
+// CONNECTION_CLOSE as the core stopped).
+void Drain(SOCKET s) {
+  Bytes buffer(kMaxDatagram);
+  WSAPOLLFD poll{.fd = s, .events = POLLRDNORM, .revents = 0};
+  while (WSAPoll(&poll, 1, 0) == 1 &&
+         recv(s, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0) >= 0) {
+  }
+}
+
+// Datagrams until their Initial packets hold a whole ClientHello: the first
+// flight. Retransmissions come only after a probe timeout, long after it.
+Flight QuicFlight(SOCKET s, std::string_view obfs, int run) {
+  Flight flight;
+  Bytes buffer(kMaxDatagram);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWaitMs);
+  for (;;) {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    WSAPOLLFD poll{.fd = s, .events = POLLRDNORM, .revents = 0};
+    if (left <= 0 || WSAPoll(&poll, 1, static_cast<int>(left)) != 1) {
+      throw std::runtime_error(std::format("run {}: no whole ClientHello in {} datagram(s)", run, flight.wire.size()));
+    }
+    const int n = recv(s, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+    if (n < 0) {
+      throw std::runtime_error(std::format("run {}: recv failed: {}", run, WSAGetLastError()));
+    }
+    flight.wire.emplace_back(buffer.begin(), buffer.begin() + n);
+    auto read = ReadFirstFlight(flight.wire, obfs);
+    if (!read) {
+      throw std::runtime_error(std::format("run {}: {}", run, read.error()));
+    }
+    if (read->clientHello) {
+      flight.shape = std::move(read->shape);
+      flight.record = std::move(*read->clientHello);
+      return flight;
+    }
+  }
 }
 
 std::string Utf8(const fs::path& path) {
@@ -275,7 +375,14 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
   outbound["tag"] = "out";
   outbound["server"] = "127.0.0.1";
   outbound["server_port"] = capturePort;
-  if (c.protocol == Protocol::Vless) {
+  if (c.protocol == Protocol::Hysteria2) {
+    tls.erase("utls");
+    outbound["type"] = "hysteria2";
+    outbound["password"] = "conformance";
+    if (!c.obfs.empty()) {
+      outbound["obfs"] = {{"type", "salamander"}, {"password", c.obfs}};
+    }
+  } else if (c.protocol == Protocol::Vless) {
     outbound["type"] = "vless";
     outbound["uuid"] = kVlessUuid;
     outbound["flow"] = "xtls-rprx-vision";
@@ -290,13 +397,19 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
 
 // The outbound the way it reaches Sovereign (see the top of the file).
 Json SovereignOutbound(const Case& c, std::uint16_t capturePort) {
-  if (c.protocol == Protocol::Vless) {
-    const std::string security =
-        c.reality ? std::format("security=reality&pbk={}&sid={}", kRealityPublicKey, kShortId) : "security=tls";
-    const std::string alpn = c.alpn.empty() ? "" : std::format("&alpn={}", c.alpn);
-    const std::string link = std::format(
-        "vless://{}@127.0.0.1:{}?encryption=none&flow=xtls-rprx-vision&{}&sni={}&fp={}{}&type=tcp#conformance",
-        kVlessUuid, capturePort, security, kServerName, c.fingerprint, alpn);
+  if (c.protocol == Protocol::Vless || c.protocol == Protocol::Hysteria2) {
+    std::string link;
+    if (c.protocol == Protocol::Hysteria2) {
+      const std::string obfs = c.obfs.empty() ? "" : std::format("&obfs=salamander&obfs-password={}", c.obfs);
+      link = std::format("hysteria2://conformance@127.0.0.1:{}?sni={}{}#conformance", capturePort, kServerName, obfs);
+    } else {
+      const std::string security =
+          c.reality ? std::format("security=reality&pbk={}&sid={}", kRealityPublicKey, kShortId) : "security=tls";
+      const std::string alpn = c.alpn.empty() ? "" : std::format("&alpn={}", c.alpn);
+      link = std::format(
+          "vless://{}@127.0.0.1:{}?encryption=none&flow=xtls-rprx-vision&{}&sni={}&fp={}{}&type=tcp#conformance",
+          kVlessUuid, capturePort, security, kServerName, c.fingerprint, alpn);
+    }
     const auto parsed = sovereign::tray::ParseShareLink(link);
     if (!parsed.outbound) {
       throw std::runtime_error("the share link didn't import: " + parsed.error);
@@ -449,18 +562,43 @@ std::string Hex(const Bytes& bytes) {
   return out;
 }
 
-Bytes ReadHex(const fs::path& path) {
+// A golden file: one hex string per line - a TLS record, or a QUIC flight's
+// datagrams in the order they were sent.
+std::vector<Bytes> ReadHex(const fs::path& path) {
   std::ifstream file(path);
+  std::vector<Bytes> lines;
   std::string hex;
-  file >> hex;
-  if (hex.empty() || hex.size() % 2 != 0) {
-    throw std::runtime_error("not a hex record: " + path.string());
+  while (file >> hex) {
+    if (hex.size() % 2 != 0) {
+      throw std::runtime_error("not hex: " + path.string());
+    }
+    Bytes bytes;
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+      bytes.push_back(static_cast<std::uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+    }
+    lines.push_back(std::move(bytes));
   }
-  Bytes out;
-  for (std::size_t i = 0; i < hex.size(); i += 2) {
-    out.push_back(static_cast<std::uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+  if (lines.empty()) {
+    throw std::runtime_error("no hex in " + path.string());
   }
-  return out;
+  return lines;
+}
+
+// The golden capture, read the way a fresh one is.
+Flight GoldenFlight(const fs::path& path, const Case& c) {
+  std::vector<Bytes> wire = ReadHex(path);
+  if (!OverQuic(c)) {
+    if (wire.size() != 1) {
+      throw std::runtime_error("more than one record in " + path.string());
+    }
+    Bytes record = wire.front();
+    return {.wire = std::move(wire), .shape = {}, .record = std::move(record)};
+  }
+  auto read = ReadFirstFlight(wire, c.obfs);
+  if (!read || !read->clientHello) {
+    throw std::runtime_error(std::format("{}: {}", path.string(), read ? "no whole ClientHello" : read.error()));
+  }
+  return {.wire = std::move(wire), .shape = std::move(read->shape), .record = std::move(*read->clientHello)};
 }
 
 Canonical CanonicalOf(const Bytes& record, const Case& c) {
@@ -471,17 +609,36 @@ Canonical CanonicalOf(const Bytes& record, const Case& c) {
   return Canonicalize(*hello, c.canonical);
 }
 
+// The QUIC flights' shapes, line by line.
+std::vector<std::string> ShapeDiff(const std::vector<std::string>& reference, const std::vector<std::string>& ours) {
+  std::vector<std::string> out;
+  for (std::size_t i = 0; i < std::max(reference.size(), ours.size()); ++i) {
+    const std::string_view a = i < reference.size() ? std::string_view(reference[i]) : "(nothing)";
+    const std::string_view b = i < ours.size() ? std::string_view(ours[i]) : "(nothing)";
+    if (a != b) {
+      out.push_back(std::format("flight: reference {}", a));
+      out.push_back(std::format("        ours      {}", b));
+    }
+  }
+  return out;
+}
+
 // Differences of every capture from `expected`, printed; how many captures differ.
-int Report(const ClientHello& expected, const std::vector<Bytes>& records, const Case& c, std::string_view against) {
+int Report(const Flight& expected, const std::vector<Flight>& flights, const Case& c, std::string_view against) {
+  const ClientHello expectedHello = CanonicalOf(expected.record, c).hello;
   int failed = 0;
-  for (std::size_t n = 0; n < records.size(); ++n) {
-    const Canonical ours = CanonicalOf(records[n], c);
-    const auto diff = Diff(expected, ours.hello);
-    if (diff.empty() && ours.violations.empty()) {
+  for (std::size_t n = 0; n < flights.size(); ++n) {
+    const Canonical ours = CanonicalOf(flights[n].record, c);
+    const auto shape = ShapeDiff(expected.shape, flights[n].shape);
+    const auto diff = Diff(expectedHello, ours.hello);
+    if (shape.empty() && diff.empty() && ours.violations.empty()) {
       continue;
     }
     ++failed;
     std::cout << std::format("  run {} differs from {}:\n", n + 1, against);
+    for (const std::string& line : shape) {
+      std::cout << "    " << line << "\n";
+    }
     for (const std::string& line : diff) {
       std::cout << "    " << line << "\n";
     }
@@ -490,6 +647,34 @@ int Report(const ClientHello& expected, const std::vector<Bytes>& records, const
     }
   }
   return failed;
+}
+
+using ConfigFor = std::function<std::string(std::uint16_t capturePort, std::uint16_t inboundPort)>;
+
+std::vector<Flight> Capture(Driver& driver, const ConfigFor& configFor, const Case& c, int runs) {
+  if (!OverQuic(c)) {
+    std::uint16_t capturePort = 0;
+    const wil::unique_socket listener = Listen(capturePort);
+    const std::uint16_t inboundPort = FreePort();
+    driver.Start(configFor(capturePort, inboundPort));
+    WaitForPort(inboundPort);
+    auto flights = CaptureTls(listener.get(), inboundPort, runs);
+    driver.Stop();
+    return flights;
+  }
+  std::uint16_t capturePort = 0;
+  const wil::unique_socket listener = ListenUdp(capturePort);
+  std::vector<Flight> flights;
+  for (int n = 0; n < runs; ++n) {
+    Drain(listener.get());
+    const std::uint16_t inboundPort = FreePort();
+    driver.Start(configFor(capturePort, inboundPort));
+    WaitForPort(inboundPort);
+    const wil::unique_socket client = ConnectThrough(inboundPort);
+    flights.push_back(QuicFlight(listener.get(), c.obfs, n + 1));
+    driver.Stop();
+  }
+  return flights;
 }
 
 struct Options {
@@ -543,52 +728,51 @@ Options Parse(const std::vector<std::string>& args) {
 int Run(const Options& o) {
   const Case& c = *o.testCase;
   const Winsock winsock;
-  std::uint16_t capturePort = 0;
-  const wil::unique_socket listener = Listen(capturePort);
-  const std::uint16_t inboundPort = FreePort();
 
   const fs::path cacheFile = fs::temp_directory_path() / std::format("sovereign-conformance-{}.db", GetCurrentProcessId());
   std::unique_ptr<Driver> driver;
-  std::string config;
+  ConfigFor configFor;
   if (o.gocore) {
     driver = std::make_unique<GoCoreDriver>(*o.gocore);
-    config = SovereignConfig(c, capturePort, inboundPort, cacheFile);
+    configFor = [&](std::uint16_t capturePort, std::uint16_t inboundPort) {
+      return SovereignConfig(c, capturePort, inboundPort, cacheFile);
+    };
   } else {
     driver = std::make_unique<BinaryDriver>(*o.binary);
-    config = Config(PlainOutbound(c, capturePort), inboundPort).dump();
+    configFor = [&](std::uint16_t capturePort, std::uint16_t inboundPort) {
+      return Config(PlainOutbound(c, capturePort), inboundPort).dump();
+    };
   }
-  driver->Start(config);
-  WaitForPort(inboundPort);
-  const std::vector<Bytes> records = Capture(listener.get(), inboundPort, o.runs);
-  driver->Stop();
+  const std::vector<Flight> flights = Capture(*driver, configFor, c, o.runs);
   std::error_code ignored;
   fs::remove(cacheFile, ignored);
-  std::cout << std::format("{} ({}): {} ClientHellos captured\n", c.name, driver->Name(), records.size());
+  std::cout << std::format("{} ({}): {} ClientHellos captured\n", c.name, driver->Name(), flights.size());
 
   // The captures agree with each other first: otherwise the canonical form is
   // missing a mask and no comparison with anything else means much.
-  const Canonical first = CanonicalOf(records.front(), c);
-  if (Report(first.hello, records, c, "run 1") != 0) {
+  if (Report(flights.front(), flights, c, "run 1") != 0) {
     std::cout << "FAIL: the client's own connections don't canonicalize equal\n";
     return 1;
   }
 
   if (o.record) {
-    std::ofstream(*o.record) << Hex(records.front()) << "\n";
+    std::ofstream golden(*o.record);
+    for (const Bytes& datagram : flights.front().wire) {
+      golden << Hex(datagram) << "\n";
+    }
     if (o.save) {
       fs::create_directories(*o.save);
-      for (std::size_t n = 0; n < records.size(); ++n) {
-        std::ofstream(*o.save / std::format("{}.{}.hex", c.name, n + 1)) << Hex(records[n]) << "\n";
+      for (std::size_t n = 0; n < flights.size(); ++n) {
+        std::ofstream(*o.save / std::format("{}.{}.hex", c.name, n + 1)) << Hex(flights[n].record) << "\n";
       }
     }
     std::cout << "recorded " << o.record->string() << "\n";
     return 0;
   }
 
-  const Canonical golden = CanonicalOf(ReadHex(*o.golden), c);
-  const int failed = Report(golden.hello, records, c, "the golden ClientHello");
+  const int failed = Report(GoldenFlight(*o.golden, c), flights, c, "the golden ClientHello");
   if (failed != 0) {
-    std::cout << std::format("FAIL: {} of {} ClientHellos differ from the golden one\n", failed, records.size());
+    std::cout << std::format("FAIL: {} of {} ClientHellos differ from the golden one\n", failed, flights.size());
     return 1;
   }
   std::cout << "OK: every ClientHello equals the golden one, byte for byte outside the masks\n";

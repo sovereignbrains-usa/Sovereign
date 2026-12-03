@@ -5,5 +5,9 @@
 add_library(sovereign_conformance STATIC
   client_hello.cpp
   client_hello.h
+  quic_crypto.cpp
+  quic_crypto.h
+  quic_initial.cpp
+  quic_initial.h
 )
 target_include_directories(sovereign_conformance PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

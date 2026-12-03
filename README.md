@@ -14,7 +14,7 @@ A native Windows client for [sing-box](https://github.com/SagerNet/sing-box), wr
 Third-party sing-box clients have a reputation for being thin, sloppy wrappers. Sovereign's answer is evidence in CI:
 
 - **Servers are written from generated types, not by hand.** Every outbound and WireGuard endpoint the client writes (share links, subscriptions, WARP) is a C++ option struct generated from the pinned sing-box sources by `tools/codegen` (real Go type-checking, not regex; sing-box's discriminated unions read from its own schema). CI regenerates them and fails on any drift from upstream, and the import tests require our servers to come out of `sing-box format` unchanged - and to read back through the generated structs the same. The routing frame around them (DNS, rules, TUN) is still assembled by hand.
-- **What goes on the wire is compared with the reference, byte for byte.** A conformance harness captures the TLS ClientHello Sovereign's core sends and the one the official sing-box release sends, and diffs them outside the fields that are random by design.
+- **What goes on the wire is compared with the reference, byte for byte.** A conformance harness captures the TLS ClientHello Sovereign's core sends and the one the official sing-box release sends (over TCP, and for Hysteria 2 out of the QUIC Initial packets), and diffs them outside the fields that are random by design.
 - **Clean C++.** RAII only, no `new`/`delete`, warnings as errors, MSVC `/analyze`, clang-tidy, AddressSanitizer, ThreadSanitizer, fuzzing.
 
 ## Status
@@ -27,7 +27,7 @@ The client works and is in daily use, released as an experimental build (0.6.19,
 | P1 | Option structs generated from sing-box, golden tests | done (G1) |
 | P2 | Hybrid MVP: sing-box as a DLL inside the service, TUN, tray | done: accepted on a clean Windows 11, 02.10.2026 |
 | P2.5 | Per-UA subscription, ETW logging, system DNS left alone | done |
-| P3 | Conformance harness against the pinned reference | done (G3): byte-identical ClientHello for AnyTLS + REALITY, AnyTLS + TLS and VLESS + REALITY in CI; fuzzing and ThreadSanitizer in CI |
+| P3 | Conformance harness against the pinned reference | done (G3): byte-identical ClientHello for AnyTLS + REALITY, AnyTLS + TLS, VLESS + REALITY and Hysteria 2 (QUIC Initial, with and without salamander) in CI; fuzzing and ThreadSanitizer in CI |
 | P6 | Subscribers, the provider's support, self-hosted, a JSON editor in the client | in progress: the first three are in; God Mode cancelled for the editor, not started |
 | P4 | NativeCore (own TLS/transport), optional | not started |
 | P5 | The harness offered upstream | not started |

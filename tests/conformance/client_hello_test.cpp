@@ -59,7 +59,20 @@ const std::vector<Bytes>& Firefox() {
   return captures;
 }
 
+// Hysteria 2's ClientHello, taken out of the QUIC Initial packets (quic-go's
+// chrome parrot), with and without salamander around them.
+const std::vector<Bytes>& Hysteria2() {
+  static const std::vector<Bytes> captures = Captures("hysteria2");
+  return captures;
+}
+
+const std::vector<Bytes>& Salamander() {
+  static const std::vector<Bytes> captures = Captures("hysteria2-salamander");
+  return captures;
+}
+
 constexpr CanonicalOptions kChrome{.extensionOrderRandomized = true};
+constexpr CanonicalOptions kChromeQuic{.extensionOrderRandomized = true, .quicParameterOrderRandomized = true};
 // As in harness.cpp: uTLS HelloFirefox_120's GREASE ECH candidates.
 constexpr std::array<std::size_t, 1> kFirefoxEchPayloads{239};
 constexpr std::array<std::uint16_t, 2> kFirefoxEchAeads{0x0001, 0x0003};
@@ -70,11 +83,26 @@ struct FixtureSet {
   CanonicalOptions options;
 };
 
-std::array<FixtureSet, 3> AllSets() {
-  return {FixtureSet{&Reality(), kChrome}, FixtureSet{&Tls(), kChrome}, FixtureSet{&Firefox(), kFirefox}};
+std::array<FixtureSet, 5> AllSets() {
+  return {FixtureSet{&Reality(), kChrome}, FixtureSet{&Tls(), kChrome}, FixtureSet{&Firefox(), kFirefox},
+          FixtureSet{&Hysteria2(), kChromeQuic}, FixtureSet{&Salamander(), kChromeQuic}};
 }
 
 constexpr std::uint16_t kEch = 0xFE0D;
+constexpr std::uint16_t kQuicTransportParameters = 57;
+constexpr std::uint64_t kGreaseParameter = 27;
+constexpr std::uint64_t kGreaseParameterStep = 31;
+
+// The QUIC varint at data[i] (RFC 9000 16); i moves past it.
+std::uint64_t Varint(const Bytes& data, std::size_t& i) {
+  const std::size_t width = std::size_t{1} << (data.at(i) >> 6U);
+  std::uint64_t value = data.at(i) & 0x3FU;
+  for (std::size_t k = 1; k < width; ++k) {
+    value = (value << 8U) | data.at(i + k);
+  }
+  i += width;
+  return value;
+}
 
 // The ECH extension's AEAD id (after type, KDF).
 std::uint16_t EchAead(const Extension& e) {
@@ -164,6 +192,25 @@ void TestRealityVersusTls() {
   CHECK(Mentions(diff, "supported_groups"));
 }
 
+// Salamander wraps the packets, not the hello: one canonical ClientHello with
+// and without it. Hysteria 2's hello is not the TCP chrome one (transport
+// parameters, no GREASE), and its parameter order is random per connection,
+// so strict comparison would report it.
+void TestHysteria2() {
+  CHECK(Diff(CanonicalOf(Hysteria2()[0], kChromeQuic).hello, CanonicalOf(Salamander()[0], kChromeQuic).hello).empty());
+  const auto diff = Diff(CanonicalOf(Tls()[0]).hello, CanonicalOf(Hysteria2()[0], kChromeQuic).hello);
+  CHECK(Mentions(diff, "quic_transport_parameters"));
+
+  bool anyParameterDifference = false;
+  const Canonical first = CanonicalOf(Hysteria2()[0], kChrome);
+  CHECK(first.violations.empty());
+  for (const Bytes& record : Hysteria2()) {
+    const auto other = Diff(first.hello, CanonicalOf(record, kChrome).hello);
+    anyParameterDifference = anyParameterDifference || Mentions(other, "quic_transport_parameters");
+  }
+  CHECK(anyParameterDifference);
+}
+
 // Flip every byte of a capture, one at a time. The flips that go unnoticed
 // must be exactly the masked bytes - no more (a stable field would be
 // unprotected), no fewer (a mask would be missing). A flipped ECH AEAD, even
@@ -175,7 +222,8 @@ void TestEveryUnmaskedByteIsCompared(const std::vector<Bytes>& captures, const C
   if (!parsed) {
     return;
   }
-  // Masked bytes: random, session id, key share keys, ECH config id + enc + payload.
+  // Masked bytes: random, session id, key share keys, ECH config id + enc +
+  // payload, the GREASE transport parameter's value.
   std::size_t masked = parsed->random.size() + parsed->sessionId.size();
   for (const Extension& e : parsed->extensions) {
     if (e.type == 51) {
@@ -190,6 +238,17 @@ void TestEveryUnmaskedByteIsCompared(const std::vector<Bytes>& captures, const C
       const std::size_t payloadAt = 8 + encLength;
       const std::size_t payloadLength = (static_cast<std::size_t>(e.data[payloadAt]) << 8U) | e.data[payloadAt + 1];
       masked += 1 + encLength + payloadLength;
+    } else if (e.type == kQuicTransportParameters) {
+      // The GREASE parameter's value; its id flipped is no longer GREASE.
+      std::size_t i = 0;
+      while (i < e.data.size()) {
+        const std::uint64_t id = Varint(e.data, i);
+        const auto length = static_cast<std::size_t>(Varint(e.data, i));
+        if (id >= kGreaseParameter && (id - kGreaseParameter) % kGreaseParameterStep == 0) {
+          masked += length;
+        }
+        i += length;
+      }
     }
   }
   const Canonical reference = CanonicalOf(captures[1], options);
@@ -299,8 +358,10 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestReferenceAgreesWithItself();
     TestOrderIsComparedUnlessRandomized();
     TestRealityVersusTls();
+    TestHysteria2();
     TestEveryUnmaskedByteIsCompared(Reality(), kChrome);
     TestEveryUnmaskedByteIsCompared(Firefox(), kFirefox);
+    TestEveryUnmaskedByteIsCompared(Hysteria2(), kChromeQuic);
     TestTruncationIsRejected();
     TestEchPayloadRule();
     TestFirefoxEch();

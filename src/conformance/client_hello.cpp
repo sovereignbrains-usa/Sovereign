@@ -20,7 +20,22 @@ constexpr std::uint16_t kPadding = 21;
 constexpr std::uint16_t kPreSharedKey = 41;
 constexpr std::uint16_t kSupportedVersions = 43;
 constexpr std::uint16_t kKeyShare = 51;
+constexpr std::uint16_t kQuicTransportParameters = 57;
 constexpr std::uint16_t kEncryptedClientHello = 0xFE0D;
+
+// quic_transport_parameters (RFC 9001 8.2, RFC 9000 18.2) that differ per
+// connection.
+constexpr std::uint64_t kInitialSourceConnectionId = 0x0F;
+constexpr std::uint64_t kVersionInformation = 0x11;  // RFC 9368 3
+// RFC 9000 18.1: ids 31 * N + 27 are reserved, sent to exercise the peer.
+constexpr std::uint64_t kGreaseParameter = 27;
+constexpr std::uint64_t kGreaseParameterStep = 31;
+// Chrome draws a GREASE parameter's value length from 0..15 per connection
+// (quic-go's ChromeParrot: chromeGREASEMaxValueLen).
+constexpr std::size_t kMaxGreaseParameterValue = 15;
+// RFC 9000 15: versions 0x?a?a?a?a are reserved for version negotiation.
+constexpr std::uint32_t kGreaseVersionMask = 0x0F0F0F0FU;
+constexpr std::uint32_t kGreaseVersion = 0x0A0A0A0AU;
 
 // ECH payload: the inner ClientHello padded to a multiple of 32 bytes, plus
 // the AEAD tag (draft-ietf-tls-esni 6.1.3; HPKE AES-128-GCM / ChaCha20: 16).
@@ -81,6 +96,25 @@ class Reader {
     return n ? Bytes(*n) : std::nullopt;
   }
 
+  // QUIC's variable-length integer (RFC 9000 16): the two top bits give the
+  // length, 1/2/4/8 bytes; `width` gets it.
+  std::optional<std::uint64_t> Varint(std::size_t& width) {
+    if (Empty()) {
+      return std::nullopt;
+    }
+    const std::size_t n = std::size_t{1} << (data_[pos_] >> 6U);
+    if (data_.size() - pos_ < n) {
+      return std::nullopt;
+    }
+    std::uint64_t value = data_[pos_] & 0x3FU;
+    for (std::size_t i = 1; i < n; ++i) {
+      value = (value << 8U) | data_[pos_ + i];
+    }
+    pos_ += n;
+    width = n;
+    return value;
+  }
+
  private:
   std::span<const std::uint8_t> data_;
   std::size_t pos_ = 0;
@@ -106,6 +140,18 @@ class Writer {
   void Vec16(std::span<const std::uint8_t> bytes) {
     U16(static_cast<std::uint16_t>(bytes.size()));
     Bytes(bytes);
+  }
+  // A varint in exactly `width` bytes (1/2/4/8): an encoder may use a longer
+  // one than needed, and the width is part of what's compared.
+  void Varint(std::uint64_t value, std::size_t width) {
+    const unsigned widthBits = width == 8 ? 3U : width == 4 ? 2U : width == 2 ? 1U : 0U;
+    for (std::size_t i = width; i-- > 0;) {
+      auto b = static_cast<std::uint8_t>((value >> (8U * i)) & 0xFFU);
+      if (i == width - 1) {
+        b = static_cast<std::uint8_t>((b & 0x3FU) | (widthBits << 6U));
+      }
+      out_.push_back(b);
+    }
   }
   std::vector<std::uint8_t> Take() { return std::move(out_); }
 
@@ -208,6 +254,96 @@ std::optional<std::vector<std::uint8_t>> MaskEch(std::span<const std::uint8_t> d
   return out.Take();
 }
 
+struct QuicParameter {
+  std::uint64_t id = 0;
+  std::size_t idWidth = 0;
+  std::size_t lengthWidth = 0;
+  std::vector<std::uint8_t> value;
+};
+
+// version_information (RFC 9368 3): the chosen version, then the available
+// ones, four bytes each. GREASE versions are picked per connection; with the
+// parameter order randomized, the available list's order is too (quic-go's
+// ChromeParrot swaps its two entries at random).
+void MaskVersionInformation(std::vector<std::uint8_t>& value, const CanonicalOptions& options,
+                            std::vector<std::string>& violations) {
+  if (value.empty() || value.size() % 4 != 0) {
+    violations.push_back(std::format("quic_transport_parameters: version_information of {} bytes, compared as is",
+                                     value.size()));
+    return;
+  }
+  std::vector<std::uint32_t> versions;
+  Reader r(value);
+  while (!r.Empty()) {
+    const auto hi = r.U16();
+    const auto lo = r.U16();
+    std::uint32_t version = (static_cast<std::uint32_t>(*hi) << 16U) | *lo;
+    if ((version & kGreaseVersionMask) == kGreaseVersion) {
+      version = kGreaseVersion;
+    }
+    versions.push_back(version);
+  }
+  if (options.quicParameterOrderRandomized) {
+    std::ranges::sort(versions.begin() + 1, versions.end());
+  }
+  Writer out;
+  for (const std::uint32_t version : versions) {
+    out.U16(static_cast<std::uint16_t>(version >> 16U));
+    out.U16(static_cast<std::uint16_t>(version & 0xFFFFU));
+  }
+  value = out.Take();
+}
+
+// quic_transport_parameters: a QUIC client's transport parameters ride in its
+// ClientHello. Per connection: the GREASE parameter's id and value (its id is
+// replaced by 27 at the same varint width - a short id against a long one
+// still shows - its value dropped, its length checked), the client's
+// connection ID (zeroed, its length stays), GREASE versions; with
+// quicParameterOrderRandomized, the parameters' order (put in id order).
+// Varint widths are kept: they are as much a fingerprint as the values.
+std::optional<std::vector<std::uint8_t>> MaskQuicParameters(std::span<const std::uint8_t> data,
+                                                            const CanonicalOptions& options,
+                                                            std::vector<std::string>& violations) {
+  Reader r(data);
+  std::vector<QuicParameter> parameters;
+  while (!r.Empty()) {
+    QuicParameter p;
+    const auto id = r.Varint(p.idWidth);
+    const auto length = id ? r.Varint(p.lengthWidth) : std::nullopt;
+    const auto value = length ? r.Bytes(*length) : std::nullopt;
+    if (!value) {
+      return std::nullopt;
+    }
+    p.id = *id;
+    p.value.assign(value->begin(), value->end());
+    parameters.push_back(std::move(p));
+  }
+  for (QuicParameter& p : parameters) {
+    if (p.id >= kGreaseParameter && (p.id - kGreaseParameter) % kGreaseParameterStep == 0) {
+      if (p.value.size() > kMaxGreaseParameterValue) {
+        violations.push_back(std::format("quic_transport_parameters: a GREASE parameter of {} bytes (at most {})",
+                                         p.value.size(), kMaxGreaseParameterValue));
+      }
+      p.id = kGreaseParameter;
+      p.value.clear();
+    } else if (p.id == kInitialSourceConnectionId) {
+      std::ranges::fill(p.value, std::uint8_t{0});
+    } else if (p.id == kVersionInformation) {
+      MaskVersionInformation(p.value, options, violations);
+    }
+  }
+  if (options.quicParameterOrderRandomized) {
+    std::ranges::stable_sort(parameters, {}, &QuicParameter::id);
+  }
+  Writer out;
+  for (const QuicParameter& p : parameters) {
+    out.Varint(p.id, p.idWidth);
+    out.Varint(p.value.size(), p.lengthWidth);
+    out.Bytes(p.value);
+  }
+  return out.Take();
+}
+
 // Chrome's permutation moves every extension except GREASE (first and last)
 // and pre_shared_key (must be last, RFC 8446 4.2.11): those keep their slots,
 // the rest are put in type order.
@@ -287,6 +423,8 @@ std::string ExtensionName(std::uint16_t type) {
     case 43: return "supported_versions";
     case 45: return "psk_key_exchange_modes";
     case 51: return "key_share";
+    case 57: return "quic_transport_parameters";
+    case 0xCA34: return "trust_anchors";
     case 17513: return "application_settings (old)";
     case 17613: return "application_settings";
     case 65037: return "encrypted_client_hello";
@@ -431,6 +569,7 @@ Canonical Canonicalize(const ClientHello& hello, const CanonicalOptions& options
       case kSupportedVersions: masked = DegreaseList(e.data, /*shortPrefix=*/true); break;
       case kKeyShare: masked = MaskKeyShares(e.data); break;
       case kEncryptedClientHello: masked = MaskEch(e.data, options, canonical.violations); break;
+      case kQuicTransportParameters: masked = MaskQuicParameters(e.data, options, canonical.violations); break;
       // padding (RFC 7685) sizes the record to a length class: its length
       // follows every other field's, its bytes are zeroes by definition.
       case kPadding: masked = std::vector<std::uint8_t>{}; break;
@@ -439,7 +578,7 @@ Canonical Canonicalize(const ClientHello& hello, const CanonicalOptions& options
     if (masked) {
       e.data = std::move(*masked);
     } else if (e.type == kSupportedGroups || e.type == kSupportedVersions || e.type == kKeyShare ||
-               e.type == kEncryptedClientHello) {
+               e.type == kEncryptedClientHello || e.type == kQuicTransportParameters) {
       canonical.violations.push_back(std::format("{}: malformed, compared as is", ExtensionName(e.type)));
     }
     e.type = Degrease(e.type);

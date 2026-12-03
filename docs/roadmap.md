@@ -94,9 +94,19 @@ purpose: an importer that dropped `fp` would still pass a Chrome case), `vless-t
 The reference self-test
 caught a mask missing at first: Firefox's ECH GREASE picks its AEAD per connection.
 
+Hysteria 2 (03.12.2026): `hysteria2` and `hysteria2-salamander`. A UDP listener takes the client's
+first flight; the harness strips salamander (BLAKE2b-256 of password and salt), opens the Initial
+packets (RFC 9001: HKDF, AES header protection, AES-128-GCM; checked against the RFC's own
+vectors), puts the CRYPTO frames back together into the ClientHello and compares it as above,
+plus the flight's shape: datagram sizes, packet header fields, the kinds of frames. quic-go's
+Chrome parrot draws more per connection, masked too: the transport parameters' order, a GREASE
+parameter (its id and up to 15 bytes of value), the available versions' order and their GREASE
+version, the empty initial source connection id. Sovereign's core matches sing-box 1.14.7 with and
+without salamander.
+
 Also P3's: the fuzz job (libFuzzer, on every push and nightly, the corpus kept in the repository)
 and the tsan job (the control plane and the tray's logic raced on Linux under ThreadSanitizer).
-Left for later: Hysteria 2 and TUIC in the harness (QUIC needs a UDP listener).
+Left for later: TUIC in the harness (same QUIC path, its own outbound).
 
 ## P6 — three kinds of users
 

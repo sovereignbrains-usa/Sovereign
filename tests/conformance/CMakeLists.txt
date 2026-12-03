@@ -7,6 +7,16 @@ sovereign_copy_asan_runtime(conformance-client-hello)
 add_test(NAME conformance-client-hello
          COMMAND conformance-client-hello "${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
+# Reading a QUIC first flight: RFC 9001 and BLAKE2 vectors, salamander, the
+# golden Hysteria 2 flights, the transport parameter masks.
+add_executable(conformance-quic-initial quic_initial_test.cpp "${CMAKE_SOURCE_DIR}/tests/unit/check.h")
+target_include_directories(conformance-quic-initial PRIVATE "${CMAKE_SOURCE_DIR}/tests/unit")
+target_link_libraries(conformance-quic-initial PRIVATE sovereign_conformance)
+sovereign_copy_asan_runtime(conformance-quic-initial)
+add_test(NAME conformance-quic-initial
+         COMMAND conformance-quic-initial "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+                                          "${CMAKE_CURRENT_SOURCE_DIR}/golden")
+
 # The harness (harness.cpp): what a client puts on the wire for each case,
 # compared with golden/<case>.hex - one ClientHello of the pinned reference.
 # Our side is the real sovereign-gocore.dll, hosted in-process; the reference
@@ -19,7 +29,8 @@ add_dependencies(conformance-harness sovereign_gocore_dll)
 
 set(SOVEREIGN_REFERENCE_SINGBOX "" CACHE FILEPATH
     "The pinned official sing-box release binary, the conformance reference; empty skips its tests")
-set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox vless-tls-chrome-http11)
+set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox vless-tls-chrome-http11
+    hysteria2 hysteria2-salamander)
 if (NOT SOVEREIGN_ENABLE_ASAN)
   foreach(case IN LISTS conformanceCases)
     add_test(NAME conformance-gocore-${case}

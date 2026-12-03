@@ -4,7 +4,8 @@
 // canonical form the conformance harness compares: the fields that differ
 // between two connections of the *same* client by design - RFC 8446 randoms,
 // RFC 8701 GREASE, fresh key shares, Chrome's per-connection extension
-// permutation, ECH's per-connection values - replaced by placeholders of the
+// permutation, ECH's per-connection values, a QUIC client's connection ID and
+// GREASE transport parameter - replaced by placeholders of the
 // same shape, so that every other byte can be compared exactly. Each
 // normalization is listed in client_hello.cpp with its reason; nothing else is
 // touched, and two captures of the reference client canonicalizing equal is
@@ -53,6 +54,11 @@ struct CanonicalOptions {
   // uTLS follows); a client that doesn't must keep its order, so this is off
   // unless the fingerprint under test is known to shuffle.
   bool extensionOrderRandomized = false;
+  // Chrome's QUIC sends its transport parameters (quic_transport_parameters)
+  // in an order drawn per connection, and in version_information its two
+  // available versions - v1 and a GREASE one - in either order (quic-go's
+  // ChromeParrot does the same). On: both orders are compared sorted.
+  bool quicParameterOrderRandomized = false;
   // GREASE ECH picks per connection what the fingerprint allows (uTLS's
   // GREASEEncryptedClientHelloExtension, its Candidate* fields in
   // u_parrots.go). Empty: BoringSSL's - Chrome's - rule, the payload a

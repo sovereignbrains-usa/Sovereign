@@ -45,10 +45,16 @@ struct UiDelay {
   // server took them; UDP goes through it rather than through the TCP pick.
   bool failedRecently = false;
   bool udpWay = false;
+  // Its UDP goes inside a stream (VLESS, Trojan, AnyTLS, naive...): one lost segment holds every
+  // packet behind it - the games' figure is a calm line's, a lossy one stutters (the core's udp_in_tcp).
+  bool udpInTcp = false;
   // The user's speed run through it ("замерить", the core's box_speed): its figure, running, or why not.
   int measuredKbps = 0;
   bool measuring = false;
   std::wstring speedError{};
+  // The figures are the last round's while a new one runs (the page doesn't blank to "…" and back).
+  bool stale = false;
+  std::int64_t measuredAt = 0;  // when the figures were taken, unix seconds; 0: not known
 };
 
 // Where the updater is (updater.h), as the windows show it.
@@ -65,6 +71,7 @@ struct UiLocation {
   std::wstring ip;           // the exit's address, for copying
   std::wstring countryName;  // "Эстония", the system's name for `country`; empty: not known
   std::wstring city;         // "Tallinn", as the lookup says; may be empty
+  std::wstring cityName;     // "Таллин" (exit_ip.h CityNameRu); empty: not in the table, the head names the country only
   std::wstring hoster;       // who hosts it: "hostbrr.com" (exit_ip.h HosterOf); may be empty
 };
 
@@ -351,7 +358,9 @@ struct UiContent {
   std::vector<std::wstring> protocolSources;
   int protocol = -1;                    // index of the one in use
   std::vector<UiDelay> delays;          // one per protocol (may be shorter: untested)
-  UiDelay directSpeed;                  // the line without the VPN: only its speed run (Servers' last row)
+  // The line without the VPN, for comparison (Servers' last line): its opening and UDP from the
+  // latency round, its speed run.
+  UiDelay directSpeed;
   std::vector<UiLocation> locations;    // one per protocol (may be shorter: not known)
   std::vector<std::vector<UiSite>> sites;  // one per protocol: which sites open through it (empty: not checked)
   bool delaysTesting = false;           // a latency test is running
@@ -360,16 +369,16 @@ struct UiContent {
   int autoOption = -1;                  // the protocol that is auto (a URL test), if any
   std::wstring autoServer;              // the server auto runs on; empty until measured
   bool autoIsBest = true;               // the best of the last test is on this server (else auto holds on)
-  std::wstring selectError;             // why the box couldn't be switched to the pick
+  std::wstring selectError;             // why the box couldn't be switched to the pick, said plainly
+  std::wstring selectErrorDetail;       // ...and in the core's own words, for its tip
   // The exit through the server in use (while on): address, country.
   std::wstring exitIp;                  // empty until known
   std::wstring exitCountry;             // "NL", or empty
   std::wstring exitCountryName;         // "Нидерланды" - the system's name for it
   bool exitPending = false;             // being looked up
   bool hideExitIp = false;              // the country only
-  bool delaysDetailed = false;          // latency in full (DelayLabel, DelayDetail)
+  bool delaysDetailed = false;          // latency in full (DelayLabel, DelayDimDigits)
   bool routeDetailed = false;           // the routing board with "сейчас: …" and the blocked counts (else the scheme alone)
-  bool serversByDelay = true;           // the servers' page lists them fastest first (ServerOrder)
   // The order the servers' page shows them in, indices into protocols (the
   // window's own: kept through a test, while every figure is "…"); empty:
   // ServerOrder's.
@@ -497,7 +506,6 @@ enum class UiCommand : std::uint8_t {
   ToggleExitIp,        // show or hide the exit's address
   ToggleDelayDetails,  // the servers' latency in full, or one rounded figure
   ToggleRouteDetails,  // the routing board: the scheme alone, or with what goes each way now and the counts
-  SetServerOrder,      // index: 0 fastest first, 1 the subscription's order
   ChooseLogLevel,      // anchor: where to open the menu of levels
   ToggleKillSwitch,
   ToggleLanClosed,
@@ -556,6 +564,10 @@ inline constexpr int kDirectWay = -1;
 // Hysteria 2's speeds to pick from (UiCommand::SetHysteriaMbps), Mbit/s; 0: auto (BBR).
 inline constexpr std::array kHysteriaSpeeds = {0, 50, 100, 200, 300, 500, 1000};
 
+// A no-break space between a figure and its unit: "130 мс", "2,5 Мбит/с" never part where a
+// caption or a tip wraps.
+inline constexpr wchar_t kNbsp = L' ';
+
 // "48 ±3 мс" (`detailed`) or "50 мс" - rounded to 5 ms: two measurements of
 // one server a moment apart differ by more than that (09.10.2026, four
 // protocols to one server read 48 to 62 ms) - "нет ответа", "…" or nothing.
@@ -565,12 +577,25 @@ inline std::wstring DelayLabel(const UiDelay& delay, bool detailed) {
     case UiDelay::State::Pending: return L"…";
     case UiDelay::State::Ok:
       if (!detailed) {
-        return std::format(L"{} мс", delay.ms < 5 ? delay.ms : (delay.ms + 2) / 5 * 5);
+        return std::format(L"{} мс", delay.ms < 5 ? delay.ms : (delay.ms + 2) / 5 * 5);
       }
-      return delay.jitter > 0 ? std::format(L"{} ±{} мс", delay.ms, delay.jitter) : std::format(L"{} мс", delay.ms);
+      return delay.jitter > 0 ? std::format(L"{} ±{} мс", delay.ms, delay.jitter)
+                              : std::format(L"{} мс", delay.ms);
     case UiDelay::State::Failed: return L"нет ответа";
   }
   return {};
+}
+
+// A wait as the page says it (04.12.2026: one unit across a row - the latency in ms beside an
+// opening in "0,19 с" read as two scales): "130 мс", rounded to 5 as the latency; from a second
+// "1,4 с".
+inline std::wstring WaitText(int ms) {
+  const int rounded = ms < 5 ? ms : (ms + 2) / 5 * 5;
+  if (rounded < 1000) {
+    return std::format(L"{} мс", rounded);
+  }
+  const int tenths = (ms + 50) / 100;
+  return std::format(L"{},{} с", tenths / 10, tenths % 10);
 }
 
 // How many of the latency's last digits the measurement doesn't prove (the
@@ -593,23 +618,6 @@ inline int DelayDimDigits(const UiDelay& delay) {
   return dim;
 }
 
-// What the figures of a measured server come to, in a word: losing requests
-// ("теряет 16%": from 10%), jumping (the spread a third of the latency or
-// more, and 30 ms), else steady. The ± and the count of requests are the
-// working behind it (DelayDetail, detailed).
-inline std::wstring DelayVerdict(const UiDelay& delay) {
-  if (delay.state != UiDelay::State::Ok) {
-    return {};
-  }
-  if (delay.loss >= 10) {
-    return std::format(L"теряет {}%", delay.loss);
-  }
-  if (delay.jitter >= 30 && delay.jitter * 3 >= delay.ms) {
-    return L"скачет";
-  }
-  return L"стабильный";
-}
-
 // How many of a measurement's requests got no answer ("сбои"): the loss as a share of the requests.
 inline int DelayFailures(const UiDelay& delay) {
   return delay.state == UiDelay::State::Ok ? (delay.loss * delay.samples + 50) / 100 : 0;
@@ -627,14 +635,20 @@ inline bool AnyDelayAnswered(const UiContent& c) {
 
 // Why a server gave no answer, short: the core's error is a Go one -
 // `Head "https://www.gstatic.com/generate_204": context deadline exceeded` -
-// the sort of text nobody reads. Unknown ones are cut after the quoted URL.
+// the sort of text nobody reads. One not known is "ошибка ядра" - the core's own words go to the
+// way's tip in the detailed mode (04.12.2026: a cut Go error under a way read as a crash).
+// A reset or an EOF is "обрывается", not "отклонил": it may be the server, a wrong key or the
+// provider's filter - the page can't tell which.
 inline std::wstring ShortDelayError(const std::wstring& error) {
   const auto has = [&error](const wchar_t* part) { return error.find(part) != std::wstring::npos; };
   if (has(L"deadline") || has(L"timeout") || has(L"timed out")) {
     return L"не отвечает";
   }
-  if (has(L"refused") || has(L"Application error") || has(L"reset") || has(L"EOF")) {
-    return L"сервер отклонил соединение";
+  if (has(L"refused") || has(L"Application error")) {  // the latter: a QUIC close from the peer
+    return L"сервер не принимает соединение";
+  }
+  if (has(L"reset") || has(L"EOF")) {
+    return L"соединение обрывается";
   }
   if (has(L"tls") || has(L"TLS") || has(L"certificate") || has(L"handshake")) {
     return L"не прошёл TLS";
@@ -642,92 +656,22 @@ inline std::wstring ShortDelayError(const std::wstring& error) {
   if (has(L"no such host") || has(L"lookup")) {
     return L"имя сервера не найдено";
   }
-  const auto quote = error.find(L"\": ");
-  return quote == std::wstring::npos ? error : error.substr(quote + 3);
+  if (has(L"network is unreachable")) {
+    return L"нет сети";
+  }
+  if (has(L"no route to host")) {
+    return L"сервер недоступен";
+  }
+  return L"ошибка ядра";
 }
 
 // A rate in kbit/s as people say it: "2,5 Мбит/с", "90 Мбит/с".
 inline std::wstring MbitText(int kbps) {
   if (kbps < 10'000) {
     const int tenths = (kbps + 50) / 100;
-    return std::format(L"{},{} Мбит/с", tenths / 10, tenths % 10);
+    return std::format(L"{},{} Мбит/с", tenths / 10, tenths % 10);
   }
-  return std::format(L"{} Мбит/с", (kbps + 500) / 1000);
-}
-
-// What UDP through a server comes to - games and calls go by it: "без UDP"
-// (the protocol carries none: naive) and a UDP that doesn't answer or loses
-// a tenth always, they set the server apart; `detailed`, the figures -
-// "UDP 48 мс ±5", the step being the one between consecutive round trips,
-// what a game feels as stutter.
-inline std::wstring UdpDetail(const UiDelay& delay, bool detailed) {
-  if (delay.state != UiDelay::State::Ok) {
-    return {};
-  }
-  if (delay.udpError == L"no udp") {
-    return L"без UDP";
-  }
-  if (delay.udpMs > 0) {
-    if (delay.udpLoss >= 10) {
-      return detailed ? std::format(L"UDP {} мс ±{}, теряет {}%", delay.udpMs, delay.udpJitter, delay.udpLoss)
-                      : std::format(L"UDP теряет {}%", delay.udpLoss);
-    }
-    if (!detailed) {
-      return {};
-    }
-    return delay.udpLoss > 0 ? std::format(L"UDP {} мс ±{}, теряет {}%", delay.udpMs, delay.udpJitter, delay.udpLoss)
-                             : std::format(L"UDP {} мс ±{}", delay.udpMs, delay.udpJitter);
-  }
-  if (delay.udpError.empty()) {
-    return {};
-  }
-  const auto has = [&delay](const wchar_t* part) { return delay.udpError.find(part) != std::wstring::npos; };
-  if (!detailed || has(L"no answer") || has(L"deadline") || has(L"timeout") || has(L"timed out")) {
-    return L"UDP не отвечает";
-  }
-  // A Go error, "dial udp [2001:...]: connect: <the system's words>": the last part says it.
-  const auto colon = delay.udpError.rfind(L": ");
-  return L"UDP: " + (colon == std::wstring::npos ? delay.udpError : delay.udpError.substr(colon + 2));
-}
-
-// What a measurement says: "стабильный" - and, `detailed`, what it is made of:
-// "замеров: 9 · соединение 412 мс" - or why there was no answer (the core's
-// words as they are, `detailed`).
-// 06.11.2026: only what sets a server apart - "стабильный · замеров: 9" on every row was noise to
-// read past; the verdict shows when it's not steady, and the connection time when it's slow
-// (TUIC's 3.4 s), the error always short.
-// Then UDP (UdpDetail) and, `detailed`, the most it carried in the last hour: "качал до 90 Мбит/с".
-inline std::wstring DelayDetail(const UiDelay& delay, bool detailed) {
-  if (delay.state == UiDelay::State::Failed) {
-    return ShortDelayError(delay.error);
-  }
-  if (delay.state != UiDelay::State::Ok) {
-    return {};
-  }
-  std::wstring text = DelayVerdict(delay);
-  if (text == L"стабильный") {
-    text.clear();
-  }
-  const auto add = [&text](const std::wstring& part) {
-    if (!part.empty()) {
-      text += (text.empty() ? L"" : L" · ") + part;
-    }
-  };
-  if (detailed && delay.connect > 0 && delay.connect >= 2 * delay.ms + 500) {
-    const int tenths = (delay.connect + 50) / 100;
-    add(std::format(L"соединяется долго: {},{} с", tenths / 10, tenths % 10));
-  }
-  if (delay.failedRecently) {
-    add(L"не открыл соединение - взял другой");
-  }
-  add(UdpDetail(delay, detailed));
-  if (detailed && delay.udpWay) {
-    add(L"UDP идёт через него");
-  }
-  if (detailed && delay.seenDownKbps > 0) {
-    add(L"качал до " + MbitText(delay.seenDownKbps));
-  }
-  return text;
+  return std::format(L"{} Мбит/с", (kbps + 500) / 1000);
 }
 
 // Whether any measured server lost requests: the failures column shows only then.
@@ -741,23 +685,19 @@ inline bool AnyDelayFailures(const UiContent& c) {
 }
 
 // The servers as their page lists them, indices into c.protocols, auto left
-// out (it has a card of its own): with serversByDelay the answering ones
-// fastest first, then the ones not measured, then the ones that didn't
-// answer - each in the subscription's order among its equals; else the
-// subscription's order. Fastest is what the ОТКРЫТИЕ column says, a new
+// out (it has a card of its own): the answering ones fastest first, then the
+// ones not measured, then the ones that didn't answer - each in the
+// subscription's order among its equals. Fastest is what the ОТКРЫТИЕ column says, a new
 // site's wait (the latency where it isn't known): by the latency, which the
 // page doesn't show, a card's ways read 0,13 / 0,12 / 0,23 / 0,27 / 0,13 down
 // that column (20.11.2026, his screenshot). A server's card goes where its
-// first way does: a folded one says "открытие от 0,12 с".
+// first way does: a folded one says "открытие от 120 мс".
 inline std::vector<std::size_t> ServerOrder(const UiContent& c) {
   std::vector<std::size_t> order;
   for (std::size_t i = 0; i < c.protocols.size(); ++i) {
     if (static_cast<int>(i) != c.autoOption) {
       order.push_back(i);
     }
-  }
-  if (!c.serversByDelay) {
-    return order;
   }
   const auto rank = [&c](std::size_t i) {
     const UiDelay* delay = i < c.delays.size() ? &c.delays[i] : nullptr;
@@ -802,27 +742,30 @@ inline std::wstring WayNote(const UiDelay& delay) {
       add(std::format(L"теряет {}% запросов", delay.loss));
     }
     if (delay.udpWay) {
-      add(L"игры и звонки идут через него");
+      // Games through a stream: the figure is a calm line's, a lossy one stutters (04.12.2026).
+      add(delay.udpInTcp ? L"игры и звонки идут через него, UDP внутри TCP — при потерях подвисает"
+                         : L"игры и звонки идут через него");
     }
   }
-  if (!delay.speedError.empty()) {
-    add(L"замер не вышел: " + ShortDelayError(delay.speedError));
+  if (!delay.speedError.empty()) {  // said plainly already (main.cpp ContentFrom)
+    add(L"замер не вышел: " + delay.speedError);
   }
   return text;
 }
 
-// ОТКРЫТИЕ: how long a new site waits for its first byte through the way - "0,19 с"; empty: not known.
+// ОТКРЫТИЕ: how long a new site waits for its first byte through the way - "190 мс", "1,2 с";
+// empty: not known.
 inline std::wstring OpenText(const UiDelay& delay) {
   if (delay.state != UiDelay::State::Ok || delay.connect <= 0) {
     return {};
   }
-  const int hundredths = (delay.connect + 5) / 10;
-  return std::format(L"{},{:02} с", hundredths / 100, hundredths % 100);
+  return WaitText(delay.connect);
 }
 
-// ИГРЫ: the spread of UDP through it, what a game feels - "±3 мс"; "нет UDP" (naive carries none),
-// "нет" (it should, and didn't answer - "не отвечает" didn't fit the column: "не отве…", 12.11.2026);
-// empty: not measured.
+// ИГРЫ: the spread of UDP through it, what a game feels - "±3 мс", "<1 мс" (the core's whole
+// milliseconds say 0: steadier than it can tell); "−12%" (that many packets lost), "нет UDP" (the
+// protocol carries none), "нет" (it should, and didn't answer - "не отвечает" didn't fit the
+// column: "не отве…", 12.11.2026); empty: not measured.
 inline std::wstring GamesText(const UiDelay& delay) {
   if (delay.state != UiDelay::State::Ok) {
     return {};
@@ -831,7 +774,10 @@ inline std::wstring GamesText(const UiDelay& delay) {
     return L"нет UDP";
   }
   if (delay.udpMs > 0) {
-    return delay.udpLoss >= 10 ? std::format(L"−{}%", delay.udpLoss) : std::format(L"±{} мс", delay.udpJitter);
+    if (delay.udpLoss >= 10) {
+      return std::format(L"−{}%", delay.udpLoss);
+    }
+    return delay.udpJitter > 0 ? std::format(L"±{} мс", delay.udpJitter) : std::wstring(L"<1 мс");
   }
   return delay.udpError.empty() ? std::wstring() : std::wstring(L"нет");
 }
@@ -862,11 +808,15 @@ inline const wchar_t* WaysWord(std::size_t n) {
   return last >= 2 && last <= 4 && (lastTwo < 12 || lastTwo > 14) ? L"способа" : L"способов";
 }
 
-// A folded server in one line: "2 способа, оба работают · открытие от 0,35 с"; one that answers
-// on none of them, why ("сервер отклонил соединение").
+// A folded server in one line: "2 способа, оба работают · открытие от 350 мс", "3 способа,
+// работает 2 из 3, 1 с перебоями · …", "проверяю…" while ways still wait for a first answer; one
+// that answers on none - "не отвечает ни один" (a single way: why, "сервер не принимает соединение").
+// A way with trouble (WayToneOf Warn) isn't "работают" with the rest (04.12.2026).
 inline std::wstring ServerSummary(const UiContent& c, const std::vector<std::size_t>& ways) {
   std::size_t ok = 0;
   std::size_t failed = 0;
+  std::size_t pending = 0;
+  std::size_t warn = 0;
   int fastest = 0;
   const UiDelay* firstFailed = nullptr;
   for (const std::size_t i : ways) {
@@ -874,32 +824,47 @@ inline std::wstring ServerSummary(const UiContent& c, const std::vector<std::siz
       continue;
     }
     const UiDelay& delay = c.delays[i];
-    if (delay.state == UiDelay::State::Ok) {
-      ++ok;
-      if (delay.connect > 0 && (fastest == 0 || delay.connect < fastest)) {
-        fastest = delay.connect;
-      }
-    } else if (delay.state == UiDelay::State::Failed) {
-      ++failed;
-      firstFailed = firstFailed != nullptr ? firstFailed : &delay;
+    switch (delay.state) {
+      case UiDelay::State::Ok:
+        ++ok;
+        warn += WayToneOf(delay) == WayTone::Warn ? 1 : 0;
+        if (delay.connect > 0 && (fastest == 0 || delay.connect < fastest)) {
+          fastest = delay.connect;
+        }
+        break;
+      case UiDelay::State::Failed:
+        ++failed;
+        firstFailed = firstFailed != nullptr ? firstFailed : &delay;
+        break;
+      case UiDelay::State::Pending: ++pending; break;
+      case UiDelay::State::None: break;
     }
   }
   const std::size_t n = ways.size();
-  if (failed == n && firstFailed != nullptr) {
-    return ShortDelayError(firstFailed->error);
+  std::wstring text = n > 1 ? std::format(L"{} {}", n, WaysWord(n)) : std::wstring();
+  const auto add = [&text](const std::wstring& part) { text += (text.empty() ? L"" : L", ") + part; };
+  if (pending > 0) {
+    add(L"проверяю…");
+    return text;
   }
-  std::wstring text;
+  if (ok == 0) {
+    if (firstFailed != nullptr) {
+      add(n == 1 ? ShortDelayError(firstFailed->error) : std::wstring(L"не отвечает ни один"));
+    }
+    return text;
+  }
   if (n > 1) {
-    text = std::format(L"{} {}", n, WaysWord(n));
-    if (ok == n) {
-      text += n == 2 ? L", оба работают" : L", все работают";
-    } else if (ok > 0 || failed > 0) {
-      text += std::format(L", работают {}", ok);
+    if (ok == n && warn == 0) {
+      add(n == 2 ? L"оба работают" : L"все работают");
+    } else if (ok < n) {  // all answer, some with trouble: "работают 2 из 2" says nothing - the trouble follows
+      add(std::format(L"{} {} из {}", ok % 10 == 1 && ok % 100 != 11 ? L"работает" : L"работают", ok, n));
     }
   }
+  if (warn > 0) {
+    add(n > 1 ? std::format(L"{} с перебоями", warn) : std::wstring(L"с перебоями"));
+  }
   if (fastest > 0) {
-    const std::wstring open = OpenText({.state = UiDelay::State::Ok, .connect = fastest});
-    text += (text.empty() ? L"открытие " : (n > 1 ? L" · открытие от " : L" · открытие ")) + open;
+    text += (text.empty() ? L"открытие " : (n > 1 ? L" · открытие от " : L" · открытие ")) + WaitText(fastest);
   }
   return text;
 }

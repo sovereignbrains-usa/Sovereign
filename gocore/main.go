@@ -131,6 +131,7 @@ func box_start(configJSON *C.char) (reply *C.char) {
 	boxTraffic = traffic
 	boxTrafficScope = trafficScope
 	boxContext = ctx
+	setUDPStreams(options.Outbounds)
 	resetDelays()
 	resetExitIP()
 	resetSites()

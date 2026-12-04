@@ -208,6 +208,45 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
        Check::Status::Warn, L"Что проверяет и как.", Check::Fix::LocalNetwork, {}, -1}};
 }
 
+// His server (20.11.2026, his screenshot): one German box, seven ways, on Auto - two Hysteria 2
+// told apart by their notes, ways in the order of the opening, what one carried only in its tip,
+// Shadowsocks over ShadowTLS with no UDP, the streams' UDP inside TCP.
+void HisBox(UiContent& box) {
+  using State = sovereign::tray::UiDelay::State;
+  box.protocols = {L"auto", L"hy2", L"hy2-hop", L"tuic", L"anytls", L"reality", L"ss-stls", L"trojan"};
+  box.protocolTitles = {L"",           L"Hysteria 2",    L"Hysteria 2", L"TUIC", L"AnyTLS",
+                        L"VLESS REALITY", L"Shadowsocks + ShadowTLS", L"Trojan"};
+  box.protocolNotes = {L"", L"", L"порты 20000-20100", L"", L"", L"", L"", L""};
+  const sovereign::tray::UiLocation de{.country = L"DE",
+                                       .isp = L"PFWeb Solutions",
+                                       .ip = L"203.0.113.40",
+                                       .countryName = L"Германия",
+                                       .city = L"Frankfurt am Main",
+                                       .cityName = L"Франкфурт-на-Майне",
+                                       .hoster = {}};
+  box.locations.assign(box.protocols.size(), de);
+  box.locations[0] = {};
+  box.protocol = 0;
+  box.autoOption = 0;
+  box.autoServer = L"hy2-hop";
+  box.autoIsBest = true;
+  box.delays = {
+      {},
+      {.state = State::Ok, .ms = 60, .jitter = 2, .samples = 7, .connect = 185, .udpMs = 58, .udpJitter = 2},
+      {.state = State::Ok, .ms = 60, .jitter = 2, .samples = 7, .connect = 186, .udpMs = 59, .udpJitter = 3,
+       .seenDownKbps = 1'200, .udpWay = true},
+      {.state = State::Ok, .ms = 65, .jitter = 3, .samples = 7, .connect = 240, .udpMs = 63, .udpJitter = 4},
+      {.state = State::Ok, .ms = 70, .jitter = 4, .samples = 7, .connect = 412, .udpMs = 75, .udpJitter = 9,
+       .udpInTcp = true, .measuredKbps = 84'000},
+      {.state = State::Ok, .ms = 70, .jitter = 3, .samples = 7, .connect = 350, .udpMs = 72, .udpJitter = 11,
+       .udpInTcp = true},
+      {.state = State::Ok, .ms = 75, .jitter = 5, .samples = 7, .connect = 430, .udpError = L"no udp"},
+      {.state = State::Ok, .ms = 70, .jitter = 4, .samples = 7, .connect = 395, .udpMs = 74, .udpJitter = 12,
+       .udpInTcp = true},
+  };
+  box.serverOrder.clear();
+}
+
 int Snapshots(const std::wstring& dir) {
   const UiContent content = SampleContent();
   const std::vector<std::wstring> logs = SampleLogs();
@@ -486,51 +525,59 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(detailed, UiPage::Servers, logs, 400, 620, 96,
                                               dir + L"\\servers-detailed.png");
   });
-  // His server (20.11.2026, his screenshot): one German box, seven ways, on Auto - two Hysteria 2
-  // told apart by their notes, ways in the order of the opening, what one carried only in its tip,
-  // Shadowsocks over ShadowTLS with no UDP; the in-use head's tip, a column's.
+  // His server (HisBox): the in-use head's tip, a column's, a key's; three widths.
   variant([&](UiContent& box) {
-    using State = sovereign::tray::UiDelay::State;
-    box.protocols = {L"auto", L"hy2", L"hy2-hop", L"tuic", L"anytls", L"reality", L"ss-stls", L"trojan"};
-    box.protocolTitles = {L"",           L"Hysteria 2",    L"Hysteria 2", L"TUIC", L"AnyTLS",
-                          L"VLESS REALITY", L"Shadowsocks + ShadowTLS", L"Trojan"};
-    box.protocolNotes = {L"", L"", L"порты 20000-20100", L"", L"", L"", L"", L""};
-    const sovereign::tray::UiLocation de{.country = L"DE", .isp = L"PFWeb Solutions", .ip = L"203.0.113.40",
-                                         .countryName = L"Германия", .city = L"Frankfurt am Main", .hoster = {}};
-    box.locations.assign(box.protocols.size(), de);
-    box.locations[0] = {};
-    box.protocol = 0;
-    box.autoOption = 0;
-    box.autoServer = L"hy2-hop";
-    box.autoIsBest = true;
-    box.delays = {
-        {},
-        {.state = State::Ok, .ms = 60, .jitter = 2, .samples = 7, .connect = 185, .udpMs = 58, .udpJitter = 2},
-        {.state = State::Ok, .ms = 60, .jitter = 2, .samples = 7, .connect = 186, .udpMs = 59, .udpJitter = 3,
-         .seenDownKbps = 1'200},
-        {.state = State::Ok, .ms = 65, .jitter = 3, .samples = 7, .connect = 240, .udpMs = 63, .udpJitter = 4},
-        {.state = State::Ok, .ms = 70, .jitter = 4, .samples = 7, .connect = 412, .udpMs = 75, .udpJitter = 9,
-         .measuredKbps = 84'000},
-        {.state = State::Ok, .ms = 70, .jitter = 3, .samples = 7, .connect = 350, .udpMs = 72, .udpJitter = 11},
-        {.state = State::Ok, .ms = 75, .jitter = 5, .samples = 7, .connect = 430, .udpError = L"no udp"},
-        {.state = State::Ok, .ms = 70, .jitter = 4, .samples = 7, .connect = 395, .udpMs = 74, .udpJitter = 12},
-    };
-    box.serverOrder.clear();
+    HisBox(box);
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways.png");
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-head.png", L"Сейчас трафик идёт");
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-games.png", L"Игры и звонки");
-    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
-                                              dir + L"\\servers-ways-carried.png",
-                                              L"Замерить: 8 секунд загрузки через этот способ (до 100 МБ)\nЗа");
+    // The key of the way that carried something in the hour: what it carried is only in its tip.
+    sovereign::tray::RenderMainWindowSnapshot(
+        box, UiPage::Servers, logs, 400, 760, 96, dir + L"\\servers-ways-carried.png",
+        L"Замерить: 8 секунд загрузки через этот способ — около 100 МБ на каждые 100 Мбит/с\nЗа");
+    // Wide and middle: the badge and the note beside the name, the columns at the right edge.
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 720, 760, 96,
+                                              dir + L"\\servers-ways-720.png");
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 480, 760, 96,
+                                              dir + L"\\servers-ways-480.png");
   });
-  // ...and as the subscription lists them, not fastest first.
-  variant([&](UiContent& listed) {
-    listed.serversByDelay = false;
-    sovereign::tray::RenderMainWindowSnapshot(listed, UiPage::Servers, logs, 400, 620, 96,
-                                              dir + L"\\servers-listed.png");
+  // One way pinned: "закреплён" filled, Auto's tip says how to get it back.
+  variant([&](UiContent& pinned) {
+    HisBox(pinned);
+    pinned.protocol = 4;
+    sovereign::tray::RenderMainWindowSnapshot(pinned, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-pinned.png", L"Закреплён");
+  });
+  // The VPN off: the last figures pale, nothing to measure by, no "сейчас".
+  variant([&](UiContent& off) {
+    HisBox(off);
+    off.display = sovereign::tray::Display::Off;
+    off.canTestDelays = false;
+    sovereign::tray::RenderMainWindowSnapshot(off, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-off.png");
+  });
+  // A new round running: the last one's figures stay, pale, the stopwatch lit.
+  variant([&](UiContent& stale) {
+    HisBox(stale);
+    stale.delaysTesting = true;
+    for (sovereign::tray::UiDelay& delay : stale.delays) {
+      delay.stale = delay.state == sovereign::tray::UiDelay::State::Ok;
+    }
+    sovereign::tray::RenderMainWindowSnapshot(stale, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-stale.png");
+  });
+  // A fast line's figure (250 Мбит/с, the column's widest) and a run going: the figure so far, the
+  // other keys waiting.
+  variant([&](UiContent& fast) {
+    HisBox(fast);
+    fast.delays[3].measuredKbps = 250'000;
+    fast.delays[1].measuring = true;
+    fast.delays[1].measuredKbps = 120'000;
+    sovereign::tray::RenderMainWindowSnapshot(fast, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-running.png", L"Идёт другой замер");
   });
   // The window's own questions (MainWindow::Ask): the cross's over the
   // overview; a configuration's removal, narrow, its long name wrapped; a note.
@@ -1213,7 +1260,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(17, content);
+  std::vector<UiContent> variants(20, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -1310,12 +1357,22 @@ int LayoutTest(const std::wstring& dir) {
   UiContent& routedOff = variants[16];
   routedOff = routed;
   routedOff.on = false;
+  // His server's ways (HisBox): on Auto, one pinned, the VPN off.
+  UiContent& box = variants[17];
+  HisBox(box);
+  UiContent& boxPinned = variants[18];
+  HisBox(boxPinned);
+  boxPinned.protocol = 4;
+  UiContent& boxOff = variants[19];
+  HisBox(boxOff);
+  boxOff.display = sovereign::tray::Display::Off;
+  boxOff.canTestDelays = false;
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 26> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 29> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Overview, L"overview-troubled", &troubled},
                                       {UiPage::Logs, L"logs-troubled", &troubled},
                                       {UiPage::Servers, L"servers", &content},
@@ -1340,7 +1397,10 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Overview, L"add-folding", &addFolding},
                                       {UiPage::Overview, L"failed-one", &failedOne},
                                       {UiPage::Overview, L"failed-two", &failedTwo},
-                                      {UiPage::Settings, L"settings-lan-narrow", &lanNarrow}}};
+                                      {UiPage::Settings, L"settings-lan-narrow", &lanNarrow},
+                                      {UiPage::Servers, L"servers-box", &box},
+                                      {UiPage::Servers, L"servers-box-pinned", &boxPinned},
+                                      {UiPage::Servers, L"servers-box-off", &boxOff}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

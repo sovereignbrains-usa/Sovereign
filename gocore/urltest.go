@@ -86,6 +86,9 @@ type delayResult struct {
 	FailedAt  int64  `json:"failed_at,omitempty"`
 	FailedWhy string `json:"failed_why,omitempty"`
 	UDPWay    bool   `json:"udp_way,omitempty"`
+	// Its UDP goes inside a stream (udpInStream): one lost segment holds back
+	// every packet behind it, and a game stutters on a lossy line.
+	UDPInTCP bool `json:"udp_in_tcp,omitempty"`
 }
 
 // delayMu guards the results. They belong to one box_start (resetDelays) and
@@ -99,6 +102,7 @@ var (
 	delayRounds = map[string]int64{}
 	delayRound  int64
 	delayWarmed = map[string]bool{} // tags whose cold first connection was made
+	udpStreams  = map[string]bool{} // the box's tags whose UDP goes inside a stream (setUDPStreams)
 )
 
 func resetDelays() {
@@ -410,7 +414,9 @@ func box_delays() (reply *C.char) {
 	delayMu.Lock()
 	results := make([]delayResult, 0, len(delayOrder))
 	for _, tag := range delayOrder {
-		results = append(results, *delays[tag])
+		result := *delays[tag]
+		result.UDPInTCP = result.UDPInTCP || udpStreams[tag]
+		results = append(results, result)
 	}
 	delayMu.Unlock()
 	now := time.Now()

@@ -230,8 +230,9 @@ func speedOutbound(instance *box.Box, tag string) (adapter.Outbound, bool) {
 	return nil, false
 }
 
-// runSpeed: the run itself; `progress` hears the last second's speed, a few
-// times a second, for the figure that grows on the page while it goes.
+// runSpeed: the run itself; `progress` hears, a few times a second, the last
+// second's speed and, once there is one, the run's figure so far - for the
+// figure that grows on the page while it goes.
 func runSpeed(ctx context.Context, outbound adapter.Outbound, progress func(kbps int64)) speedState {
 	ctx, cancel := context.WithTimeout(ctx, speedDuration)
 	defer cancel()
@@ -289,7 +290,13 @@ func runSpeed(ctx context.Context, outbound adapter.Outbound, progress func(kbps
 		}
 		if now-told >= 250*time.Millisecond && now-at[back] >= 500*time.Millisecond {
 			told = now
-			progress((counts[len(counts)-1] - counts[back]) * 8 / int64((now-at[back])/time.Millisecond))
+			// Once the run can say its figure, the figure so far: the one it ends on grows
+			// out of it, not out of a second's jumps the end then contradicts ("74", then "61").
+			if kbps := speedFigure(at, counts); kbps > 0 {
+				progress(kbps)
+			} else {
+				progress((counts[len(counts)-1] - counts[back]) * 8 / int64((now-at[back])/time.Millisecond))
+			}
 		}
 	}
 	if kbps := speedFigure(at, counts); kbps > 0 {

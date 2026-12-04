@@ -61,6 +61,7 @@ std::optional<std::map<std::string, Delay>> ParseDelaysResponse(std::string_view
       delay.failedWhy = Field<std::string>(item, "failed_why", {}).substr(0, 200);
     }
     delay.udpWay = Field<bool>(item, "udp_way", false);
+    delay.udpInTcp = Field<bool>(item, "udp_in_tcp", false);
     delays[tag] = std::move(delay);
   }
   return delays;

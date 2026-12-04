@@ -33,7 +33,10 @@ struct Delay {
   std::int64_t failedAt = 0;
   std::string failedWhy{};
   bool udpWay = false;
+  bool udpInTcp = false;  // its UDP goes inside a stream: a lost segment holds back what's behind it
   int failedInRow = 0;  // the tray's count, not the service's: tests in a row this server failed
+  std::int64_t measuredAt = 0;  // the tray's: when the result came (unix s); 0 while pending
+  bool stale = false;  // the tray's: the last round's result, shown while a new one runs
 };
 
 // Results by outbound tag; nullopt if `response` isn't a box_delays answer

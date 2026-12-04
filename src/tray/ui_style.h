@@ -66,7 +66,8 @@ inline constexpr float kTHeading = 15.75f;  // a group's name
 inline constexpr float kTLead = 17.75f;     // a question
 inline constexpr float kTTitle = 20.0f;     // a page's name
 
-// A latency's color: fast green, slow amber, very slow or dead red.
+// A latency's color: fast green, slow amber, very slow or dead red. Losing a tenth of the
+// requests is never green (04.12.2026: a green "45 мс" over a way noted "теряет 16%").
 inline COLORREF DelayColor(const UiDelay& delay) {
   if (delay.state == UiDelay::State::Failed) {
     return kDanger;
@@ -74,10 +75,18 @@ inline COLORREF DelayColor(const UiDelay& delay) {
   if (delay.state != UiDelay::State::Ok) {
     return kSecondaryText;
   }
-  if (delay.ms < 200) {
+  if (delay.ms < 200 && delay.loss < 10) {
     return kUpload;
   }
   return delay.ms < 500 ? kWarning : kDanger;
+}
+
+// An opening's (ОТКРЫТИЕ) color: plain while a site opens in under 0,8 s, amber to 2 s, red after.
+inline COLORREF ConnectColor(const UiDelay& delay) {
+  if (delay.connect >= 2000) {
+    return kDanger;
+  }
+  return delay.connect >= 800 ? kWarning : kPrimaryText;
 }
 
 // The window's own 1 px edge (DWMWA_BORDER_COLOR) in the colour of the main

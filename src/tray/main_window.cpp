@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
 #include <deque>
 #include <filesystem>
@@ -271,13 +272,8 @@ enum class Kind : std::uint8_t {
                  // one with a calendar's glyph); clickable where the date is the user's to say
 };
 
-// The servers' columns at a Choice's right edge, from the edge in: the failures (a dot and a count), then the
-// latency. The latency's is as wide as "нет ответа" (or "48 ±3 мс" in full) needs.
-constexpr float kFailCol = 30;
-constexpr float kDelayColNarrow = 80;
-constexpr float kDelayColFull = 88;
-constexpr float kColGap = 12;  // the Choice's inner margin to the right of the last column
-constexpr float kColSplit = 4;  // between the latency's column and the failures'
+// A server's latency at its head's (Choice) right edge, as wide as its figure (PlaceHead).
+constexpr float kColGap = 12;  // the Choice's inner margin to the right of the latency
 
 // The routing scheme's lines (Kind::Route's sub). The trunk, all the traffic, runs from the mode
 // down to the last way; each way branches off it in its colour, an arrow at its end, the block's a
@@ -340,7 +336,7 @@ struct Item {
   bool chrome = false;  // an IconButton of the title bar (DrawChrome): its pill inset from the bar's edges
   bool engraved = false;  // a Muted label set as engraved capitals (engraved_)
   int rail = -1;        // a Card or Pill of the routing board: the way it's of (a bucket, BucketColor); -1: none
-  bool quiet = false;   // a Card with a rail: only the rail, no panel - an empty way, a line to find
+  bool quiet = false;   // a Card with a rail: only the rail, no panel - an empty way, a line to find; a Link: grey at rest
   int tick = -1;        // a Switch or ValueRow of known fate (a bucket, BucketColor): its mark on the card's edge; -1: none
   bool tickAlways = false;  // the mark stays with the switch off (a DNS way); else it burns while the switch is on
   float fold = -1;      // a fold's handle: how open it is (0..1), its chevron turned by it; -1: not a fold's
@@ -353,6 +349,9 @@ struct Item {
   bool lid = false;     // an Instrument's switch under a lid: a click lifts it first
   bool lifted = false;  // the lid up: a click turns the switch now (its hinge drawn over the switch)
   bool loud = false;    // an Instrument's detail in white: it tells what's wrong
+  bool ring = false;    // a server's head (Choice) Auto runs on: its dot a ring with a point, not filled
+  bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
+  int badge = 0;        // a way's (Way) word after its name: 0 none, 1 "сейчас" (Auto's pick, the VPN on), 2 "закреплён"
 };
 
 // What of an item is seen: its rectangle, a moving fold's row cut at the fold's foot.
@@ -1078,6 +1077,24 @@ wil::com_ptr<IDWriteTextLayout> MakeTextLayout(IDWriteFactory* dwrite, std::wstr
   return layout;
 }
 
+// `text` in `format` with every digit as wide as the others (OpenType tnum): a column of figures
+// that doesn't jitter as they change - "111 мс" was narrower than "888 мс" (03.12.2026). No flags:
+// figures have none. Null if DirectWrite fails.
+wil::com_ptr<IDWriteTextLayout> MakeNumbersLayout(IDWriteFactory* dwrite, std::wstring_view text, IDWriteTextFormat* format,
+                                                  float width, float height) {
+  wil::com_ptr<IDWriteTextLayout> layout;
+  if (FAILED(dwrite->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format, std::max(width, 0.0f),
+                                      std::max(height, 0.0f), layout.put()))) {
+    return nullptr;
+  }
+  wil::com_ptr<IDWriteTypography> typography;
+  if (SUCCEEDED(dwrite->CreateTypography(typography.put())) &&
+      SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1}))) {
+    layout->SetTypography(typography.get(), {0, static_cast<UINT32>(text.size())});
+  }
+  return layout;
+}
+
 // Device-independent resources and everything between content and pixels:
 // the layout of a page and its drawing onto any Direct2D target - a window's
 // or, for snapshots, a WIC bitmap's.
@@ -1523,7 +1540,7 @@ class Painter {
     std::replace(line.begin(), line.end(), L'\n', L' ');
     return line;
   }
-  std::wstring Describe(const Layout& l, float width) const {
+  std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
     static constexpr std::array<const wchar_t*, 47> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
@@ -1561,12 +1578,19 @@ class Painter {
         case Kind::Switch: room = w - 16 - 76 - it.indent; need = TextWidth(it.text, body_.get()); break;
         case Kind::Instrument: room = w - kInstrumentText - InstrumentControl(it); need = TextWidth(it.text, heading_.get()); break;
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
-        case Kind::Choice: room = w - 42 - (kDelayColNarrow + kFailCol + kColSplit + kColGap) - 8; need = TextWidth(it.text, body_.get()); break;
-        case Kind::Way:
-          room = it.stacked ? w - kWayLeft - kColGap : w - kWayLeft - WayColumnsWidth() - 8;
-          need = TextWidth(it.text, body_.get());
+        case Kind::Choice:
+          room = PlaceHead(it, content, r).nameRight - (r.left + 42);
+          need = TextWidth(it.text, heading_.get());
           break;
-        case Kind::Link: room = w; need = TextWidth(it.text, trailing_.get()); break;
+        case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
+          const WayWords words = PlaceWay(it, w);
+          room = words.stacked ? w - kWayLeft - kWayRight : w - kWayLeft - WayColumnsWidth() - 8;
+          const float line = words.nameWidth + (words.badgeWidth > 0 ? 8 + words.badgeWidth : 0.0f) +
+                             (words.noteLine == 0 && words.noteWidth > 0 ? 8 + words.noteWidth : 0.0f);
+          need = std::max(line, words.noteLine == 2 ? words.noteWidth : 0.0f) - 2;
+          break;
+        }
+        case Kind::Link: room = w; need = TextWidthNumbers(it.text, trailing_.get()); break;
         case Kind::ProfileRow: room = w - 14 - 28; need = TextWidth(it.text, body_.get()); break;
         case Kind::ServerCard: room = w - 16 - 34; need = TextWidth(it.text, heading_.get()); break;
         case Kind::ValueRow:
@@ -1761,6 +1785,24 @@ class Painter {
       layout->SetDrawingEffect(dimBrush.get(), {from, count});
       t->DrawTextLayout({r.left, r.top}, layout.get(), Color(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
+    // A figure (MakeNumbersLayout: digits of one width), the `count` characters from `from` in `dim`
+    // as TextDimmed does; Painter::TextWidthNumbers measures it.
+    void TextNumbers(std::wstring_view s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c, UINT32 from = 0,
+                     UINT32 count = 0, D2D1_COLOR_F dim = {}) const {
+      if (s.empty()) {
+        return;
+      }
+      const auto layout = MakeNumbersLayout(dwrite, s, f, r.right - r.left, r.bottom - r.top);
+      if (!layout) {
+        Text(s, f, r, c);
+        return;
+      }
+      wil::com_ptr<ID2D1SolidColorBrush> dimBrush;
+      if (count > 0 && SUCCEEDED(t->CreateSolidColorBrush(dim, dimBrush.put()))) {
+        layout->SetDrawingEffect(dimBrush.get(), {from, count});
+      }
+      t->DrawTextLayout({r.left, r.top}, layout.get(), Color(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
     void Text(std::wstring_view s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c) const {
       if (s.empty()) {
         return;
@@ -1941,6 +1983,13 @@ class Painter {
     const auto m = Metrics(text, format, 10000, 100);
     return m ? m->widthIncludingTrailingWhitespace : 0.0f;
   }
+  // How wide a figure is drawn by Canvas::TextNumbers (digits of one width).
+  float TextWidthNumbers(std::wstring_view text, IDWriteTextFormat* format) const {
+    DWRITE_TEXT_METRICS metrics{};
+    const auto layout = MakeNumbersLayout(dwrite_.get(), text, format, 10000, 100);
+    return layout && SUCCEEDED(layout->GetMetrics(&metrics)) ? metrics.widthIncludingTrailingWhitespace
+                                                              : TextWidth(text, format);
+  }
 
   // A "?" at `x`, centered on `cy`: pointed at, `text` shows in a tip.
   static void AddHint(Layout& l, float x, float cy, std::wstring text, bool scrolls = true) {
@@ -1974,17 +2023,21 @@ class Painter {
       case UiPage::Servers:
         return {L"Серверы",
                 L"Флаг и провайдер — где сервер на самом деле: его выход, узнанный через него самого, а не то, "
-                L"что написано в названии.\n\nВ карточке сервера — способы до него. Точка: зелёная — работает, "
-                L"жёлтая — с перебоями, красная — не проходит, серая — ещё не проверен. «сейчас» — трафик идёт "
-                L"через него, «закреплён» — выбран тобой, Авто его не сменит. Щелчок по способу закрепляет его.\n\n"
-                L"Столбцы: «Открытие» — сколько новый сайт ждёт первого ответа, по нему и порядок способов; "
-                L"«Игры» — насколько ровно идут UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — "
-                L"замер загрузки, его запускает «замерить».\n\nЗадержка у сервера — медиана нескольких "
-                L"запросов через уже открытое соединение, округлённая до 5 мс.\n\nКлючи в заголовке: "
-                L"«Проверить задержку» — замерить все заново; «Подробные замеры» — разброс (±), число запросов, "
-                L"время соединения; «Авто» — сам берёт лучший сервер: с переставшего отвечать уходит сразу, "
-                L"а на просто более быстрый — когда тот заметно быстрее два замера подряд.\n\nПравый клик по "
-                L"серверу Hysteria 2 — её скорость."};
+                L"что написано в названии. Значки сайтов у сервера: в цвете — открывается, бледный — не ответил, "
+                L"перечёркнут красным — не пускает с этого сервера.\n\nВ карточке сервера — способы до него. "
+                L"Точка: зелёная — работает, жёлтая — с перебоями, красная — не проходит, серая — ещё не "
+                L"проверен. «сейчас» в рамке — трафик идёт через него, его выбрало Авто; «закреплён» — выбран "
+                L"тобой, Авто выключено. Щелчок по способу закрепляет его.\n\nСтолбцы: «Открытие» — сколько новый "
+                L"сайт ждёт первого ответа, по нему и порядок способов; «Игры» — насколько ровно идут "
+                L"UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его запускает "
+                L"«замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у сервера — "
+                L"медиана нескольких запросов через уже открытое соединение, округлённая до 5 мс.\n\nКлючи в "
+                L"заголовке: «Проверить задержку» — замерить все заново; «Подробные замеры» — разброс задержки (±), "
+                L"цифры, в которых замер не уверен, бледнее; «Авто» — берёт сервер с лучшей задержкой и "
+                L"стабильностью: с переставшего отвечать уходит сразу, а на просто более быстрый — когда тот "
+                L"заметно быстрее два замера подряд.\n\n«Без VPN» внизу — твоя линия напрямую, для сравнения; это "
+                L"не режим.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
+                L"постоянную."};
       case UiPage::Subscription:
         // Two tabs (12.11.2026): what services gave, and VPS of one's own.
         return {L"Подписки и серверы",
@@ -2593,26 +2646,41 @@ class Painter {
     // The configurations' ways to add are their tabs' own keys, words beside the icons (12.11.2026:
     // three bare icons in the title said nothing), not the title's.
     if (page == UiPage::Servers) {
-      // Always to press: with the connection off the page says so, while one
-      // runs a press changes nothing.
+      // The test is the title's key, never a line on the page (one pushed the list down and back each
+      // round): while a round runs it stays lit and only says so; with nothing to test by - the VPN
+      // off - it says why. Neither is pressable then: a press changed nothing and said nothing.
       Item test = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Проверить задержку",
                                      kGlyphStopwatch, UiCommand::TestDelays));
-      test.tip = L"Замерить задержку до всех серверов";
+      test.tip = L"Проверить задержку до всех серверов";
+      if (c.delaysTesting) {
+        test.checked = true;
+        test.action = ItemAction::Hint;
+        test.tip = L"Проверяю задержку…";
+      } else if (!c.canTestDelays) {
+        test.action = ItemAction::Hint;
+        test.tip = L"Проверить задержку — сначала включи VPN";
+      }
       keys.push_back(std::move(test));
       right -= kKey;
       // `keys` is read backwards: the figures in full, then auto, then the test.
       Item details = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Подробные замеры",
                                         kGlyphDiagnostic, UiCommand::ToggleDelayDetails));
       details.checked = c.delaysDetailed;
-      details.tip = L"Подробные замеры: ± разброс, число запросов, время соединения; ошибка сервера как её вернуло ядро";
+      details.tip = L"Подробные замеры: разброс задержки (±) у серверов; цифры, в которых замер не уверен, бледнее";
       keys.push_back(std::move(details));
       right -= kKey;
       if (c.autoOption >= 0 && static_cast<std::size_t>(c.autoOption) < c.protocols.size()) {
         Item autoKey = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Авто",
                                           kGlyphLightning, UiCommand::SetProtocol, c.autoOption));
         autoKey.checked = c.protocol == c.autoOption;
-        autoKey.tip = c.autoServer.empty() ? L"Авто: выберет лучший сервер после первого замера"
-                                           : L"Авто: сам берёт самый быстрый. Сейчас — " + c.autoServer;
+        // What it does, not "самый быстрый": it weighs the latency and how steady a server is.
+        const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
+        autoKey.tip = L"Авто: берёт сервер с лучшей задержкой и стабильностью и переключает, если он перестанет работать";
+        if (!c.autoServer.empty()) {
+          autoKey.tip += (idle ? L".\nВ прошлый раз — " : L".\nСейчас — ") + WayPlaceName(c, c.autoServer);
+        } else {
+          autoKey.tip += idle ? L".\nВыберет при включении VPN" : L".\nВыберет после первого замера";
+        }
         keys.push_back(std::move(autoKey));
         right -= kKey;
       }
@@ -3091,8 +3159,8 @@ class Painter {
     card.quiet = idle;
     if (idle && isAuto) {
       card.text = L"Авто";
-      card.detail = L"при включении выберет самый быстрый";
-      card.tip = L"Выбрать сервер; авто сам берёт самый быстрый";
+      card.detail = L"при включении выберет лучший";
+      card.tip = L"Выбрать сервер; Авто само берёт лучший по задержке и стабильности";
       if (!c.autoServer.empty()) {
         card.tip += L"\n\nВ прошлый раз выбрал: " + WithoutFlagEmoji(name);
       }
@@ -3125,7 +3193,7 @@ class Painter {
     }
     card.text = std::move(name);
     card.detail = detail.empty() ? std::wstring(L"нажми, чтобы выбрать сервер") : std::move(detail);
-    card.tip = L"Выбрать сервер; авто сам берёт самый быстрый";
+    card.tip = L"Выбрать сервер; Авто само берёт лучший по задержке и стабильности";
     // What the quiet check found (main.cpp ScheduleProtectionCheck) and how long ago: the place
     // where the checks' page said it, the exit known here anyway.
     if (c.display == Display::On && c.checks.size() > kCheckLeaks) {
@@ -3178,26 +3246,133 @@ class Painter {
   // server is a machine - one card, its latency, a click takes its fastest way; its protocols are
   // ways to it, laid out under the one in use: whether each works here (the dot), how fast it opens
   // a site, how steady its UDP is for games, its speed. The other servers are a line each.
-  float Servers(Layout& l, const UiContent& c, float x0, float x1, float y) const {
-    // What the measuring says now, over the list (its key is the title bar's).
-    std::wstring note;
-    if (!c.selectError.empty()) {
-      note = L"Не удалось переключить сервер: " + c.selectError;
-    } else if (c.delaysTesting) {
-      note = L"Проверяю задержку…";
-    } else if (!c.canTestDelays && !c.protocols.empty()) {
-      note = L"Задержку можно проверить, когда подключение включено.";
-    } else if (!c.delayError.empty()) {
-      note = L"Не удалось проверить: " + c.delayError;
+
+  // "14:32": the local time of `unix` (seconds); empty when it isn't known.
+  static std::wstring ClockAt(std::int64_t unix) {
+    if (unix <= 0) {
+      return {};
     }
-    if (!note.empty()) {
-      y = Paragraph(l, Kind::Caption, note, x0, x1, y) + kGap;
+    const auto at = static_cast<std::time_t>(unix);
+    std::tm local{};
+    if (localtime_s(&local, &at) != 0) {
+      return {};
+    }
+    return std::format(L"{}:{:02}", local.tm_hour, local.tm_min);
+  }
+
+  // A way said as the page names it: where its server is (the country; the network where that isn't
+  // known), the way and its note - "Германия · Hysteria 2, порты 20000-20100". Two "Hysteria 2" on the
+  // card, "PFWeb Solutions · Hysteria 2" didn't say which, nor which was "Германия" (20.11.2026). The
+  // tag itself where it's not an option of the list.
+  static std::wstring WayPlaceName(const UiContent& c, const std::wstring& tag) {
+    const auto at = std::find(c.protocols.begin(), c.protocols.end(), tag);
+    if (at == c.protocols.end()) {
+      return WithoutFlagEmoji(tag);
+    }
+    const auto i = static_cast<std::size_t>(at - c.protocols.begin());
+    const UiLocation* loc = i < c.locations.size() ? &c.locations[i] : nullptr;
+    const std::wstring place = loc == nullptr                ? std::wstring()
+                               : !loc->countryName.empty() ? loc->countryName
+                               : !loc->country.empty()     ? loc->country
+                                                           : loc->isp;
+    const std::wstring wayNote = i < c.protocolNotes.size() ? WithoutFlagEmoji(c.protocolNotes[i]) : std::wstring();
+    const auto noteAt = wayNote.find_first_not_of(L' ');
+    return (place.empty() ? L"" : place + L" · ") + WithoutFlagEmoji(OptionTitle(c, i)) +
+           (noteAt == std::wstring::npos ? L"" : L", " + wayNote.substr(noteAt));
+  }
+
+  // A lamp and what's wrong, its tip the why; `link` (its text, command or page set; may be null)
+  // beside it to put it right - under it where the window is narrow. Routing's "VPN выключен — всё
+  // напрямую · включить" the same way.
+  float LampLine(Layout& l, const std::wstring& said, std::wstring tip, int lamp, Item* link, float x0, float x1,
+                 float y) const {
+    const float saidWidth = std::ceil(TextWidth(said, caption_.get())) + kMutedLamp + 4;
+    const float keyWidth = link != nullptr ? std::ceil(TextWidth(link->text, trailing_.get())) + 2 : 0.0f;
+    float keyX = x0 + kMutedLamp;  // the link's place: under the words, by them
+    float keyY = y + 22;
+    if (saidWidth > x1 - x0) {  // longer than the line: the words wrap, without the lamp
+      keyY = Paragraph(l, Kind::Caption, said, x0, x1, y);
+      keyX = x0;
+      l.items.back().action = ItemAction::Hint;
+      l.items.back().tip = std::move(tip);
+    } else {
+      Item note = Make(Kind::Muted, {x0, y, x0 + saidWidth, y + 22}, said);
+      note.lamp = lamp;
+      note.action = ItemAction::Hint;
+      note.tip = std::move(tip);
+      l.items.push_back(std::move(note));
+      if (x0 + saidWidth + 8 + keyWidth <= x1) {  // room beside them
+        keyX = x0 + saidWidth + 8;
+        keyY = y;
+      }
+    }
+    if (link == nullptr) {
+      return l.items.back().rect.bottom;
+    }
+    link->rect = {keyX, keyY, keyX + keyWidth, keyY + 22};
+    l.items.push_back(std::move(*link));
+    return keyY + 22;
+  }
+
+  // Words over the list and a link after them: on their line where it fits, else under them.
+  float NoteWithLink(Layout& l, const std::wstring& said, Item link, float x0, float x1, float y) const {
+    const float keyWidth = std::ceil(TextWidth(link.text, trailing_.get())) + 2;
+    const float saidWidth = std::ceil(TextWidth(said, caption_.get())) + 2;
+    if (saidWidth + 8 + keyWidth <= x1 - x0) {
+      l.items.push_back(Make(Kind::Muted, {x0, y, x0 + saidWidth, y + 22}, said));
+      link.rect = {x0 + saidWidth + 8, y, x0 + saidWidth + 8 + keyWidth, y + 22};
+      l.items.push_back(std::move(link));
+      return y + 22;
+    }
+    y = Paragraph(l, Kind::Caption, said, x0, x1, y);
+    link.rect = {x0, y, x0 + keyWidth, y + 22};
+    l.items.push_back(std::move(link));
+    return y + 22;
+  }
+
+  float Servers(Layout& l, const UiContent& c, float x0, float x1, float y) const {
+    // What stands in the way, over the list (the measuring's key is the title bar's; while it runs the
+    // key says so - a line here pushed the list down and back each round).
+    const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
+    if (!c.selectError.empty()) {
+      y = LampLine(l, c.selectError, L"Как ответило ядро: " + c.selectErrorDetail, 2, nullptr, x0, x1, y) + kGap;
+    }
+    if (c.display == Display::ServiceDown) {
+      y = LampLine(l, L"Служба Sovereign не отвечает",
+                   L"Без службы VPN не работает и серверы не проверить. Перезапусти Sovereign; не поможет — "
+                   L"«Сообщить о проблеме»",
+                   3, nullptr, x0, x1, y) +
+          kGap;
+    } else if (c.display == Display::Off && !c.protocols.empty()) {
+      Item turnOn = CommandItem(Kind::Link, {}, L"включить", nullptr, UiCommand::Toggle);
+      turnOn.tip = L"Включить VPN";
+      y = LampLine(l, L"VPN выключен — задержку и скорость не проверить",
+                   L"Серверы проверяются через VPN. Цифры ниже — последний замер, пока VPN был включён", 2,
+                   c.hasConfig ? &turnOn : nullptr, x0, x1, y) +
+          kGap;
+    } else if (!c.canTestDelays && !c.protocols.empty()) {
+      y = Paragraph(l, Kind::Caption,
+                    c.display == Display::Error ? L"VPN не запустился — задержку не проверить"
+                                                : L"VPN включается — задержку проверю, как поднимется",
+                    x0, x1, y) +
+          kGap;
+    } else if (!c.delayError.empty() && !c.delaysTesting) {
+      y = LampLine(l, L"Не удалось начать проверку задержки", L"Как ответила служба: " + c.delayError, 2, nullptr, x0,
+                   x1, y) +
+          kGap;
     }
     if (c.protocols.empty()) {
+      // Nothing to pick: where it's put right, not a dead end (ServerCard's way).
+      const std::size_t card = l.items.size();
       l.items.push_back(Make(Kind::Card, {x0, y, x1, y + 56}));
-      l.items.push_back(Make(Kind::Muted, {x0 + 16, y, x1 - 16, y + 56},
-                             c.hasConfig ? L"В конфиге нет выбора сервера." : L"Ни одна конфигурация не включена."));
-      return y + 56;
+      const std::wstring said = c.hasConfig ? L"В этой конфигурации нет серверов на выбор"
+                                            : L"Ни одна конфигурация не включена";
+      Item open = Make(Kind::Link, {}, L"Открыть конфигурации");
+      open.action = ItemAction::Page;
+      open.index = static_cast<int>(UiPage::Subscription);
+      const float bottom = NoteWithLink(l, said, std::move(open), x0 + 16, x1 - 16, y + 17);
+      l.items[card].rect.bottom = std::max(y + 56, bottom + 17);  // round the words and the link, however they lay
+      return l.items[card].rect.bottom;
     }
     const bool onAuto = c.autoOption >= 0 && c.protocol == c.autoOption;
     // The way the traffic goes by now: auto's pick, or the one picked by hand.
@@ -3206,31 +3381,29 @@ class Painter {
       const auto at = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
       now = at == c.protocols.end() ? -1 : static_cast<int>(at - c.protocols.begin());
     }
-    // Auto is a key in the title bar; here what it took and why, in words: the server as its card
-    // names it (the country; the network where it isn't known) and the way with its note - two
-    // "Hysteria 2" on the card, "PFWeb Solutions · Hysteria 2" didn't say which, nor which was
-    // "Германия" (20.11.2026, his screenshot). "Лучший" is of the server: auto picks by host.
+    // Auto is a key in the title bar; here what it took and why, in words (WayPlaceName). "Лучший" is
+    // of the server: auto picks by host. Off, it picks nothing: its last pick is only what it took
+    // then (20.11.2026: "сейчас" on a VPN that's off read as running).
     if (onAuto) {
-      std::wstring line = L"Авто: выберет лучший после первого замера";
+      std::wstring line = idle ? std::wstring(L"Авто: при включении выберет лучший")
+                               : std::wstring(L"Авто: выберет лучший после первого замера");
       if (!c.autoServer.empty()) {
-        std::wstring where = c.autoServer;
-        if (now >= 0) {
-          const auto i = static_cast<std::size_t>(now);
-          const UiLocation* loc = i < c.locations.size() ? &c.locations[i] : nullptr;
-          const std::wstring place = loc == nullptr                ? std::wstring()
-                                     : !loc->countryName.empty() ? loc->countryName
-                                     : !loc->country.empty()     ? loc->country
-                                                                 : loc->isp;
-          const std::wstring wayNote =
-              i < c.protocolNotes.size() ? WithoutFlagEmoji(c.protocolNotes[i]) : std::wstring();
-          const auto noteAt = wayNote.find_first_not_of(L' ');
-          where = (place.empty() ? L"" : place + L" · ") + WithoutFlagEmoji(OptionTitle(c, i)) +
-                  (noteAt == std::wstring::npos ? L"" : L", " + wayNote.substr(noteAt));
-        }
-        line = L"Авто: сейчас " + where +
-               (c.autoIsBest ? L" — сервер лучший по замерам" : L" — другой сервер чуть быстрее, но разница мала");
+        const std::wstring where = WayPlaceName(c, c.autoServer);
+        line = idle ? L"Авто: при включении выберет лучший (в прошлый раз — " + where + L")"
+                    : L"Авто: сейчас " + where +
+                          (c.autoIsBest ? L" — сервер лучший по замерам"
+                                        : L" — другой сервер чуть быстрее, но разница мала");
       }
       y = Paragraph(l, Kind::Caption, line, x0, x1, y) + kGap;
+    } else if (c.autoOption >= 0 && c.protocol >= 0 && static_cast<std::size_t>(c.protocol) < c.protocols.size()) {
+      // Pinned by hand: Auto is off and won't step in when the way fails - said, with the way back.
+      Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
+      back.tip = L"Отдать выбор Авто: возьмёт лучший сервер и сменит его, если тот перестанет работать";
+      y = NoteWithLink(l,
+                       L"Закреплён: " + WayPlaceName(c, c.protocols[static_cast<std::size_t>(c.protocol)]) +
+                           L" — Авто выключено, при сбое сам не переключится",
+                       std::move(back), x0, x1, y) +
+          kGap;
     }
     const std::vector<std::size_t> order = c.serverOrder.empty() ? ServerOrder(c) : c.serverOrder;
     // One physical server is one card: the exit's address tells them apart; without it, network and
@@ -3312,10 +3485,18 @@ class Painter {
       return g == open;
     };
     const bool columns = AnyDelayAnswered(c);
+    // The order shown stays put between rounds (Update); a click on a server takes its fastest way by
+    // the figures as they are now, not as they were when the list was laid.
+    const std::vector<std::size_t> liveOrder = ServerOrder(c);
     for (std::size_t g = 0; g < members.size(); ++g) {
       const std::vector<std::size_t>& ways = members[g];
-      const std::size_t first = ways.front();  // the fastest of them: the order is
-      const UiLocation* loc = first < c.locations.size() ? &c.locations[first] : nullptr;
+      std::size_t first = ways.front();
+      if (const auto best = std::find_if(liveOrder.begin(), liveOrder.end(),
+                                         [&](std::size_t i) { return std::find(ways.begin(), ways.end(), i) != ways.end(); });
+          best != liveOrder.end()) {
+        first = *best;
+      }
+      const UiLocation* loc = ways.front() < c.locations.size() ? &c.locations[ways.front()] : nullptr;
       const std::wstring flag = loc != nullptr && loc->country.size() == 2
                                     ? FlagEmojiFor(std::string{static_cast<char>(loc->country[0]),
                                                                static_cast<char>(loc->country[1])})
@@ -3326,9 +3507,11 @@ class Painter {
       const bool placed = loc != nullptr && !loc->country.empty();
       std::wstring name;
       if (placed) {
+        // The city in Russian where it's known (exit_ip.h CityNameRu); else the country alone and
+        // the lookup's English name in the tip - "Германия, Frankfurt am Main" mixed two alphabets.
         name = loc->countryName.empty() ? loc->country : loc->countryName;
-        if (!loc->city.empty()) {
-          name += L", " + loc->city;
+        if (!loc->cityName.empty()) {
+          name += L", " + loc->cityName;
         }
       } else {
         name = ways.size() > 1 && loc != nullptr && !loc->ip.empty() ? loc->ip : WithoutFlagEmoji(OptionTitle(c, first));
@@ -3371,56 +3554,100 @@ class Painter {
       Item head = CommandItem(Kind::Choice, {x0 + 4, y + 3, x1 - 4, y + kLatencyRow - 3}, name, nullptr,
                               UiCommand::SetProtocol, static_cast<int>(shown));
       head.checked = inUse;
+      head.ring = inUse && onAuto;  // Auto's pick: its dot a ring, not a pin
       if (inUse) {
         head.action = ItemAction::Hint;  // its tip and menu stay; its command too: DrawItem knows a server's head by it
       }
       head.detail = std::move(detail);
-      // More than a line under the name (the summary, or facts that wrap): the head grows, the name stays.
+      // Open, its latency ends the facts' line - over the ways' columns at the right it read as the
+      // speed's (his screenshot, 03.12.2026); folded, nothing is under it and it stays at the right.
+      const UiDelay noDelay{};
+      const UiDelay& headDelay = shown < c.delays.size() ? c.delays[shown] : noDelay;
       const float detailWidth = (x1 - 4) - (x0 + 4) - 42 - 12;
+      if (expanded && !head.detail.empty()) {
+        if (const std::wstring label = DelayLabel(headDelay, c.delaysDetailed);
+            !label.empty() && TextWidth(head.detail + L" · ", caption_.get()) + TextWidthNumbers(label, pill_.get()) + 2 <=
+                                  detailWidth) {
+          head.figureInline = true;
+        }
+      }
+      // More than a line under the name (the summary, or facts that wrap): the head grows, the name stays.
       if (const float lines = TextHeight(head.detail, captionWrap_.get(), detailWidth);
           !head.detail.empty() && lines > TextHeight(L"0", captionWrap_.get(), detailWidth) + 1) {
         head.stacked = true;
         head.rect.bottom = std::max(head.rect.bottom, head.rect.top + (kLatencyRow - 6) / 2 + 2 + lines + 6);
       }
-      head.tip = !inUse  ? std::wstring(L"Взять этот сервер: самый быстрый способ до него") +
-                               (onAuto ? L" (Авто выключится)" : L"")
-                 : onAuto ? L"Сейчас трафик идёт через этот сервер, способ выбирает Авто.\n"
-                            L"Закрепить способ — щелчок по нему ниже"
-                          : L"Сейчас трафик идёт через этот сервер, способ закреплён.\n"
-                            L"Другой способ — щелчок по нему ниже. Отдать выбор Авто — ключ «Авто» в заголовке";
+      const std::wstring autoKey = c.autoOption >= 0 ? L" Отдать выбор Авто — кнопка ⚡ вверху" : L"";
+      head.tip = !inUse            ? std::wstring(L"Взять этот сервер: способ, который быстрее открывает сайты") +
+                                         (onAuto ? L" (Авто выключится)" : L"")
+                 : onAuto && idle  ? L"Авто взяло его в прошлый раз; при включении VPN выберет заново.\n"
+                                     L"Закрепить способ — щелчок по нему ниже"
+                 : onAuto          ? L"Сейчас трафик идёт через этот сервер, способ выбирает Авто.\n"
+                                     L"Закрепить способ — щелчок по нему ниже"
+                 : idle            ? L"Закреплён: при включении VPN трафик пойдёт через него.\nДругой способ — щелчок по "
+                                     L"нему ниже." + autoKey
+                                   : L"Сейчас трафик идёт через этот сервер, способ закреплён.\nДругой способ — щелчок по "
+                                     L"нему ниже." + autoKey;
+      if (const std::wstring label = DelayLabel(headDelay, false); headDelay.state == UiDelay::State::Ok) {
+        const std::wstring when = ClockAt(headDelay.measuredAt);
+        head.tip += L"\n\nОтклик " + label + L" — по нему выбирает Авто; «Открытие» способов — в строках ниже" +
+                    (when.empty() || (!headDelay.stale && c.canTestDelays) ? L""
+                     : c.canTestDelays                                      ? L"\nЗамер в " + when + L", идёт новый"
+                                                                            : L"\nЗамер в " + when + L", VPN выключен");
+      }
       if (placed) {
         head.tip += L"\n\nГде: " + (loc->countryName.empty() ? loc->country : loc->countryName) +
-                    (loc->city.empty() ? L"" : L", " + loc->city);
+                    (loc->city.empty() ? L"" : L", " + (loc->cityName.empty() ? loc->city : loc->cityName));
       }
       if (!ip.empty()) {
         head.tip += (placed ? L"\n" : L"\n\n") + (L"IP: " + ip);
       }
       if (loc != nullptr && !loc->hoster.empty()) {
-        head.tip += L"\nХостинг: " + loc->hoster + L" (по обратному имени адреса)";
+        head.tip += L"\nХостинг: " + loc->hoster;
       }
       if (loc != nullptr && !loc->isp.empty()) {
-        head.tip += L"\nПровайдер, чья сеть: " + loc->isp;
+        head.tip += L"\nПровайдер: " + loc->isp;
       }
       if (shown < c.sites.size() && !c.sites[shown].empty()) {
+        // By what they do, not one by one: "открываются: …", then the ones that don't.
         std::wstring sites;
-        for (const UiSite& site : c.sites[shown]) {
-          const wchar_t* state = site.state == SiteCheck::State::Ok        ? L"открывается"
-                                 : site.state == SiteCheck::State::Blocked ? L"не пускает отсюда"
-                                                                           : L"не отвечает";
-          if (!sites.empty()) {
-            sites += L", ";
+        for (const auto& [state, said] : {std::pair{SiteCheck::State::Ok, L"Открываются: "},
+                                          std::pair{SiteCheck::State::Blocked, L"Не пускают отсюда: "}}) {
+          std::wstring names;
+          for (const UiSite& site : c.sites[shown]) {
+            if (site.state == state) {
+              names += (names.empty() ? L"" : L", ") + (site.name.empty() ? site.label : site.name);
+            }
           }
-          sites += site.name.empty() ? site.label : site.name;
-          sites += L" — ";
-          sites += state;
+          if (!names.empty()) {
+            sites += L"\n" + (said + names);
+          }
         }
-        head.tip += L"\n\nСайты: " + sites;
+        std::wstring silent;
+        for (const UiSite& site : c.sites[shown]) {
+          if (site.state != SiteCheck::State::Ok && site.state != SiteCheck::State::Blocked) {
+            silent += (silent.empty() ? L"" : L", ") + (site.name.empty() ? site.label : site.name);
+          }
+        }
+        if (!silent.empty()) {
+          sites += L"\nНе отвечают: " + silent;
+        }
+        head.tip += L"\n" + sites;
       }
       const float headBottom = head.rect.bottom;
       // Its chevron on the head's first line, right of the latency: opens and folds the card, the
       // server in use stays (over the head: the later item takes the click).
       const float chevronY = head.detail.empty() ? (head.rect.top + head.rect.bottom) / 2 : head.rect.top + 15.5f;
       head.fold = expanded ? 1.0f : 0.0f;
+      // The city where it fits: "Германия, Франкфурт-на-Майне" cut at 360 (04.12.2026) - the
+      // country alone then, the city stays in the tip's "Где:".
+      if (placed && !loc->cityName.empty() &&
+          TextWidth(head.text, heading_.get()) > PlaceHead(head, c, head.rect).nameRight - (head.rect.left + 42)) {
+        head.text = loc->countryName.empty() ? loc->country : loc->countryName;
+        if (!flag.empty()) {
+          head.text = std::format(L"{} {}", flag, head.text);
+        }
+      }
       l.items.push_back(std::move(head));
       Item chevron = Make(Kind::IconButton, {x1 - 12 - kServerFold, chevronY - 14, x1 - 12, chevronY + 14},
                           expanded ? L"Свернуть" : L"Показать способы", expanded ? kGlyphChevronUp : kGlyphChevronDown);
@@ -3440,10 +3667,13 @@ class Painter {
           static constexpr std::array<std::pair<const wchar_t*, const wchar_t*>, 3> kColumns{{
               {L"ОТКРЫТИЕ", L"Открытие: сколько новый сайт ждёт первого ответа через этот способ. Меньше — "
                             L"быстрее открываются страницы. По нему и порядок способов"},
-              {L"ИГРЫ", L"Игры и звонки: насколько ровно идут UDP-пакеты (разброс задержки). «нет UDP» — "
-                        L"способ его не возит: игры и звонки через него не пойдут или пойдут по TCP"},
-              {L"СКОРОСТЬ", L"Скорость загрузки через способ: 8 секунд скачивания. Пусто — ещё не мерили, "
-                            L"«замерить» справа"},
+              {L"ИГРЫ", L"Игры и звонки: насколько ровно идут UDP-пакеты — разброс задержки, меньше — ровнее.\n"
+                        L"«−12%» — 12% пакетов теряется; «нет» — проверка UDP не прошла.\n"
+                        L"«нет UDP» — способ его не возит: на Авто игры и звонки пойдут другим способом (у него "
+                        L"пометка «игры и звонки идут через него»), закреплённый — их не повезёт.\n"
+                        L"Бледная цифра — UDP идёт внутри TCP: на ровной линии хорошо, при потерях подвисает"},
+              {L"СКОРОСТЬ", L"Скорость загрузки через способ: 8 секунд скачивания.\n"
+                            L"Пусто — ещё не мерили; «замерить» в этой колонке, когда VPN включён"},
           }};
           const auto cells = WayCells(x1 - 4, top, top + 20);
           for (std::size_t k = 0; k < kColumns.size(); ++k) {
@@ -3464,49 +3694,179 @@ class Painter {
       l.items[card].rect.bottom = top;
       y = top + (g + 1 < members.size() ? kGap : 0.0f);
     }
-    return DirectWay(l, c, x0, x1, y + kGap);
+    return DirectWay(l, c, x0, x1, y + 2 * kGap);
   }
 
-  // The line itself, without the VPN, under the servers: its speed beside theirs tells a slow server
+  // The line itself, without the VPN, under the servers: its figures beside theirs tell a slow server
   // from a slow line (the checks' page measured only the tray's own way, which in "only what's
-  // chosen" is this one - "—" beside a VPN that worked, 11.11.2026).
+  // chosen" is this one - "—" beside a VPN that worked, 11.11.2026). A line of words, not a row among
+  // the servers' ways: there it read as a mode to pick (03.12.2026) - "Без VPN, для сравнения:
+  // открытие 90 мс · игры ±1 мс · 94 Мбит/с", what isn't known left out. Its speed key needs no
+  // round's answer: where sites don't open directly (a white list) a run still says what the line
+  // carries.
   float DirectWay(Layout& l, const UiContent& c, float x0, float x1, float y) const {
     const UiDelay& delay = c.directSpeed;
-    const std::size_t card = l.items.size();
-    l.items.push_back(Make(Kind::Card, {x0, y, x1, y}));
-    const float top = y + 4;
-    Item way = Make(Kind::Way, {x0 + 4, top, x1 - 4, top + kWayLine}, L"Напрямую, без VPN");
-    way.index = kDirectWay;
-    way.stacked = std::ceil(TextWidth(way.text, body_.get())) > x1 - x0 - 8 - kWayLeft - WayColumnsWidth() - 8;
-    way.detail = WayNote(delay);  // the run's error, if any: it has no latency of its own
-    const float h = kWayLine + (way.stacked ? kWayNote + 4 : 0.0f) + (way.detail.empty() ? 0.0f : kWayNote);
-    way.rect.bottom = top + h;
-    const float line = way.stacked ? top + kWayLine - 4 : top;
-    l.items.push_back(std::move(way));
-    if (CanMeasure(c, delay)) {
-      l.items.push_back(MeasureKey(delay, WayCells(x1 - 4, line, line + kWayLine)[2], kDirectWay, L"без VPN"));
+    std::wstring figures;
+    const auto add = [&figures](const std::wstring& part) { figures += (figures.empty() ? L"" : L" · ") + part; };
+    if (const std::wstring open = OpenText(delay); !open.empty()) {
+      add(L"открытие " + open);
     }
-    l.items[card].rect.bottom = top + h + 4;
-    return top + h + 4;
+    if (const std::wstring games = GamesText(delay); !games.empty()) {
+      add(L"игры " + games);
+    }
+    const bool canMeasure = c.canTestDelays && !delay.measuring;
+    if (const std::wstring speed = SpeedText(delay); !speed.empty() && !canMeasure) {
+      add(speed);  // else the key carries it
+    }
+    std::wstring note;
+    if (delay.state == UiDelay::State::Failed) {
+      note = L"напрямую не открывается";
+    }
+    if (!delay.speedError.empty()) {
+      note += (note.empty() ? L"" : L" · ") + (L"замер не вышел: " + delay.speedError);
+    }
+    if (figures.empty() && !canMeasure && note.empty()) {
+      return y - 2 * kGap;  // nothing to compare with: no line
+    }
+    const std::wstring lead = L"Без VPN, для сравнения";
+    const std::wstring tip = L"Твоя линия без VPN — для сравнения скорости; это не режим";
+    float bottom = y + 22;
+    if (!canMeasure) {
+      const std::wstring said = lead + (figures.empty() ? L"" : L": " + figures);
+      if (std::ceil(TextWidth(said, caption_.get())) + 2 <= x1 - x0) {
+        Item line = Make(Kind::Muted, {x0, y, x0 + std::ceil(TextWidth(said, caption_.get())) + 2, y + 22}, said);
+        line.action = ItemAction::Hint;
+        line.tip = tip;
+        l.items.push_back(std::move(line));
+      } else {
+        bottom = Paragraph(l, Kind::Caption, said, x0, x1, y);
+        l.items.back().action = ItemAction::Hint;
+        l.items.back().tip = tip;
+      }
+    } else {
+      // The key right after the words - "…: замерить", "… · 94 Мбит/с"; under them where they fill the line.
+      const std::wstring said = lead + (figures.empty() ? L": " : L": " + figures + L" · ");
+      Item key = MeasureKey(c, delay, {}, kDirectWay, L"без VPN");
+      const float keyWidth = std::ceil(TextWidthNumbers(key.text, trailing_.get())) + 2;  // drawn so (Kind::Link)
+      const float saidWidth = std::ceil(TextWidth(said, caption_.get()));
+      float keyX = x0;
+      float keyY = 0;
+      if (saidWidth + keyWidth <= x1 - x0) {
+        Item line = Make(Kind::Muted, {x0, y, x0 + saidWidth, y + 22}, said);
+        line.action = ItemAction::Hint;
+        line.tip = tip;
+        l.items.push_back(std::move(line));
+        keyX = x0 + saidWidth;
+        keyY = y;
+      } else {
+        std::wstring wrapped = said;
+        wrapped.erase(wrapped.find_last_not_of(L" ·:") + 1);
+        keyY = Paragraph(l, Kind::Caption, wrapped, x0, x1, y);
+        l.items.back().action = ItemAction::Hint;
+        l.items.back().tip = tip;
+      }
+      key.rect = {keyX, keyY, keyX + keyWidth, keyY + 22};
+      l.items.push_back(std::move(key));
+      bottom = keyY + 22;
+    }
+    if (!note.empty()) {
+      bottom = Paragraph(l, Kind::Caption, note, x0, x1, bottom);
+      l.items.back().warn = true;
+    }
+    return bottom;
   }
 
   // The columns of a way, right to left from its row's `right`: what a new site waits (ОТКРЫТИЕ),
-  // UDP's spread (ИГРЫ), the speed (СКОРОСТЬ) - their right edges and widths.
+  // UDP's spread (ИГРЫ), the speed (СКОРОСТЬ) - their right edges and widths. The speed's right
+  // edge on the card's line 20, as the heads over the columns (the row is 4 in): kWayRight.
   static constexpr float kWayOpen = 46;
   static constexpr float kWayGames = 56;
-  static constexpr float kWaySpeed = 76;
+  static constexpr float kWaySpeed = 84;  // "250 Мбит/с…" with digits of one width
   static constexpr float kWaySplit = 6;
+  static constexpr float kWayRight = 16;
   static constexpr float kWayLeft = 38;  // the name's left, after the dot
   static constexpr float kWayLine = 30;  // a way's line; a note under it, kWayNote more
   static constexpr float kWayNote = 18;
   static std::array<D2D1_RECT_F, 3> WayCells(float right, float top, float bottom) {
-    const float speed = right - kColGap;
+    const float speed = right - kWayRight;
     const float games = speed - kWaySpeed - kWaySplit;
     const float open = games - kWayGames - kWaySplit;
     return {D2D1_RECT_F{open - kWayOpen, top, open, bottom}, D2D1_RECT_F{games - kWayGames, top, games, bottom},
             D2D1_RECT_F{speed - kWaySpeed, top, speed, bottom}};
   }
-  static float WayColumnsWidth() { return kWayOpen + kWayGames + kWaySpeed + 2 * kWaySplit + kColGap; }
+  static float WayColumnsWidth() { return kWayOpen + kWayGames + kWaySpeed + 2 * kWaySplit + kWayRight; }
+
+  // Where a way's words go - Way lays the row out by it, DrawWay draws by it, Describe checks by it.
+  // The name, its badge and its note left of the figures where they fit; else the name and the badge
+  // on a line of their own over the figures (stacked), the note after them, or left of the figures,
+  // or on a line of its own under the name. The badge is never dropped and nothing is cut: "закреплён"
+  // vanished silently where 72 px were kept for its ~85 (03.12.2026).
+  struct WayWords {
+    bool stacked = false;
+    int noteLine = 0;  // 0: after the name and the badge, 1: left of the figures, 2: a line of its own
+    float nameWidth = 0;
+    float badgeWidth = 0;
+    float noteWidth = 0;
+  };
+  static const wchar_t* WayBadge(const Item& it) {
+    return it.badge == 2 ? L"закреплён" : it.badge == 1 ? L"сейчас" : L"";
+  }
+  WayWords PlaceWay(const Item& it, float width) const {
+    WayWords p;
+    p.nameWidth = std::ceil(TextWidth(it.text, body_.get())) + 2;
+    p.badgeWidth = it.badge > 0 ? std::ceil(TextWidth(WayBadge(it), pill_.get())) + 10 : 0.0f;
+    p.noteWidth = it.text2.empty() ? 0.0f : std::ceil(TextWidth(it.text2, caption_.get())) + 2;
+    const float head = p.nameWidth + (p.badgeWidth > 0 ? 8 + p.badgeWidth : 0.0f);
+    const float tail = p.noteWidth > 0 ? 8 + p.noteWidth : 0.0f;
+    const float beside = width - kWayLeft - WayColumnsWidth() - 8;  // left of the figures
+    if (head + tail <= beside) {
+      return p;
+    }
+    p.stacked = true;
+    if (head + tail <= width - kWayLeft - kWayRight) {
+      return p;
+    }
+    p.noteLine = p.noteWidth <= beside ? 1 : 2;
+    return p;
+  }
+  // The figures' line of a way laid out by `p`, from its row's top.
+  static float WayFiguresTop(const WayWords& p, float top) {
+    return !p.stacked ? top : top + kWayLine - 4 + (p.noteLine == 2 ? kWayNote : 0.0f);
+  }
+
+  // A server's head (Choice) laid out - DrawItem draws by it, Describe checks by it: the line of its
+  // name, the latency's cell at the right (empty when the figure ends the facts' line), the sites'
+  // marks right to left from sitesRight, the name up to nameRight.
+  struct ServerHead {
+    D2D1_RECT_F line{};
+    float mid = 0;
+    D2D1_RECT_F delay{};
+    float sitesRight = 0;
+    float nameRight = 0;
+  };
+  ServerHead PlaceHead(const Item& it, const UiContent& c, D2D1_RECT_F r) const {
+    ServerHead h;
+    // With a detail: the name and the latency on top, the detail under them. A detail that wrapped
+    // (stacked) makes the row taller: the first line stays where it is.
+    h.mid = it.stacked ? r.top + (kLatencyRow - 6) / 2 : (r.top + r.bottom) / 2;
+    h.line = it.detail.empty() ? r : D2D1_RECT_F{r.left, r.top + 4, r.right, h.mid + 2};
+    // The failures' column went with the ways' figures (06.11.2026); a server's chevron takes the edge.
+    const float delayRight = h.line.right - kColGap - (it.fold >= 0 ? kServerFold : 0.0f);
+    // The figure's own width, right-aligned at one edge: a column of 80 for "310 мс" cut the names
+    // of the 360-wide window ("AnyTLS · Финлянд…", 04.12.2026).
+    float figure = 0;
+    if (!it.figureInline && it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
+      const std::wstring label = DelayLabel(c.delays[static_cast<std::size_t>(it.index)], c.delaysDetailed);
+      figure = label.empty() ? 0.0f : std::ceil(TextWidthNumbers(label, delay_.get())) + 2;
+    }
+    const float delayLeft = delayRight - figure;
+    h.delay = {delayLeft, h.line.top, delayRight, h.line.bottom};
+    h.sitesRight = delayLeft - (figure > 0 ? 6.0f : 0.0f);
+    const std::size_t sites =
+        it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size() ? c.sites[static_cast<std::size_t>(it.index)].size() : 0;
+    h.nameRight = h.sitesRight - static_cast<float>(sites) * (kSiteIcon + 6) - 8;
+    return h;
+  }
 
   // A way to the open server: its row (a click pins it), and "замерить" where its speed is unknown.
   float Way(Layout& l, const UiContent& c, std::size_t i, int now, bool onAuto, float left, float right, float top) const {
@@ -3520,41 +3880,62 @@ class Painter {
     }
     way.checked = static_cast<int>(i) == now;
     way.sub = way.checked && !onAuto ? 1 : 0;  // picked by hand: pinned
-    // No room beside the columns for the name: it takes a line of its own over them.
-    const float room = right - left - kWayLeft - WayColumnsWidth() - 8 - (way.checked ? 72.0f : 0.0f);
-    way.stacked = std::ceil(TextWidth(way.text, body_.get())) > room;
-    float h = kWayLine + (way.stacked ? kWayNote + 4 : 0.0f);
+    // "сейчас" only while the traffic goes by it; a pin holds with the VPN off too.
+    const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
+    way.badge = !way.checked ? 0 : way.sub == 1 ? 2 : idle ? 0 : 1;
+    const WayWords words = PlaceWay(way, right - left);
+    way.stacked = words.stacked;
+    const float line = WayFiguresTop(words, top);  // the columns' line
+    float h = line - top + kWayLine;
     way.detail = WayNote(delay);
     if (!way.detail.empty()) {
       h += kWayNote;
     }
     way.rect.bottom = top + h;
-    way.tip = way.sub == 1 ? L"Закреплён: авто его не сменит. Авто — ключ в заголовке" : L"Закрепить этот способ";
-    const float line = way.stacked ? top + kWayLine - 4 : top;  // the columns' line
+    way.tip = way.sub == 1 ? std::wstring(L"Закреплён: Авто выключено — если способ перестанет работать, клиент сам "
+                                          L"не переключится") +
+                                 (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"")
+              : onAuto     ? L"Закрепить этот способ (Авто выключится)"
+                           : L"Закрепить этот способ";
     l.items.push_back(std::move(way));
     if (CanMeasure(c, delay)) {
       const D2D1_RECT_F cell = WayCells(right, line, line + kWayLine)[2];
-      l.items.push_back(MeasureKey(delay, cell, static_cast<int>(i), L"через этот способ"));
+      l.items.push_back(MeasureKey(c, delay, cell, static_cast<int>(i), L"через этот способ"));
     }
     return top + h;
   }
 
   // The speed cell takes a click whenever a run can start: "замерить" where nothing is known, the
   // figure itself where something is - "замерить" stood on one way of five, the others showing
-  // what they had carried, with no way to measure them (11.11.2026).
+  // what they had carried, with no way to measure them (11.11.2026). The last round's figures, while
+  // a new one runs, count (stale).
   static bool CanMeasure(const UiContent& c, const UiDelay& delay) {
     return c.canTestDelays && delay.state == UiDelay::State::Ok && !delay.measuring;
   }
-  Item MeasureKey(const UiDelay& delay, const D2D1_RECT_F& cell, int index, const std::wstring& through) const {
+  // A run of any way (or the line's own) going: the core takes one at a time - the others' keys only
+  // say so (a click answered "идёт другой замер" in red under the row).
+  static bool SpeedRunGoing(const UiContent& c) {
+    return c.directSpeed.measuring ||
+           std::any_of(c.delays.begin(), c.delays.end(), [](const UiDelay& d) { return d.measuring; });
+  }
+  Item MeasureKey(const UiContent& c, const UiDelay& delay, const D2D1_RECT_F& cell, int index,
+                  const std::wstring& through) const {
     const std::wstring figure = SpeedText(delay);
-    Item measure = CommandItem(Kind::Link, {cell.left + 8, cell.top + 4, cell.right, cell.bottom - 4},
+    Item measure = CommandItem(Kind::Link, {cell.left, cell.top + 4, cell.right, cell.bottom - 4},
                                figure.empty() ? std::wstring(L"замерить") : figure, nullptr, UiCommand::MeasureSpeed,
                                index);
     measure.sub = figure.empty() ? 0 : 1;  // a figure: its own ink, the key's blue under the mouse
-    const std::wstring run = L"8 секунд загрузки " + through + L" (до 100 МБ)";
+    measure.quiet = true;                  // "замерить" grey at rest, lit under the mouse: five of them shouted
+    // Not "до 100 МБ": the run takes what the line gives in 8 seconds (03.12.2026).
+    const std::wstring run = std::format(L"8{}секунд загрузки {} — около 100{}МБ на каждые 100{}Мбит/с", kNbsp, through,
+                                         kNbsp, kNbsp);
     // What it carried over the hour isn't its speed - as much as the programs asked for; "1,2 Мбит/с"
     // in the column read as a slow way (20.11.2026): it's only said here.
     measure.tip = figure.empty() ? L"Замерить: " + run : L"Замерено. Нажми — ещё раз: " + run;
+    if (SpeedRunGoing(c)) {
+      measure.action = ItemAction::Hint;  // its tip stays: a disabled item shows none
+      measure.tip = L"Идёт другой замер — подожди";
+    }
     if (delay.seenDownKbps > 0) {
       measure.tip += L"\nЗа последний час через него шло до " + MbitText(delay.seenDownKbps) +
                      L" — это не замер: столько просили программы";
@@ -3562,71 +3943,82 @@ class Painter {
     return measure;
   }
 
-  // A way's row (Servers' Way): the dot of whether it works here, its name - "сейчас" or
-  // "закреплён" after it, its note dimmer - and its three figures; what's wrong with it under them.
+  // A way's row (Servers' Way): the dot of whether it works here, its name - its note dimmer, "сейчас"
+  // or "закреплён" after them - and its three figures; what's wrong with it under them. Figures of a
+  // round before (stale) or with the VPN off (nothing to check them by) are pale.
   void DrawWay(const Canvas& k, const Item& it, const UiContent& c, float hoverAlpha) const {
     const D2D1_RECT_F r = Seen(it);
     if (it.checked) {
-      k.Round(r, 6, Rgb(255, 255, 255, 0.035f));
+      k.Round(r, 6, Rgb(255, 255, 255, 0.06f));
     }
     if (hoverAlpha > 0) {
       k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
     }
     const UiDelay none{};
-    const bool direct = it.index == kDirectWay;  // DirectWay: no dot, it isn't a way to a server
-    const UiDelay& delay = direct ? c.directSpeed
-                           : it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()
+    const UiDelay& delay = it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()
                                ? c.delays[static_cast<std::size_t>(it.index)]
                                : none;
+    const bool pale = delay.stale || !c.canTestDelays;
     const D2D1_COLOR_F primary = FromColorRef(ui::kPrimaryText);
     const D2D1_COLOR_F secondary = FromColorRef(ui::kSecondaryText);
     const D2D1_COLOR_F dim = FromColorRef(ui::kSecondaryText, 0.6f);
+    const auto ink = [&](COLORREF color) { return pale ? secondary : FromColorRef(color); };
     const WayTone tone = WayToneOf(delay);
-    const D2D1_COLOR_F toneInk = tone == WayTone::Ok     ? FromColorRef(ui::kUpload)
-                                 : tone == WayTone::Warn ? FromColorRef(ui::kWarning)
-                                 : tone == WayTone::Bad  ? FromColorRef(ui::kDanger)
+    const D2D1_COLOR_F toneInk = tone == WayTone::Ok     ? FromColorRef(ui::kUpload, pale ? 0.45f : 1.0f)
+                                 : tone == WayTone::Warn ? FromColorRef(ui::kWarning, pale ? 0.45f : 1.0f)
+                                 : tone == WayTone::Bad  ? FromColorRef(ui::kDanger, pale ? 0.45f : 1.0f)
                                                          : dim;
     const D2D1_RECT_F first{r.left, r.top, r.right, r.top + kWayLine};
     const float cy = (first.top + first.bottom) / 2;
-    if (!direct) {
-      k.t->FillEllipse(D2D1::Ellipse({r.left + 22, cy}, 4, 4), k.Color(toneInk));
-    }
-    const D2D1_RECT_F figures = it.stacked ? D2D1_RECT_F{r.left, first.bottom - 4, r.right, first.bottom + kWayLine - 4}
-                                           : first;
-    const float nameRight = it.stacked ? r.right - kColGap : WayCells(r.right, 0, 0)[0].left - 8;
+    k.t->FillEllipse(D2D1::Ellipse({r.left + 22, cy}, 4, 4), k.Color(toneInk));
+    const WayWords words = PlaceWay(it, r.right - r.left);
+    const float figuresTop = WayFiguresTop(words, r.top);
+    const auto cells = WayCells(r.right, figuresTop, figuresTop + kWayLine);
+    const float lineRight = words.stacked ? r.right - kWayRight : cells[0].left - 8;
     float x = r.left + kWayLeft;
-    const float nameWidth = std::min(std::ceil(TextWidth(it.text, body_.get())) + 2, nameRight - x);
-    k.Text(it.text, body_.get(), {x, first.top, x + nameWidth, first.bottom}, primary);
-    x += nameWidth + 8;
-    if (it.checked) {
-      const std::wstring badge = it.sub == 1 ? L"закреплён" : L"сейчас";
-      const float w = std::ceil(TextWidth(badge, pill_.get())) + 10;
-      if (x + w <= nameRight) {
-        const D2D1_RECT_F b{x, cy - 9, x + w, cy + 9};
+    k.Text(it.text, body_.get(), {x, first.top, std::min(x + words.nameWidth, lineRight), first.bottom}, primary);
+    x += words.nameWidth + 8;
+    const auto drawNote = [&](D2D1_RECT_F at) { k.Text(it.text2, caption_.get(), at, secondary); };
+    if (!it.text2.empty() && words.noteLine == 0) {  // the note by the name, the badge after it
+      drawNote({x, first.top, x + words.noteWidth, first.bottom});
+      x += words.noteWidth + 8;
+    }
+    if (it.badge > 0) {
+      const D2D1_RECT_F b{x, cy - 9, x + words.badgeWidth, cy + 9};
+      if (it.badge == 2) {  // pinned by hand: a plate
         k.Round(b, 4, FromColorRef(ui::kLit));
-        k.Text(badge, pill_.get(), {b.left + 5, b.top, b.right, b.bottom}, FromColorRef(ui::kLitInk));
-        x += w + 8;
+        k.Text(WayBadge(it), pill_.get(), {b.left + 5, b.top, b.right, b.bottom}, FromColorRef(ui::kLitInk));
+      } else {  // Auto's pick: an outline, it's Auto's to change
+        k.Outline({b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f}, 4, FromColorRef(ui::kLit));
+        k.Text(WayBadge(it), pill_.get(), {b.left + 5, b.top, b.right, b.bottom}, primary);
       }
     }
-    if (!it.text2.empty() && x < nameRight) {
-      k.Text(it.text2, caption_.get(), {x, first.top, nameRight, first.bottom}, secondary);
+    if (!it.text2.empty() && words.noteLine == 1) {
+      drawNote({r.left + kWayLeft, figuresTop, cells[0].left - 8, figuresTop + kWayLine});
+    } else if (!it.text2.empty() && words.noteLine == 2) {
+      drawNote({r.left + kWayLeft, first.bottom - 6, r.right - kWayRight, first.bottom - 6 + kWayNote});
     }
-    const auto cells = WayCells(r.right, figures.top, figures.bottom);
     const std::wstring open = OpenText(delay);
     const std::wstring games = GamesText(delay);
     const std::wstring speed = SpeedText(delay);
     const std::wstring dash = delay.state == UiDelay::State::Failed ? L"—" : L"";
-    k.Text(open.empty() ? dash : open, trailing_.get(), cells[0], open.empty() ? dim : (delay.connect >= 1500 ? FromColorRef(ui::kWarning) : primary));
-    k.Text(games.empty() ? dash : games, trailing_.get(), cells[1],
-           games.empty() || games == L"нет UDP" ? dim : (GamesWarn(delay) || games == L"нет" ? FromColorRef(ui::kWarning) : primary));
+    k.TextNumbers(open.empty() ? dash : open, trailing_.get(), cells[0], open.empty() ? dim : ink(ui::ConnectColor(delay)));
+    // UDP inside TCP: the figure is a calm line's - pale (the column's tip says why).
+    k.TextNumbers(games.empty() ? dash : games, trailing_.get(), cells[1],
+                  games.empty() || games == L"нет UDP" ? dim
+                  : GamesWarn(delay) || games == L"нет" ? ink(ui::kWarning)
+                  : delay.udpInTcp                      ? secondary
+                                                        : ink(ui::kPrimaryText));
     if (!CanMeasure(c, delay)) {  // else its key (MeasureKey) says it
-      k.Text(speed.empty() ? dash : speed, trailing_.get(), cells[2], delay.measuring || speed.empty() ? dim : primary);
+      k.TextNumbers(speed.empty() ? dash : speed, trailing_.get(), cells[2],
+                    delay.measuring || speed.empty() ? dim : ink(ui::kPrimaryText));
     }
     if (!it.detail.empty()) {
-      const D2D1_COLOR_F ink = tone == WayTone::Bad    ? FromColorRef(ui::kDanger)
-                               : tone == WayTone::Warn ? FromColorRef(ui::kWarning)
-                                                       : secondary;
-      k.Text(it.detail, caption_.get(), {r.left + kWayLeft, r.bottom - kWayNote - 4, r.right - kColGap, r.bottom - 2}, ink);
+      const D2D1_COLOR_F noteInk = tone == WayTone::Bad    ? FromColorRef(ui::kDanger)
+                                   : tone == WayTone::Warn ? FromColorRef(ui::kWarning)
+                                                           : secondary;
+      k.Text(it.detail, caption_.get(), {r.left + kWayLeft, r.bottom - kWayNote - 4, r.right - kWayRight, r.bottom - 2},
+             noteInk);
     }
   }
 
@@ -5289,11 +5681,24 @@ class Painter {
         k.Text(it.text, trailing_.get(), r, FromColorRef(ui::kSecondaryText, hovered ? 1.0f : 0.75f));
         break;
       case Kind::Way: DrawWay(k, it, c, hoverAlpha); break;
-      case Kind::Link:
-        k.Text(it.text, trailing_.get(), r,
-               it.sub == 1 && !hovered && !pressed ? FromColorRef(ui::kPrimaryText)
-                                                   : FromColorRef(ui::kVpn, pressed ? 0.7f : (hovered ? 1.0f : 0.85f)));
+      case Kind::Link: {
+        // quiet (a speed cell's "замерить"): grey at rest, five blue keys down a column shouted; under the
+        // mouse the key's blue, underlined. A figure (sub 1) keeps its own ink at rest. Hint: another run
+        // goes - only its tip, nothing lights.
+        const bool live = it.action != ItemAction::Hint && (hovered || pressed);
+        const D2D1_COLOR_F ink = live ? FromColorRef(ui::kVpn, pressed ? 0.7f : 1.0f)
+                                 : it.action == ItemAction::Hint ? FromColorRef(ui::kSecondaryText, it.sub == 1 ? 0.9f : 0.6f)
+                                 : it.sub == 1                   ? primary
+                                 : it.quiet                      ? secondary
+                                                                 : FromColorRef(ui::kVpn, 0.85f);
+        k.TextNumbers(it.text, trailing_.get(), r, ink);
+        if (live && it.quiet) {
+          const float w = TextWidthNumbers(it.text, trailing_.get());
+          const float base = std::round((r.top + r.bottom) / 2 + 6) + 0.5f;  // under the baseline of 12.5 centred
+          k.t->DrawLine({r.right - w, base}, {r.right, base}, k.Color(ink), 1);
+        }
         break;
+      }
       case Kind::Power: DrawPower(k, it, c, hovered, pressed); break;
       case Kind::Question: DrawQuestion(k, c); break;
       case Kind::Day: DrawDay(k, it, hovered, pressed); break;
@@ -5407,51 +5812,51 @@ class Painter {
           k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
         }
         const D2D1_POINT_2F dot{r.left + 22, it.stacked ? r.top + (kLatencyRow - 6) / 2 : (r.top + r.bottom) / 2};
-        if (it.checked) {
+        if (it.ring) {  // Auto's pick: a ring round a point - lit, but not a pin
+          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(lit), kIconStroke);
+          k.t->FillEllipse(D2D1::Ellipse(dot, 3, 3), k.Color(lit));
+        } else if (it.checked) {
           k.t->FillEllipse(D2D1::Ellipse(dot, 9, 9), k.Color(lit));
           k.t->FillEllipse(D2D1::Ellipse(dot, 4, 4), k.Color(FromColorRef(ui::kLitInk)));
         } else {
           k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(secondary), kIconStroke);
         }
-        // With a detail: the name and the latency on top, the detail under them.
-        // A detail that wrapped (stacked) makes the row taller: the first line stays where it is.
-        const float mid = it.stacked ? r.top + (kLatencyRow - 6) / 2 : (r.top + r.bottom) / 2;
-        const D2D1_RECT_F line = it.detail.empty() ? r : D2D1_RECT_F{r.left, r.top + 4, r.right, mid + 2};
+        const ServerHead head = PlaceHead(it, c, r);
         // Which sites open through the server, their marks right to left before the latency:
         // the logo in its own colours opens, faded and struck out in red answers "not from here", faded
         // doesn't answer (the head's tip says it in words).
-        const bool isServer = it.command == UiCommand::SetProtocol && it.index >= 0 &&
-                              static_cast<std::size_t>(it.index) < c.delays.size();
-        // The failures' column went with the ways' figures (06.11.2026); a server's chevron takes the edge.
-        const float delayRight = line.right - kColGap - (it.fold >= 0 ? kServerFold : 0.0f);
-        const float delayLeft = delayRight - (c.delaysDetailed ? kDelayColFull : kDelayColNarrow);
-        float nameRight = delayLeft;  // "48 ±3 мс" and "нет ответа" fit between here and the failures
-        if (it.command == UiCommand::SetProtocol && it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
+        if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
+          float siteRight = head.sitesRight;
           const auto& sites = c.sites[static_cast<std::size_t>(it.index)];
-          const float iconY = std::floor((line.top + line.bottom) / 2) + 0.5f;
+          const float iconY = std::floor((head.line.top + head.line.bottom) / 2) + 0.5f;
           for (auto site = sites.rbegin(); site != sites.rend(); ++site) {
-            DrawSiteIcon(k, *site, std::floor(nameRight - kSiteIcon / 2), iconY, secondary);
-            nameRight -= kSiteIcon + 6;
+            DrawSiteIcon(k, *site, std::floor(siteRight - kSiteIcon / 2), iconY, secondary);
+            siteRight -= kSiteIcon + 6;
           }
         }
-        k.Text(it.text, body_.get(), {line.left + 42, line.top, nameRight - 8, line.bottom}, primary);
+        // The server's name a step over its ways' (heading_ over body_): the card's head, not a row.
+        k.Text(it.text, heading_.get(), {head.line.left + 42, head.line.top, head.nameRight, head.line.bottom}, primary);
+        const D2D1_RECT_F under{r.left + 42, head.mid + 2, r.right - 12, r.bottom - 4};
         if (!it.detail.empty()) {
-          k.Text(it.detail, it.stacked ? captionWrap_.get() : caption_.get(),
-                 {r.left + 42, mid + 2, r.right - 12, r.bottom - 4}, secondary);
+          k.Text(it.figureInline ? it.detail + L" · " : it.detail, it.stacked ? captionWrap_.get() : caption_.get(),
+                 under, secondary);
         }
-        if (isServer) {
+        if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
           const UiDelay& delay = c.delays[static_cast<std::size_t>(it.index)];
           const std::wstring label = DelayLabel(delay, c.delaysDetailed);
-          const D2D1_RECT_F cell{delayLeft, line.top, delayRight, line.bottom};
-          const int dimDigits = c.delaysDetailed ? DelayDimDigits(delay) : 0;
-          if (dimDigits > 0) {
-            // "81 ±11 мс": the 1 of the 81 isn't proven - dim, the verdict's colour keeps the rest.
-            const auto digits = static_cast<UINT32>(std::to_wstring(delay.ms).size());
-            k.TextDimmed(label, delay_.get(), cell, FromColorRef(ui::DelayColor(delay)), digits - static_cast<UINT32>(dimDigits),
-                         static_cast<UINT32>(dimDigits), secondary);
-          } else {
-            k.Text(label, delay_.get(), cell, FromColorRef(ui::DelayColor(delay)));
+          // A round before's or with the VPN off: the figure is what it was - grey, not a verdict.
+          const D2D1_COLOR_F ink = delay.stale || !c.canTestDelays ? secondary : FromColorRef(ui::DelayColor(delay));
+          IDWriteTextFormat* format = it.figureInline ? pill_.get() : delay_.get();
+          D2D1_RECT_F cell = head.delay;
+          if (it.figureInline) {  // after the facts: a box its own width, from where they end
+            const float from = under.left + TextWidth(it.detail + L" · ", caption_.get());
+            cell = {from, under.top, from + TextWidthNumbers(label, format) + 2, under.bottom};
           }
+          // "81 ±11 мс": the 1 of the 81 isn't proven - dim, the verdict's colour keeps the rest.
+          const int dimDigits = c.delaysDetailed ? DelayDimDigits(delay) : 0;
+          const auto digits = static_cast<UINT32>(std::to_wstring(delay.ms).size());
+          k.TextNumbers(label, format, cell, ink, dimDigits > 0 ? digits - static_cast<UINT32>(dimDigits) : 0,
+                        static_cast<UINT32>(std::max(dimDigits, 0)), secondary);
         }
         break;
       }
@@ -6728,6 +7133,8 @@ struct MainWindow::Impl {
   // a latency test - every figure "…" there, the list would fall back to the
   // subscription's order and jump again as the results came in.
   std::vector<std::size_t> serverOrder;
+  bool serverOrderMeasured = false;  // serverOrder was laid by figures, not the subscription's order
+  bool reorderAfterTest = false;     // he pressed the stopwatch: the round's end lays the order anew
   std::vector<std::pair<std::wstring, bool>> serverFolds;  // servers' cards opened or folded by hand (UiContent::serverFolds)
   // MainWindow::Ask's question while it's open (UiContent::question), what
   // its yes does, and when it came (Painter::questionShown).
@@ -7480,7 +7887,7 @@ struct MainWindow::Impl {
     const Item* found = nullptr;
     for (std::size_t i = layout.items.size(); i-- > 0;) {
       const Item& it = layout.items[i];
-      const bool rowKind = it.kind == Kind::Choice || it.kind == Kind::ProfileRow || it.kind == Kind::CheckRow ||
+      const bool rowKind = it.kind == Kind::Way || it.kind == Kind::ProfileRow || it.kind == Kind::CheckRow ||
                            it.kind == Kind::Switch || it.kind == Kind::AppRow ||
                            it.kind == Kind::Field || it.kind == Kind::ServerCard || it.kind == Kind::Power;
       if (rowKind && Contains(it.rect, x, y) && (!it.scrolls || (y >= layout.viewTop && y < layout.viewBottom))) {
@@ -7515,22 +7922,23 @@ struct MainWindow::Impl {
     std::wstring ip;
     const UiProfile* profile = nullptr;
     switch (item.kind) {
-      case Kind::Choice: {
-        // Only a Hysteria 2 server has a menu: its speed - every Hysteria 2
-        // server's (RoutingSettings::hysteriaMbps), the one set ticked. The
-        // rest went (17.10.2026, he saw no use): picking is the row's click,
-        // the latency the stopwatch's, copying its name or exit nobody's.
+      case Kind::Way: {
+        // Only a Hysteria 2 way has a menu: its bandwidth - every Hysteria 2
+        // way's (RoutingSettings::hysteriaMbps), the one set ticked. On the
+        // server's head it read as the server's own, whichever way it showed
+        // (03.12.2026). The rest went (17.10.2026, he saw no use): picking is
+        // the row's click, the latency the stopwatch's.
         const auto i = static_cast<std::size_t>(item.index);
-        if (item.command != UiCommand::SetProtocol || i >= content.protocolTitles.size() ||
+        if (item.command != UiCommand::SetProtocol || item.index < 0 || i >= content.protocolTitles.size() ||
             !content.protocolTitles[i].starts_with(L"Hysteria 2")) {
           return;
         }
-        AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, L"Скорость Hysteria 2 (на все её серверы)");
+        AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, L"Полоса Hysteria 2 (на все её серверы)");
         separator();
         for (std::size_t s = 0; s < kHysteriaSpeeds.size(); ++s) {
           const int speed = kHysteriaSpeeds.at(s);
-          const std::wstring text = speed == 0 ? std::wstring(L"Авто (BBR) — сервер подбирает сам")
-                                               : std::format(L"{} Мбит/с (Brutal)", speed);
+          const std::wstring text = speed == 0 ? std::wstring(L"Авто — подбирает сама (BBR)")
+                                               : std::format(L"Постоянно {} Мбит/с (Brutal)", speed);
           AppendMenuW(menu.get(), MF_STRING | (speed == content.routing.hysteriaMbps ? MF_CHECKED : 0U),
                       kMenuHysteriaSpeed + static_cast<UINT>(s), text.c_str());
         }
@@ -7598,7 +8006,10 @@ struct MainWindow::Impl {
       return;
     }
     switch (command) {
-      case kMenuTestDelays: onCommand(UiCommand::TestDelays, args); break;
+      case kMenuTestDelays:
+        reorderAfterTest = true;
+        onCommand(UiCommand::TestDelays, args);
+        break;
       case kMenuCheckProtection:
         args.index = static_cast<int>(kCheckExit);
         onCommand(UiCommand::RunChecks, args);
@@ -7814,6 +8225,9 @@ struct MainWindow::Impl {
     ClientToScreen(hwnd, &anchor);
     args.anchor = anchor;
     const bool addKey = item.kind == Kind::Chip && !item.glyph.empty();  // an add key: the keys roll back after it
+    if (item.command == UiCommand::TestDelays) {
+      reorderAfterTest = true;  // asked for: its end re-sorts the servers (Update)
+    }
     onCommand(item.command, args);  // (it may lay the page out anew: `item` is not used past it)
     if (addKey && addOpen) {
       addOpen = false;
@@ -8745,14 +9159,21 @@ void MainWindow::Update(const UiContent& content) {
   m.VitrineTo(content.display);
   m.VitrineTraffic(content);
   m.ApplyBorder(content);
-  const bool sameList = content.protocols == m.content.protocols && content.autoOption == m.content.autoOption &&
-                        content.serversByDelay == m.content.serversByDelay;
+  const bool sameList = content.protocols == m.content.protocols && content.autoOption == m.content.autoOption;
   // While the servers' page is in sight with figures on it, its rows stay where they are: a new
   // measurement that shuffles 179 and 180 ms made one look for the server again (06.11.2026). It's
-  // sorted again when the list changes, the order key is pressed, or the page is out of sight.
+  // sorted again when the list changes or the page is out of sight; and when a round ends that he
+  // asked for (the stopwatch), or the first that gave figures - laid before any, the order was the
+  // subscription's and stayed so while he looked (03.12.2026).
   const bool watching = IsVisible() && m.page == UiPage::Servers && AnyDelayAnswered(m.content);
-  if (!sameList || m.serverOrder.empty() || (!watching && !content.delaysTesting)) {
+  const bool roundEnded = m.content.delaysTesting && !content.delaysTesting;
+  if (!sameList || m.serverOrder.empty() || (!watching && !content.delaysTesting) ||
+      (roundEnded && (!m.serverOrderMeasured || m.reorderAfterTest))) {
     m.serverOrder = ServerOrder(content);
+    m.serverOrderMeasured = AnyDelayAnswered(content);
+  }
+  if (roundEnded) {
+    m.reorderAfterTest = false;
   }
   m.content = content;
   m.NoteFolds();
@@ -8797,7 +9218,7 @@ std::wstring DescribeMainWindowLayout(const UiContent& content, UiPage page, flo
   float scroll = 0;
   const std::string profile = content.profiles.empty() ? std::string() : content.profiles.front().id;
   const Layout layout = painter.Build(content, page, profile, width, height, scroll, LogState{});
-  return painter.Describe(layout, width);
+  return painter.Describe(layout, content, width);
 }
 
 void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::vector<std::wstring>& logs, UINT width,

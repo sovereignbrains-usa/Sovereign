@@ -34,6 +34,11 @@ std::string ShortIsp(std::string_view isp);
 // nothing about the hoster, and gives "".
 std::string HosterOf(std::string_view host, std::string_view ip);
 
+// A hosting city's Russian name, as the lookup's English one: "Frankfurt am
+// Main" -> "Франкфурт-на-Майне". Empty for a city not in the table: the page
+// then names only the country, the English name goes to the tip.
+std::string CityNameRu(std::string_view city);
+
 // nullopt unless it's a box_exitip answer. Fields that don't look like what
 // they should (an address of other characters, a country that isn't two
 // letters) are left empty: they're drawn in the window.

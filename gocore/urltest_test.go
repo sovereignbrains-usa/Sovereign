@@ -40,6 +40,38 @@ func TestQuartilesAndSettled(t *testing.T) {
 	}
 }
 
+// Which ways carry UDP inside a stream, read from a config as box_start reads it.
+func TestUDPInStream(t *testing.T) {
+	config := `{"outbounds": [
+	  {"type": "vless", "tag": "vless", "server": "198.51.100.1", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"},
+	  {"type": "vless", "tag": "vless-quic", "server": "198.51.100.1", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "transport": {"type": "quic"}},
+	  {"type": "trojan", "tag": "trojan", "server": "198.51.100.1", "server_port": 443, "password": "x"},
+	  {"type": "anytls", "tag": "anytls", "server": "198.51.100.1", "server_port": 443, "password": "x"},
+	  {"type": "shadowsocks", "tag": "ss", "server": "198.51.100.1", "server_port": 8388, "method": "aes-128-gcm", "password": "x"},
+	  {"type": "shadowsocks", "tag": "ss-uot", "server": "198.51.100.1", "server_port": 8388, "method": "aes-128-gcm", "password": "x", "udp_over_tcp": true},
+	  {"type": "hysteria2", "tag": "hy2", "server": "198.51.100.1", "server_port": 443, "password": "x"},
+	  {"type": "direct", "tag": "direct"}
+	]}`
+	var options option.Options
+	if err := singjson.UnmarshalContext(include.Context(context.Background()), []byte(config), &options); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"vless": true, "vless-quic": false, "trojan": true, "anytls": true,
+		"ss": false, "ss-uot": true, "hy2": false, "direct": false}
+	for _, outbound := range options.Outbounds {
+		if got := udpInStream(outbound); got != want[outbound.Tag] {
+			t.Errorf("%s: %v", outbound.Tag, got)
+		}
+	}
+	setUDPStreams(options.Outbounds)
+	defer setUDPStreams(nil)
+	measure(t, delayResult{Tag: "vless", Delay: 50, UDPDelay: 40}, delayResult{Tag: "hy2", Delay: 60, UDPDelay: 55})
+	got := measuredDelays([]string{"vless", "hy2"})
+	if !got["vless"].UDPInTCP || got["hy2"].UDPInTCP {
+		t.Fatalf("measured: %+v", got)
+	}
+}
+
 // SOVEREIGN_PROBE_CONFIG=<a sing-box config with no TUN> go test -run
 // TestProbeLive -v: every outbound of it measured, as the tray would.
 func TestProbeLive(t *testing.T) {

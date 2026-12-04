@@ -226,11 +226,18 @@ func measuredDelays(tags []string) map[string]delayResult {
 	out := make(map[string]delayResult, len(tags))
 	for _, tag := range tags {
 		if d := delays[tag]; d != nil {
-			out[tag] = *d
+			result := *d
+			result.UDPInTCP = result.UDPInTCP || udpStreams[tag]
+			out[tag] = result
 		}
 	}
 	return out
 }
+
+// udpStreamCost: what UDP inside a stream costs a way against one carrying
+// packets as packets (Hysteria 2, TUIC, WireGuard), ms - the test's STUN
+// round trips on a calm line don't show the stalls a lost segment makes.
+const udpStreamCost = 30
 
 // tcpScore: what a way costs, ms, by its last test - the median, its
 // spread and its losses, as the tray's DelayScore (delays.cpp).
@@ -258,7 +265,11 @@ func udpScore(d delayResult, ok bool) (int, bool) {
 	case d.UDPDelay == 0:
 		return autoUnmeasured, true
 	}
-	return int(d.UDPDelay) + 2*int(d.UDPJitter) + 10*int(d.UDPLoss), true
+	score := int(d.UDPDelay) + 2*int(d.UDPJitter) + 10*int(d.UDPLoss)
+	if d.UDPInTCP {
+		score += udpStreamCost
+	}
+	return score, true
 }
 
 // order: the ways for a connection by `network`, the one to try first first.

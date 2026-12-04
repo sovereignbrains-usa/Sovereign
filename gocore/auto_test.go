@@ -321,6 +321,20 @@ func TestAutoListenPacket(t *testing.T) {
 	}
 }
 
+// UDP inside a stream pays for it: a calm test's 15 ms is no reason to send a
+// game by it rather than by a way carrying packets as packets.
+func TestAutoUDPInStreamCosts(t *testing.T) {
+	measure(t, delayResult{Tag: "vless", Delay: 50, UDPDelay: 40, UDPInTCP: true},
+		delayResult{Tag: "hy2", Delay: 60, UDPDelay: 55})
+	a := testAuto(nil, newFake("vless", "open", 0), newFake("hy2", "open", 0))
+	if got := tagsOf(a.order(N.NetworkUDP, time.Now())); got != "hy2,vless" {
+		t.Fatalf("udp: %s", got)
+	}
+	if got := tagsOf(a.order(N.NetworkTCP, time.Now())); got != "vless,hy2" {
+		t.Fatalf("tcp goes by the test alone: %s", got)
+	}
+}
+
 // plainSocks: a SOCKS5 server that connects where asked.
 func plainSocks(t *testing.T) string {
 	t.Helper()

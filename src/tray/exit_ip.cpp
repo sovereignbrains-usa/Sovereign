@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "json_field.h"
@@ -177,6 +179,77 @@ std::string HosterOf(std::string_view host, std::string_view ip) {
     numbers.erase(it);
   }
   return std::string(host.substr(domainAt));
+}
+
+std::string CityNameRu(std::string_view city) {
+  // Where VPS are rented, as ip-api and its kind spell them (the Servers audit, 03.12.2026: "Frankfurt
+  // am Main" in English after a Russian country).
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 52> kCities{{
+      {"Frankfurt am Main", "Франкфурт-на-Майне"},
+      {"Frankfurt", "Франкфурт-на-Майне"},
+      {"Amsterdam", "Амстердам"},
+      {"Kerkrade", "Керкраде"},
+      {"Rotterdam", "Роттердам"},
+      {"Dronten", "Дронтен"},
+      {"Naaldwijk", "Налдвейк"},
+      {"Meppel", "Меппел"},
+      {"Helsinki", "Хельсинки"},
+      {"Nuremberg", "Нюрнберг"},
+      {"Falkenstein", "Фалькенштайн"},
+      {"Berlin", "Берлин"},
+      {"Munich", "Мюнхен"},
+      {"Dusseldorf", "Дюссельдорф"},
+      {"Düsseldorf", "Дюссельдорф"},
+      {"Hamburg", "Гамбург"},
+      {"Limburg an der Lahn", "Лимбург-на-Лане"},
+      {"Gunzenhausen", "Гунценхаузен"},
+      {"Stockholm", "Стокгольм"},
+      {"Oslo", "Осло"},
+      {"Copenhagen", "Копенгаген"},
+      {"Warsaw", "Варшава"},
+      {"Riga", "Рига"},
+      {"Tallinn", "Таллин"},
+      {"Vilnius", "Вильнюс"},
+      {"London", "Лондон"},
+      {"Manchester", "Манчестер"},
+      {"Paris", "Париж"},
+      {"Roubaix", "Рубе"},
+      {"Gravelines", "Гравлин"},
+      {"Strasbourg", "Страсбург"},
+      {"Zurich", "Цюрих"},
+      {"Vienna", "Вена"},
+      {"Prague", "Прага"},
+      {"Bucharest", "Бухарест"},
+      {"Sofia", "София"},
+      {"Milan", "Милан"},
+      {"Madrid", "Мадрид"},
+      {"Istanbul", "Стамбул"},
+      {"Limassol", "Лимасол"},
+      {"Nicosia", "Никосия"},
+      {"Tbilisi", "Тбилиси"},
+      {"Yerevan", "Ереван"},
+      {"Almaty", "Алматы"},
+      {"Astana", "Астана"},
+      {"Chisinau", "Кишинёв"},
+      {"Moscow", "Москва"},
+      {"Saint Petersburg", "Санкт-Петербург"},
+      {"New York", "Нью-Йорк"},
+      {"Ashburn", "Эшберн"},
+      {"Singapore", "Сингапур"},
+      {"Tokyo", "Токио"},
+  }};
+  const auto same = [](std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+             const auto lower = [](char ch) { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch; };
+             return lower(x) == lower(y);
+           });
+  };
+  for (const auto& [en, ru] : kCities) {
+    if (same(en, city)) {
+      return std::string(ru);
+    }
+  }
+  return {};
 }
 
 std::optional<ExitIp> ParseExitIpResponse(std::string_view response) {

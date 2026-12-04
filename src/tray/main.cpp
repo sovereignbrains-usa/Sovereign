@@ -180,6 +180,8 @@ constexpr std::chrono::seconds kUrlTestGiveUp{120};
 // With an auto pick the servers are measured again this often (a test takes
 // seconds and a few dozen small requests a server).
 constexpr std::chrono::minutes kAutoRetest{10};
+// What sov-auto learned between rounds (PollAutoState), read this often while the VPN is on.
+constexpr std::chrono::seconds kAutoStatePoll{5};
 
 // A server that failed a test is tested again: soon after a first failure (to
 // tell a hiccup from a server that's down - the main screen only says so
@@ -392,10 +394,10 @@ struct View {
   std::vector<sovereign::tray::SiteChecks> sites;  // per protocol: which sites open through it, once known
   std::vector<sovereign::tray::SpeedRun> speeds;   // per protocol: the user's speed run through it, if any
   sovereign::tray::SpeedRun directSpeed;           // ...and through the line itself, without the VPN
+  std::optional<sovereign::tray::Delay> directDelay;  // the line itself in the latency round; nullopt: not in it
   bool hideExitIp = false;
   bool delaysDetailed = false;
   bool routeDetailed = false;
-  bool serversByDelay = true;
   bool connectAtStartup = true;
   bool routingMore = false;
   // Turned on, shut by the kill switch, nothing getting through for a while
@@ -558,7 +560,6 @@ struct Shared {
   bool pendingToggleExitIp = false;
   bool pendingToggleDelayDetails = false;
   bool pendingToggleRouteDetails = false;
-  std::optional<bool> pendingServersByDelay;
   std::optional<bool> pendingConnectAtStartup;
   std::optional<sovereign::tray::UpdateMode> pendingUpdates;
   std::optional<int> pendingUpdateQuiet;
@@ -587,7 +588,7 @@ struct Shared {
     return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || pendingServersByDelay.has_value() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
+           pendingUrlTest || pendingSpeed.has_value() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice;
   }
@@ -786,7 +787,6 @@ class Worker {
       bool toggleExitIp = false;
       bool toggleDelayDetails = false;
       bool toggleRouteDetails = false;
-      std::optional<bool> serversByDelay;
       std::optional<bool> connectAtStartup;
       std::optional<sovereign::tray::UpdateMode> updates;
       std::optional<int> updateQuiet;
@@ -818,7 +818,6 @@ class Worker {
         toggleExitIp = std::exchange(shared.pendingToggleExitIp, false);
         toggleDelayDetails = std::exchange(shared.pendingToggleDelayDetails, false);
         toggleRouteDetails = std::exchange(shared.pendingToggleRouteDetails, false);
-        serversByDelay = std::exchange(shared.pendingServersByDelay, std::nullopt);
         connectAtStartup = std::exchange(shared.pendingConnectAtStartup, std::nullopt);
         updates = std::exchange(shared.pendingUpdates, std::nullopt);
         updateQuiet = std::exchange(shared.pendingUpdateQuiet, std::nullopt);
@@ -955,10 +954,6 @@ class Worker {
       }
       if (toggleRouteDetails) {
         settings_.routeDetailed = !settings_.routeDetailed;
-        Save();
-      }
-      if (serversByDelay && *serversByDelay != settings_.serversByDelay) {
-        settings_.serversByDelay = *serversByDelay;
         Save();
       }
       if (connectAtStartup && *connectAtStartup != settings_.connectAtStartup) {
@@ -2133,6 +2128,7 @@ class Worker {
     switch (change.what) {
       case ProfileChange::What::Enabled:
         profile->enabled = change.on;
+        lastDelays_.clear();
         delays_.clear();  // the server list changes
         break;
       case ProfileChange::What::Name: {
@@ -2160,6 +2156,7 @@ class Worker {
       case ProfileChange::What::Via:
         if (change.text.empty() || (change.text != profile->id && sovereign::tray::IsProfileId(change.text))) {
           profile->via = change.text;
+          lastDelays_.clear();
           delays_.clear();  // its servers measure through another path now
         }
         break;
@@ -2234,6 +2231,7 @@ class Worker {
         }
         profile->own->protocols = sovereign::tray::InstalledProtocols();
         profile->enabled = true;
+        lastDelays_.clear();
         delays_.clear();  // new servers: measured afresh
         break;
       }
@@ -2291,6 +2289,7 @@ class Worker {
     }
     ForgetProfile(id);
     delays_.clear();
+    lastDelays_.clear();
   }
 
   // Out of the list, its folder removed.
@@ -2408,6 +2407,7 @@ class Worker {
     } else if (stats->generation != generation_) {
       generation_ = stats->generation;  // a new box: the old results are gone with the old one
       delays_.clear();
+      lastDelays_.clear();
       failedInRow_.clear();
       badDirectInRow_ = 0;
       recheckAt_.reset();
@@ -2417,18 +2417,25 @@ class Worker {
     const bool on = model_.GetDisplay() == Display::On;
     const auto [choices, current] = Choices();
     const auto now = TrayModel::Clock::now();
-    const bool autoDue = IsAuto(choices, current) && !testing_ && now - testStarted_ >= kAutoRetest;
-    const bool recheckDue = recheckAt_ && !testing_ && now >= *recheckAt_;
+    // A speed run the user started holds the background rounds off: their requests through the
+    // same ways would take from its figure. The one the user asks for still goes.
+    const bool speedRunning = std::ranges::any_of(serverSpeeds_, [](const auto& run) { return run.second.pending; });
+    const bool autoDue = IsAuto(choices, current) && !testing_ && !speedRunning && now - testStarted_ >= kAutoRetest;
+    const bool recheckDue = recheckAt_ && !testing_ && !speedRunning && now >= *recheckAt_;
+    // Asked while off (the VPN went off between the click and now - the page's key isn't pressable
+    // then, and the page says so): the round is over at once, for a report waiting on it.
     if (on && ((asked && !testing_) || autoDue || recheckDue || testedGeneration_ != generation_)) {
       testedGeneration_ = generation_;
       recheckAt_.reset();
       StartUrlTest();
     } else if (asked && !on) {
-      delayError_ = "подключение выключено";
-      ++delaysRound_;  // asked, and over: nothing to wait for
+      ++delaysRound_;
     }
     if (testing_) {
       PollDelays();
+    } else if (on && (!autoStatePolled_ || now - *autoStatePolled_ >= kAutoStatePoll)) {
+      autoStatePolled_ = now;
+      PollAutoState();
     }
   }
 
@@ -2760,10 +2767,15 @@ class Worker {
   // without "start", so the poll after the end reads the figure rather than starting another run
   // (it did: "меряю…" for good). A running one is polled each second: its figure grows on the
   // page as it goes (the core's last second). kDirectSpeedTag is the line without the VPN. A new
-  // box forgets them.
+  // box forgets them; the VPN off keeps them (the page shows them dim, 04.12.2026) - a run going
+  // when it went off is over without a figure.
   void UpdateServerSpeeds(const std::optional<sovereign::tray::Stats>& stats, const std::optional<std::string>& asked) {
     if (!stats || !stats->running) {
-      serverSpeeds_.clear();
+      for (auto& [tag, run] : serverSpeeds_) {
+        if (run.pending) {  // its figure so far isn't one
+          run = {.pending = false, .kbps = 0, .error = "box not running"};
+        }
+      }
       return;
     }
     if (stats->generation != serverSpeedsGeneration_) {
@@ -2789,6 +2801,11 @@ class Worker {
       const auto response = sovereign::tray::RequestService(
           nlohmann::json{{"cmd", "box_speed"}, {"tag", tag}, {"start", start}}.dump());
       const auto parsed = response ? sovereign::tray::ParseSpeedResponse(*response) : std::nullopt;
+      if (parsed && parsed->error == "another run is going") {
+        // Another way's run goes (the page holds its keys while one does): this one's figure stays -
+        // stored, the error would wipe it and stay for good, as only pending runs are polled.
+        continue;
+      }
       if (parsed) {
         serverSpeeds_[tag] = *parsed;
       } else if (asked && tag == *asked) {
@@ -2967,11 +2984,20 @@ class Worker {
 
   void PollDelays() {
     const auto response = sovereign::tray::RequestService(R"({"cmd":"box_delays"})");
-    if (const auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt) {
-      for (const auto& [tag, delay] : *results) {
-        if (tag != sovereign::tray::kWarpTag) {  // WARP's own check (WatchWarp), not a server
-          delays_[tag] = delay;
+    if (auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt) {
+      const std::int64_t now = std::time(nullptr);
+      for (auto& [tag, delay] : *results) {
+        if (tag == sovereign::tray::kWarpTag) {  // WARP's own check (WatchWarp), not a server
+          continue;
         }
+        sovereign::tray::Delay& kept = delays_[tag];
+        if (delay.state != sovereign::tray::Delay::State::Pending) {
+          // When it came, not when it was last read: every poll reads them all again.
+          const bool known = kept.state != sovereign::tray::Delay::State::Pending && kept.measuredAt > 0;
+          delay.measuredAt = known ? kept.measuredAt : now;
+          lastDelays_[tag] = delay;  // what the page shows through the next round (View)
+        }
+        kept = delay;
       }
     }
     const bool pending = std::any_of(delays_.begin(), delays_.end(), [](const auto& entry) {
@@ -2981,6 +3007,31 @@ class Worker {
       testing_ = false;
       CountFailures();
       PickAutoServer();
+    }
+  }
+
+  // Between rounds, what the core's sov-auto learned since the last (a way that failed to open a
+  // connection and gave it to another, the way UDP goes by, what each carried): read only - the
+  // round's figures stay, and nothing is counted or picked again (CountFailures, PickAutoServer
+  // are the round's). "не открыл соединение — взял другой" lasts 2 minutes; a round on Auto comes
+  // every 10.
+  void PollAutoState() {
+    const auto response = sovereign::tray::RequestService(R"({"cmd":"box_delays"})");
+    const auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt;
+    if (!results) {
+      return;
+    }
+    for (const auto& [tag, fresh] : *results) {
+      for (auto* kept : {&delays_, &lastDelays_}) {
+        if (const auto it = kept->find(tag); it != kept->end()) {
+          it->second.failedAt = fresh.failedAt;
+          it->second.failedWhy = fresh.failedWhy;
+          it->second.udpWay = fresh.udpWay;
+          it->second.udpInTcp = fresh.udpInTcp;
+          it->second.seenDownKbps = fresh.seenDownKbps;
+          it->second.seenUpKbps = fresh.seenUpKbps;
+        }
+      }
     }
   }
 
@@ -3561,6 +3612,12 @@ class Worker {
           continue;
         }
         sovereign::tray::Delay delay = it->second;
+        // A new round: the last one's figures, marked, rather than "…" across the page and back.
+        if (const auto last = lastDelays_.find(tag);
+            delay.state == sovereign::tray::Delay::State::Pending && last != lastDelays_.end()) {
+          delay = last->second;
+          delay.stale = true;
+        }
         if (const auto failed = failedInRow_.find(tag); failed != failedInRow_.end()) {
           delay.failedInRow = failed->second;
         }
@@ -3589,10 +3646,18 @@ class Worker {
         const auto it = serverSpeeds_.find(kDirectSpeedTag);
         v.directSpeed = it == serverSpeeds_.end() ? sovereign::tray::SpeedRun{} : it->second;
       }
+      v.directDelay.reset();
+      if (const auto it = delays_.find(directTag_); !directTag_.empty() && it != delays_.end()) {
+        v.directDelay = it->second;
+        if (const auto last = lastDelays_.find(directTag_);
+            it->second.state == sovereign::tray::Delay::State::Pending && last != lastDelays_.end()) {
+          v.directDelay = last->second;
+          v.directDelay->stale = true;
+        }
+      }
       v.hideExitIp = settings_.hideExitIp;
       v.delaysDetailed = settings_.delaysDetailed;
       v.routeDetailed = settings_.routeDetailed;
-      v.serversByDelay = settings_.serversByDelay;
       v.connectAtStartup = settings_.connectAtStartup;
       v.routingMore = settings_.routingMore;
       v.lockedOut = LockedOut();
@@ -3723,6 +3788,10 @@ class Worker {
   bool quicBlocked_ = true;  // View::quicBlocked
   std::vector<std::string> rulesFrom_;  // View::rulesFrom
   std::map<std::string, sovereign::tray::Delay> delays_;  // by outbound tag
+  // Each one's last result (not Pending): what the page shows while a new round runs - delays_
+  // goes back to Pending for it, which CountFailures and the auto pick rely on.
+  std::map<std::string, sovereign::tray::Delay> lastDelays_;
+  std::optional<TrayModel::Clock::time_point> autoStatePolled_;  // PollAutoState, every kAutoStatePoll
   std::map<std::string, int> failedInRow_;                // by outbound tag: tests in a row it failed
   std::vector<std::string> testedTags_;                   // in the test that runs or ran last
   std::optional<TrayModel::Clock::time_point> recheckAt_;  // the next test while a server fails
@@ -5308,15 +5377,6 @@ void RequestToggleRouteDetails() {
   Wake();
 }
 
-void RequestServersByDelay(bool byDelay) {
-  {
-    auto& shared = State();
-    const std::scoped_lock lock(shared.mutex);
-    shared.pendingServersByDelay = byDelay;
-  }
-  Wake();
-}
-
 sovereign::tray::Updater* g_updater = nullptr;  // the UI thread's; the updater has its own
 // What the updater does unasked: the UI thread's copy of tray.json's, which
 // the worker keeps (pendingUpdates) - a pick acts at once, before it's saved.
@@ -5845,24 +5905,48 @@ UiContent ContentFrom(const View& v) {
       d.seenDownKbps = delay->seenDownKbps;
       d.failedRecently = delay->failedAt > 0 && std::time(nullptr) - delay->failedAt < 120;
       d.udpWay = delay->udpWay;
+      d.udpInTcp = delay->udpInTcp;
+      d.stale = delay->stale;
+      d.measuredAt = delay->measuredAt;
     }
     c.delays.push_back(d);
   }
   const auto speedOf = [](const sovereign::tray::SpeedRun& run, sovereign::tray::UiDelay& d) {
     d.measuring = run.pending;
     d.measuredKbps = run.kbps;
-    // The core's words, said plainly where they are known.
-    d.speedError = run.error.empty()                         ? std::wstring()
-                   : run.error == "another run is going"     ? std::wstring(L"идёт другой замер, подожди")
-                   : run.error == "box not running"          ? std::wstring(L"VPN выключен")
-                   : run.error == "the service did not answer" ? std::wstring(L"служба не ответила")
-                                                             : Widen(run.error);
+    // The core's words, said plainly where they are known; the rest as the latency's (ShortDelayError).
+    const std::string& e = run.error;
+    d.speedError = e.empty()                                     ? std::wstring()
+                   : e == "another run is going"                 ? std::wstring(L"идёт другой замер, подожди")
+                   : e == "box not running"                      ? std::wstring(L"VPN выключен")
+                   : e == "the service did not answer"           ? std::wstring(L"служба не ответила")
+                   : e.find("too little came through") != std::string::npos ? std::wstring(L"слишком мало данных")
+                   : e.starts_with("HTTP ")                      ? L"сайт замера ответил " + Widen(e.substr(5))
+                                                                 : sovereign::tray::ShortDelayError(Widen(e));
   };
   for (std::size_t i = 0; i < c.delays.size() && i < v.speeds.size(); ++i) {
     speedOf(v.speeds[i], c.delays[i]);
   }
+  // The line without the VPN: its opening and UDP from the round that tests the servers (the config's
+  // direct outbound is in it), the speed run its own.
+  if (v.directDelay) {
+    using State = sovereign::tray::Delay::State;
+    const sovereign::tray::Delay& direct = *v.directDelay;
+    if (direct.state == State::Ok) {
+      c.directSpeed.state = sovereign::tray::UiDelay::State::Ok;
+      c.directSpeed.ms = direct.ms;
+      c.directSpeed.connect = direct.connect;
+      c.directSpeed.udpMs = direct.udpMs;
+      c.directSpeed.udpJitter = direct.udpJitter;
+      c.directSpeed.udpLoss = direct.udpLoss;
+      c.directSpeed.udpError = Widen(direct.udpError);
+    } else if (direct.state == State::Failed) {
+      c.directSpeed.state = sovereign::tray::UiDelay::State::Failed;
+      c.directSpeed.error = Widen(direct.error);
+    }
+    c.directSpeed.stale = direct.stale;
+  }
   speedOf(v.directSpeed, c.directSpeed);
-  c.directSpeed.state = sovereign::tray::UiDelay::State::Ok;
   c.delaysTesting = v.delaysTesting;
   c.canTestDelays = v.display == Display::On && !v.protocols.empty();
   c.reportPending = g_pendingReport.has_value();
@@ -5870,7 +5954,15 @@ UiContent ContentFrom(const View& v) {
   c.autoOption = v.autoOption;
   c.autoServer = Widen(v.autoServer);
   c.autoIsBest = v.autoIsBest;
-  c.selectError = Widen(v.selectError);
+  // The core's words for a failed switch, said plainly; it's retried every kSelectRetry.
+  if (!v.selectError.empty()) {
+    const auto has = [&](std::string_view part) { return v.selectError.find(part) != std::string::npos; };
+    c.selectError = has("no such option")   ? L"Этого сервера уже нет в конфигурации — выбери другой"
+                    : has("box not running") ? L"VPN выключен — сервер выберется при включении"
+                    : has("not a selector")  ? L"В этой конфигурации сервер не выбирается"
+                                             : L"Не удалось переключить сервер — повторю сам";
+    c.selectErrorDetail = Widen(v.selectError);
+  }
   for (const auto& location : v.locations) {
     const std::wstring country = Widen(location.country);
     c.locations.push_back({.country = country,
@@ -5878,6 +5970,7 @@ UiContent ContentFrom(const View& v) {
                            .ip = Widen(location.ip),
                            .countryName = country.empty() ? std::wstring() : CountryName(country),
                            .city = Widen(location.city),
+                           .cityName = Widen(sovereign::tray::CityNameRu(location.city)),
                            .hoster = Widen(sovereign::tray::HosterOf(location.host, location.ip))});
   }
   for (const auto& checks : v.sites) {
@@ -5898,7 +5991,6 @@ UiContent ContentFrom(const View& v) {
   c.hideExitIp = v.hideExitIp;
   c.delaysDetailed = v.delaysDetailed;
   c.routeDetailed = v.routeDetailed;
-  c.serversByDelay = true;  // the page has one order: fastest first
   c.connectAtStartup = v.connectAtStartup;
   c.routingMore = v.routingMore;
   c.lockedOut = v.lockedOut;
@@ -7350,9 +7442,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     case UiCommand::ToggleRouteDetails:
       RequestToggleRouteDetails();
-      break;
-    case UiCommand::SetServerOrder:
-      RequestServersByDelay(args.index == 0);
       break;
     case UiCommand::TestDelays:
       RequestUrlTest();

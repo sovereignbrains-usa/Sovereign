@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -48,6 +49,48 @@ const (
 // detour is TCP-only and answers its packet dial with os.ErrInvalid
 // (20.11.2026, his screenshot: "invalid argument" in the games' column).
 const errNoUDP = "no udp"
+
+// udpInStream: whether an outbound carries UDP inside a stream of its own -
+// VLESS, VMess, Trojan, AnyTLS and NaïveProxy over TCP, Shadowsocks and
+// SOCKS by udp_over_tcp or a multiplex - rather than packet by packet. Over
+// QUIC (a transport, NaïveProxy's quic) it is no TCP stream and isn't said.
+func udpInStream(outbound option.Outbound) bool {
+	quic := func(transport *option.V2RayTransportOptions) bool {
+		return transport != nil && transport.Type == "quic"
+	}
+	uot := func(o *option.UDPOverTCPOptions) bool { return o != nil && o.Enabled }
+	mux := func(o *option.OutboundMultiplexOptions) bool { return o != nil && o.Enabled }
+	switch o := outbound.Options.(type) {
+	case *option.VLESSOutboundOptions:
+		return !quic(o.Transport)
+	case *option.VMessOutboundOptions:
+		return !quic(o.Transport)
+	case *option.TrojanOutboundOptions:
+		return !quic(o.Transport)
+	case *option.AnyTLSOutboundOptions:
+		return true
+	case *option.NaiveOutboundOptions:
+		return !o.QUIC
+	case *option.ShadowsocksOutboundOptions:
+		return uot(o.UDPOverTCP) || mux(o.Multiplex)
+	case *option.SOCKSOutboundOptions:
+		return uot(o.UDPOverTCP)
+	}
+	return false
+}
+
+// setUDPStreams: which of a starting box's outbounds carry UDP inside a stream.
+func setUDPStreams(outbounds []option.Outbound) {
+	streams := map[string]bool{}
+	for _, outbound := range outbounds {
+		if udpInStream(outbound) {
+			streams[outbound.Tag] = true
+		}
+	}
+	delayMu.Lock()
+	defer delayMu.Unlock()
+	udpStreams = streams
+}
 
 // The STUN servers asked, by name - the server end resolves it, nearest
 // to the exit. The second when the first gives no answer.

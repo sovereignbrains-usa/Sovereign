@@ -179,31 +179,19 @@ void TestParsesAutoState() {
   CHECK(delays->at("b").failedAt == 0 && delays->at("b").failedWhy.empty() && !delays->at("b").udpWay);
 }
 
-// What the servers page says of UDP and of the rate seen.
-void TestUdpDetail() {
-  CHECK(MbitText(2'460) == L"2,5 Мбит/с");
-  CHECK(MbitText(90'400) == L"90 Мбит/с");
-  UiDelay delay{.state = UiDelay::State::Ok, .ms = 48, .udpMs = 50, .udpJitter = 4};
-  CHECK(UdpDetail(delay, false).empty());  // fine: nothing to read past
-  CHECK(UdpDetail(delay, true) == L"UDP 50 мс ±4");
-  delay.udpLoss = 5;
-  CHECK(UdpDetail(delay, false).empty() && UdpDetail(delay, true) == L"UDP 50 мс ±4, теряет 5%");
-  delay.udpLoss = 20;
-  CHECK(UdpDetail(delay, false) == L"UDP теряет 20%");
-  const UiDelay naive{.state = UiDelay::State::Ok, .ms = 60, .udpError = L"no udp"};
-  CHECK(UdpDetail(naive, false) == L"без UDP" && DelayDetail(naive, false) == L"без UDP");
-  UiDelay broken{.state = UiDelay::State::Ok,
-                 .ms = 60,
-                 .udpError = L"dial udp [2001:db8::1]:19302: connect: network is unreachable"};
-  CHECK(UdpDetail(broken, false) == L"UDP не отвечает");
-  CHECK(UdpDetail(broken, true) == L"UDP: network is unreachable");
-  broken.udpError = L"no answer";
-  CHECK(UdpDetail(broken, true) == L"UDP не отвечает");
-  const UiDelay failed{.state = UiDelay::State::Failed, .error = L"i/o timeout", .udpError = L"no udp"};
-  CHECK(UdpDetail(failed, false).empty());
-  UiDelay seen{.state = UiDelay::State::Ok, .ms = 48, .udpMs = 50, .udpJitter = 4, .seenDownKbps = 90'000};
-  CHECK(DelayDetail(seen, false).empty());
-  CHECK(DelayDetail(seen, true) == L"UDP 50 мс ±4 · качал до 90 Мбит/с");
+// What the servers page says of a rate and of a failure.
+void TestDelayWords() {
+  CHECK(MbitText(2'460) == L"2,5 Мбит/с");
+  CHECK(MbitText(90'400) == L"90 Мбит/с");
+  CHECK(WaitText(3) == L"3 мс" && WaitText(194) == L"195 мс" && WaitText(1'204) == L"1,2 с");
+  // A Go error is never the page's words: short, plain, and "ошибка ядра" for what isn't known.
+  CHECK(ShortDelayError(L"Head \"https://www.gstatic.com/generate_204\": context deadline exceeded") == L"не отвечает");
+  CHECK(ShortDelayError(L"dial tcp: connect: connection refused") == L"сервер не принимает соединение");
+  CHECK(ShortDelayError(L"Application error 0x100 (remote)") == L"сервер не принимает соединение");
+  CHECK(ShortDelayError(L"read: connection reset by peer") == L"соединение обрывается");
+  CHECK(ShortDelayError(L"unexpected EOF") == L"соединение обрывается");  // not a "блокировка": can't tell whose
+  CHECK(ShortDelayError(L"lookup example.invalid: no such host") == L"имя сервера не найдено");
+  CHECK(ShortDelayError(L"something odd happened") == L"ошибка ядра");
 }
 
 // The answer to "замерить".
@@ -221,42 +209,57 @@ void TestParsesSpeed() {
 void TestWays() {
   UiDelay way{.state = UiDelay::State::Ok, .ms = 180, .connect = 194, .udpMs = 182, .udpJitter = 3};
   CHECK(WayToneOf(way) == WayTone::Ok && WayNote(way).empty());
-  CHECK(OpenText(way) == L"0,19 с" && GamesText(way) == L"±3 мс" && !GamesWarn(way));
+  CHECK(OpenText(way) == L"195 мс" && GamesText(way) == L"±3 мс" && !GamesWarn(way));
+  way.udpJitter = 0;
+  CHECK(GamesText(way) == L"<1 мс");  // the core's whole milliseconds said 0: steadier than it tells
+  way.udpJitter = 3;
   CHECK(SpeedText(way).empty());  // nothing seen: the page offers "замерить"
   way.seenDownKbps = 60'000;
   CHECK(SpeedText(way).empty());  // what it carried isn't a speed: still "замерить", the hour's in its tip
   way.measuredKbps = 140'000;
-  CHECK(SpeedText(way) == L"140 Мбит/с");  // the run's figure
+  CHECK(SpeedText(way) == L"140 Мбит/с");  // the run's figure
   way.measuring = true;
-  CHECK(SpeedText(way) == L"140 Мбит/с…");  // the figure so far, growing while it runs
+  CHECK(SpeedText(way) == L"140 Мбит/с…");  // the figure so far, growing while it runs
   way.measuredKbps = 0;
   CHECK(SpeedText(way) == L"меряю…");  // nothing heard from the run yet
   way.udpJitter = 24;
   CHECK(GamesWarn(way));
   way.failedRecently = true;
   CHECK(WayToneOf(way) == WayTone::Warn && WayNote(way) == L"не открыл соединение — взял другой");
+  // The UDP way: said under it; through a stream (UDP inside TCP) it stutters on a lossy line.
+  UiDelay games{.state = UiDelay::State::Ok, .ms = 60, .connect = 300, .udpWay = true};
+  CHECK(WayNote(games) == L"игры и звонки идут через него");
+  games.udpInTcp = true;
+  CHECK(WayNote(games).find(L"UDP внутри TCP") != std::wstring::npos);
   const UiDelay naive{.state = UiDelay::State::Ok, .ms = 190, .connect = 1'204, .udpError = L"no udp"};
-  CHECK(GamesText(naive) == L"нет UDP" && OpenText(naive) == L"1,20 с");
+  CHECK(GamesText(naive) == L"нет UDP" && OpenText(naive) == L"1,2 с");
   const UiDelay dead{.state = UiDelay::State::Failed, .error = L"connection refused"};
-  CHECK(WayToneOf(dead) == WayTone::Bad && WayNote(dead) == L"сервер отклонил соединение" && OpenText(dead).empty());
+  CHECK(WayToneOf(dead) == WayTone::Bad && WayNote(dead) == L"сервер не принимает соединение" &&
+        OpenText(dead).empty());
   CHECK(WayToneOf(UiDelay{}) == WayTone::Idle);
   CHECK(std::wstring(WaysWord(1)) == L"способ" && std::wstring(WaysWord(3)) == L"способа" &&
         std::wstring(WaysWord(5)) == L"способов" && std::wstring(WaysWord(12)) == L"способов");
   UiContent c;
   c.delays = {UiDelay{.state = UiDelay::State::Ok, .ms = 185, .connect = 412},
               UiDelay{.state = UiDelay::State::Ok, .ms = 186, .connect = 350}, dead};
-  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, оба работают · открытие от 0,35 с");
-  CHECK(ServerSummary(c, {0, 1, 2}) == L"3 способа, работают 2 · открытие от 0,35 с");
-  CHECK(ServerSummary(c, {2}) == L"сервер отклонил соединение");
-  CHECK(ServerSummary(c, {0}) == L"открытие 0,41 с");
+  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, оба работают · открытие от 350 мс");
+  CHECK(ServerSummary(c, {0, 1, 2}) == L"3 способа, работают 2 из 3 · открытие от 350 мс");
+  CHECK(ServerSummary(c, {2}) == L"сервер не принимает соединение");
+  CHECK(ServerSummary(c, {0}) == L"открытие 410 мс");
+  // A way with trouble isn't "работает" with the rest.
+  c.delays[0].loss = 20;
+  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, 1 с перебоями · открытие от 350 мс");
+  CHECK(ServerSummary(c, {0, 1, 2}) == L"3 способа, работают 2 из 3, 1 с перебоями · открытие от 350 мс");
+  c.delays[0].loss = 0;
+  c.delays[1].state = UiDelay::State::Pending;
+  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, проверяю…");
+  c.delays[1].state = UiDelay::State::Ok;
   // Listed by what ОТКРЫТИЕ says, not by the latency the page doesn't show; then the ones known by the
   // latency alone, the not measured, the failed (20.11.2026).
   c.protocols = {L"a", L"b", L"dead", L"new", L"old"};
   c.delays.push_back(UiDelay{});
   c.delays.push_back(UiDelay{.state = UiDelay::State::Ok, .ms = 40});
   CHECK(ServerOrder(c) == (std::vector<std::size_t>{1, 0, 4, 3, 2}));
-  c.serversByDelay = false;
-  CHECK(ServerOrder(c) == (std::vector<std::size_t>{0, 1, 2, 3, 4}));
 }
 
 // The user's own network, judged by the way around the proxy.
@@ -290,7 +293,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestParsesSites();
     TestParsesUdpAndSeen();
     TestParsesAutoState();
-    TestUdpDetail();
+    TestDelayWords();
     TestWays();
     TestParsesSpeed();
   } catch (const std::exception& e) {

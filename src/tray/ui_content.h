@@ -167,18 +167,17 @@ struct UiService {
   std::wstring name;  // "Netflix"
   std::wstring way;   // "через WARP"
 };
-// A thing on the routing board: a service, a site or a program (a rule), one
-// of the lists - the Russian sites, the ads and the cookie windows (the last
-// two always in the block; the local network is the settings' only, since
-// 17.10.2026). Its bucket is where it goes, a
-// RouteRule::Action's number: 0 directly, 1 through the proxy, 2 blocked,
-// 3 through WARP.
+// A thing on the routing board: a service, a site or a program (a rule), the
+// Russian sites (the local network is the settings' only, since 17.10.2026).
+// Its bucket is where it goes, a RouteRule::Action's number: 0 directly, 1
+// through the proxy, 2 blocked, 3 through WARP.
 struct UiChip {
-  // Ads and Cookies: the block's own two lists (the settings' switches, shown here while on again
-  // since 03.11.2026, his: "давай возвращать рекламу и куки сюда в блок").
-  // Pass: sites let through the block lists, by their service's name ("Microsoft"), under the
-  // block as "Не закрывать" (12.11.2026) - its sites in `sites`.
-  enum class Kind : std::uint8_t { Service, Rule, Russia, Ads, Cookies, Trackers, Malware, Pass };
+  // Pass: sites let through the filters, by their service's name ("Microsoft") - its sites in
+  // `sites`. Not on the board: the settings' "Фильтры" card's "Не закрывать" (05.12.2026).
+  // The filters themselves (ads, trackers, cookie windows, malware) were chips in the block
+  // from 03.11.2026 to 05.12.2026, as well as the settings' switches: one place now, the
+  // settings' (his: "давай A сделаем"), and the block has a line that points there.
+  enum class Kind : std::uint8_t { Service, Rule, Russia, Pass };
   Kind kind = Kind::Rule;
   int index = 0;        // Service: into the routing's services; Rule: into its rules
   int bucket = 1;
@@ -311,6 +310,8 @@ struct UiContent {
   // last hour by minutes (the oldest first), how many were refused in the
   // last two minutes (a click lets them through), the ads blocked lately.
   std::uint64_t blockedTotal = 0;
+  // Of them, the filters' (all but the Russian sites' block): the routing's block points at them.
+  std::uint64_t blockedByFilters = 0;
   std::wstring blockedSince;
   std::array<std::uint32_t, 60> blockedMinutes{};
   std::size_t blockedKnown = 0;  // of those minutes, the last ones counted (60: the whole hour)
@@ -479,7 +480,8 @@ enum class UiCommand : std::uint8_t {
   BlockedMenu,        // anchor: what was blocked lately - a click lets one through
   BlockedApps,        // anchor: which programs asked for what was blocked (information)
   PassJustNow,        // anchor: what the blocks refused in the last two minutes, to let through: a site broke just now
-  LetBack,            // what PassJustNow let through last closed again
+  PassedMenu,  // anchor: what's let through the filters ("Не закрывать") - a click closes one again, and what
+               // PassJustNow let through last goes back in one go (the "Вернуть" key's, till 05.12.2026)
   ToggleWarp,         // on: registers a WARP device first if there's none
   AddWarpSite,        // starts typing over WARP's button
   AddWarpSiteText,    // text: sites (or subnets, programs) to send through WARP

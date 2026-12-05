@@ -2069,9 +2069,9 @@ class Painter {
                 L"используются.\n\nРежим наверху — куда идёт всё, о чём списки молчат. Списки ниже — то, что идёт "
                 L"иначе: через VPN, напрямую, через WARP или никуда. У каждого режима свои списки: при смене они "
                 L"не теряются.\n\nЕсли сайт есть в двух списках, срабатывает более точный: сначала сайты, вписанные тобой, "
-                L"потом реклама, трекеры и прочее из «Блока», потом сервисы (Яндекс, YouTube…), потом «Российские "
-                L"сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи на сайт или программу — подсветится её путь. Нажми — перенести или "
-                L"убрать."};
+                L"потом фильтры (реклама, трекеры и прочее — они в «Настройках»), потом сервисы (Яндекс, YouTube…), "
+                L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи "
+                L"на сайт или программу — подсветится её путь. Нажми — перенести или убрать."};
       case UiPage::Logs: return {L"Журнал", {}};
       case UiPage::Settings:
         return {L"Настройки",
@@ -2256,9 +2256,9 @@ class Painter {
                  : std::wstring(L"Через сервер VPN: сайт видит адрес сервера, провайдер — только связь с ним.")},
         {L"Блок", L"в блоке",
          L"Сайт или программа останутся без сети: не откроются ни через VPN, ни напрямую. Например, сайт, который не "
-         L"хочешь открывать, или назойливый апдейтер.\n\nРеклама, трекеры, баннеры cookie и вредоносные сайты тоже здесь: их включают в «+» "
-         L"или в настройках.\n\nСайты, которые пропустил кнопкой «Сайт сломался только что?» в «Настройках», стоят в строке «Не закрывать»: "
-         L"нажми на значок — и они снова закрыты.\n\nОсторожно с «Microsoft»: в этот список входят GitHub, Windows Update, OneDrive и Office."},
+         L"хочешь открывать, или назойливый апдейтер.\n\nРекламу, трекеры, баннеры cookie и вредоносные сайты "
+         L"закрывают фильтры: они в «Настройках», там же то, что пропущено мимо них.\n\nОсторожно с «Microsoft»: "
+         L"в этот список входят GitHub, Windows Update, OneDrive и Office."},
         {L"Через WARP", L"через WARP",
          L"Через Cloudflare WARP поверх VPN. Для сайтов, которые не пускают с адреса VPN: сайт видит адрес "
          L"Cloudflare.\n\nGoogle его адреса не любит: Gemini и поиск через WARP упрутся в капчу. Не проходит поверх "
@@ -2287,14 +2287,13 @@ class Painter {
       float top = y + 28;
       // What's said by the name: the rest's "всё, что не попало выше", how WARP goes. Beside it while
       // it fits whole, else a line of its own under it. What the ISP closes "не открывается": "закрыто"
-      // is the block's word on this page («закрыто с подключения», «сейчас закрыто»), and "заблокированное"
-      // just under «Блок» read as if the ads went through the VPN (20.11.2026).
+      // is the block's word on this page («фильтры закрыли»), and "заблокированное" just under «Блок»
+      // read as if the ads went through the VPN (20.11.2026). The block's count "закрыто с подключения"
+      // stood here till 05.12.2026: it was the filters' mostly, they have a line of their own now.
       const std::wstring aside = rest && r.smart ? std::wstring(L"всё остальное; что не открывается — через VPN")
                                  : rest           ? std::wstring(L"всё остальное")
                                  : id == kBucketWarp ? r.warpState
-                                 : id == kBucketBlock && c.blockedTotal > 0 && live
-                                     ? L"закрыто с подключения: " + Grouped(c.blockedTotal)
-                                     : std::wstring();
+                                                     : std::wstring();
       // WARP off with things on it (turned off in the JSON): they go as the rest does, and a key turns it
       // back on - nothing else on the page did (20.11.2026, the routing page's audit).
       const bool warpIdle = id == kBucketWarp && !r.warp && !aside.empty();
@@ -2373,25 +2372,10 @@ class Painter {
                       ? std::format(L"{} — через WARP, но он выключен: пока как всё остальное", chip.text)
                   : chip.kind == UiChip::Kind::Russia
                       ? std::format(L"{} — {}, кроме сайтов и сервисов со своим путём{}", chip.text, way.where,
-                                    id == kBucketBlock ? L"" : L" и того, что закрывает «Блок»")
+                                    id == kBucketBlock ? L"" : L" и того, что закрывают «Блок» и фильтры")
                   : !chip.icon.empty() && id != kBucketBlock  // (icon: a program's exe)
                       ? std::format(L"{} — {}, кроме сайтов и сервисов, у которых свой путь", chip.text, way.where)
                       : std::format(L"{} — {}", chip.text, way.where);
-        if (chip.kind == UiChip::Kind::Ads) {
-          tag.tip = L"Реклама блокируется: списки рекламных адресов.";
-        } else if (chip.kind == UiChip::Kind::Cookies) {
-          tag.tip = L"Баннеры cookie блокируются: окна «принять cookie?» на сайтах.";
-        } else if (chip.kind == UiChip::Kind::Trackers) {
-          tag.tip = L"Трекеры блокируются: серверы слежки и аналитики, по которым сайты узнают тебя.";
-        } else if (chip.kind == UiChip::Kind::Malware) {
-          tag.tip = L"Вредоносные сайты блокируются: вирусы, фишинг и мошенничество по спискам.";
-        }
-        // The number after a list's name: how many it has shut since the connection came up.
-        if ((chip.kind == UiChip::Kind::Ads || chip.kind == UiChip::Kind::Cookies ||
-             chip.kind == UiChip::Kind::Trackers || chip.kind == UiChip::Kind::Malware) &&
-            live && !chip.detail.empty()) {
-          tag.tip += L"\nЦифра рядом: сколько обращений закрыто с подключения — " + chip.detail + L".";
-        }
         if (off) {
           tag.tip += L"\nСейчас VPN выключен: всё идёт напрямую.";
         }
@@ -2457,45 +2441,49 @@ class Painter {
         l.items.push_back(std::move(add));
       }
       float foot = rowTop + rowHeight;  // the last line's bottom: what comes under goes from here
-      // Under the block: the sites let through its lists, by their service's name, small - a click
-      // gives them back to the block (ChipMenu).
-      if (id == kBucketBlock) {
-        constexpr float kSmall = 28;
-        const std::wstring label = L"Не закрывать:";
-        const float labelWidth = std::ceil(TextWidth(label, caption_.get())) + 4;
-        float px = left;
-        float py = foot + 10;
-        bool any = false;
-        for (std::size_t n = 0; n < r.board.size(); ++n) {
-          const UiChip& chip = r.board[n];
-          if (chip.kind != UiChip::Kind::Pass) {
-            continue;
+      // Under the block: what the filters shut besides, counted, and where they are - the settings'
+      // "Фильтры" (05.12.2026, his: "давай A сделаем посмотрим че из этого выйдет"): the block is the
+      // user's own things only, the filters' chips and their passes ("Не закрывать") went there. Said,
+      // or the scheme lies: an ad cut off and no word of it under «Блок».
+      if (id == kBucketBlock && (r.blockAds || r.trackers || r.cookieWindows || r.malware)) {
+        std::wstring names;  // as the settings' dots are named
+        const auto name = [&](bool on, const wchar_t* what) {
+          if (on) {
+            names += (names.empty() ? L"" : L", ") + std::wstring(what);
           }
-          if (!any) {
-            l.items.push_back(Make(Kind::Muted, {left, py, left + labelWidth, py + kSmall}, label));
-            px = left + labelWidth + 8;
-            any = true;
-          }
-          const float w = std::min(x1 - left, 32 + std::ceil(TextWidth(chip.text, body_.get())) + 12);
-          if (px > left && px + w > x1) {
-            px = left;
-            py += kSmall + 8;
-          }
-          Item tag = CommandItem(Kind::Tag, {px, py, px + w, py + kSmall}, chip.text, nullptr, UiCommand::ChipMenu,
-                                 static_cast<int>(n));
-          tag.tip = L"Не закрывается: " + chip.sites + L"\nНажми, чтобы закрывать снова.";
-          tag.logo = chip.logo;
-          tag.rail = id;
-          l.items.push_back(std::move(tag));
-          px += w + 8;
+        };
+        name(r.blockAds, L"реклама");
+        name(r.trackers, L"трекеры");
+        name(r.cookieWindows, L"окна cookie");
+        name(r.malware, L"опасные");
+        std::wstring text = L"ещё закрывают фильтры: " + names;
+        if (live && c.blockedByFilters > 0) {
+          text += L" — " + Grouped(c.blockedByFilters) + L" с подключения";
         }
-        if (any) {
-          foot = py + kSmall;
+        const std::wstring go = L"Настройки";
+        const float goWidth = std::ceil(TextWidth(go, trailing_.get())) + 2;
+        const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
+        const float ly = foot + 6;
+        D2D1_POINT_2F at{left, ly};
+        if (left + textWidth + 8 + goWidth <= x1) {  // the line and the key beside it
+          l.items.push_back(Make(Kind::Muted, {left, ly, left + textWidth, ly + 22}, text));
+          at.x = left + textWidth + 8;
+        } else {  // narrow: the line wrapped, the key under it
+          const float h = TextHeight(text, captionWrap_.get(), x1 - left);
+          l.items.push_back(Make(Kind::Caption, {left, ly, x1, ly + h}, text));
+          at.y = ly + h;
         }
+        Item link = Make(Kind::Link, {at.x, at.y, at.x + goWidth, at.y + 22}, go);
+        link.action = ItemAction::Page;
+        link.index = static_cast<int>(UiPage::Settings);
+        link.tip = L"Фильтры в «Настройках»: включить и выключить, что пропущено мимо них";
+        l.items.push_back(std::move(link));
+        foot = at.y + 22;
       }
       // What goes this way just now, off the log: a few sites, the rest counted; "ещё N" opens the log of them.
+      // Not the block's (05.12.2026): what it shut just now was the filters' mostly - its line says them.
       const auto& now = c.routeNow.at(static_cast<std::size_t>(id));
-      if (live && !now.empty()) {
+      if (live && !now.empty() && id != kBucketBlock) {
         const std::wstring prefix = id == kBucketBlock ? L"сейчас закрыто: " : L"сейчас: ";
         const std::size_t total = now.size() + c.routeNowMore.at(static_cast<std::size_t>(id));
         std::size_t shown = now.size();
@@ -2637,7 +2625,7 @@ class Painter {
     // с шестиренкой"). The log moved to the left, by the report (18.11.2026, his: "журнал на лево"): both
     // are about what went wrong.
     if (page == UiPage::Overview) {
-      page_key(L"Настройки", kGlyphSettings, UiPage::Settings, L"Настройки: Kill switch, автозапуск, локальная сеть, блокировка");
+      page_key(L"Настройки", kGlyphSettings, UiPage::Settings, L"Настройки: Kill switch, автозапуск, локальная сеть, фильтры");
       page_key(L"Маршруты", kGlyphRoute, UiPage::Routing, L"Маршруты: что идёт через VPN, а что напрямую");
     }
     // The routing board: the scheme alone, or with what goes each way just now and the blocked counts
@@ -5314,7 +5302,9 @@ class Painter {
 
     // What's cut on the way: ads, trackers, cookie windows, the dangerous - dots in things, a click turns
     // one; how many were cut since the start and the last hour of it by minutes; what was cut lately
-    // (a click lets one through), all of the last two minutes at once, and who asks for it.
+    // (a click lets one through), all of the last two minutes at once, what's let through, and who asks
+    // for it. "Блокировка" till 05.12.2026, the filters' chips in the routing's block too: one place now,
+    // this card "Фильтры" (his: "давай A сделаем"), the block the user's own sites and programs.
     {
       const std::size_t card = open(y);
       const UiRouting& r = c.routing;
@@ -5341,14 +5331,15 @@ class Painter {
                           : sameNumber ? L"за " + minutes
                           : known == 1 ? Grouped(hour) + L" за последнюю минуту"
                                        : Grouped(hour) + L" за последние " + minutes;
-      const std::size_t at = head(y, L"Блокировка", std::move(said), 0, counting ? 3 : 0);
+      const std::size_t at = head(y, L"Фильтры", std::move(said), 0, counting ? 3 : 0);
       const float headTop = l.items[at].rect.top;
       float top = foot(at);
       headHint(at, L"Что закрывается по пути, по спискам. Точка в названии — закрывается; нажми, чтобы "
                    L"переключить, наведи — расскажет, что это.\n\nСломалось что-то нужное — «Недавно» ниже: "
                    L"нажми имя, и оно пойдёт дальше, или «Пропустить последние» — покажет, что закрыто за "
                    L"последние 2 минуты: пропусти одно или всё сразу. Закрыты «Российские сайты» — их имена "
-                   L"там же, отдельной строкой: пойдут напрямую. Ошибся — «Вернуть» закроет снова.");
+                   L"там же, отдельной строкой: пойдут напрямую.\n\nЧто пропущено — в «Не закрывать»: нажми "
+                   L"имя, и оно снова закроется.\n\nСвои сайты и программы закрывают в «Маршрутах», в «Блоке».");
       if (counting) {
         Item count = CommandItem(Kind::Readout, {x1 - 20 - kReadoutWidth, headTop + 6, x1 - 20, headTop + 48},
                                  Grouped(c.blockedTotal), nullptr, UiCommand::BlockedMenu);
@@ -5469,29 +5460,40 @@ class Painter {
         }
         l.items.push_back(std::move(button));
         top += kSettingsRow;
-        if (!c.passedNames.empty()) {
-          // What it let through, a few minutes after: "Вернуть" closes it again (main.cpp's LetBack).
-          const std::size_t p = c.passedNames.size();
-          line(top);
-          Item passed = Make(Kind::ValueRow, row(top),
-                             L"Пропущено в " + c.passedAt + L": " + std::to_wstring(p) + L" " +
-                                 Plural(p, L"адрес", L"адреса", L"адресов"));
-          passed.indent = kInstrumentIndent;
-          std::wstring list;
-          for (const std::wstring& name : c.passedNames) {
-            list += L"\n";
-            list += name;
+        // What's let through the filters, the newest first, as many names as fit: a click opens them all,
+        // one picked closes again, and what was let through in the last minutes goes back in one go
+        // (main.cpp's PassedMenu). The routing's block had them as chips, "Не закрывать:", and this card
+        // a row of its own, "Пропущено в 9:40: … Вернуть", for a few minutes after (till 05.12.2026).
+        std::vector<const UiChip*> passes;
+        for (const UiChip& chip : r.board) {
+          if (chip.kind == UiChip::Kind::Pass) {
+            passes.push_back(&chip);
           }
-          passed.tip = L"Идут дальше по правилу на доске «Маршруты»:" + list;
-          l.items.push_back(std::move(passed));
-          const std::wstring back = L"Вернуть";
-          const float backWidth = std::ceil(TextWidth(back, body_.get())) + 28;
-          Item undo = CommandItem(Kind::Button, {x1 - 20 - backWidth, top + 4, x1 - 20, top + kSettingsRow - 4}, back,
-                                  nullptr, UiCommand::LetBack);
-          undo.quiet = true;
-          undo.tip = L"Снова закрыть, убрать из правил:" + list;
-          l.items.push_back(std::move(undo));
-          top += kSettingsRow;
+        }
+        std::ranges::reverse(passes);
+        if (!passes.empty()) {
+          line(top);
+          Item passed = CommandItem(Kind::ValueRow, row(top), L"Не закрывать", nullptr, UiCommand::PassedMenu);
+          const float passRoom =
+              (x1 - 4) - (x0 + 4) - 16 - 30 - kInstrumentIndent - TextWidth(passed.text, body_.get()) - 12;
+          std::wstring shown;
+          bool full = false;
+          std::wstring all;
+          for (const UiChip* chip : passes) {
+            all += L"\n" + chip->text + (chip->sites == chip->text ? L"" : L" — " + chip->sites);
+            std::wstring longer = shown.empty() ? chip->text : shown + L", " + chip->text;
+            if (!full && (shown.empty() || TextWidth(longer, trailing_.get()) <= passRoom)) {
+              shown = std::move(longer);
+            } else {
+              full = true;  // as «Недавно»: the first that doesn't fit ends the line
+            }
+          }
+          passed.detail = shown;
+          passed.tip = L"Пропускается мимо фильтров — нажми, чтобы снова закрывать:" + all;
+          if (!c.passedNames.empty()) {
+            passed.tip += L"\n\nПропущенное в " + c.passedAt + L" можно вернуть одним нажатием — в этом же меню.";
+          }
+          top += kSettingsRow + put(std::move(passed));
         }
         line(top);
         Item who = CommandItem(Kind::ValueRow, row(top), L"Кто обращается к закрытому", nullptr, UiCommand::BlockedApps);

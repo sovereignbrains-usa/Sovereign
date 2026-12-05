@@ -4863,22 +4863,8 @@ std::vector<sovereign::tray::UiChip> BoardOf(const View& v) {
                      .detail = *r.russia == sovereign::tray::RouteRule::Action::Block ? counted("russia") : std::wstring(),
                      .icon = {}, .logo = "russia"});
   }
-  if (r.blockAds) {
-    board.push_back({.kind = UiChip::Kind::Ads, .index = 0, .bucket = sovereign::tray::kBucketBlock,
-                     .text = L"Реклама", .detail = counted("ads"), .icon = {}, .logo = "ads"});
-  }
-  if (r.trackers) {
-    board.push_back({.kind = UiChip::Kind::Trackers, .index = 0, .bucket = sovereign::tray::kBucketBlock,
-                     .text = L"Трекеры", .detail = counted("trackers"), .icon = {}, .logo = "trackers"});
-  }
-  if (r.cookieWindows) {
-    board.push_back({.kind = UiChip::Kind::Cookies, .index = 0, .bucket = sovereign::tray::kBucketBlock,
-                     .text = L"Баннеры cookie", .detail = counted("cookies"), .icon = {}, .logo = "cookies"});
-  }
-  if (r.malware) {
-    board.push_back({.kind = UiChip::Kind::Malware, .index = 0, .bucket = sovereign::tray::kBucketBlock,
-                     .text = L"Вредоносные сайты", .detail = counted("malware"), .icon = {}, .logo = "malware"});
-  }
+  // (The filters - ads, trackers, cookie windows, malware - are the settings' "Фильтры" card's
+  // since 05.12.2026, not chips here: the block's line points there.)
   for (std::size_t n = 0; n < r.services.size(); ++n) {
     const ServiceRoute& s = r.services[n];
     const auto* info = sovereign::tray::FindService(s.id);
@@ -5495,6 +5481,9 @@ UiContent ContentFrom(const View& v) {
   c.blockedCount = v.blockedCount;
   for (const auto& [category, count] : v.blockCounts) {
     c.blockedTotal += count;
+    if (category != "russia") {
+      c.blockedByFilters += count;
+    }
   }
   c.blockedSince = v.blockedSince;
   c.blockedMinutes = v.blockedMinutes;
@@ -6514,7 +6503,60 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
-    case UiCommand::LetBack: send(What::LetBack); break;
+    case UiCommand::PassedMenu: {
+      // What's let through the filters, the settings' "Не закрывать" (05.12.2026 - it was chips
+      // under the routing's block): the newest first, each with its sites; a click closes one
+      // again. What "Пропустить" let through in the last minutes goes back in one go, as the
+      // "Вернуть" beside it did.
+      using sovereign::tray::UiChip;
+      std::vector<UiChip> passes;
+      for (UiChip& chip : BoardOf(view)) {
+        if (chip.kind == UiChip::Kind::Pass) {
+          passes.push_back(std::move(chip));
+        }
+      }
+      std::ranges::reverse(passes);  // the rules in the order they came in
+      std::vector<std::wstring> items;
+      std::vector<std::size_t> captions;
+      std::vector<std::string> ids;  // the services' logos, one per item
+      const auto add = [&](std::wstring item, std::string id = {}) {
+        items.push_back(std::move(item));
+        ids.push_back(std::move(id));
+      };
+      captions.push_back(items.size());
+      add(passes.empty() ? L"Фильтры закрывают всё, что в их списках"
+                         : L"Не закрывается — нажми, чтобы снова закрывать:");
+      const std::size_t first = items.size() + 1;  // after the caption's line
+      if (!passes.empty()) {
+        add(L"");
+      }
+      for (const UiChip& pass : passes) {
+        // Its sites when they say more than its name; a long list cut, the menu as wide as it needs.
+        std::wstring sites = pass.sites == pass.text ? std::wstring() : pass.sites;
+        if (sites.size() > 48) {
+          sites = sites.substr(0, 47) + L"…";
+        }
+        add(sites.empty() ? pass.text : pass.text + L" — " + sites, pass.logo);
+      }
+      std::size_t letBack = 0;
+      if (!view.passed.empty()) {
+        add(L"");
+        letBack = items.size();
+        add(L"Вернуть пропущенное в " + view.passedAt);
+      }
+      const auto picked = PickFromMenu(owner, args.anchor, items, -1, ServiceMenuIcons(ids), captions);
+      if (!picked) {
+        break;
+      }
+      if (letBack != 0 && *picked == letBack) {
+        send(What::LetBack);
+      } else if (*picked >= first && *picked - first < passes.size()) {
+        std::string names = Narrow(passes[*picked - first].sites);
+        std::erase(names, ' ');
+        send(What::Unpass, false, 0, 0, std::move(names));
+      }
+      break;
+    }
     case UiCommand::BlockedApps: {
       // Who the refusals were for: the programs that asked most, and the names that hid
       // behind a CNAME. A program picked opens what it asked (the engine keeps its last
@@ -6698,7 +6740,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     }
     case UiCommand::BoardAdd: {
       // What can go to this bucket: the Russian sites, a service, a program, a site.
-      enum class Add : std::uint8_t { Russia, Service, Program, Site, Import, Ads, Trackers, Cookies, Malware };
+      enum class Add : std::uint8_t { Russia, Service, Program, Site, Import };
       const int bucket = args.index;
       std::vector<std::wstring> items;
       std::vector<Add> adds;
@@ -6712,27 +6754,9 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         items.emplace_back(L"Российские сайты");
         adds.push_back(Add::Russia);
       }
-      if (bucket == sovereign::tray::kBucketBlock) {
-        // The block's own list (31.10.2026, his: "кто на серьёзном будет блочить Netflix?"): not
-        // the catalog of the streamers, but what is blocked for real - the ads and the cookie
-        // windows, the settings' two switches, offered while they are off.
-        if (!r.blockAds) {
-          items.emplace_back(L"Убирать рекламу");
-          adds.push_back(Add::Ads);
-        }
-        if (!r.trackers) {
-          items.emplace_back(L"Блокировать трекеры");
-          adds.push_back(Add::Trackers);
-        }
-        if (!r.cookieWindows) {
-          items.emplace_back(L"Убирать баннеры cookie");
-          adds.push_back(Add::Cookies);
-        }
-        if (!r.malware) {
-          items.emplace_back(L"Блокировать вредоносные сайты");
-          adds.push_back(Add::Malware);
-        }
-      } else {
+      // No catalog of the streamers in the block (31.10.2026, his: "кто на серьёзном будет блочить
+      // Netflix?"); nor the filters since 05.12.2026 - the settings' "Фильтры" turns them.
+      if (bucket != sovereign::tray::kBucketBlock) {
         items.emplace_back(L"Сервис…");
         adds.push_back(Add::Service);
       }
@@ -6758,10 +6782,6 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       switch (adds[*picked]) {
         case Add::Russia: send(What::Russia, false, bucket); break;
-        case Add::Ads: send(What::BlockAds, true); break;
-        case Add::Cookies: send(What::CookieWindows, true); break;
-        case Add::Trackers: send(What::Trackers, true); break;
-        case Add::Malware: send(What::Malware, true); break;
         case Add::Service: {
           std::vector<std::wstring> names;
           std::vector<std::string> ids;
@@ -6865,35 +6885,6 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         wayNames.at(i) = kWayNames.at(static_cast<std::size_t>(wayOrder.at(i)));
       }
 
-      if (chip.kind == UiChip::Kind::Ads || chip.kind == UiChip::Kind::Cookies || chip.kind == UiChip::Kind::Trackers ||
-          chip.kind == UiChip::Kind::Malware) {
-        // Always the block's: there is only to stop blocking them (the settings' switch).
-        using Kind = UiChip::Kind;
-        const std::wstring item = chip.kind == Kind::Ads        ? L"Не убирать рекламу"
-                                  : chip.kind == Kind::Trackers ? L"Не блокировать трекеры"
-                                  : chip.kind == Kind::Cookies  ? L"Не убирать баннеры cookie"
-                                                                : L"Не блокировать вредоносные сайты";
-        const std::vector<std::wstring> items = {item};
-        if (PickFromMenu(owner, cursor, items, -1)) {
-          send(chip.kind == Kind::Ads        ? What::BlockAds
-               : chip.kind == Kind::Trackers ? What::Trackers
-               : chip.kind == Kind::Cookies  ? What::CookieWindows
-                                             : What::Malware,
-               false);
-        }
-        break;
-      }
-      if (chip.kind == UiChip::Kind::Pass) {
-        // Let through the blocks: only to close again, its sites said first.
-        const std::vector<std::wstring> items = {chip.sites, L"", L"Снова закрывать"};
-        if (const auto picked = PickFromMenu(owner, cursor, items, -1, {}, std::vector<std::size_t>{0});
-            picked && *picked == 2) {
-          std::string names = Narrow(chip.sites);
-          std::erase(names, ' ');
-          send(What::Unpass, false, 0, 0, std::move(names));
-        }
-        break;
-      }
       if (chip.kind == UiChip::Kind::Russia) {
         // Its way, as a rule's (WARP: turned on); or none of their own.
         std::vector<std::wstring> items(wayNames.begin(), wayNames.end());
@@ -7184,7 +7175,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::BlockedMenu:
     case UiCommand::BlockedApps:
     case UiCommand::PassJustNow:
-    case UiCommand::LetBack:
+    case UiCommand::PassedMenu:
     case UiCommand::AddWarpSite:
     case UiCommand::AddWarpSiteText:
     case UiCommand::ChooseRemoteDns:

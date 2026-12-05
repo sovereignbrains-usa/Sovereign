@@ -58,10 +58,6 @@ std::vector<sovereign::tray::UiChip> SampleBoard() {
        .detail = {}, .icon = {}, .logo = {}},
       {.kind = UiChip::Kind::Rule, .index = 1, .bucket = 1, .text = L"10.9.0.0/16, steam.exe", .detail = {},
        .icon = {}, .logo = {}},
-      {.kind = UiChip::Kind::Ads, .index = 0, .bucket = 2, .text = L"Реклама", .detail = L"12 408", .icon = {}, .logo = "ads"},
-    {.kind = UiChip::Kind::Cookies, .index = 0, .bucket = 2, .text = L"Баннеры cookie", .detail = {}, .icon = {}, .logo = "cookies"},
-    {.kind = UiChip::Kind::Trackers, .index = 0, .bucket = 2, .text = L"Трекеры", .detail = L"3 071", .icon = {}, .logo = "trackers"},
-    {.kind = UiChip::Kind::Malware, .index = 0, .bucket = 2, .text = L"Вредоносные сайты", .detail = L"2", .icon = {}, .logo = "malware"},
     {.kind = UiChip::Kind::Rule, .index = 2, .bucket = 2, .text = L"в имени: tracker", .detail = {}, .icon = {}, .logo = {}},
   {.kind = UiChip::Kind::Pass, .index = 5, .bucket = 2, .text = L"Microsoft", .detail = {}, .icon = {}, .logo = "microsoft",
    .idle = false, .program = -1, .sites = L"login.live.com, config.edge.skype.com"},
@@ -331,6 +327,7 @@ int Snapshots(const std::wstring& dir) {
     routed.routing.warpState = L"поверх VPN, работает";
     routed.routing.warpTone = 1;
     routed.blockedTotal = 15481;
+    routed.blockedByFilters = 15402;  // the rest the Russian sites' block's
     routed.routeNow = {{{L"ya.ru", L"vk.com", L"sberbank.ru"}, {L"youtube.com", L"telegram.org", L"github.com"}, {L"mc.yandex.ru", L"doubleclick.net"}, {L"gemini.google.com"}}};
     routed.routeNowMore = {9, 14, 6, 0};
     routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
@@ -436,6 +433,10 @@ int Snapshots(const std::wstring& dir) {
     narrow.routing.blockAds = true;
     narrow.blockedJustNow = 3;
     narrow.blockedLately = {L"mobile.events.data.microsoft.com"};
+    // What's let through the filters (05.12.2026): "Не закрывать", the newest first, as many as fit.
+    narrow.routing.board = SampleBoard();
+    narrow.passedNames = {L"usage-ping.brave.com"};
+    narrow.passedAt = L"9:40";
     sovereign::tray::RenderMainWindowSnapshot(narrow, UiPage::Settings, logs, 360, 1400, 96,
                                               dir + L"\\settings-360-lan.png");
   });

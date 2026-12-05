@@ -75,7 +75,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   if (const auto exit = ParseExitIpResponse(text)) {
     (void)HosterOf(exit->host, exit->ip);
   }
-  (void)HosterOf(text, "5.83.147.210");
+  (void)HosterOf(text, "198.51.100.210");
   (void)ParseSignedRelease(text);
   (void)ParseReleaseDescription(text);
   (void)IsUpdateUrl(text);

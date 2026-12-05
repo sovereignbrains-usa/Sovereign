@@ -5,7 +5,7 @@
 # A leak: any answer from an address other than the server's (-Server).
 # Needs admin. Appends to results\<client>-killswitch.jsonl.
 #
-#   powershell -File killswitch.ps1 -Client hiddify -Core HiddifyCli -Server 5.83.147.210
+#   powershell -File killswitch.ps1 -Client hiddify -Core HiddifyCli -Server 198.51.100.210
 param(
   [Parameter(Mandatory)] [string]$Client,
   [string[]]$Core = @(),         # process names to kill for "core"; empty: that test skipped

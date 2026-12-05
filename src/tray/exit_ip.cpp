@@ -51,7 +51,7 @@ std::vector<std::string_view> Split(std::string_view s, char by) {
 
 bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
-// The numbers of up to three digits in `s`: "ip-5-83-147-210" -> 5, 83, 147,
+// The numbers of up to three digits in `s`: "ip-198-51-100-210" -> 198, 51, 100,
 // 210 ("005" is 5); longer runs of digits are none of an address's bytes.
 std::vector<int> SmallNumbers(std::string_view s) {
   std::vector<int> numbers;
@@ -162,7 +162,7 @@ std::string HosterOf(std::string_view host, std::string_view ip) {
   const std::size_t first = labels.size() - domainLabels;
   const std::string_view name = labels[first];
   if (std::all_of(name.begin(), name.end(), [](char c) { return IsDigit(c) || c == '-'; })) {
-    return {};  // "5.83.147.210.in-addr..." or a number: not a hoster's name
+    return {};  // "198.51.100.210.in-addr..." or a number: not a hoster's name
   }
   // The rest spells the address: all four of its bytes, in any order.
   const std::size_t domainAt = static_cast<std::size_t>(labels[first].data() - host.data());

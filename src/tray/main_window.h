@@ -25,7 +25,7 @@ namespace sovereign::tray {
 //
 // A click on the tray icon shows it in the corner by the notification area
 // (Toggle); closing it only hides it - the tray keeps running. Tab and
-// Shift+Tab move the focus, Enter or Space activate, Ctrl+1..6 switch pages.
+// Shift+Tab move the focus, Enter or Space activate, Ctrl+1..5 switch pages.
 // UI thread only.
 class MainWindow {
  public:

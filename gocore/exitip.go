@@ -66,7 +66,7 @@ type exitIPState struct {
 	Country string `json:"country,omitempty"` // ISO 3166-1 alpha-2
 	ISP     string `json:"isp,omitempty"`     // the AS's organization: "Hetzner Online GmbH"
 	City    string `json:"city,omitempty"`    // "Frankfurt am Main"
-	Host    string `json:"host,omitempty"`    // the address's reverse name: "210.147.83.5.hostbrr.com", the hoster's
+	Host    string `json:"host,omitempty"`    // the address's reverse name: "210.100.51.198.hostbrr.com", the hoster's
 	Error   string `json:"error,omitempty"`
 	Pending bool   `json:"pending,omitempty"`
 }

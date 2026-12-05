@@ -37,10 +37,10 @@ func TestExitIPParsers(t *testing.T) {
 			`{"ip":"5.181.201.59","city":"Tallinn","country":"EE","org":"AS214790 Brainoza OU"}`,
 			exitIPState{IP: "5.181.201.59", Country: "EE", ISP: "Brainoza OU", City: "Tallinn"}},
 		{"ipinfo with a reverse name", parseIPInfo,
-			`{"ip":"5.83.147.210","hostname":"210.147.83.5.HostBrr.com.","city":"Frankfurt am Main","region":"Hesse",` +
+			`{"ip":"198.51.100.210","hostname":"210.100.51.198.HostBrr.com.","city":"Frankfurt am Main","region":"Hesse",` +
 				`"country":"DE","org":"AS214902 Philip Fjaera trading as PFWeb Solutions"}`,
-			exitIPState{IP: "5.83.147.210", Country: "DE", ISP: "Philip Fjaera trading as PFWeb Solutions",
-				City: "Frankfurt am Main", Host: "210.147.83.5.hostbrr.com"}},
+			exitIPState{IP: "198.51.100.210", Country: "DE", ISP: "Philip Fjaera trading as PFWeb Solutions",
+				City: "Frankfurt am Main", Host: "210.100.51.198.hostbrr.com"}},
 		{"ipinfo with a hostname that isn't one", parseIPInfo,
 			`{"ip":"1.2.3.4","hostname":"evil host\r\n.com","country":"NL"}`,
 			exitIPState{IP: "1.2.3.4", Country: "NL"}},

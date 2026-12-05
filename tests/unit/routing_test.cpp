@@ -1619,7 +1619,7 @@ void TestWarpWatch() {
   CHECK(WarpStalled("ERROR endpoint/wireguard[warp]: peer(bmXO.fgyo) - failed to send handshake initiation: "
                     "no known endpoint for peer"));
   CHECK(WarpStalled("ERROR endpoint/wireguard[warp]: connect to server: failed to create session: dial tcp "
-                    "5.83.147.210:443: i/o timeout"));
+                    "198.51.100.210:443: i/o timeout"));
   CHECK(!WarpStalled("ERROR endpoint/wireguard[warp]: read packet: use of closed network connection"));
   CHECK(!WarpStalled("ERROR outbound/vless[NL]: dial tcp 1.2.3.4:443: i/o timeout"));
   CHECK(WarpViaServers(R"({"outbounds":[{"type":"direct","tag":"direct"}]})").empty());

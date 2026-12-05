@@ -27,9 +27,9 @@ void TestFlagCountry() {
 }
 
 void TestCutAddresses() {
-  const std::string cut = CutAddresses("write tcp 192.168.31.57:5555->5.83.147.210:443: broken pipe", "46.148.140.142");
-  CHECK(cut == "write tcp <...>->5.83.147.210:443: broken pipe");  // the PC's own address out, the server's kept
-  CHECK(CutAddresses("from 46.148.140.142:50000 refused", "46.148.140.142") == "from <...> refused");
+  const std::string cut = CutAddresses("write tcp 192.168.31.57:5555->198.51.100.210:443: broken pipe", "203.0.113.142");
+  CHECK(cut == "write tcp <...>->198.51.100.210:443: broken pipe");  // the PC's own address out, the server's kept
+  CHECK(CutAddresses("from 203.0.113.142:50000 refused", "203.0.113.142") == "from <...> refused");
   CHECK(CutAddresses("dial [fe80::1]:53 and [2001:db8::5]:443", "") == "dial <...> and [2001:db8::5]:443");
   CHECK(CutAddresses("me 2a00:1:2::7 here", "2a00:1:2::7") == "me <...> here");
   CHECK(CutAddresses("10.0.0.1 100.64.1.2 172.20.0.1 8.8.8.8", "") == "<...> <...> <...> 8.8.8.8");
@@ -117,7 +117,7 @@ void TestReport() {
   in.trafficTotal = 107374182400ULL;
   in.expire = 1798761600;
   in.connected = true;
-  in.userIp = "46.148.140.142";
+  in.userIp = "203.0.113.142";
   ReportServer good;
   good.name = "AnyTLS-REALITY";
   good.protocol = "anytls · REALITY";
@@ -126,9 +126,9 @@ void TestReport() {
   good.state = ReportServer::State::Ok;
   good.delay = 54;
   good.jitter = 1;
-  good.exitIp = "5.83.147.210";
+  good.exitIp = "198.51.100.210";
   good.exitCountry = "DE";
-  ReportServer bad = Failed("dial tcp 192.168.31.57:61000->5.83.147.210:443 from 46.148.140.142: unknown user");
+  ReportServer bad = Failed("dial tcp 192.168.31.57:61000->198.51.100.210:443 from 203.0.113.142: unknown user");
   bad.name = "AnyTLS-ECH";
   bad.protocol = "anytls · TLS · ECH";
   in.servers = {good, bad};
@@ -148,24 +148,24 @@ void TestReport() {
     CHECK(r.full.find(none) == std::string::npos);
     CHECK(r.brief.find(none) == std::string::npos);
   }
-  CHECK(r.full.find("46.148.140.142") == std::string::npos);  // the user's address: nowhere
+  CHECK(r.full.find("203.0.113.142") == std::string::npos);  // the user's address: nowhere
   CHECK(r.full.find("192.168.31.57") == std::string::npos);
-  CHECK(r.full.find("5.83.147.210") != std::string::npos);    // the server's: there
+  CHECK(r.full.find("198.51.100.210") != std::string::npos);    // the server's: there
   CHECK(r.brief.find("packetlab.tech") != std::string::npos && r.brief.find("AnyTLS-ECH") != std::string::npos);
-  CHECK(r.brief.find("46.148.140.142") == std::string::npos);
+  CHECK(r.brief.find("203.0.113.142") == std::string::npos);
 
   // How sure the report is a server is down, and where it came out - before.
   ReportInput fails = in;
   ReportServer gone = Failed("i/o timeout");
   gone.name = "TUIC";
-  gone.exitIp = "5.83.147.210";
+  gone.exitIp = "198.51.100.210";
   gone.exitCountry = "DE";
   gone.failedInRow = 1;
   fails.servers = {good, gone};
   std::string text = BuildSupportReport(fails).full;
   CHECK(text.find("НЕ РАБОТАЕТ на последней проверке") != std::string::npos);
-  CHECK(text.find("Последний известный выход: 5.83.147.210 · DE") != std::string::npos);
-  CHECK(text.find("Выход в интернет: 5.83.147.210 · DE") != std::string::npos);  // the one that works: now
+  CHECK(text.find("Последний известный выход: 198.51.100.210 · DE") != std::string::npos);
+  CHECK(text.find("Выход в интернет: 198.51.100.210 · DE") != std::string::npos);  // the one that works: now
   fails.servers[1].failedInRow = 3;
   text = BuildSupportReport(fails).full;
   CHECK(text.find("не ответил на 3 проверки подряд") != std::string::npos);

@@ -5852,7 +5852,7 @@ UiContent ContentFrom(const View& v) {
     }
     return {plain != nullptr ? plain->id : std::string(), tag};
   };
-  // The note goes by the tag its configuration gave it: "REALITY · ewkereboss.xyz" is only
+  // The note goes by the tag its configuration gave it: "REALITY · example.net" is only
   // combine's rename, and the server's card already says which server (12.11.2026, his screenshot:
   // "REALI…", "AnyTLS-REALITY · ewkerebos…" under one card, nothing under the other).
   // Nor the protocol twice: "Hysteria 2  Hysteria2 · порты 20000-2…" (20.11.2026) - NoteWithoutTitle.

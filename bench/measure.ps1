@@ -3,7 +3,7 @@
 # WebRTC/STUN, IPv6), latency and download speed. One JSON line per run is
 # appended to results\<client>.jsonl.
 #
-#   powershell -File measure.ps1 -Client sovereign -Dirs 'C:\Program Files\Sovereign' [-Expect 5.83.147.210]
+#   powershell -File measure.ps1 -Client sovereign -Dirs 'C:\Program Files\Sovereign' [-Expect 198.51.100.210]
 #
 # -Dirs: install folders; every process whose image lives under one of them
 # is the client's (a GUI, its core, its service, Electron helpers).

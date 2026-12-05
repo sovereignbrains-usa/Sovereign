@@ -14,7 +14,7 @@ using namespace sovereign::tray;
 
 const std::vector<LogWay>& Ways() {
   static const std::vector<LogWay> ways = {
-      {L"AnyTLS-ECH", L"AnyTLS + ECH", L"5.83.147.210 · Германия"},
+      {L"AnyTLS-ECH", L"AnyTLS + ECH", L"198.51.100.210 · Германия"},
       {L"Naive", L"NaiveProxy", L""},
   };
   return ways;
@@ -25,18 +25,18 @@ LogEvent Of(const wchar_t* line) { return EventOf(line, Ways()); }
 void TestAServersWayThatTimedOut() {
   const LogEvent event = Of(
       L"19:22:40  ERROR  outbound/anytls[AnyTLS-ECH]: open connection to youtube.com:443: dial tcp "
-      L"5.83.147.210:443: i/o timeout");
+      L"198.51.100.210:443: i/o timeout");
   CHECK(event.time == L"19:22");
   CHECK(event.tone == LogTone::Bad);
   CHECK(event.topic == LogTopic::Server);
   CHECK(event.title == L"AnyTLS + ECH: не ответил вовремя");
-  CHECK(event.detail == L"5.83.147.210 · Германия · к youtube.com");
+  CHECK(event.detail == L"198.51.100.210 · Германия · к youtube.com");
   CHECK(event.way == L"AnyTLS-ECH");
   CHECK(!event.hidden);
   // The same again: the same key, one row with a count.
   const LogEvent again = Of(
       L"19:22:41  ERROR  outbound/anytls[AnyTLS-ECH]: open connection to youtube.com:443: dial tcp "
-      L"5.83.147.210:443: i/o timeout");
+      L"198.51.100.210:443: i/o timeout");
   CHECK(again.key == event.key);
 }
 

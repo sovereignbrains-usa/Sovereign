@@ -199,8 +199,8 @@ std::vector<std::wstring> SampleLogs() {
 std::vector<sovereign::tray::UiCheck> SampleChecks() {
   using Check = sovereign::tray::UiCheck;
   return {
-      {L"Выход через VPN", L"5.83.147.210 · DE", L"Этот адрес видят зарубежные сайты.", Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
-      {L"Утечки", L"есть: IPv6", L"DNS: CloudFlare Inc (DE) — нет\nWebRTC: 5.83.147.210 — нет\nIPv6: 2a01:db8::1 · RU — уходит мимо VPN",
+      {L"Выход через VPN", L"198.51.100.210 · DE", L"Этот адрес видят зарубежные сайты.", Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
+      {L"Утечки", L"есть: IPv6", L"DNS: CloudFlare Inc (DE) — нет\nWebRTC: 198.51.100.210 — нет\nIPv6: 2a01:db8::1 · RU — уходит мимо VPN",
        Check::Status::Fail, L"Что проверяет и как.", Check::Fix::KillSwitch, {}, -1},
       {L"Куда пойдёт сайт?", L"vk.com: напрямую", L"Ни одно из твоих правил не подошло — решили списки.",
        Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},

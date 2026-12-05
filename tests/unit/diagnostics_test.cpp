@@ -23,12 +23,12 @@ std::string Bytes(std::initializer_list<int> values) {
 }
 
 void TestTraceAndIp() {
-  const auto trace = ParseTrace("fl=1\nh=www.cloudflare.com\nip=5.83.147.210\nts=1\nloc=DE\ncolo=FRA\n");
-  CHECK(trace && trace->ip == "5.83.147.210" && trace->loc == "DE");
+  const auto trace = ParseTrace("fl=1\nh=www.cloudflare.com\nip=198.51.100.210\nts=1\nloc=DE\ncolo=FRA\n");
+  CHECK(trace && trace->ip == "198.51.100.210" && trace->loc == "DE");
   const auto lower = ParseTrace("ip=2a0c:4ac1:4:3e::a\r\nloc=de\r\n");
   CHECK(lower && lower->loc.empty());  // not two capitals: dropped
   CHECK(!ParseTrace("<html>blocked</html>"));
-  CHECK(ParseQuotedIp(" \"46.148.140.142\"\n") == std::optional<std::string>("46.148.140.142"));
+  CHECK(ParseQuotedIp(" \"203.0.113.142\"\n") == std::optional<std::string>("203.0.113.142"));
   CHECK(!ParseQuotedIp("\"999.1.1.1\""));
   CHECK(LooksLikeIp("1.2.3.4") && LooksLikeIp("::1") && !LooksLikeIp("1.2.3") && !LooksLikeIp("a.b.c.d"));
 }
@@ -41,11 +41,11 @@ void TestStun() {
   const std::string request = StunRequest(id);
   CHECK(request.size() == 20 && request[1] == 0x01 && request[4] == 0x21 && request[19] == 12);
 
-  // 5.83.147.210:50000 as XOR-MAPPED-ADDRESS: port ^ 0x2112, address ^ 0x2112A442.
+  // 198.51.100.210:50000 as XOR-MAPPED-ADDRESS: port ^ 0x2112, address ^ 0x2112A442.
   std::string response = Bytes({0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42});
   response += request.substr(8, 12);
-  response += Bytes({0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xE1, 0xD2, 5 ^ 0x21, 83 ^ 0x12, 147 ^ 0xA4, 210 ^ 0x42});
-  CHECK(ParseStunResponse(response, id) == std::optional<std::string>("5.83.147.210"));
+  response += Bytes({0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xE1, 0xD2, 198 ^ 0x21, 51 ^ 0x12, 100 ^ 0xA4, 210 ^ 0x42});
+  CHECK(ParseStunResponse(response, id) == std::optional<std::string>("198.51.100.210"));
   StunId other = id;
   other[0] = 99;
   CHECK(!ParseStunResponse(response, other));  // someone else's answer
@@ -71,7 +71,7 @@ void TestStun() {
 
 void TestDnsLeak() {
   const auto seen = ParseDnsLeak(
-      R"([{"ip":"5.83.147.210","country":"de","org":"PFWeb","type":"ip"},)"
+      R"([{"ip":"198.51.100.210","country":"de","org":"PFWeb","type":"ip"},)"
       R"({"ip":"188.122.68.217","country":"de","country_name":"Germany","org":"i3D.net B.V","type":"dns"},)"
       R"({"ip":"2a00:1637:409:93:9999::217","country":"de","asn":"AS49544 i3D.net B.V","type":"dns"},)"
       R"({"ip":"x","type":"dns"},{"type":"conclusion"}])");

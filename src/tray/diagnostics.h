@@ -26,7 +26,7 @@ enum class CheckFix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns, 
 struct CheckResult {
   enum class Status : std::uint8_t { NotRun, Running, Ok, Warn, Fail };
   Status status = Status::NotRun;
-  std::string summary;  // one line: "5.83.147.210 · DE"
+  std::string summary;  // one line: "198.51.100.210 · DE"
   std::string detail;   // what it means, what to do
   CheckFix fix = CheckFix::None;  // with a Fail: the way out, if there's one
   // The speed test's throughput, Mbit/s every kSpeedSampleMs - down, then up:

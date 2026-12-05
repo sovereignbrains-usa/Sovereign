@@ -12,7 +12,7 @@ namespace sovereign::tray {
 struct LogWay {
   std::wstring tag;    // "AnyTLS-ECH"
   std::wstring title;  // "AnyTLS + ECH"; empty: the tag
-  std::wstring where;  // "5.83.147.210 · Германия"; may be empty
+  std::wstring where;  // "198.51.100.210 · Германия"; may be empty
 
   bool operator==(const LogWay&) const = default;
 };
@@ -35,7 +35,7 @@ struct LogEvent {
   LogTopic topic = LogTopic::Other;
   std::wstring time;    // "19:22"; empty: not known
   std::wstring title;   // "AnyTLS + ECH: не ответил вовремя"
-  std::wstring detail;  // under it: "5.83.147.210 · Германия · к youtube.com"; may be empty
+  std::wstring detail;  // under it: "198.51.100.210 · Германия · к youtube.com"; may be empty
   std::wstring key;     // the same key, the same thing again: one row with a count
   std::wstring way;     // the way's tag it is about; empty: none
   LogRoute route = LogRoute::None;  // a site opened or cut: which way it went (title: the site)

@@ -17,7 +17,7 @@ bool Has(const std::string& text, const std::string& part) { return text.find(pa
 void TestAnonymize() {
   // The core's line, every way it names a place cut; its clock and its words kept.
   const std::string line =
-      "13:42:38  ERROR  [2642219761 3ms] outbound/vless[🇩🇪 Мой сервер]: dial tcp 5.83.147.210:443: i/o timeout";
+      "13:42:38  ERROR  [2642219761 3ms] outbound/vless[🇩🇪 Мой сервер]: dial tcp 198.51.100.210:443: i/o timeout";
   const std::string cut = Anonymize(line);
   CHECK(cut == "13:42:38  ERROR  [2642219761 3ms] outbound/vless[…]: dial tcp <ip>: i/o timeout");
 
@@ -40,13 +40,13 @@ void TestReport() {
   input.killSwitch = true;
   input.lanClosed = true;
   input.protocols = {"vless · REALITY", "anytls · REALITY", "vless · REALITY"};
-  input.logLines = {"13:42:38  WARN  outbound/anytls[AnyTLS · aeza]: dial 5.83.147.210:443: timeout"};
+  input.logLines = {"13:42:38  WARN  outbound/anytls[AnyTLS · aeza]: dial 198.51.100.210:443: timeout"};
   const std::string report = BuildProblemReport(input);
   CHECK(report.starts_with("Sovereign 0.5.18 · Windows 11 24H2 (26100)\n"));
   CHECK(Has(report, "Маршруты: через VPN только выбранное · Kill switch: вкл · Локальная сеть: закрыта · WARP: выкл"));
   CHECK(Has(report, "Серверы: vless · REALITY ×2, anytls · REALITY"));
   CHECK(Has(report, "outbound/anytls[…]: dial <ip>: timeout"));
-  CHECK(!Has(report, "aeza") && !Has(report, "5.83.147.210"));
+  CHECK(!Has(report, "aeza") && !Has(report, "198.51.100.210"));
   input.logLines.clear();
   input.protocols.clear();
   const std::string quiet = BuildProblemReport(input);

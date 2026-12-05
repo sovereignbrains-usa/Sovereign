@@ -104,9 +104,19 @@ parameter (its id and up to 15 bytes of value), the available versions' order an
 version, the empty initial source connection id. Sovereign's core matches sing-box 1.14.7 with and
 without salamander.
 
+TUIC and port hopping (05.12.2026): `tuic` and `hysteria2-hop`. TUIC is plain quic-go with Go's
+own crypto/tls, no fingerprint: the extension and transport parameter order are fixed and compared;
+only quic-go's Initial DCID length (8 to 20 bytes, drawn per connection) is masked, with the packet
+Length that follows from it. The case caught our core built with a newer Go than the reference:
+Go 1.27's crypto/tls offers ML-DSA signatures first, 1.26's doesn't. Since 0.6.55 the DLL is built
+with the Go release upstream's build workflow names (go1.26.11), not with go.mod's minimum (it was
+go1.27.0). `hysteria2-hop` gives the link a range of 16 ports: each of five connections goes whole
+to one port of the range, never to the link's own, and the five don't all share one.
+
 Also P3's: the fuzz job (libFuzzer, on every push and nightly, the corpus kept in the repository)
 and the tsan job (the control plane and the tray's logic raced on Linux under ThreadSanitizer).
-Left for later: TUIC in the harness (same QUIC path, its own outbound).
+Left for later: the hop itself - a connection kept past the hop interval (5 s at least, as long as
+the handshake's idle timeout) moving to another port.
 
 ## P6 — three kinds of users
 

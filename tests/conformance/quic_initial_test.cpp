@@ -2,7 +2,7 @@
 // quic_crypto.h) against published vectors: RFC 9001 appendix A.2 (the
 // client Initial, keys, header protection), BLAKE2b-256 (RFC 7693 and the
 // reference implementation), salamander as sing-quic computes it; then the
-// golden Hysteria 2 flights of the reference sing-box, and the transport
+// golden Hysteria 2 and TUIC flights of the reference sing-box, and the transport
 // parameter masks of client_hello.h.
 //
 //   conformance-quic-initial <fixtures dir> <golden dir>
@@ -224,15 +224,21 @@ void TestSalamander() {
   CHECK(!ReadFirstFlight(flight, "another-password").has_value());
 }
 
-// The reference's Hysteria 2 flights (golden/*.hex, one datagram per line):
-// they decode, every packet of one connection, into a whole ClientHello.
+// The reference's QUIC flights (golden/*.hex, one datagram per line): they
+// decode, every packet of one connection, into a whole ClientHello.
 void TestGoldenFlights() {
-  for (const auto& [name, obfs] : {std::pair<std::string_view, std::string_view>{"hysteria2", ""},
-                                   std::pair<std::string_view, std::string_view>{"hysteria2-salamander",
-                                                                                 "conformance-obfs"}}) {
+  struct Golden {
+    std::string_view name;
+    std::string_view obfs;
+    FlightOptions options;
+  };
+  for (const auto& [name, obfs, options] : {Golden{"hysteria2", "", {}},
+                                            Golden{"hysteria2-salamander", "conformance-obfs", {}},
+                                            Golden{"hysteria2-hop", "conformance-obfs", {}},
+                                            Golden{"tuic", "", {.dcidLengthRandomized = true}}}) {
     const std::vector<Bytes> datagrams = HexLines(g_golden / (std::string(name) + ".hex"));
     CHECK(!datagrams.empty());
-    const auto read = ReadFirstFlight(datagrams, obfs);
+    const auto read = ReadFirstFlight(datagrams, obfs, options);
     CHECK(read.has_value());
     if (!read) {
       std::cerr << "  " << name << ": " << read.error() << "\n";
@@ -245,6 +251,14 @@ void TestGoldenFlights() {
     // Without its salamander the obfuscated flight is noise.
     if (!obfs.empty()) {
       CHECK(!ReadFirstFlight(datagrams, {}).has_value());
+    }
+    // quic-go's random DCID length: masked in the shape, and the Length that
+    // follows from it - its varint's width still compared.
+    if (options.dcidLengthRandomized) {
+      CHECK(read->shape.size() >= 2 && read->shape[1].find("DCID 8-20 bytes") != std::string::npos);
+      CHECK(read->shape.size() >= 2 && read->shape[1].find("Length (2-byte varint)") != std::string::npos);
+      const auto exact = ReadFirstFlight(datagrams, obfs);
+      CHECK(exact.has_value() && exact->shape != read->shape && exact->clientHello == read->clientHello);
     }
   }
 }
@@ -323,6 +337,17 @@ void TestTransportParameterMasks() {
   const Canonical tooLong = Canonicalize(grease(kGreaseA, 16, 'a'), random);
   CHECK(tooLong.violations.size() == 1);
   CHECK(!tooLong.violations.empty() && tooLong.violations[0].find("GREASE parameter of 16 bytes") != std::string::npos);
+
+  // quic-go's own GREASE id (TUIC): 27 + 31 * a random byte, in as many bytes
+  // as it needs - 27 in one, 89 in two are the same client.
+  const CanonicalOptions quicGo{.quicGreaseParameterIdMax = 27 + (31 * 255)};
+  CHECK(same(grease("1b", 3, 'a'), grease("4059", 0, 'b'), quicGo));
+  CHECK(!same(grease("1b", 3, 'a'), grease("4059", 0, 'b'), {}));
+  CHECK(Canonicalize(grease("5efc", 0, 'a'), quicGo).violations.empty());  // 27 + 31 * 255
+  // 27 in two bytes, 27 + 31 * 256, Chrome's 8-byte id: not quic-go's.
+  for (const std::string_view id : {std::string_view{"401b"}, std::string_view{"5f1b"}, kGreaseA}) {
+    CHECK(!Canonicalize(grease(id, 0, 'a'), quicGo).violations.empty());
+  }
 
   // version_information: v1 chosen, v1 and a GREASE version available, the
   // two in either order.

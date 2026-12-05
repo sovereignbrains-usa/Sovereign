@@ -261,6 +261,14 @@ struct QuicParameter {
   std::vector<std::uint8_t> value;
 };
 
+// The fewest bytes a QUIC varint holds `value` in (RFC 9000 16).
+std::size_t ShortestVarint(std::uint64_t value) {
+  constexpr std::uint64_t kOneByte = 0x3F;
+  constexpr std::uint64_t kTwoBytes = 0x3FFF;
+  constexpr std::uint64_t kFourBytes = 0x3FFFFFFF;
+  return value <= kOneByte ? 1 : value <= kTwoBytes ? 2 : value <= kFourBytes ? 4 : 8;
+}
+
 // version_information (RFC 9368 3): the chosen version, then the available
 // ones, four bytes each. GREASE versions are picked per connection; with the
 // parameter order randomized, the available list's order is too (quic-go's
@@ -300,7 +308,9 @@ void MaskVersionInformation(std::vector<std::uint8_t>& value, const CanonicalOpt
 // still shows - its value dropped, its length checked), the client's
 // connection ID (zeroed, its length stays), GREASE versions; with
 // quicParameterOrderRandomized, the parameters' order (put in id order).
-// Varint widths are kept: they are as much a fingerprint as the values.
+// Varint widths are kept: they are as much a fingerprint as the values -
+// but for the GREASE id's under quicGreaseParameterIdMax, which follows from
+// the id drawn.
 std::optional<std::vector<std::uint8_t>> MaskQuicParameters(std::span<const std::uint8_t> data,
                                                             const CanonicalOptions& options,
                                                             std::vector<std::string>& violations) {
@@ -323,6 +333,14 @@ std::optional<std::vector<std::uint8_t>> MaskQuicParameters(std::span<const std:
       if (p.value.size() > kMaxGreaseParameterValue) {
         violations.push_back(std::format("quic_transport_parameters: a GREASE parameter of {} bytes (at most {})",
                                          p.value.size(), kMaxGreaseParameterValue));
+      }
+      if (const std::uint64_t max = options.quicGreaseParameterIdMax; max != 0) {
+        if (p.id > max || p.idWidth != ShortestVarint(p.id)) {
+          violations.push_back(std::format(
+              "quic_transport_parameters: a GREASE parameter id {} in {} bytes (at most {}, in the fewest bytes)", p.id,
+              p.idWidth, max));
+        }
+        p.idWidth = ShortestVarint(max);
       }
       p.id = kGreaseParameter;
       p.value.clear();

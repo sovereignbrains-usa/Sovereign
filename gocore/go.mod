@@ -1,6 +1,6 @@
 module github.com/sovereignbrains-usa/sovereign/gocore
 
-go 1.27.0
+go 1.26.0
 
 replace github.com/sagernet/sing-box => ../vendor/sing-box
 

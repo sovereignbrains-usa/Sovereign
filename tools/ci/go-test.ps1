@@ -22,6 +22,15 @@ if (-not (Test-Path $tagsFile)) { throw 'vendor/sing-box is missing - run tools/
 $tags = (Get-Content $tagsFile -Raw).Trim()
 $ldflags = (Get-Content (Join-Path $release 'LDFLAGS') -Raw).Trim()
 if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw 'no gcc on PATH: gocore needs cgo (MinGW-w64)' }
+# The Go release upstream builds the pinned sing-box with, as the DLL is
+# built: the go command fetches it whatever Go is on PATH.
+$workflow = Join-Path $root 'vendor/sing-box/.github/workflows/build.yml'
+$goVersions = @(Select-String -Path $workflow -Pattern '^\s*go-version:\s*(\S+)' |
+  ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+if ($goVersions.Count -ne 1 -or $goVersions[0] -notmatch '^\d+\.\d+\.\d+$') {
+  throw "${workflow}: expected one exact go-version, got '$($goVersions -join ', ')'"
+}
+$env:GOTOOLCHAIN = "go$($goVersions[0])"
 
 $env:CGO_ENABLED = '1'
 $common = @("-tags=$tags", "-ldflags=$ldflags")

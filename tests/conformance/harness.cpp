@@ -39,7 +39,16 @@
 // the ClientHello and compares it like a TCP one - and also the flight's
 // shape: datagram and packet sizes, header fields, which frames carry it.
 // A QUIC client keeps one connection and retransmits into the silence, so
-// each run starts the core afresh for one connection.
+// each run starts the core afresh for one connection. TUIC runs over QUIC
+// too, but plain quic-go: Go's crypto/tls hello, no Chrome parrot.
+//
+// Port hopping (Hysteria 2's server_ports) gets a range of listeners: every
+// connection dials a port drawn from the range, and one flight goes to one
+// port. The link's own port is a listener of its own, outside the range - a
+// client that lost the range would dial it. Across the runs more than one
+// port has to come up (a client stuck on one: 16^-4 to show by chance).
+// Not the hop itself: a port changes on a timer, 5 s at the shortest, while
+// a handshake into silence gives up after 5 s.
 //
 // --record writes one raw capture as the golden file (after checking that all
 // captures agree with each other): a TLS record, or a QUIC flight's datagrams
@@ -97,6 +106,7 @@ using sovereign::conformance::CanonicalOptions;
 using sovereign::conformance::Canonicalize;
 using sovereign::conformance::ClientHello;
 using sovereign::conformance::Diff;
+using sovereign::conformance::FlightOptions;
 using sovereign::conformance::ParseClientHello;
 using sovereign::conformance::ReadFirstFlight;
 using AnyTLSOutbound = sovereign::adapters::Outbound<sovereign::codegen::option::AnyTLSOutboundOptions>;
@@ -114,7 +124,7 @@ constexpr std::string_view kServerName = "www.ebay.com";
 constexpr std::string_view kShortId = "0123abcd";
 constexpr std::string_view kVlessUuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-enum class Protocol : std::uint8_t { AnyTLS, Vless, Hysteria2 };
+enum class Protocol : std::uint8_t { AnyTLS, Vless, Hysteria2, Tuic };
 
 struct Case {
   std::string_view name;
@@ -122,18 +132,30 @@ struct Case {
   bool reality = false;
   std::string_view fingerprint{};
   CanonicalOptions canonical{};
+  FlightOptions flight{};
   // The link's alpn; empty leaves uTLS's own.
   std::string_view alpn{};
   // Hysteria 2's salamander password; empty: no obfuscation.
   std::string_view obfs{};
+  // Hysteria 2 over a port range (server_ports), from a link's mport.
+  bool hopping = false;
 };
 
-bool OverQuic(const Case& c) { return c.protocol == Protocol::Hysteria2; }
+bool OverQuic(const Case& c) { return c.protocol == Protocol::Hysteria2 || c.protocol == Protocol::Tuic; }
+
+// The hopping case's range: the ports after the link's own one.
+constexpr std::uint16_t kHopPorts = 16;
+// A run count that tells hopping from a client stuck on one port.
+constexpr std::size_t kRunsToSeeHops = 5;
 
 // uTLS HelloFirefox_120's GREASE ECH (u_parrots.go): CandidatePayloadLens
 // {223} plus the 16-byte tag, AES-128-GCM or ChaCha20-Poly1305 per connection.
 constexpr std::array<std::size_t, 1> kFirefoxEchPayloads{239};
 constexpr std::array<std::uint16_t, 2> kFirefoxEchAeads{0x0001, 0x0003};
+
+// quic-go's GREASE transport parameter without a parrot: 27 + 31 * a random
+// byte (internal/wire/transport_parameters.go).
+constexpr std::uint64_t kQuicGoGreaseParameterIdMax = 27 + (31 * 255);
 
 // uTLS chrome permutes its extensions per connection (client_hello.h).
 // VLESS comes from a share link on our side, with a fingerprint that isn't
@@ -176,6 +198,22 @@ constexpr std::array kCases{
          .protocol = Protocol::Hysteria2,
          .canonical = {.extensionOrderRandomized = true, .quicParameterOrderRandomized = true},
          .obfs = "conformance-obfs"},
+    // The way a port hopping link reaches the core: mport, a range of ports.
+    Case{.name = "hysteria2-hop",
+         .protocol = Protocol::Hysteria2,
+         .canonical = {.extensionOrderRandomized = true, .quicParameterOrderRandomized = true},
+         .obfs = "conformance-obfs",
+         .hopping = true},
+    // TUIC: sing-quic dials plain quic-go - Go's own crypto/tls hello, and
+    // quic-go's Initial DCID of a length drawn per connection, its GREASE
+    // parameter's id 1 or 2 bytes. The reference names its alpn (sing-box
+    // has no default for TUIC); our link doesn't, the importer's default has
+    // to be the same h3.
+    Case{.name = "tuic",
+         .protocol = Protocol::Tuic,
+         .canonical = {.quicGreaseParameterIdMax = kQuicGoGreaseParameterIdMax},
+         .flight = {.dcidLengthRandomized = true},
+         .alpn = "h3"},
 };
 
 class Winsock {
@@ -214,17 +252,54 @@ wil::unique_socket Listen(std::uint16_t& port) {
   return s;
 }
 
-// A UDP socket on a loopback port the system picks.
-wil::unique_socket ListenUdp(std::uint16_t& port) {
+// A UDP socket on a loopback port; port 0 lets the system pick one and sets
+// it. An empty socket if the port is taken.
+wil::unique_socket BindUdp(std::uint16_t& port) {
   wil::unique_socket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
-  sockaddr_in address = Loopback(0);
+  sockaddr_in address = Loopback(port);
   int length = sizeof address;
   if (!s || bind(s.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0 ||
       getsockname(s.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-    throw std::runtime_error(std::format("cannot bind a UDP socket on loopback: {}", WSAGetLastError()));
+    return {};
   }
   port = ntohs(address.sin_port);
   return s;
+}
+
+struct UdpListener {
+  wil::unique_socket socket;
+  std::uint16_t port = 0;
+};
+
+// UDP sockets on `count` consecutive loopback ports: the first is the
+// link's own port, the rest a hopping range - or just the one.
+std::vector<UdpListener> ListenUdp(std::size_t count) {
+  constexpr int kAttempts = 20;
+  // Failed attempts stay bound until the end: the system then picks another
+  // first port each time.
+  std::vector<std::vector<UdpListener>> tried;
+  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    std::vector<UdpListener> listeners;
+    std::uint16_t first = 0;
+    wil::unique_socket s = BindUdp(first);
+    if (!s) {
+      break;
+    }
+    listeners.push_back({.socket = std::move(s), .port = first});
+    while (listeners.size() < count && listeners.back().port < UINT16_MAX) {
+      auto port = static_cast<std::uint16_t>(listeners.back().port + 1);
+      wil::unique_socket next = BindUdp(port);
+      if (!next) {
+        break;
+      }
+      listeners.push_back({.socket = std::move(next), .port = port});
+    }
+    if (listeners.size() == count) {
+      return listeners;
+    }
+    tried.push_back(std::move(listeners));
+  }
+  throw std::runtime_error(std::format("cannot bind {} UDP port(s) in a row on loopback: {}", count, WSAGetLastError()));
 }
 
 // A loopback port free right now, for the core's mixed inbound.
@@ -282,6 +357,8 @@ struct Flight {
   std::vector<Bytes> wire;
   std::vector<std::string> shape;
   Bytes record;
+  // The port a QUIC flight went to.
+  std::uint16_t port = 0;
 };
 
 // A connection through the mixed inbound, asking for a tunnel.
@@ -310,49 +387,71 @@ std::vector<Flight> CaptureTls(SOCKET listener, std::uint16_t inboundPort, int r
     if (!record) {
       throw std::runtime_error(std::format("run {}: the first record isn't a TLS handshake", n + 1));
     }
-    flights.push_back({.wire = {*record}, .shape = {}, .record = std::move(*record)});
+    flights.push_back({.wire = {*record}, .shape = {}, .record = std::move(*record), .port = 0});
   }
   return flights;
 }
 
 constexpr std::size_t kMaxDatagram = 65536;
 
-// Whatever an earlier connection left in the socket (its retransmissions, a
+// Whatever an earlier connection left in the sockets (its retransmissions, a
 // CONNECTION_CLOSE as the core stopped).
-void Drain(SOCKET s) {
+void Drain(const std::vector<UdpListener>& listeners) {
   Bytes buffer(kMaxDatagram);
-  WSAPOLLFD poll{.fd = s, .events = POLLRDNORM, .revents = 0};
-  while (WSAPoll(&poll, 1, 0) == 1 &&
-         recv(s, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0) >= 0) {
+  for (const UdpListener& listener : listeners) {
+    WSAPOLLFD poll{.fd = listener.socket.get(), .events = POLLRDNORM, .revents = 0};
+    while (WSAPoll(&poll, 1, 0) == 1 && recv(listener.socket.get(), reinterpret_cast<char*>(buffer.data()),
+                                             static_cast<int>(buffer.size()), 0) >= 0) {
+    }
   }
 }
 
 // Datagrams until their Initial packets hold a whole ClientHello: the first
-// flight. Retransmissions come only after a probe timeout, long after it.
-Flight QuicFlight(SOCKET s, std::string_view obfs, int run) {
+// flight, all to one port of the listeners'. Retransmissions come only after
+// a probe timeout, long after it.
+Flight QuicFlight(const std::vector<UdpListener>& listeners, const Case& c, int run) {
   Flight flight;
+  std::optional<std::size_t> to;
+  std::vector<WSAPOLLFD> polls;
+  polls.reserve(listeners.size());
+  for (const UdpListener& listener : listeners) {
+    polls.push_back({.fd = listener.socket.get(), .events = POLLRDNORM, .revents = 0});
+  }
   Bytes buffer(kMaxDatagram);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWaitMs);
   for (;;) {
     const auto left =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-    WSAPOLLFD poll{.fd = s, .events = POLLRDNORM, .revents = 0};
-    if (left <= 0 || WSAPoll(&poll, 1, static_cast<int>(left)) != 1) {
+    for (WSAPOLLFD& poll : polls) {
+      poll.revents = 0;
+    }
+    if (left <= 0 || WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), static_cast<int>(left)) <= 0) {
       throw std::runtime_error(std::format("run {}: no whole ClientHello in {} datagram(s)", run, flight.wire.size()));
     }
-    const int n = recv(s, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
-    if (n < 0) {
-      throw std::runtime_error(std::format("run {}: recv failed: {}", run, WSAGetLastError()));
-    }
-    flight.wire.emplace_back(buffer.begin(), buffer.begin() + n);
-    auto read = ReadFirstFlight(flight.wire, obfs);
-    if (!read) {
-      throw std::runtime_error(std::format("run {}: {}", run, read.error()));
-    }
-    if (read->clientHello) {
-      flight.shape = std::move(read->shape);
-      flight.record = std::move(*read->clientHello);
-      return flight;
+    for (std::size_t i = 0; i < polls.size(); ++i) {
+      if (polls[i].revents == 0) {
+        continue;
+      }
+      if (to && *to != i) {
+        throw std::runtime_error(std::format("run {}: the first flight went to port {}, then to {}", run,
+                                             listeners[*to].port, listeners[i].port));
+      }
+      to = i;
+      const int n = recv(polls[i].fd, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+      if (n < 0) {
+        throw std::runtime_error(std::format("run {}: recv failed: {}", run, WSAGetLastError()));
+      }
+      flight.wire.emplace_back(buffer.begin(), buffer.begin() + n);
+      auto read = ReadFirstFlight(flight.wire, c.obfs, c.flight);
+      if (!read) {
+        throw std::runtime_error(std::format("run {}: {}", run, read.error()));
+      }
+      if (read->clientHello) {
+        flight.shape = std::move(read->shape);
+        flight.record = std::move(*read->clientHello);
+        flight.port = listeners[i].port;
+        return flight;
+      }
     }
   }
 }
@@ -385,6 +484,17 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
     if (!c.obfs.empty()) {
       outbound["obfs"] = {{"type", "salamander"}, {"password", c.obfs}};
     }
+    if (c.hopping) {
+      outbound.erase("server_port");
+      outbound["server_ports"] = Json::array({std::format("{}:{}", capturePort + 1, capturePort + kHopPorts)});
+    }
+  } else if (c.protocol == Protocol::Tuic) {
+    tls.erase("utls");
+    outbound["type"] = "tuic";
+    outbound["uuid"] = kVlessUuid;
+    outbound["password"] = "conformance";
+    outbound["congestion_control"] = "bbr";
+    outbound["udp_relay_mode"] = "native";
   } else if (c.protocol == Protocol::Vless) {
     outbound["type"] = "vless";
     outbound["uuid"] = kVlessUuid;
@@ -400,11 +510,19 @@ Json PlainOutbound(const Case& c, std::uint16_t capturePort) {
 
 // The outbound the way it reaches Sovereign (see the top of the file).
 Json SovereignOutbound(const Case& c, std::uint16_t capturePort) {
-  if (c.protocol == Protocol::Vless || c.protocol == Protocol::Hysteria2) {
+  if (c.protocol != Protocol::AnyTLS) {
     std::string link;
     if (c.protocol == Protocol::Hysteria2) {
       const std::string obfs = c.obfs.empty() ? "" : std::format("&obfs=salamander&obfs-password={}", c.obfs);
-      link = std::format("hysteria2://conformance@127.0.0.1:{}?sni={}{}#conformance", capturePort, kServerName, obfs);
+      const std::string ports =
+          c.hopping ? std::format("mport={}-{}&", capturePort + 1, capturePort + kHopPorts) : std::string();
+      link = std::format("hysteria2://conformance@127.0.0.1:{}?{}sni={}{}#conformance", capturePort, ports,
+                         kServerName, obfs);
+    } else if (c.protocol == Protocol::Tuic) {
+      // No alpn: see the case.
+      link = std::format(
+          "tuic://{}:conformance@127.0.0.1:{}?sni={}&congestion_control=bbr&udp_relay_mode=native#conformance",
+          kVlessUuid, capturePort, kServerName);
     } else {
       const std::string security =
           c.reality ? std::format("security=reality&pbk={}&sid={}", kRealityPublicKey, kShortId) : "security=tls";
@@ -595,13 +713,16 @@ Flight GoldenFlight(const fs::path& path, const Case& c) {
       throw std::runtime_error("more than one record in " + path.string());
     }
     Bytes record = wire.front();
-    return {.wire = std::move(wire), .shape = {}, .record = std::move(record)};
+    return {.wire = std::move(wire), .shape = {}, .record = std::move(record), .port = 0};
   }
-  auto read = ReadFirstFlight(wire, c.obfs);
+  auto read = ReadFirstFlight(wire, c.obfs, c.flight);
   if (!read || !read->clientHello) {
     throw std::runtime_error(std::format("{}: {}", path.string(), read ? "no whole ClientHello" : read.error()));
   }
-  return {.wire = std::move(wire), .shape = std::move(read->shape), .record = std::move(*read->clientHello)};
+  return {.wire = std::move(wire),
+          .shape = std::move(read->shape),
+          .record = std::move(*read->clientHello),
+          .port = 0};
 }
 
 Canonical CanonicalOf(const Bytes& record, const Case& c) {
@@ -665,19 +786,33 @@ std::vector<Flight> Capture(Driver& driver, const ConfigFor& configFor, const Ca
     driver.Stop();
     return flights;
   }
-  std::uint16_t capturePort = 0;
-  const wil::unique_socket listener = ListenUdp(capturePort);
+  const std::vector<UdpListener> listeners = ListenUdp(c.hopping ? std::size_t{1} + kHopPorts : std::size_t{1});
+  const std::uint16_t capturePort = listeners.front().port;
   std::vector<Flight> flights;
   for (int n = 0; n < runs; ++n) {
-    Drain(listener.get());
+    Drain(listeners);
     const std::uint16_t inboundPort = FreePort();
     driver.Start(configFor(capturePort, inboundPort));
     WaitForPort(inboundPort);
     const wil::unique_socket client = ConnectThrough(inboundPort);
-    flights.push_back(QuicFlight(listener.get(), c.obfs, n + 1));
+    flights.push_back(QuicFlight(listeners, c, n + 1));
     driver.Stop();
+    if (c.hopping && flights.back().port == capturePort) {
+      throw std::runtime_error(std::format("run {}: the flight went to the link's own port {}, not to the range",
+                                           n + 1, capturePort));
+    }
   }
   return flights;
+}
+
+// A hopping client draws a port per connection: the runs can't all have
+// found the same one. Empty if they didn't (or too few runs to tell).
+std::string SamePortEveryRun(const Case& c, const std::vector<Flight>& flights) {
+  if (!c.hopping || flights.size() < kRunsToSeeHops ||
+      !std::ranges::all_of(flights, [&](const Flight& f) { return f.port == flights.front().port; })) {
+    return {};
+  }
+  return std::format("every run dialed port {} of the {} in the range", flights.front().port, kHopPorts);
 }
 
 struct Options {
@@ -755,6 +890,10 @@ int Run(const Options& o) {
   // missing a mask and no comparison with anything else means much.
   if (Report(flights.front(), flights, c, "run 1") != 0) {
     std::cout << "FAIL: the client's own connections don't canonicalize equal\n";
+    return 1;
+  }
+  if (const std::string stuck = SamePortEveryRun(c, flights); !stuck.empty()) {
+    std::cout << "FAIL: no port hopping: " << stuck << "\n";
     return 1;
   }
 

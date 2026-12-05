@@ -30,12 +30,28 @@ file(READ "${SOVEREIGN_SINGBOX_LDFLAGS_FILE}" SOVEREIGN_SINGBOX_LDFLAGS)
 string(STRIP "${SOVEREIGN_SINGBOX_LDFLAGS}" SOVEREIGN_SINGBOX_LDFLAGS)
 file(STRINGS "${SOVEREIGN_SINGBOX_VERSION_FILE}" SOVEREIGN_SINGBOX_TAG LIMIT_COUNT 1)
 string(REGEX REPLACE "^v" "" SOVEREIGN_SINGBOX_VERSION "${SOVEREIGN_SINGBOX_TAG}")
+# And with the same Go release: upstream's release workflow names it
+# (.github/workflows/build.yml, go-version), and the go command fetches that
+# toolchain (GOTOOLCHAIN) whatever Go is on PATH. Where uTLS isn't on - TUIC,
+# TLS without a fingerprint - the ClientHello is Go's own crypto/tls, and it
+# changes between Go releases: 1.27 offers ML-DSA signatures, 1.26 doesn't
+# (conformance-*-tuic). Unpinned, the DLL was built with go.mod's minimum,
+# go1.27.0, without 1.27's later security fixes. The first build downloads it.
+set(SOVEREIGN_SINGBOX_WORKFLOW_FILE "${SOVEREIGN_SINGBOX_DIR}/.github/workflows/build.yml")
+file(STRINGS "${SOVEREIGN_SINGBOX_WORKFLOW_FILE}" goVersions REGEX "^[ \t]*go-version:")
+list(TRANSFORM goVersions REPLACE "^[ \t]*go-version:[ \t]*([^ \t]*).*$" "\\1")
+list(REMOVE_DUPLICATES goVersions)
+if (NOT goVersions MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  message(FATAL_ERROR "${SOVEREIGN_SINGBOX_WORKFLOW_FILE}: expected one exact go-version, got '${goVersions}'")
+endif()
+set(SOVEREIGN_GO_TOOLCHAIN "go${goVersions}" CACHE INTERNAL "The Go release upstream builds the pinned sing-box with")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${SOVEREIGN_SINGBOX_TAGS_FILE}" "${SOVEREIGN_SINGBOX_LDFLAGS_FILE}" "${SOVEREIGN_SINGBOX_VERSION_FILE}")
+  "${SOVEREIGN_SINGBOX_TAGS_FILE}" "${SOVEREIGN_SINGBOX_LDFLAGS_FILE}" "${SOVEREIGN_SINGBOX_VERSION_FILE}"
+  "${SOVEREIGN_SINGBOX_WORKFLOW_FILE}")
 
 add_custom_command(
   OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sovereign-gocore.dll"
-  COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1
+  COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 GOTOOLCHAIN=${SOVEREIGN_GO_TOOLCHAIN}
           ${SOVEREIGN_GO_EXECUTABLE} build -buildmode=c-shared -trimpath
           -tags "${SOVEREIGN_GOCORE_TAGS}"
           "-ldflags=-X 'github.com/sagernet/sing-box/constant.Version=${SOVEREIGN_SINGBOX_VERSION}' ${SOVEREIGN_SINGBOX_LDFLAGS} -s -w -buildid="
@@ -43,7 +59,8 @@ add_custom_command(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/gocore"
   DEPENDS ${SOVEREIGN_GOCORE_SOURCES} "${CMAKE_SOURCE_DIR}/gocore/go.mod" "${CMAKE_SOURCE_DIR}/gocore/go.sum"
           "${SOVEREIGN_SINGBOX_TAGS_FILE}" "${SOVEREIGN_SINGBOX_LDFLAGS_FILE}" "${SOVEREIGN_SINGBOX_VERSION_FILE}"
-  COMMENT "Building sovereign-gocore.dll (Go c-shared)"
+          "${SOVEREIGN_SINGBOX_WORKFLOW_FILE}"
+  COMMENT "Building sovereign-gocore.dll (Go c-shared, ${SOVEREIGN_GO_TOOLCHAIN})"
   VERBATIM
 )
 add_custom_target(sovereign_gocore_dll DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/sovereign-gocore.dll")

@@ -30,7 +30,7 @@ add_dependencies(conformance-harness sovereign_gocore_dll)
 set(SOVEREIGN_REFERENCE_SINGBOX "" CACHE FILEPATH
     "The pinned official sing-box release binary, the conformance reference; empty skips its tests")
 set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox vless-tls-chrome-http11
-    hysteria2 hysteria2-salamander)
+    hysteria2 hysteria2-salamander hysteria2-hop tuic)
 if (NOT SOVEREIGN_ENABLE_ASAN)
   foreach(case IN LISTS conformanceCases)
     add_test(NAME conformance-gocore-${case}

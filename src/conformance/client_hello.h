@@ -59,6 +59,12 @@ struct CanonicalOptions {
   // available versions - v1 and a GREASE one - in either order (quic-go's
   // ChromeParrot does the same). On: both orders are compared sorted.
   bool quicParameterOrderRandomized = false;
+  // quic-go without a fingerprint (TUIC) draws its GREASE transport
+  // parameter's id as 27 + 31 * one random byte and writes it in the fewest
+  // bytes: 1 for 27 and 58, 2 for the rest. Zero: the id's varint width is
+  // compared as is (Chrome's are 8 bytes, always). Otherwise the id must be
+  // at most this, in the fewest bytes, and its width is masked.
+  std::uint64_t quicGreaseParameterIdMax = 0;
   // GREASE ECH picks per connection what the fingerprint allows (uTLS's
   // GREASEEncryptedClientHelloExtension, its Candidate* fields in
   // u_parrots.go). Empty: BoringSSL's - Chrome's - rule, the payload a

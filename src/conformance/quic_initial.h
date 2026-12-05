@@ -66,6 +66,15 @@ std::expected<std::vector<std::uint8_t>, std::string> RemoveSalamander(std::span
 // packet type or version, a frame an Initial can't carry, a bad tag - errors.
 std::expected<std::vector<InitialPacket>, std::string> OpenClientInitials(std::span<const std::uint8_t> datagram);
 
+// What a client draws per connection in a flight's shape.
+struct FlightOptions {
+  // quic-go's own Initial DCID is 8 to 20 bytes, drawn per connection
+  // (Chrome, and quic-go parroting it, sends 8). The shape then holds the
+  // range, checked, instead of the length - and no Length field: it is the
+  // packet's size less its header, the DCID with it.
+  bool dcidLengthRandomized = false;
+};
+
 struct FirstFlight {
   // One line per datagram and per packet, every field a client fixes by
   // design: sizes, header bytes, ID lengths (the IDs themselves are random
@@ -83,6 +92,7 @@ struct FirstFlight {
 // inconsistently, doesn't start with a ClientHello, or runs past it is an
 // error.
 std::expected<FirstFlight, std::string> ReadFirstFlight(std::span<const std::vector<std::uint8_t>> datagrams,
-                                                        std::string_view salamanderPassword);
+                                                        std::string_view salamanderPassword,
+                                                        const FlightOptions& options = {});
 
 }  // namespace sovereign::conformance

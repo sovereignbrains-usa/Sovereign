@@ -345,7 +345,11 @@ std::expected<std::vector<InitialPacket>, std::string> OpenClientInitials(std::s
 }
 
 std::expected<FirstFlight, std::string> ReadFirstFlight(std::span<const std::vector<std::uint8_t>> datagrams,
-                                                        std::string_view salamanderPassword) {
+                                                        std::string_view salamanderPassword,
+                                                        const FlightOptions& options) {
+  // quic-go's range for its own Initial DCID (protocol.GenerateConnectionIDForInitial).
+  constexpr std::size_t kRandomDcidMin = 8;
+  constexpr std::size_t kRandomDcidMax = 20;
   FirstFlight flight;
   CryptoStream stream;
   std::optional<Bytes> dcid;
@@ -376,11 +380,21 @@ std::expected<FirstFlight, std::string> ReadFirstFlight(std::span<const std::vec
       for (const std::uint8_t type : p.frameTypes) {
         frames.insert(FrameName(type));
       }
+      std::string dcidLength = std::format("{}", p.dcid.size());
+      std::string length = std::format("Length {} ({}-byte varint)", p.length, p.lengthWidth);
+      if (options.dcidLengthRandomized) {
+        if (p.dcid.size() < kRandomDcidMin || p.dcid.size() > kRandomDcidMax) {
+          return std::unexpected(std::format("datagram {}: a DCID of {} bytes, not {} to {}", n + 1, p.dcid.size(),
+                                             kRandomDcidMin, kRandomDcidMax));
+        }
+        dcidLength = std::format("{}-{}", kRandomDcidMin, kRandomDcidMax);
+        length = std::format("Length ({}-byte varint)", p.lengthWidth);
+      }
       flight.shape.push_back(std::format(
           "  Initial {} bytes: first byte {:02x}, version {:#010x}, DCID {} bytes, SCID {} bytes, token {} bytes, "
-          "Length {} ({}-byte varint), packet number {} ({} bytes), frames {}",
-          p.size, p.firstByte, p.version, p.dcid.size(), p.scid.size(), p.token.size(), p.length, p.lengthWidth,
-          p.packetNumber, p.packetNumberLength, Join(frames)));
+          "{}, packet number {} ({} bytes), frames {}",
+          p.size, p.firstByte, p.version, dcidLength, p.scid.size(), p.token.size(), length, p.packetNumber,
+          p.packetNumberLength, Join(frames)));
       for (const CryptoData& piece : p.crypto) {
         if (auto added = stream.Add(piece); !added) {
           return std::unexpected(std::format("datagram {}: {}", n + 1, added.error()));

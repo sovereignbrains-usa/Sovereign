@@ -71,21 +71,38 @@ const std::vector<Bytes>& Salamander() {
   return captures;
 }
 
+// The same with port hopping: every connection to its own port of the range.
+const std::vector<Bytes>& Hopping() {
+  static const std::vector<Bytes> captures = Captures("hysteria2-hop");
+  return captures;
+}
+
+// TUIC: plain quic-go and Go's crypto/tls, no fingerprint - fixed extension
+// and transport parameter order.
+const std::vector<Bytes>& Tuic() {
+  static const std::vector<Bytes> captures = Captures("tuic");
+  return captures;
+}
+
 constexpr CanonicalOptions kChrome{.extensionOrderRandomized = true};
 constexpr CanonicalOptions kChromeQuic{.extensionOrderRandomized = true, .quicParameterOrderRandomized = true};
 // As in harness.cpp: uTLS HelloFirefox_120's GREASE ECH candidates.
 constexpr std::array<std::size_t, 1> kFirefoxEchPayloads{239};
 constexpr std::array<std::uint16_t, 2> kFirefoxEchAeads{0x0001, 0x0003};
 constexpr CanonicalOptions kFirefox{.echPayloadLengths = kFirefoxEchPayloads, .echAeads = kFirefoxEchAeads};
+// As in harness.cpp: plain quic-go's GREASE transport parameter id.
+constexpr CanonicalOptions kQuicGo{.quicGreaseParameterIdMax = 27 + (31 * 255)};
 
 struct FixtureSet {
   const std::vector<Bytes>* captures;
   CanonicalOptions options;
 };
 
-std::array<FixtureSet, 5> AllSets() {
-  return {FixtureSet{&Reality(), kChrome}, FixtureSet{&Tls(), kChrome}, FixtureSet{&Firefox(), kFirefox},
-          FixtureSet{&Hysteria2(), kChromeQuic}, FixtureSet{&Salamander(), kChromeQuic}};
+std::array<FixtureSet, 7> AllSets() {
+  return {FixtureSet{&Reality(), kChrome},        FixtureSet{&Tls(), kChrome},
+          FixtureSet{&Firefox(), kFirefox},       FixtureSet{&Hysteria2(), kChromeQuic},
+          FixtureSet{&Salamander(), kChromeQuic}, FixtureSet{&Hopping(), kChromeQuic},
+          FixtureSet{&Tuic(), kQuicGo}};
 }
 
 constexpr std::uint16_t kEch = 0xFE0D;
@@ -209,6 +226,27 @@ void TestHysteria2() {
     anyParameterDifference = anyParameterDifference || Mentions(other, "quic_transport_parameters");
   }
   CHECK(anyParameterDifference);
+}
+
+// Port hopping moves the packets, not the hello. TUIC's hello is Go's own:
+// no GREASE anywhere, not Hysteria 2's chrome parrot; its order is fixed and
+// compared strictly.
+void TestHoppingAndTuic() {
+  CHECK(Diff(CanonicalOf(Salamander()[0], kChromeQuic).hello, CanonicalOf(Hopping()[0], kChromeQuic).hello).empty());
+
+  const Canonical tuic = CanonicalOf(Tuic()[0], kQuicGo);
+  CHECK(tuic.violations.empty());
+  CHECK(!Diff(CanonicalOf(Hysteria2()[0], kChromeQuic).hello, tuic.hello).empty());
+  const auto parsed = ParseClientHello(Tuic()[0]);
+  CHECK(parsed.has_value());
+  bool anyGrease = false;
+  bool parameters = false;
+  for (const Extension& e : parsed ? parsed->extensions : std::vector<Extension>{}) {
+    anyGrease = anyGrease || IsGrease(e.type);
+    parameters = parameters || e.type == kQuicTransportParameters;
+  }
+  CHECK(!anyGrease);
+  CHECK(parameters);
 }
 
 // Flip every byte of a capture, one at a time. The flips that go unnoticed
@@ -359,9 +397,11 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestOrderIsComparedUnlessRandomized();
     TestRealityVersusTls();
     TestHysteria2();
+    TestHoppingAndTuic();
     TestEveryUnmaskedByteIsCompared(Reality(), kChrome);
     TestEveryUnmaskedByteIsCompared(Firefox(), kFirefox);
     TestEveryUnmaskedByteIsCompared(Hysteria2(), kChromeQuic);
+    TestEveryUnmaskedByteIsCompared(Tuic(), kQuicGo);
     TestTruncationIsRejected();
     TestEchPayloadRule();
     TestFirefoxEch();

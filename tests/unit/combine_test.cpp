@@ -170,6 +170,31 @@ void TestChain() {
   CHECK(!Tagged(b, "stls").is_null() && Tagged(b, "SS-TLS")["detour"] == "stls");
   const auto autoMembers = Members(b, "auto");
   CHECK(std::find(autoMembers.begin(), autoMembers.end(), "stls") == autoMembers.end());
+
+  // The Shadowsocks switched off takes its ShadowTLS along: alone the link
+  // carries nothing, and was offered as a server "ShadowTLS" that never
+  // answers (05.12.2026) - in the first configuration's frame and from a
+  // configuration giving servers (the client's own frame does that).
+  const auto ssOff = CombineConfigs({{"A", frame.dump(), {"SS-TLS"}}});
+  const json s = Parsed(ssOff);
+  Checked().emplace_back("chain-outer-off", ssOff.config.value_or("{}"));
+  CHECK(Tagged(s, "SS-TLS").is_null() && Tagged(s, "stls").is_null());
+  CHECK(Members(s, "proxy") == std::vector<std::string>({"auto", "NL", "FI"}));
+  const auto partOff = CombineConfigs({{"A", Frame(), {}}, {"B", frame.dump(), {"SS-TLS"}}});
+  const json p = Parsed(partOff);
+  Checked().emplace_back("chain-outer-off-part", partOff.config.value_or("{}"));
+  CHECK(Tagged(p, "SS-TLS").is_null() && Tagged(p, "stls").is_null());
+  for (const char* group : {"proxy", "auto"}) {
+    const auto offered = Members(p, group);
+    CHECK(std::find(offered.begin(), offered.end(), "stls") == offered.end());
+    CHECK(std::find(offered.begin(), offered.end(), "NL · B") != offered.end());
+  }
+  // Offered by a group as it is, the inner link stays when its outer is off.
+  ordered_json offered = frame;
+  offered["outbounds"][0]["outbounds"].push_back("stls");
+  const json k = Parsed(CombineConfigs({{"A", offered.dump(), {"SS-TLS"}}}));
+  CHECK(!Tagged(k, "stls").is_null());
+  CHECK(Members(k, "proxy") == std::vector<std::string>({"auto", "NL", "FI", "stls"}));
 }
 
 // A configuration connecting through another (ProfileConfig::via): the other's

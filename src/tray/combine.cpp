@@ -61,10 +61,41 @@ std::vector<std::string> Members(const Json& group) {
   return members;
 }
 
+// The servers other servers go through ("detour"): a chain's inner links, a
+// ShadowTLS under Shadowsocks. They carry nothing of their own, so they're
+// never offered (selector, "Авто", lists) - they only stay in the config.
+std::set<std::string> HopTags(Json& config) {
+  std::set<std::string> servers;
+  std::set<std::string> detours;
+  for (const char* name : kLists) {
+    if (Json* list = List(config, name)) {
+      for (const Json& o : *list) {
+        if (IsServer(o) && !Tag(o).empty()) {
+          servers.insert(Tag(o));
+          if (const std::string detour = Str(o, "detour"); !detour.empty() && detour != Tag(o)) {
+            detours.insert(detour);
+          }
+        }
+      }
+    }
+  }
+  std::set<std::string> hops;
+  for (const std::string& detour : detours) {
+    if (servers.contains(detour)) {
+      hops.insert(detour);
+    }
+  }
+  return hops;
+}
+
 // Takes `removed`'s outbounds and endpoints out, and with them whatever can't
 // work without them: outbounds chained through one (detour) and groups left
-// empty. `removed` grows by those.
+// empty - and whatever is left without them: a chain's inner link nothing
+// goes through any more (a ShadowTLS whose Shadowsocks is off would be
+// offered as a server of its own, one that can never answer, 05.12.2026).
+// `removed` grows by those.
 void Remove(Json& config, std::set<std::string>& removed) {
+  const std::set<std::string> hops = HopTags(config);
   for (bool changed = true; changed;) {
     changed = false;
     for (const char* name : kLists) {
@@ -101,6 +132,31 @@ void Remove(Json& config, std::set<std::string>& removed) {
             o.erase("default");
           }
         }
+      }
+    }
+    // Inner links still used: something left goes through it, or a group
+    // offers it as it is (then the config meant it as a server too).
+    std::set<std::string> used;
+    for (const char* name : kLists) {
+      if (const Json* list = List(config, name)) {
+        for (const Json& o : *list) {
+          if (removed.contains(Tag(o))) {
+            continue;
+          }
+          if (const std::string detour = Str(o, "detour"); !detour.empty()) {
+            used.insert(detour);
+          }
+          if (IsGroup(o)) {
+            for (const std::string& member : Members(o)) {
+              used.insert(member);
+            }
+          }
+        }
+      }
+    }
+    for (const std::string& hop : hops) {
+      if (!used.contains(hop) && removed.insert(hop).second) {
+        changed = true;
       }
     }
   }
@@ -192,33 +248,6 @@ std::set<std::string> AllTags(Json& config) {
     }
   }
   return tags;
-}
-
-// The servers other servers go through ("detour"): a chain's inner links, a
-// ShadowTLS under Shadowsocks. They carry nothing of their own, so they're
-// never offered (selector, "Авто", lists) - they only stay in the config.
-std::set<std::string> HopTags(Json& config) {
-  std::set<std::string> servers;
-  std::set<std::string> detours;
-  for (const char* name : kLists) {
-    if (Json* list = List(config, name)) {
-      for (const Json& o : *list) {
-        if (IsServer(o) && !Tag(o).empty()) {
-          servers.insert(Tag(o));
-          if (const std::string detour = Str(o, "detour"); !detour.empty() && detour != Tag(o)) {
-            detours.insert(detour);
-          }
-        }
-      }
-    }
-  }
-  std::set<std::string> hops;
-  for (const std::string& detour : detours) {
-    if (servers.contains(detour)) {
-      hops.insert(detour);
-    }
-  }
-  return hops;
 }
 
 // The servers to offer; `withHops`: the chains' inner links too.

@@ -2775,7 +2775,22 @@ class Painter {
       back.tip = L"Назад (Esc)";
       l.items.push_back(std::move(back));
       constexpr float kTitleLeft = 44;
-      const float room = right - 8 - kTitleLeft - (head.hint.empty() ? 0.0f : 6 + kHint) - (4 + kKey);
+      // The page's name before the keys that are elsewhere too (05.12.2026, 360 wide: "Серверы" had 24
+      // of its 70, "Подписки и серверы" 132 of 162): the update's arrow goes first - the main screen and
+      // the settings have it - then the "?", its words the name's tip. Only where that makes it fit.
+      bool hinted = !head.hint.empty();
+      const auto titleRoom = [&] { return right - 8 - kTitleLeft - (hinted ? 6 + kHint : 0.0f) - (4 + kKey); };
+      if (const float want = std::ceil(TextWidth(head.title, heading_.get())); want > titleRoom()) {
+        const float spare = (update ? kKey : 0.0f) + (hinted ? 6 + kHint : 0.0f);
+        if (want <= titleRoom() + spare) {
+          if (update) {
+            update.reset();
+            right += kKey;
+          }
+          hinted = hinted && want <= titleRoom();
+        }
+      }
+      const float room = titleRoom();
       std::wstring title = head.title;
       if (head.rename >= 0 && std::ceil(TextWidth(title, heading_.get())) > room) {
         title = L"Конфигурация";
@@ -2783,16 +2798,18 @@ class Painter {
       }
       const float titleWidth = std::min(std::ceil(TextWidth(title, heading_.get())), std::max(room, 0.0f));
       // The report after the name and its "?".
-      placeReport(kTitleLeft + titleWidth + 4 + (head.hint.empty() ? 0.0f : 2 + kHint), right - 4);
+      placeReport(kTitleLeft + titleWidth + 4 + (hinted ? 2 + kHint : 0.0f), right - 4);
       Item named = Make(Kind::Title, {kTitleLeft, 0, kTitleLeft + titleWidth + 4, kCaption}, title);
       named.scrolls = false;
       if (head.rename >= 0) {  // a click on the name renames it
         named.action = ItemAction::EditName;
         named.index = head.rename;
         named.tip = L"Нажми, чтобы переименовать";
+      } else if (!hinted) {
+        named.tip = head.hint;  // the "?" gave way: its words on the name
       }
       l.items.push_back(std::move(named));
-      if (!head.hint.empty()) {
+      if (hinted) {
         AddHint(l, kTitleLeft + titleWidth + 6, kCaption / 2, head.hint, false);
       }
     } else {
@@ -3563,6 +3580,11 @@ class Painter {
       // speed's (his screenshot, 03.12.2026); folded, nothing is under it and it stays at the right.
       const UiDelay noDelay{};
       const UiDelay& headDelay = shown < c.delays.size() ? c.delays[shown] : noDelay;
+      // A server that doesn't answer and isn't placed (its lookup goes through it): no figure at the
+      // right - "нет ответа" there over "не отвечает" under the name said it twice and cut the name
+      // at 360 ("REALITY · Германия", 05.12.2026); why it fails stays under the name in the verdict's
+      // colour (DrawItem), open - its ways say it.
+      head.warn = facts.empty() && headDelay.state == UiDelay::State::Failed;
       const float detailWidth = (x1 - 4) - (x0 + 4) - 42 - 12;
       if (expanded && !head.detail.empty()) {
         if (const std::wstring label = DelayLabel(headDelay, c.delaysDetailed);
@@ -3855,7 +3877,7 @@ class Painter {
     // The figure's own width, right-aligned at one edge: a column of 80 for "310 мс" cut the names
     // of the 360-wide window ("AnyTLS · Финлянд…", 04.12.2026).
     float figure = 0;
-    if (!it.figureInline && it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
+    if (!it.figureInline && !it.warn && it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
       const std::wstring label = DelayLabel(c.delays[static_cast<std::size_t>(it.index)], c.delaysDetailed);
       figure = label.empty() ? 0.0f : std::ceil(TextWidthNumbers(label, delay_.get())) + 2;
     }
@@ -5837,12 +5859,18 @@ class Painter {
         // The server's name a step over its ways' (heading_ over body_): the card's head, not a row.
         k.Text(it.text, heading_.get(), {head.line.left + 42, head.line.top, head.nameRight, head.line.bottom}, primary);
         const D2D1_RECT_F under{r.left + 42, head.mid + 2, r.right - 12, r.bottom - 4};
+        // `warn`: it doesn't answer and isn't placed - why, under the name in the figure's colour, no figure.
+        const UiDelay* headDelay =
+            it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size() ? &c.delays[static_cast<std::size_t>(it.index)] : nullptr;
         if (!it.detail.empty()) {
+          const D2D1_COLOR_F detailInk = it.warn && headDelay != nullptr && !headDelay->stale && c.canTestDelays
+                                             ? FromColorRef(ui::DelayColor(*headDelay))
+                                             : secondary;
           k.Text(it.figureInline ? it.detail + L" · " : it.detail, it.stacked ? captionWrap_.get() : caption_.get(),
-                 under, secondary);
+                 under, detailInk);
         }
-        if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
-          const UiDelay& delay = c.delays[static_cast<std::size_t>(it.index)];
+        if (headDelay != nullptr && !it.warn) {
+          const UiDelay& delay = *headDelay;
           const std::wstring label = DelayLabel(delay, c.delaysDetailed);
           // A round before's or with the VPN off: the figure is what it was - grey, not a verdict.
           const D2D1_COLOR_F ink = delay.stale || !c.canTestDelays ? secondary : FromColorRef(ui::DelayColor(delay));
@@ -8007,7 +8035,9 @@ struct MainWindow::Impl {
     }
     switch (command) {
       case kMenuTestDelays:
-        reorderAfterTest = true;
+        // Only a round that starts: one asked for with the VPN off stayed set and the next round of
+        // its own re-sorted the list under his pointer.
+        reorderAfterTest = reorderAfterTest || content.canTestDelays;
         onCommand(UiCommand::TestDelays, args);
         break;
       case kMenuCheckProtection:
@@ -8225,8 +8255,8 @@ struct MainWindow::Impl {
     ClientToScreen(hwnd, &anchor);
     args.anchor = anchor;
     const bool addKey = item.kind == Kind::Chip && !item.glyph.empty();  // an add key: the keys roll back after it
-    if (item.command == UiCommand::TestDelays) {
-      reorderAfterTest = true;  // asked for: its end re-sorts the servers (Update)
+    if (item.command == UiCommand::TestDelays && content.canTestDelays) {
+      reorderAfterTest = true;  // asked for and started: its end re-sorts the servers (Update)
     }
     onCommand(item.command, args);  // (it may lay the page out anew: `item` is not used past it)
     if (addKey && addOpen) {

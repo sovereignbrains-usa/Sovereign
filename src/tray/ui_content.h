@@ -377,7 +377,11 @@ struct UiContent {
   std::wstring exitCountryName;         // "Нидерланды" - the system's name for it
   bool exitPending = false;             // being looked up
   bool hideExitIp = false;              // the country only
-  bool delaysDetailed = false;          // latency in full (DelayLabel, DelayDimDigits)
+  // The servers' page in full: a server's address, hoster and provider, every
+  // site's mark (else only those that don't open), the ways' games and speed
+  // columns with "замерить" and their notes, latency with ± (DelayLabel,
+  // DelayDimDigits) and the line without the VPN at the bottom.
+  bool delaysDetailed = false;
   bool routeDetailed = false;           // the routing board with "сейчас: …" and the blocked counts (else the scheme alone)
   // The order the servers' page shows them in, indices into protocols (the
   // window's own: kept through a test, while every figure is "…"); empty:
@@ -727,8 +731,9 @@ inline WayTone WayToneOf(const UiDelay& delay) {
   return delay.failedRecently || delay.loss >= 10 ? WayTone::Warn : WayTone::Ok;
 }
 
-// What's wrong with a way, in words, under it; empty when nothing is.
-inline std::wstring WayNote(const UiDelay& delay) {
+// What's wrong with a way, in words, under it; empty when nothing is. With `detailed` ("Подробно")
+// also what goes with its games and speed columns: that games go by it, the speed run's failure.
+inline std::wstring WayNote(const UiDelay& delay, bool detailed) {
   if (delay.state == UiDelay::State::Failed) {
     return ShortDelayError(delay.error);
   }
@@ -741,13 +746,13 @@ inline std::wstring WayNote(const UiDelay& delay) {
     if (delay.loss >= 10) {
       add(std::format(L"теряет {}% запросов", delay.loss));
     }
-    if (delay.udpWay) {
+    if (delay.udpWay && detailed) {
       // Games through a stream: the figure is a calm line's, a lossy one stutters (04.12.2026).
       add(delay.udpInTcp ? L"игры и звонки идут через него, UDP внутри TCP — при потерях подвисает"
                          : L"игры и звонки идут через него");
     }
   }
-  if (!delay.speedError.empty()) {  // said plainly already (main.cpp ContentFrom)
+  if (!delay.speedError.empty() && detailed) {  // said plainly already (main.cpp ContentFrom)
     add(L"замер не вышел: " + delay.speedError);
   }
   return text;

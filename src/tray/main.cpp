@@ -5291,11 +5291,15 @@ std::optional<int> ChooseRefreshPeriod(HWND window, POINT at, const View::Profil
   }
   return std::nullopt;
 }
-// A country's name as the system says it ("Нидерланды" on a Russian
-// Windows); the code itself if it doesn't know it.
+// A country's name in Russian, as everything else on the window: from the
+// client's own table first ("Германия" even on an English Windows, beside a
+// Russian city), else as the system says it; the code itself if neither knows it.
 std::wstring CountryName(const std::wstring& code) {
   if (code.size() != 2) {
     return code;
+  }
+  if (std::wstring own = Widen(sovereign::tray::CountryName(Narrow(code))); own != code) {
+    return own;
   }
   // Windows 10 1709+, and the SDK declares it only when built for that:
   // looked up at run time instead.

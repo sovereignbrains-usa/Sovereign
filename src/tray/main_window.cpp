@@ -351,6 +351,7 @@ struct Item {
   bool loud = false;    // an Instrument's detail in white: it tells what's wrong
   bool ring = false;    // a server's head (Choice) Auto runs on: its dot a ring with a point, not filled
   bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
+  bool fewSites = false;  // a server's head (Choice): only the marks of sites that don't open (HeadSites)
   int badge = 0;        // a way's (Way) word after its name: 0 none, 1 "сейчас" (Auto's pick, the VPN on), 2 "закреплён"
 };
 
@@ -1583,11 +1584,17 @@ class Painter {
           need = TextWidth(it.text, heading_.get());
           break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
-          const WayWords words = PlaceWay(it, w);
-          room = words.stacked ? w - kWayLeft - kWayRight : w - kWayLeft - WayColumnsWidth() - 8;
+          const WayWords words = PlaceWay(it, w, content.delaysDetailed);
+          room = words.stacked ? w - kWayLeft - kWayRight : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
           const float line = words.nameWidth + (words.badgeWidth > 0 ? 8 + words.badgeWidth : 0.0f) +
                              (words.noteLine == 0 && words.noteWidth > 0 ? 8 + words.noteWidth : 0.0f);
-          need = std::max(line, words.noteLine == 2 ? words.noteWidth : 0.0f) - 2;
+          need = line - 2;
+          // A note on a line of its own has the row's whole width: checked there if it overflows more.
+          if (const float whole = w - kWayLeft - kWayRight;
+              words.noteLine == 2 && words.noteWidth - 2 - whole > need - room) {
+            room = whole;
+            need = words.noteWidth - 2;
+          }
           break;
         }
         case Kind::Link: room = w; need = TextWidthNumbers(it.text, trailing_.get()); break;
@@ -2022,21 +2029,24 @@ class Painter {
       case UiPage::Overview: return {};
       case UiPage::Servers:
         return {L"Серверы",
-                L"Флаг и провайдер — где сервер на самом деле: его выход, узнанный через него самого, а не то, "
-                L"что написано в названии. Значки сайтов у сервера: в цвете — открывается, бледный — не ответил, "
-                L"перечёркнут красным — не пускает с этого сервера.\n\nВ карточке сервера — способы до него. "
+                L"Флаг и страна — где сервер на самом деле (с «Подробно» — и провайдер): его выход, узнанный "
+                L"через него самого, а не то, что написано в названии. Значки сайтов у сервера: в цвете — "
+                L"открывается, бледный — не ответил, перечёркнут красным — не пускает с этого сервера; без "
+                L"«Подробно» (и когда имени не хватает места) — только те, что не открываются.\n\nВ карточке сервера — способы до него. "
                 L"Точка: зелёная — работает, жёлтая — с перебоями, красная — не проходит, серая — ещё не "
                 L"проверен. «сейчас» в рамке — трафик идёт через него, его выбрало Авто; «закреплён» — выбран "
                 L"тобой, Авто выключено. Щелчок по способу закрепляет его.\n\nСтолбцы: «Открытие» — сколько новый "
-                L"сайт ждёт первого ответа, по нему и порядок способов; «Игры» — насколько ровно идут "
-                L"UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его запускает "
-                L"«замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у сервера — "
-                L"медиана нескольких запросов через уже открытое соединение, округлённая до 5 мс.\n\nКлючи в "
-                L"заголовке: «Проверить задержку» — замерить все заново; «Подробные замеры» — разброс задержки (±), "
-                L"цифры, в которых замер не уверен, бледнее; «Авто» — берёт сервер с лучшей задержкой и "
-                L"стабильностью: с переставшего отвечать уходит сразу, а на просто более быстрый — когда тот "
-                L"заметно быстрее два замера подряд.\n\n«Без VPN» внизу — твоя линия напрямую, для сравнения; это "
-                L"не режим.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
+                L"сайт ждёт первого ответа, по нему и порядок способов. С «Подробно» ещё два: «Игры» — насколько "
+                L"ровно идут UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его "
+                L"запускает «замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у "
+                L"сервера — медиана нескольких запросов через уже открытое соединение, округлённая до 5 мс; с "
+                L"«Подробно» — точная, с разбросом (±).\n\n"
+                L"Ключи в заголовке: «Проверить задержку» — замерить все заново; «Подробно» — показать всё: адрес, "
+                L"хостинг и провайдера сервера, все значки сайтов, «Игры» и «Скорость», разброс задержки (±) — "
+                L"цифры, в которых замер не уверен, бледнее, — и внизу «Без VPN»: твою линию напрямую, для "
+                L"сравнения (это не режим); «Авто» — берёт сервер с лучшей задержкой и стабильностью: с "
+                L"переставшего отвечать уходит сразу, а на просто более быстрый — когда тот заметно быстрее два "
+                L"замера подряд.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
                 L"постоянную."};
       case UiPage::Subscription:
         // Two tabs (12.11.2026): what services gave, and VPS of one's own.
@@ -2213,7 +2223,7 @@ class Painter {
                  L"закрывает. Включишь VPN — всё пойдёт по ней.";
       l.items.push_back(std::move(note));
       if (c.hasConfig) {  // (nothing to run: the key would do nothing)
-        const float keyWidth = std::ceil(TextWidth(turnOn, trailing_.get())) + 2;
+        const float keyWidth = std::ceil(TextWidthNumbers(turnOn, trailing_.get())) + 2;
         float keyX = left + saidWidth + 8;
         if (keyX + keyWidth > x1) {  // narrow: under it, by the words
           keyX = left + kMutedLamp;
@@ -2289,7 +2299,7 @@ class Painter {
       // back on - nothing else on the page did (20.11.2026, the routing page's audit).
       const bool warpIdle = id == kBucketWarp && !r.warp && !aside.empty();
       const std::wstring turnOn = L"включить";
-      const float turnOnWidth = warpIdle ? std::ceil(TextWidth(turnOn, trailing_.get())) + 2 : 0.0f;
+      const float turnOnWidth = warpIdle ? std::ceil(TextWidthNumbers(turnOn, trailing_.get())) + 2 : 0.0f;
       const auto turnOnKey = [&](float kx, float ky) {
         Item key = CommandItem(Kind::Link, {kx, ky, kx + turnOnWidth, ky + 22}, turnOn, nullptr, UiCommand::ToggleWarp);
         key.tip = L"Включить WARP: то, что в этом списке, снова пойдёт через него";
@@ -2501,7 +2511,7 @@ class Painter {
             text += L" и";
           }
           const float used = std::ceil(TextWidth(text, caption_.get())) + 4 +
-                             (more.empty() ? 0.0f : std::ceil(TextWidth(more, trailing_.get())));
+                             (more.empty() ? 0.0f : std::ceil(TextWidthNumbers(more, trailing_.get())));
           if (used <= x1 - left || shown == 1) {
             break;
           }
@@ -2510,7 +2520,7 @@ class Painter {
         const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
         l.items.push_back(Make(Kind::Muted, {left, ly, std::min(x1, left + textWidth), ly + 22}, text));
         if (!more.empty()) {
-          const float linkWidth = std::ceil(TextWidth(more, trailing_.get())) + 2;
+          const float linkWidth = std::ceil(TextWidthNumbers(more, trailing_.get())) + 2;
           Item link = Make(Kind::Link, {left + textWidth, ly, left + textWidth + linkWidth, ly + 22}, more);
           link.action = ItemAction::RouteLog;
           link.index = id;
@@ -2662,11 +2672,17 @@ class Painter {
       }
       keys.push_back(std::move(test));
       right -= kKey;
-      // `keys` is read backwards: the figures in full, then auto, then the test.
-      Item details = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Подробные замеры",
+      // `keys` is read backwards: the page in full, then auto, then the test. In full it was only "±"
+      // and a figure 2 ms off (05.12.2026, his: "пинг на 2 уменьшается и все") - now it is what the
+      // page shows: off, a server's place, its latency and its ways' opening; on, all the rest.
+      Item details = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Подробно",
                                         kGlyphDiagnostic, UiCommand::ToggleDelayDetails));
       details.checked = c.delaysDetailed;
-      details.tip = L"Подробные замеры: разброс задержки (±) у серверов; цифры, в которых замер не уверен, бледнее";
+      details.tip = c.delaysDetailed
+                        ? L"Скрыть подробности: у сервера оставить страну, задержку и сайты, что не "
+                          L"открываются; у способов — открытие"
+                        : L"Показать подробно: адрес, хостинг и провайдера сервера, все значки сайтов, игры "
+                          L"и скорость способов, разброс задержки и линию без VPN";
       keys.push_back(std::move(details));
       right -= kKey;
       if (c.autoOption >= 0 && static_cast<std::size_t>(c.autoOption) < c.protocols.size()) {
@@ -3304,7 +3320,7 @@ class Painter {
   float LampLine(Layout& l, const std::wstring& said, std::wstring tip, int lamp, Item* link, float x0, float x1,
                  float y) const {
     const float saidWidth = std::ceil(TextWidth(said, caption_.get())) + kMutedLamp + 4;
-    const float keyWidth = link != nullptr ? std::ceil(TextWidth(link->text, trailing_.get())) + 2 : 0.0f;
+    const float keyWidth = link != nullptr ? std::ceil(TextWidthNumbers(link->text, trailing_.get())) + 2 : 0.0f;
     float keyX = x0 + kMutedLamp;  // the link's place: under the words, by them
     float keyY = y + 22;
     if (saidWidth > x1 - x0) {  // longer than the line: the words wrap, without the lamp
@@ -3333,7 +3349,7 @@ class Painter {
 
   // Words over the list and a link after them: on their line where it fits, else under them.
   float NoteWithLink(Layout& l, const std::wstring& said, Item link, float x0, float x1, float y) const {
-    const float keyWidth = std::ceil(TextWidth(link.text, trailing_.get())) + 2;
+    const float keyWidth = std::ceil(TextWidthNumbers(link.text, trailing_.get())) + 2;  // drawn so (Kind::Link)
     const float saidWidth = std::ceil(TextWidth(said, caption_.get())) + 2;
     if (saidWidth + 8 + keyWidth <= x1 - x0) {
       l.items.push_back(Make(Kind::Muted, {x0, y, x0 + saidWidth, y + 22}, said));
@@ -3502,6 +3518,10 @@ class Painter {
       return g == open;
     };
     const bool columns = AnyDelayAnswered(c);
+    // "Подробно" (05.12.2026, his: "должна прятать показывать нужную не нужную инфу"): off, a server is
+    // where it is and its latency, its ways their opening; on, the facts under its name, every site's
+    // mark, the games and speed columns, the latency's spread, the line without the VPN.
+    const bool detailed = c.delaysDetailed;
     // The order shown stays put between rounds (Update); a click on a server takes its fastest way by
     // the figures as they are now, not as they were when the list was laid.
     const std::vector<std::size_t> liveOrder = ServerOrder(c);
@@ -3552,9 +3572,18 @@ class Painter {
       if (loc != nullptr && !loc->isp.empty()) {
         facts.push_back(loc->isp);
       }
+      const float detailWidth = (x1 - 4) - (x0 + 4) - 42 - 12;
+      // The facts in "Подробно" only (the head's tip has them always). Each whole on its line where it
+      // fits, the line broken after a "·": at 342 "PFWeb Solutions" broke in two (05.12.2026).
+      // A fact but the last carries its " ·" unbroken: measured with it.
       std::wstring detail;
-      for (const std::wstring& fact : facts) {
-        detail += (detail.empty() ? L"" : L" · ") + fact;
+      for (std::size_t i = 0; i < (detailed ? facts.size() : 0); ++i) {
+        std::wstring fact = facts[i];
+        const std::wstring whole = i + 1 < facts.size() ? fact + kNbsp + L"·" : fact;
+        if (TextWidth(whole, caption_.get()) <= detailWidth) {
+          std::replace(fact.begin(), fact.end(), L' ', kNbsp);
+        }
+        detail += (detail.empty() ? std::wstring() : std::wstring{kNbsp} + L"· ") + fact;
       }
       if (!expanded) {  // folded: how its ways do, on a line of its own
         if (const std::wstring summary = ServerSummary(c, ways); !summary.empty()) {
@@ -3585,7 +3614,8 @@ class Painter {
       // at 360 ("REALITY · Германия", 05.12.2026); why it fails stays under the name in the verdict's
       // colour (DrawItem), open - its ways say it.
       head.warn = facts.empty() && headDelay.state == UiDelay::State::Failed;
-      const float detailWidth = (x1 - 4) - (x0 + 4) - 42 - 12;
+      // The sites' marks: off "Подробно", only the sites that don't open - the news; all opening is the rule.
+      head.fewSites = !detailed;
       if (expanded && !head.detail.empty()) {
         if (const std::wstring label = DelayLabel(headDelay, c.delaysDetailed);
             !label.empty() && TextWidth(head.detail + L" · ", caption_.get()) + TextWidthNumbers(label, pill_.get()) + 2 <=
@@ -3663,12 +3693,18 @@ class Painter {
       head.fold = expanded ? 1.0f : 0.0f;
       // The city where it fits: "Германия, Франкфурт-на-Майне" cut at 360 (04.12.2026) - the
       // country alone then, the city stays in the tip's "Где:".
-      if (placed && !loc->cityName.empty() &&
-          TextWidth(head.text, heading_.get()) > PlaceHead(head, c, head.rect).nameRight - (head.rect.left + 42)) {
+      const auto nameFits = [&] {
+        return TextWidth(head.text, heading_.get()) <= PlaceHead(head, c, head.rect).nameRight - (head.rect.left + 42);
+      };
+      if (placed && !loc->cityName.empty() && !nameFits()) {
         head.text = loc->countryName.empty() ? loc->country : loc->countryName;
         if (!flag.empty()) {
           head.text = std::format(L"{} {}", flag, head.text);
         }
+      }
+      // Still no room: the marks of sites that open give way - "Ger…" by four of them (05.12.2026, 342 wide).
+      if (!nameFits()) {
+        head.fewSites = true;
       }
       l.items.push_back(std::move(head));
       Item chevron = Make(Kind::IconButton, {x1 - 12 - kServerFold, chevronY - 14, x1 - 12, chevronY + 14},
@@ -3685,7 +3721,7 @@ class Painter {
         if (columns) {
           // Each head says what its column means when pointed at (20.11.2026: "ИГРЫ" with "нет UDP"
           // under it told him nothing): right-aligned over its figures, a head wider than its
-          // column reaching left.
+          // column reaching left. Off "Подробно", the opening's alone.
           static constexpr std::array<std::pair<const wchar_t*, const wchar_t*>, 3> kColumns{{
               {L"ОТКРЫТИЕ", L"Открытие: сколько новый сайт ждёт первого ответа через этот способ. Меньше — "
                             L"быстрее открываются страницы. По нему и порядок способов"},
@@ -3697,8 +3733,8 @@ class Painter {
               {L"СКОРОСТЬ", L"Скорость загрузки через способ: 8 секунд скачивания.\n"
                             L"Пусто — ещё не мерили; «замерить» в этой колонке, когда VPN включён"},
           }};
-          const auto cells = WayCells(x1 - 4, top, top + 20);
-          for (std::size_t k = 0; k < kColumns.size(); ++k) {
+          const auto cells = WayCells(x1 - 4, top, top + 20, detailed);
+          for (std::size_t k = 0; k < (detailed ? kColumns.size() : 1); ++k) {
             const float width = std::ceil(TextWidth(kColumns.at(k).first, trailing_.get())) + 2;
             Item column = Make(Kind::ServerColumns, {cells.at(k).right - width, top, cells.at(k).right, top + 20},
                                kColumns.at(k).first);
@@ -3716,7 +3752,7 @@ class Painter {
       l.items[card].rect.bottom = top;
       y = top + (g + 1 < members.size() ? kGap : 0.0f);
     }
-    return DirectWay(l, c, x0, x1, y + 2 * kGap);
+    return detailed ? DirectWay(l, c, x0, x1, y + 2 * kGap) : y;
   }
 
   // The line itself, without the VPN, under the servers: its figures beside theirs tell a slow server
@@ -3728,8 +3764,12 @@ class Painter {
   // carries.
   float DirectWay(Layout& l, const UiContent& c, float x0, float x1, float y) const {
     const UiDelay& delay = c.directSpeed;
+    // Each figure whole, the line broken only after a "·": "±5 мс" stood alone under "игры" (05.12.2026, 342).
     std::wstring figures;
-    const auto add = [&figures](const std::wstring& part) { figures += (figures.empty() ? L"" : L" · ") + part; };
+    const auto add = [&figures](std::wstring part) {
+      std::replace(part.begin(), part.end(), L' ', kNbsp);
+      figures += (figures.empty() ? std::wstring() : std::wstring{kNbsp} + L"· ") + part;
+    };
     if (const std::wstring open = OpenText(delay); !open.empty()) {
       add(L"открытие " + open);
     }
@@ -3752,44 +3792,44 @@ class Painter {
     }
     const std::wstring lead = L"Без VPN, для сравнения";
     const std::wstring tip = L"Твоя линия без VPN — для сравнения скорости; это не режим";
-    float bottom = y + 22;
-    if (!canMeasure) {
-      const std::wstring said = lead + (figures.empty() ? L"" : L": " + figures);
-      if (std::ceil(TextWidth(said, caption_.get())) + 2 <= x1 - x0) {
-        Item line = Make(Kind::Muted, {x0, y, x0 + std::ceil(TextWidth(said, caption_.get())) + 2, y + 22}, said);
-        line.action = ItemAction::Hint;
-        line.tip = tip;
-        l.items.push_back(std::move(line));
-      } else {
-        bottom = Paragraph(l, Kind::Caption, said, x0, x1, y);
-        l.items.back().action = ItemAction::Hint;
-        l.items.back().tip = tip;
-      }
-    } else {
-      // The key right after the words - "…: замерить", "… · 94 Мбит/с"; under them where they fill the line.
-      const std::wstring said = lead + (figures.empty() ? L": " : L": " + figures + L" · ");
-      Item key = MeasureKey(c, delay, {}, kDirectWay, L"без VPN");
-      const float keyWidth = std::ceil(TextWidthNumbers(key.text, trailing_.get())) + 2;  // drawn so (Kind::Link)
+    // A line of words its own width, the tip on it.
+    const auto words = [&](const std::wstring& said, float top) {
+      Item line = Make(Kind::Muted, {x0, top, x0 + std::ceil(TextWidth(said, caption_.get())) + 2, top + 22}, said);
+      line.action = ItemAction::Hint;
+      line.tip = tip;
+      l.items.push_back(std::move(line));
+    };
+    // The figures from `top`, then `keyWidth` of key after them where it fits: on their line, wrapped
+    // where they fill it, the key under them. Where the key goes.
+    const auto figuresAt = [&](const std::wstring& said, float keyWidth, float top) {
       const float saidWidth = std::ceil(TextWidth(said, caption_.get()));
-      float keyX = x0;
-      float keyY = 0;
-      if (saidWidth + keyWidth <= x1 - x0) {
-        Item line = Make(Kind::Muted, {x0, y, x0 + saidWidth, y + 22}, said);
-        line.action = ItemAction::Hint;
-        line.tip = tip;
-        l.items.push_back(std::move(line));
-        keyX = x0 + saidWidth;
-        keyY = y;
-      } else {
-        std::wstring wrapped = said;
-        wrapped.erase(wrapped.find_last_not_of(L" ·:") + 1);
-        keyY = Paragraph(l, Kind::Caption, wrapped, x0, x1, y);
-        l.items.back().action = ItemAction::Hint;
-        l.items.back().tip = tip;
+      if (saidWidth + 2 + keyWidth <= x1 - x0) {
+        words(said, top);
+        return D2D1_POINT_2F{x0 + saidWidth + 2, top};  // the words' own rectangle's edge: no overlap
       }
-      key.rect = {keyX, keyY, keyX + keyWidth, keyY + 22};
+      std::wstring wrapped = said;
+      wrapped.erase(wrapped.find_last_not_of(std::wstring{L" ·:"} + kNbsp) + 1);
+      const float under = Paragraph(l, Kind::Caption, wrapped, x0, x1, top);
+      l.items.back().action = ItemAction::Hint;
+      l.items.back().tip = tip;
+      return D2D1_POINT_2F{x0, under};
+    };
+    // On one line where it all fits; else the lead on a line of its own, what it found under it.
+    Item key = MeasureKey(c, delay, {}, kDirectWay, L"без VPN");
+    const float keyWidth = canMeasure ? std::ceil(TextWidthNumbers(key.text, trailing_.get())) + 2 : 0.0f;  // drawn so (Kind::Link)
+    const std::wstring rest = canMeasure && !figures.empty() ? figures + std::wstring{kNbsp} + L"· " : figures;
+    const std::wstring one = lead + (rest.empty() && !canMeasure ? L"" : L": " + rest);
+    D2D1_POINT_2F at{};
+    if (std::ceil(TextWidth(one, caption_.get())) + 2 + keyWidth <= x1 - x0 || rest.empty()) {
+      at = figuresAt(one, keyWidth, y);
+    } else {
+      words(lead + L":", y);
+      at = figuresAt(rest, keyWidth, y + 22);
+    }
+    float bottom = at.y + (canMeasure || at.x > x0 ? 22.0f : 0.0f);
+    if (canMeasure) {
+      key.rect = {at.x, at.y, at.x + keyWidth, at.y + 22};
       l.items.push_back(std::move(key));
-      bottom = keyY + 22;
     }
     if (!note.empty()) {
       bottom = Paragraph(l, Kind::Caption, note, x0, x1, bottom);
@@ -3809,18 +3849,26 @@ class Painter {
   static constexpr float kWayLeft = 38;  // the name's left, after the dot
   static constexpr float kWayLine = 30;  // a way's line; a note under it, kWayNote more
   static constexpr float kWayNote = 18;
-  static std::array<D2D1_RECT_F, 3> WayCells(float right, float top, float bottom) {
+  // Off "Подробно" (`all` false) the opening alone, at the edge; the other two cells empty there.
+  static std::array<D2D1_RECT_F, 3> WayCells(float right, float top, float bottom, bool all) {
     const float speed = right - kWayRight;
+    if (!all) {
+      const D2D1_RECT_F none{speed, top, speed, bottom};
+      return {D2D1_RECT_F{speed - kWayOpen, top, speed, bottom}, none, none};
+    }
     const float games = speed - kWaySpeed - kWaySplit;
     const float open = games - kWayGames - kWaySplit;
     return {D2D1_RECT_F{open - kWayOpen, top, open, bottom}, D2D1_RECT_F{games - kWayGames, top, games, bottom},
             D2D1_RECT_F{speed - kWaySpeed, top, speed, bottom}};
   }
-  static float WayColumnsWidth() { return kWayOpen + kWayGames + kWaySpeed + 2 * kWaySplit + kWayRight; }
+  static float WayColumnsWidth(bool all) {
+    return all ? kWayOpen + kWayGames + kWaySpeed + 2 * kWaySplit + kWayRight : kWayOpen + kWayRight;
+  }
 
   // Where a way's words go - Way lays the row out by it, DrawWay draws by it, Describe checks by it.
   // The name, its badge and its note left of the figures where they fit; else the name and the badge
-  // on a line of their own over the figures (stacked), the note after them, or left of the figures,
+  // there with the note on a line of its own under them; else the name and the badge on a line of
+  // their own over the figures (stacked), the note after them, or left of the figures,
   // or on a line of its own under the name. The badge is never dropped and nothing is cut: "закреплён"
   // vanished silently where 72 px were kept for its ~85 (03.12.2026).
   struct WayWords {
@@ -3833,15 +3881,21 @@ class Painter {
   static const wchar_t* WayBadge(const Item& it) {
     return it.badge == 2 ? L"закреплён" : it.badge == 1 ? L"сейчас" : L"";
   }
-  WayWords PlaceWay(const Item& it, float width) const {
+  WayWords PlaceWay(const Item& it, float width, bool all) const {
     WayWords p;
     p.nameWidth = std::ceil(TextWidth(it.text, body_.get())) + 2;
     p.badgeWidth = it.badge > 0 ? std::ceil(TextWidth(WayBadge(it), pill_.get())) + 10 : 0.0f;
     p.noteWidth = it.text2.empty() ? 0.0f : std::ceil(TextWidth(it.text2, caption_.get())) + 2;
     const float head = p.nameWidth + (p.badgeWidth > 0 ? 8 + p.badgeWidth : 0.0f);
     const float tail = p.noteWidth > 0 ? 8 + p.noteWidth : 0.0f;
-    const float beside = width - kWayLeft - WayColumnsWidth() - 8;  // left of the figures
+    const float beside = width - kWayLeft - WayColumnsWidth(all) - 8;  // left of the figures
     if (head + tail <= beside) {
+      return p;
+    }
+    // The name and its badge by the figures, the note on a line of its own under them: "185 мс"
+    // alone on a second line read as a row of its own (05.12.2026, off "Подробно").
+    if (tail > 0 && head <= beside && p.noteWidth <= width - kWayLeft - kWayRight) {
+      p.noteLine = 2;
       return p;
     }
     p.stacked = true;
@@ -3884,10 +3938,20 @@ class Painter {
     const float delayLeft = delayRight - figure;
     h.delay = {delayLeft, h.line.top, delayRight, h.line.bottom};
     h.sitesRight = delayLeft - (figure > 0 ? 6.0f : 0.0f);
-    const std::size_t sites =
-        it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size() ? c.sites[static_cast<std::size_t>(it.index)].size() : 0;
-    h.nameRight = h.sitesRight - static_cast<float>(sites) * (kSiteIcon + 6) - 8;
+    h.nameRight = h.sitesRight - static_cast<float>(HeadSites(it, c).size()) * (kSiteIcon + 6) - 8;
     return h;
+  }
+  // The sites a server's head marks: all, or with `fewSites` the ones that don't open.
+  static std::vector<const UiSite*> HeadSites(const Item& it, const UiContent& c) {
+    std::vector<const UiSite*> shown;
+    if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
+      for (const UiSite& site : c.sites[static_cast<std::size_t>(it.index)]) {
+        if (!it.fewSites || site.state != SiteCheck::State::Ok) {
+          shown.push_back(&site);
+        }
+      }
+    }
+    return shown;
   }
 
   // A way to the open server: its row (a click pins it), and "замерить" where its speed is unknown.
@@ -3905,11 +3969,17 @@ class Painter {
     // "сейчас" only while the traffic goes by it; a pin holds with the VPN off too.
     const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
     way.badge = !way.checked ? 0 : way.sub == 1 ? 2 : idle ? 0 : 1;
-    const WayWords words = PlaceWay(way, right - left);
+    const WayWords words = PlaceWay(way, right - left, c.delaysDetailed);
     way.stacked = words.stacked;
     const float line = WayFiguresTop(words, top);  // the columns' line
-    float h = line - top + kWayLine;
-    way.detail = WayNote(delay);
+    float h = line - top + kWayLine + (!words.stacked && words.noteLine == 2 ? kWayNote : 0.0f);
+    way.detail = WayNote(delay, c.delaysDetailed);
+    // Pinned to a way with no UDP, its games all go nowhere: said without "Подробно" too, where
+    // the games column isn't (05.12.2026, review).
+    const bool noUdp = GamesText(delay) == L"нет UDP";
+    if (way.sub == 1 && noUdp && !c.delaysDetailed && way.detail.empty()) {
+      way.detail = L"не возит UDP: игры и звонки не идут";
+    }
     if (!way.detail.empty()) {
       h += kWayNote;
     }
@@ -3919,9 +3989,12 @@ class Painter {
                                  (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"")
               : onAuto     ? L"Закрепить этот способ (Авто выключится)"
                            : L"Закрепить этот способ";
+    if (noUdp) {
+      way.tip += L". Он не возит UDP: игры и звонки через него не пойдут";
+    }
     l.items.push_back(std::move(way));
-    if (CanMeasure(c, delay)) {
-      const D2D1_RECT_F cell = WayCells(right, line, line + kWayLine)[2];
+    if (c.delaysDetailed && CanMeasure(c, delay)) {
+      const D2D1_RECT_F cell = WayCells(right, line, line + kWayLine, true)[2];
       l.items.push_back(MeasureKey(c, delay, cell, static_cast<int>(i), L"через этот способ"));
     }
     return top + h;
@@ -3993,9 +4066,10 @@ class Painter {
     const D2D1_RECT_F first{r.left, r.top, r.right, r.top + kWayLine};
     const float cy = (first.top + first.bottom) / 2;
     k.t->FillEllipse(D2D1::Ellipse({r.left + 22, cy}, 4, 4), k.Color(toneInk));
-    const WayWords words = PlaceWay(it, r.right - r.left);
+    const bool all = c.delaysDetailed;
+    const WayWords words = PlaceWay(it, r.right - r.left, all);
     const float figuresTop = WayFiguresTop(words, r.top);
-    const auto cells = WayCells(r.right, figuresTop, figuresTop + kWayLine);
+    const auto cells = WayCells(r.right, figuresTop, figuresTop + kWayLine, all);
     const float lineRight = words.stacked ? r.right - kWayRight : cells[0].left - 8;
     float x = r.left + kWayLeft;
     k.Text(it.text, body_.get(), {x, first.top, std::min(x + words.nameWidth, lineRight), first.bottom}, primary);
@@ -4025,13 +4099,15 @@ class Painter {
     const std::wstring speed = SpeedText(delay);
     const std::wstring dash = delay.state == UiDelay::State::Failed ? L"—" : L"";
     k.TextNumbers(open.empty() ? dash : open, trailing_.get(), cells[0], open.empty() ? dim : ink(ui::ConnectColor(delay)));
-    // UDP inside TCP: the figure is a calm line's - pale (the column's tip says why).
-    k.TextNumbers(games.empty() ? dash : games, trailing_.get(), cells[1],
-                  games.empty() || games == L"нет UDP" ? dim
-                  : GamesWarn(delay) || games == L"нет" ? ink(ui::kWarning)
-                  : delay.udpInTcp                      ? secondary
-                                                        : ink(ui::kPrimaryText));
-    if (!CanMeasure(c, delay)) {  // else its key (MeasureKey) says it
+    if (all) {  // off "Подробно" the opening alone
+      // UDP inside TCP: the figure is a calm line's - pale (the column's tip says why).
+      k.TextNumbers(games.empty() ? dash : games, trailing_.get(), cells[1],
+                    games.empty() || games == L"нет UDP" ? dim
+                    : GamesWarn(delay) || games == L"нет" ? ink(ui::kWarning)
+                    : delay.udpInTcp                      ? secondary
+                                                          : ink(ui::kPrimaryText));
+    }
+    if (all && !CanMeasure(c, delay)) {  // else its key (MeasureKey) says it
       k.TextNumbers(speed.empty() ? dash : speed, trailing_.get(), cells[2],
                     delay.measuring || speed.empty() ? dim : ink(ui::kPrimaryText));
     }
@@ -5847,12 +5923,12 @@ class Painter {
         // Which sites open through the server, their marks right to left before the latency:
         // the logo in its own colours opens, faded and struck out in red answers "not from here", faded
         // doesn't answer (the head's tip says it in words).
-        if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
+        {
           float siteRight = head.sitesRight;
-          const auto& sites = c.sites[static_cast<std::size_t>(it.index)];
+          const std::vector<const UiSite*> sites = HeadSites(it, c);
           const float iconY = std::floor((head.line.top + head.line.bottom) / 2) + 0.5f;
           for (auto site = sites.rbegin(); site != sites.rend(); ++site) {
-            DrawSiteIcon(k, *site, std::floor(siteRight - kSiteIcon / 2), iconY, secondary);
+            DrawSiteIcon(k, **site, std::floor(siteRight - kSiteIcon / 2), iconY, secondary);
             siteRight -= kSiteIcon + 6;
           }
         }

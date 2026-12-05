@@ -250,6 +250,7 @@ void TestCountryVia() {
   CHECK(CountryNameVia("DE") == "Германию" && CountryNameVia("PL") == "Польшу" && CountryNameVia("LT") == "Литву");
   CHECK(CountryNameVia("US") == "США" && CountryNameVia("NL") == "Нидерланды" && CountryNameVia("CY") == "Кипр");
   CHECK(CountryNameVia("KR") == "Корею" && CountryNameVia("XX") == "XX");
+  CHECK(CountryNameVia("UA") == "Украину" && CountryNameVia("CN") == "Китай" && CountryNameVia("PH") == "Филиппины");
 }
 
 void TestAdGuard() {

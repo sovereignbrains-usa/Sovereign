@@ -1184,7 +1184,7 @@ std::string PickCountryServer(std::string_view country, const std::vector<std::s
 }
 
 std::string CountryName(std::string_view code) {
-  static constexpr std::array<std::pair<std::string_view, std::string_view>, 44> kNames = {{
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 78> kNames = {{
       {"US", "США"},          {"NL", "Нидерланды"},  {"DE", "Германия"},   {"GB", "Великобритания"},
       {"FR", "Франция"},      {"FI", "Финляндия"},   {"SE", "Швеция"},     {"NO", "Норвегия"},
       {"DK", "Дания"},        {"PL", "Польша"},      {"LV", "Латвия"},     {"LT", "Литва"},
@@ -1196,6 +1196,17 @@ std::string CountryName(std::string_view code) {
       {"KZ", "Казахстан"},    {"AE", "ОАЭ"},         {"IL", "Израиль"},    {"JP", "Япония"},
       {"KR", "Корея"},        {"SG", "Сингапур"},    {"HK", "Гонконг"},    {"IN", "Индия"},
       {"CA", "Канада"},       {"AU", "Австралия"},   {"BR", "Бразилия"},   {"RU", "Россия"},
+      // The window says a country in Russian from here first, beside a Russian city (05.12.2026):
+      // one word each, so that CountryNameVia's -я/-а turn is right.
+      {"LU", "Люксембург"},   {"IS", "Исландия"},    {"UA", "Украина"},    {"SK", "Словакия"},
+      {"HR", "Хорватия"},     {"SI", "Словения"},    {"MT", "Мальта"},     {"TW", "Тайвань"},
+      {"MY", "Малайзия"},     {"MX", "Мексика"},     {"ZA", "ЮАР"},        {"AR", "Аргентина"},
+      {"CL", "Чили"},         {"TH", "Таиланд"},     {"VN", "Вьетнам"},    {"ID", "Индонезия"},
+      {"PH", "Филиппины"},    {"BY", "Беларусь"},    {"AZ", "Азербайджан"}, {"UZ", "Узбекистан"},
+      {"KG", "Киргизия"},     {"MN", "Монголия"},    {"CN", "Китай"},      {"QA", "Катар"},
+      {"EG", "Египет"},       {"KE", "Кения"},       {"NG", "Нигерия"},    {"MA", "Марокко"},
+      {"CO", "Колумбия"},     {"PE", "Перу"},        {"ME", "Черногория"}, {"AD", "Андорра"},
+      {"LI", "Лихтенштейн"},  {"MC", "Монако"},
   }};
   for (const auto& [c, name] : kNames) {
     if (c == code) {

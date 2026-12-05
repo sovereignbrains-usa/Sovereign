@@ -245,6 +245,18 @@ void HisBox(UiContent& box) {
        .udpInTcp = true},
   };
   box.serverOrder.clear();
+  // His "Подробно" is on (05.12.2026, his screenshots); the sites as his round found them, one not
+  // opening; the line without the VPN measured.
+  box.delaysDetailed = true;
+  using Site = sovereign::tray::SiteCheck::State;
+  const std::vector<sovereign::tray::UiSite> sites = {{L"YT", Site::Ok, L"YouTube", "youtube"},
+                                                      {L"TG", Site::Ok, L"Telegram", "telegram"},
+                                                      {L"GPT", Site::Ok, L"ChatGPT", "chatgpt"},
+                                                      {L"IG", Site::Blocked, L"Instagram", "instagram"}};
+  box.sites.assign(box.protocols.size(), sites);
+  box.sites[0].clear();
+  box.directSpeed = {.state = State::Ok, .ms = 9, .jitter = 5, .samples = 7, .connect = 120, .udpMs = 11,
+                     .udpJitter = 2};
 }
 
 int Snapshots(const std::wstring& dir) {
@@ -543,6 +555,17 @@ int Snapshots(const std::wstring& dir) {
                                               dir + L"\\servers-ways-720.png");
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 480, 760, 96,
                                               dir + L"\\servers-ways-480.png");
+    // The narrowest window (his 05.12.2026 screenshot): the name whole, the facts and the line
+    // without the VPN broken between their parts, not inside them.
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 360, 860, 96,
+                                              dir + L"\\servers-ways-360.png");
+    // "Подробно" off: the head with only the sites that don't open, the ways with the opening alone,
+    // no line without the VPN.
+    box.delaysDetailed = false;
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-compact.png");
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 360, 760, 96,
+                                              dir + L"\\servers-ways-compact-360.png");
   });
   // One way pinned: "закреплён" filled, Auto's tip says how to get it back.
   variant([&](UiContent& pinned) {
@@ -1260,7 +1283,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(20, content);
+  std::vector<UiContent> variants(21, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -1367,12 +1390,16 @@ int LayoutTest(const std::wstring& dir) {
   HisBox(boxOff);
   boxOff.display = sovereign::tray::Display::Off;
   boxOff.canTestDelays = false;
+  // ...and with "Подробно" off.
+  UiContent& boxCompact = variants[20];
+  HisBox(boxCompact);
+  boxCompact.delaysDetailed = false;
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 29> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 30> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Overview, L"overview-troubled", &troubled},
                                       {UiPage::Logs, L"logs-troubled", &troubled},
                                       {UiPage::Servers, L"servers", &content},
@@ -1400,7 +1427,8 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Settings, L"settings-lan-narrow", &lanNarrow},
                                       {UiPage::Servers, L"servers-box", &box},
                                       {UiPage::Servers, L"servers-box-pinned", &boxPinned},
-                                      {UiPage::Servers, L"servers-box-off", &boxOff}}};
+                                      {UiPage::Servers, L"servers-box-off", &boxOff},
+                                      {UiPage::Servers, L"servers-box-compact", &boxCompact}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

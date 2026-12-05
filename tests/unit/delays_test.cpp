@@ -208,7 +208,7 @@ void TestParsesSpeed() {
 // The servers page's columns and its folded servers' line.
 void TestWays() {
   UiDelay way{.state = UiDelay::State::Ok, .ms = 180, .connect = 194, .udpMs = 182, .udpJitter = 3};
-  CHECK(WayToneOf(way) == WayTone::Ok && WayNote(way).empty());
+  CHECK(WayToneOf(way) == WayTone::Ok && WayNote(way, true).empty());
   CHECK(OpenText(way) == L"195 мс" && GamesText(way) == L"±3 мс" && !GamesWarn(way));
   way.udpJitter = 0;
   CHECK(GamesText(way) == L"<1 мс");  // the core's whole milliseconds said 0: steadier than it tells
@@ -225,16 +225,17 @@ void TestWays() {
   way.udpJitter = 24;
   CHECK(GamesWarn(way));
   way.failedRecently = true;
-  CHECK(WayToneOf(way) == WayTone::Warn && WayNote(way) == L"не открыл соединение — взял другой");
-  // The UDP way: said under it; through a stream (UDP inside TCP) it stutters on a lossy line.
+  CHECK(WayToneOf(way) == WayTone::Warn && WayNote(way, false) == L"не открыл соединение — взял другой");
+  // The UDP way: said under it in "Подробно" (off it, no games column to go with); through a stream
+  // (UDP inside TCP) it stutters on a lossy line.
   UiDelay games{.state = UiDelay::State::Ok, .ms = 60, .connect = 300, .udpWay = true};
-  CHECK(WayNote(games) == L"игры и звонки идут через него");
+  CHECK(WayNote(games, true) == L"игры и звонки идут через него" && WayNote(games, false).empty());
   games.udpInTcp = true;
-  CHECK(WayNote(games).find(L"UDP внутри TCP") != std::wstring::npos);
+  CHECK(WayNote(games, true).find(L"UDP внутри TCP") != std::wstring::npos);
   const UiDelay naive{.state = UiDelay::State::Ok, .ms = 190, .connect = 1'204, .udpError = L"no udp"};
   CHECK(GamesText(naive) == L"нет UDP" && OpenText(naive) == L"1,2 с");
   const UiDelay dead{.state = UiDelay::State::Failed, .error = L"connection refused"};
-  CHECK(WayToneOf(dead) == WayTone::Bad && WayNote(dead) == L"сервер не принимает соединение" &&
+  CHECK(WayToneOf(dead) == WayTone::Bad && WayNote(dead, false) == L"сервер не принимает соединение" &&
         OpenText(dead).empty());
   CHECK(WayToneOf(UiDelay{}) == WayTone::Idle);
   CHECK(std::wstring(WaysWord(1)) == L"способ" && std::wstring(WaysWord(3)) == L"способа" &&

@@ -1,1 +1,5 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Сообщить об уязвимости
+    url: https://github.com/sovereignbrains-usa/Sovereign/security/advisories/new
+    about: Приватно, только владельцу репозитория. Не открывайте для этого обычную задачу — см. SECURITY.md.

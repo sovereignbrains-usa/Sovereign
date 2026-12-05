@@ -18,8 +18,8 @@ What counts, for example:
   something.
 
 Only the latest release is fixed; the tray updates itself to it. Please say which version you saw it
-on (settings, «О Sovereign») and how to reproduce it, and give a reasonable time for a fix before
-publishing.
+on (the bottom of the settings, «Sovereign 0.x.y») and how to reproduce it, and give a reasonable
+time for a fix before publishing.
 
 ## How a release is trusted
 

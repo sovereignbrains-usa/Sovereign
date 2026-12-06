@@ -43,7 +43,8 @@ struct ClientHello {
 // The first record of a connection -> its ClientHello. A client's first flight
 // is one handshake record holding one whole ClientHello; anything else
 // (another record type, a fragmented or truncated message, trailing bytes,
-// a repeated extension - RFC 8446 4.2) is an error, not a guess.
+// a repeated extension - RFC 8446 4.2, an extensions block present but
+// empty) is an error, not a guess.
 std::expected<ClientHello, std::string> ParseClientHello(std::span<const std::uint8_t> record);
 
 // The record back, every length recomputed. Serialize(Parse(r)) == r.

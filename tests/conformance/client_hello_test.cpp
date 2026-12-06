@@ -318,6 +318,25 @@ void TestTruncationIsRejected() {
   CHECK(!ParseClientHello(longer).has_value());
 }
 
+// No extensions block parses (legal before TLS 1.3) and round-trips; an empty
+// one is rejected - Serialize can't tell it from none (found by the fuzzer).
+void TestEmptyExtensionsBlock() {
+  ClientHello bare;
+  bare.recordVersion = 0x0301;
+  bare.legacyVersion = 0x0303;
+  bare.cipherSuites = {0x1301};
+  bare.compressionMethods = {0};
+  const Bytes none = Serialize(bare);
+  const auto parsed = ParseClientHello(none);
+  CHECK(parsed.has_value() && Serialize(*parsed) == none);
+  Bytes empty = none;
+  empty.push_back(0);
+  empty.push_back(0);
+  empty[4] = static_cast<std::uint8_t>(empty[4] + 2);  // the record's length (50: no carry)
+  empty[8] = static_cast<std::uint8_t>(empty[8] + 2);  // the handshake's
+  CHECK(!ParseClientHello(empty).has_value());
+}
+
 void TestEchPayloadRule() {
   auto parsed = ParseClientHello(Reality()[0]);
   CHECK(parsed.has_value());
@@ -403,6 +422,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestEveryUnmaskedByteIsCompared(Hysteria2(), kChromeQuic);
     TestEveryUnmaskedByteIsCompared(Tuic(), kQuicGo);
     TestTruncationIsRejected();
+    TestEmptyExtensionsBlock();
     TestEchPayloadRule();
     TestFirefoxEch();
     TestGrease();

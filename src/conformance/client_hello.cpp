@@ -518,6 +518,11 @@ std::expected<ClientHello, std::string> ParseClientHello(std::span<const std::ui
   if (!extensions || !b.Empty()) {
     return std::unexpected("malformed extensions block");
   }
+  // Legal before TLS 1.3 (RFC 5246 7.4.1.2), sent by no client compared here,
+  // and Serialize couldn't tell it from no block: an error, not a guess.
+  if (extensions->empty()) {
+    return std::unexpected("an empty extensions block");
+  }
   Reader e(*extensions);
   while (!e.Empty()) {
     const auto type = e.U16();

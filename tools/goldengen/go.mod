@@ -5,7 +5,7 @@ go 1.27.0
 replace github.com/sagernet/sing-box => ../../vendor/sing-box
 
 require (
-	github.com/sagernet/sing v0.9.7-0.20261130041537-fdbcdfd4788f
+	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
 	github.com/sagernet/sing-box v0.0.0-00010101000000-000000000000
 )
 

@@ -66,6 +66,19 @@ std::vector<std::string> SshArguments(const OwnServer& server, const SshAuth& au
   return args;
 }
 
+std::vector<std::string> HostKeyArguments(const OwnServer& server, std::string_view knownHosts, int timeoutSeconds) {
+  if (!IsOwnHost(server.host) || !IsOwnHost(server.sshUser) || server.sshPort < 1 || server.sshPort > 65535 ||
+      knownHosts.empty()) {
+    return {};
+  }
+  return {"-p", std::to_string(server.sshPort), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+          "-o", "UserKnownHostsFile=" + OptionPath(knownHosts), "-o", "GlobalKnownHostsFile=none", "-o",
+          "HashKnownHosts=no", "-o", "UpdateHostKeys=no", "-o", "PubkeyAuthentication=no", "-o",
+          "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "GSSAPIAuthentication=no",
+          "-o", "HostbasedAuthentication=no", "-o", "ConnectTimeout=" + std::to_string(std::max(1, timeoutSeconds)),
+          "-l", server.sshUser, "--", server.host, "exit"};
+}
+
 std::wstring WidenUtf8(std::string_view s) {
   std::wstring out;
   out.reserve(s.size());

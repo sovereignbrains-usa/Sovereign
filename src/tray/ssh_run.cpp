@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -346,14 +347,23 @@ std::string OwnPublicKey() {
 }
 
 std::string HostKeyScan(const OwnServer& server, int timeoutSeconds) {
-  if (!IsOwnHost(server.host) || server.host.front() == '-' || server.sshPort < 1 || server.sshPort > 65535) {
+  if (!IsOwnHost(server.host) || server.host.front() == '-') {
     return {};
   }
-  return RunProcess(OpenSshTool(L"ssh-keyscan.exe"),
-                    {"-T", std::to_string(std::max(1, timeoutSeconds)), "-p", std::to_string(server.sshPort), "-t",
-                     "ed25519,ecdsa,rsa", server.host},
-                    timeoutSeconds + 10)
-      .output;
+  // A file per meeting: two servers met at once don't share one.
+  const std::filesystem::path file = SshFolder() / std::format(L"met-{}.tmp", GetCurrentThreadId());
+  std::error_code error;
+  std::filesystem::create_directories(SshFolder(), error);
+  std::filesystem::remove(file, error);
+  const std::vector<std::string> args = HostKeyArguments(server, Utf8(file.wstring()), timeoutSeconds);
+  if (args.empty()) {
+    return {};
+  }
+  // Its exit is 255 (no way in was offered): the file says whether the key came.
+  RunProcess(OpenSshTool(L"ssh.exe"), args, timeoutSeconds + 10);
+  std::string text = ReadText(file);
+  std::filesystem::remove(file, error);
+  return text;
 }
 
 std::string HostFingerprint(std::string_view hostLine) {

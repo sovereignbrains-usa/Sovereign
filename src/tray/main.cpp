@@ -6180,7 +6180,7 @@ void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::t
   if (how == OwnEnter::Fresh) {
     const std::string scan = st::HostKeyScan(server, 10);
     hostLine = st::PickHostKey(scan);
-    log << "ssh-keyscan: " << (hostLine.empty() ? std::string("no key") : hostLine) << "\n";
+    log << "host key: " << (hostLine.empty() ? std::string("no key") : hostLine) << "\n";
     if (hostLine.empty()) {
       fail(std::format("Сервер не ответил по ssh на порту {}: выключен, порт другой или его закрывает firewall",
                        server.sshPort));

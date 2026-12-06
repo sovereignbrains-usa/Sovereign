@@ -57,7 +57,8 @@ std::vector<std::string> SshIdentities();
 // The client's key's public line ("ssh-ed25519 AAAA... sovereign"), made first if there's none; "" when it can't be.
 std::string OwnPublicKey();
 
-// What ssh-keyscan says about the server's keys ("" nothing: not up, or no SSH there).
+// The server's host key as a known_hosts line, from meeting it with ssh (HostKeyArguments); "" none:
+// not up, or no SSH there.
 std::string HostKeyScan(const OwnServer& server, int timeoutSeconds);
 
 // "ED25519 SHA256:..." for a known_hosts line.

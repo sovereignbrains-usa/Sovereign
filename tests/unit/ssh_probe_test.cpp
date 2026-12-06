@@ -64,6 +64,16 @@ void TestArguments() {
   OwnServer bad = Server();
   bad.host = "-oProxyCommand=calc";
   CHECK(SshArguments(bad, {}, "id").empty());
+
+  // Meeting the server: its key into a file of its own, no way to log in offered.
+  const auto met = HostKeyArguments(Server(), "C:\\Users\\A B\\met-1.tmp", 10);
+  CHECK(Has(met, "StrictHostKeyChecking=accept-new") && Has(met, "UserKnownHostsFile=\"C:/Users/A B/met-1.tmp\""));
+  CHECK(Has(met, "GlobalKnownHostsFile=none") && Has(met, "HashKnownHosts=no") && Has(met, "BatchMode=yes"));
+  CHECK(Has(met, "PubkeyAuthentication=no") && Has(met, "PasswordAuthentication=no") &&
+        Has(met, "KbdInteractiveAuthentication=no") && Has(met, "ConnectTimeout=10"));
+  const auto metDashes = std::find(met.begin(), met.end(), "--");
+  CHECK(metDashes != met.end() && metDashes + 1 != met.end() && *(metDashes + 1) == "203.0.113.7");
+  CHECK(HostKeyArguments(bad, "C:\\met.tmp", 10).empty() && HostKeyArguments(Server(), {}, 10).empty());
   bad = Server();
   bad.sshUser = "a b";
   CHECK(SshArguments(bad, {}, "id").empty());

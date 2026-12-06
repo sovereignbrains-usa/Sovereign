@@ -28,6 +28,12 @@ struct SshAuth {
 // empty list if they aren't: a name starting with '-' would be an option.
 std::vector<std::string> SshArguments(const OwnServer& server, const SshAuth& auth, std::string_view remote);
 
+// ssh's arguments for only meeting `server`: no way to log in offered, its host key taken
+// (accept-new) into `knownHosts`, a file of that one meeting's own - which then holds the key.
+// ssh-keyscan isn't used: OpenSSH for Windows 9.5's can't do the sntrup761 key exchange it offers,
+// and every OpenSSH 9+ server picks it ("choose_kex: unsupported KEX method", 06.12.2026).
+std::vector<std::string> HostKeyArguments(const OwnServer& server, std::string_view knownHosts, int timeoutSeconds);
+
 // UTF-8 to UTF-16 by hand: this file and own_flow.cpp stay free of Win32.
 std::wstring WidenUtf8(std::string_view text);
 

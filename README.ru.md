@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sovereignbrains-usa/Sovereign)](https://github.com/sovereignbrains-usa/Sovereign/releases/latest)
-[![sing-box](https://img.shields.io/badge/sing--box-1.14.7-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.7)
+[![sing-box](https://img.shields.io/badge/sing--box-1.14.8-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.8)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Экспериментальная версия, ещё дорабатывается.** Sovereign в активной разработке, и скачивать его релизы кому-то, кроме автора, пока рано. Возможны шероховатости и изменения без предупреждения.
@@ -162,7 +162,7 @@ SECURITY.md       как сообщить об уязвимости без ог�
 - Visual Studio 2022 Build Tools (рабочая нагрузка C++; для clang-tidy — компонент Clang tools), CMake ≥ 3.28, Ninja;
 - vcpkg в `C:\vcpkg`;
 - Go (см. `gocore/go.mod`) и `gcc` из MinGW-w64 в `PATH` — он нужен cgo для DLL;
-- зафиксированные исходники: `git clone --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box vendor/sing-box` (тег — из `tools/codegen/sing-box.version`) и `vendor/wintun/amd64/wintun.dll` из zip, зафиксированного в `tools/codegen/wintun.version`.
+- зафиксированные исходники: `git clone --depth 1 --branch v1.14.8 https://github.com/SagerNet/sing-box vendor/sing-box` (тег — из `tools/codegen/sing-box.version`) и `vendor/wintun/amd64/wintun.dll` из zip, зафиксированного в `tools/codegen/wintun.version`.
 
 Из Developer Command Prompt:
 

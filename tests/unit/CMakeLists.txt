@@ -193,10 +193,10 @@ target_link_libraries(unit-ssh-probe PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-ssh-probe)
 add_test(NAME unit-ssh-probe COMMAND unit-ssh-probe)
 
-add_executable(unit-own-install own_install_test.cpp check.h)
-target_link_libraries(unit-own-install PRIVATE sovereign_tray_lib)
-sovereign_copy_asan_runtime(unit-own-install)
-add_test(NAME unit-own-install COMMAND unit-own-install)
+add_executable(unit-own-flow own_flow_test.cpp check.h)
+target_link_libraries(unit-own-flow PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-own-flow)
+add_test(NAME unit-own-flow COMMAND unit-own-flow)
 
 # The tray's files in a temporary %LOCALAPPDATA%: the move into profiles.
 add_executable(unit-settings settings_test.cpp check.h)

@@ -1,0 +1,562 @@
+// "Свой сервер" step by step (own_flow.h): what the look's lines mean, the server's key, ssh -v's
+// story of the keys, the plan and the line that runs it, the install script's lines, the page.
+
+#include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "check.h"
+#include "own_flow.h"
+
+namespace {
+
+using namespace sovereign::tray;
+
+// A fresh Debian 13 VPS as the look script says it.
+constexpr std::string_view kFresh =
+    "@@look 1\nos=debian\nver=13\npretty=Debian GNU/Linux 13 (trixie)\narch=x86_64\nuid=0\n"
+    "kernel=6.12.57+deb13-amd64\ncpus=1\nmem=1967\ndisk=24310\nlisten=t 22 sshd\nlisten=u 68 dhclient\n"
+    "sshports=22\nufw=none\ncc=cubic\nupgrades=14\n@@look end\n";
+
+constexpr std::string_view kEd25519 = "AAAAC3NzaC1lZDI1NTE5AAAAIJ0fQ3n5Wm2xVb8cK1tYp4rE7uD6sA9gF2hL3jZ0kN5q";
+
+OwnServer Server() {
+  OwnServer s;
+  s.host = "203.0.113.7";
+  return s;
+}
+
+// A choice or a step by its key; one that isn't there is the test's failure (main reports it).
+OwnChoice& Choice(std::vector<OwnChoice>& choices, std::string_view key) {
+  const auto it = std::find_if(choices.begin(), choices.end(), [key](const OwnChoice& c) { return c.key == key; });
+  if (it == choices.end()) {
+    throw std::out_of_range("no choice " + std::string(key));
+  }
+  return *it;
+}
+
+const OwnChoice& Choice(const std::vector<OwnChoice>& choices, std::string_view key) {
+  const auto it = std::find_if(choices.begin(), choices.end(), [key](const OwnChoice& c) { return c.key == key; });
+  if (it == choices.end()) {
+    throw std::out_of_range("no choice " + std::string(key));
+  }
+  return *it;
+}
+
+const OwnStep& Step(const OwnFlow& flow, std::string_view key) {
+  const auto it = std::find_if(flow.steps.begin(), flow.steps.end(), [key](const OwnStep& s) { return s.key == key; });
+  if (it == flow.steps.end()) {
+    throw std::out_of_range("no step " + std::string(key));
+  }
+  return *it;
+}
+
+bool HasStep(const std::vector<OwnStep>& steps, std::string_view key) {
+  return std::any_of(steps.begin(), steps.end(), [key](const OwnStep& s) { return s.key == key; });
+}
+
+std::vector<std::string> Keys(const std::vector<OwnStep>& steps) {
+  std::vector<std::string> keys;
+  keys.reserve(steps.size());
+  for (const OwnStep& step : steps) {
+    keys.push_back(step.key);
+  }
+  return keys;
+}
+
+bool AnyRowHas(const std::vector<UiOwnRow>& rows, std::wstring_view text) {
+  return std::any_of(rows.begin(), rows.end(), [text](const UiOwnRow& row) {
+    return row.title.find(text) != std::wstring::npos || row.detail.find(text) != std::wstring::npos ||
+           row.value.find(text) != std::wstring::npos;
+  });
+}
+
+void TestParseLook() {
+  const ServerLook look = ParseLook(kFresh);
+  CHECK(look.read);
+  CHECK(look.os == "debian" && look.version == "13" && look.arch == "x86_64");
+  CHECK(look.uid == 0 && look.cpus == 1 && look.memoryMb == 1967 && look.diskMb == 24310);
+  CHECK(look.listening.size() == 2);
+  CHECK(look.listening.size() == 2 && look.listening[0].proto == "tcp" && look.listening[0].port == 22 &&
+        look.listening[0].program == "sshd");
+  CHECK(look.sshPorts == std::vector<int>{22});
+  CHECK(look.ufw == "none" && look.congestion == "cubic" && look.upgrades == 14);
+  CHECK(look.singbox.empty() && !look.packetlab && look.modules.empty());
+  CHECK(Holder(look, "tcp", 22) == "sshd");
+  CHECK(Holder(look, "udp", 22).empty() && Holder(look, "tcp", 443).empty());
+
+  // Only what's between the markers counts: the shell's noise before, anything after.
+  const ServerLook framed = ParseLook("os=evil\nuid=0\n@@look 1\nos=debian\nuid=1000\n@@look end\nuid=0\nos=evil\n");
+  CHECK(framed.read && framed.os == "debian" && framed.uid == 1000);
+  // Cut off on the way: not to be believed.
+  CHECK(!ParseLook("@@look 1\nos=debian\nver=13\n").read);
+  CHECK(!ParseLook("").read);
+
+  // The key added before the look (KeyThenLookScript), a program-less listener, packetlab's modules.
+  const ServerLook more = ParseLook(
+      "@@key added\n@@look 1\nlisten=u 443\nlisten=x 1 junk\nlisten=t notaport sshd\nsshports=22 2222 22\n"
+      "singbox=1.12.4\nforeign=shadowsocks:8080 vmess:None\npacketlab=1\nplref=62f9410abcdef\n"
+      "pl=hy2\tup\t1\t9445/udp\tHysteria2\npl=reality\toff\t1\t8443/tcp\tVLESS + REALITY\n@@look end\n");
+  CHECK(more.authorizedKey == "added");
+  CHECK(more.listening.size() == 1 && more.listening[0].proto == "udp" && more.listening[0].program == "?");
+  CHECK(more.sshPorts == (std::vector<int>{22, 2222}));
+  CHECK(more.singbox == "1.12.4");
+  CHECK(more.foreign == (std::vector<std::string>{"shadowsocks:8080", "vmess:None"}));
+  CHECK(more.packetlab && more.packetlabRef == "62f9410abcdef" && more.packetlabDomain.empty());
+  CHECK(more.modules.size() == 2 && more.modules[0].id == "hy2" && more.modules[0].status == "up" &&
+        more.modules[0].can && more.modules[0].port == "9445/udp" && more.modules[0].name == "Hysteria2");
+}
+
+void TestLookFacts() {
+  OwnFlow login;
+  login.keyUsed = "id_ed25519";
+  bool blocked = true;
+  const std::vector<OwnFact> facts = LookFacts(ParseLook(kFresh), login, blocked);
+  CHECK(!blocked);
+  CHECK(!facts.empty() && facts[0].mark == OwnMark::Ok && facts[0].title == "Вошёл как root");
+  CHECK(!facts.empty() && facts[0].detail.find("по ключу id_ed25519") != std::string::npos);
+  CHECK(std::none_of(facts.begin(), facts.end(), [](const OwnFact& f) { return f.mark == OwnMark::Fail; }));
+
+  const auto blocks = [&login](std::string_view look) {
+    bool b = false;
+    LookFacts(ParseLook(look), login, b);
+    return b;
+  };
+  CHECK(blocks("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=1000\n@@look end\n"));    // not root
+  CHECK(blocks("@@look 1\nos=debian\nver=11\narch=x86_64\nuid=0\n@@look end\n"));       // too old
+  CHECK(blocks("@@look 1\nos=ubuntu\nver=24.04\narch=x86_64\nuid=0\n@@look end\n"));    // not Debian
+  CHECK(blocks("@@look 1\nos=debian\nver=13\narch=aarch64\nuid=0\n@@look end\n"));      // not x86_64
+  CHECK(blocks("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nlisten=t 443 nginx\n@@look end\n"));  // 443 taken
+  CHECK(blocks("@@look 1\nos=debian\n"));                                                 // cut off
+  CHECK(!blocks("@@look 1\nos=debian\nver=12\narch=x86_64\nuid=0\n@@look end\n"));      // 12: a warning only
+  CHECK(!blocks("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nlisten=t 443 haproxy\n@@look end\n"));
+
+  // In by password, the key not put: said, not blocking.
+  OwnFlow byPassword;
+  byPassword.byPassword = true;
+  const std::vector<OwnFact> failedKey =
+      LookFacts(ParseLook("@@key failed\n@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\n@@look end\n"), byPassword,
+                blocked);
+  CHECK(!blocked && !failedKey.empty() && failedKey[0].mark == OwnMark::Warn);
+}
+
+void TestPlan() {
+  const ServerLook fresh = ParseLook(kFresh);
+  std::vector<OwnChoice> choices = PlanChoices(fresh);
+  CHECK(choices.size() == 7);
+  for (const std::string_view key : {"reality", "hy2", "anytls-reality", "upgrade", "firewall", "tune"}) {
+    const OwnChoice& choice = Choice(choices, key);
+    CHECK(choice.on && choice.can);
+  }
+  const OwnChoice& telemt = Choice(choices, "telemt");
+  CHECK(!telemt.on && telemt.can);  // asked for, not by default
+  CHECK(std::count_if(choices.begin(), choices.end(), [](const OwnChoice& c) { return c.server; }) == 3);
+
+  CHECK(Keys(PlanSteps(choices, fresh)) == (std::vector<std::string>{"check", "fetch", "base", "reality", "hy2",
+                                                                      "anytls-reality", "verify", "config"}));
+  CHECK(InstallLine(Server(), choices) ==
+        "ADDR=203.0.113.7 SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 sh -s");
+  const std::string note = PlanNote(choices, fresh);
+  CHECK(note.find("Займёт") != std::string::npos);
+
+  // No protocol for the client: nothing to run. A host that isn't one: nothing either.
+  std::vector<OwnChoice> none = choices;
+  for (const std::string_view key : {"reality", "hy2", "anytls-reality"}) {
+    Choice(none, key).on = false;
+  }
+  CHECK(InstallLine(Server(), none).empty());
+  Choice(none, "telemt").on = true;
+  CHECK(InstallLine(Server(), none).empty());  // MTProxy alone gives the client no server
+  OwnServer bad = Server();
+  bad.host = "203.0.113.7;reboot";
+  CHECK(InstallLine(bad, choices).empty());
+
+  // Keep the firewall, no upgrade, no tuning.
+  std::vector<OwnChoice> light = choices;
+  Choice(light, "upgrade").on = false;
+  Choice(light, "firewall").on = false;
+  Choice(light, "tune").on = false;
+  CHECK(InstallLine(Server(), light).find("SOV_UPGRADE=0 SOV_UFW=keep SOV_TUNE=0") != std::string::npos);
+  const std::vector<OwnStep> lightSteps = PlanSteps(light, fresh);
+  CHECK(lightSteps.size() > 2 && lightSteps[2].name == "sing-box, haproxy, firewall");
+
+  // A port held by someone else: that protocol can't go; one held by an inbound the installer drops can.
+  const ServerLook held = ParseLook(
+      "@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nlisten=u 9445 wireguard\nlisten=t 8443 sing-box\n"
+      "singbox=1.12.4\nforeign=vless:8443\n@@look end\n");
+  const std::vector<OwnChoice> heldChoices = PlanChoices(held);
+  const OwnChoice& hy2 = Choice(heldChoices, "hy2");
+  CHECK(!hy2.can && !hy2.on && hy2.why == "9445/UDP занят программой wireguard");
+  const OwnChoice& reality = Choice(heldChoices, "reality");
+  CHECK(reality.can && reality.on);  // sing-box holds 8443 for an inbound the installer drops
+  CHECK(PlanNote(heldChoices, held).find("vless на 8443") != std::string::npos);
+
+  // Installed before: what's there stays on, the rest off; one turned off is dropped.
+  const ServerLook installed = ParseLook(
+      "@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\npacketlab=1\nplref=62f9410\n"
+      "pl=reality\tup\t1\t8443/tcp\tVLESS + REALITY\npl=hy2\tup\t1\t9445/udp\tHysteria2\n"
+      "pl=anytls-reality\toff\t1\t8448/tcp\tAnyTLS + REALITY\n@@look end\n");
+  std::vector<OwnChoice> again = PlanChoices(installed);
+  CHECK(Choice(again, "reality").on && Choice(again, "hy2").on && !Choice(again, "anytls-reality").on);
+  CHECK(!Choice(again, "upgrade").on);  // packetlab there: the system is left as it is unless asked
+  Choice(again, "hy2").on = false;
+  CHECK(InstallLine(Server(), again).find("SOV_MODS=reality SOV_DROP=hy2 ") != std::string::npos);
+  const std::vector<std::string> againSteps = Keys(PlanSteps(again, installed));
+  CHECK(std::find(againSteps.begin(), againSteps.end(), "drop:hy2") != againSteps.end());
+  CHECK(PlanNote(again, installed).find("Hysteria2 будет убран") != std::string::npos);
+
+  // packetlab with a domain: its installer isn't run, the system not touched.
+  const ServerLook domain = ParseLook(
+      "@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\npacketlab=1\npldomain=vpn.example.org\nupgrades=3\n"
+      "pl=reality\tup\t1\t8443/tcp\tVLESS + REALITY\n@@look end\n");
+  const std::vector<OwnChoice> kept = PlanChoices(domain);
+  for (const std::string_view key : {"upgrade", "firewall", "tune"}) {
+    CHECK(!Choice(kept, key).can && !Choice(kept, key).on);
+  }
+  const std::vector<std::string> keptSteps = Keys(PlanSteps(kept, domain));
+  CHECK(std::find(keptSteps.begin(), keptSteps.end(), "fetch") == keptSteps.end());
+  CHECK(std::find(keptSteps.begin(), keptSteps.end(), "base") == keptSteps.end());
+}
+
+OwnFlow Planned() {
+  OwnFlow flow;
+  flow.stage = OwnStage::Installing;
+  flow.look = ParseLook(kFresh);
+  flow.choices = PlanChoices(flow.look);
+  flow.steps = PlanSteps(flow.choices, flow.look);
+  flow.startedAt = 1000;
+  return flow;
+}
+
+void TestInstallLines() {
+  OwnFlow flow = Planned();
+  InstallReader reader;
+  CHECK(ReadInstallLine(reader, flow, "@@sov step check", 1001) == "@@sov step check");
+  CHECK(Step(flow, "check").mark == OwnMark::Running && Step(flow, "check").started == 1001);
+  ReadInstallLine(reader, flow, "\x1b[32mchecking\x1b[0m\r", 1002);
+  CHECK(flow.lines == 1 && flow.tail.size() == 1 && flow.tail.back() == "checking" && flow.lastLineAt == 1002);
+  ReadInstallLine(reader, flow, "   ", 1003);  // blank: not a line
+  CHECK(flow.lines == 1);
+  ReadInstallLine(reader, flow, "@@sov ok check", 1004);
+  CHECK(Step(flow, "check").mark == OwnMark::Ok && Step(flow, "check").ended == 1004);
+  // A step begun closes the one before as done.
+  ReadInstallLine(reader, flow, "@@sov step fetch", 1005);
+  ReadInstallLine(reader, flow, "@@sov step base", 1006);
+  CHECK(Step(flow, "fetch").mark == OwnMark::Ok);
+  CHECK(Step(flow, "base").mark == OwnMark::Running && flow.tail.empty());
+  // packetlab's lines in the base step: what changed.
+  ReadInstallLine(reader, flow, "  \x1b[32m✓\x1b[0m система обновлена", 1007);
+  ReadInstallLine(reader, flow, "  ✓ bbr + fq, буферы", 1008);
+  ReadInstallLine(reader, flow, "  ✓ bbr + fq, буферы", 1009);  // said twice, kept once
+  ReadInstallLine(reader, flow, "  ! что-то пошло не так", 1010);
+  ReadInstallLine(reader, flow, "Get:1 http://deb.debian.org trixie InRelease", 1011);
+  CHECK(flow.changes == (std::vector<std::string>{"обновлены пакеты системы", "BBR, буферы 32 МБ, очереди и таймауты ядра",
+                                                  "! что-то пошло не так"}));
+  CHECK(flow.tail.size() == 4);  // the last four
+  ReadInstallLine(reader, flow, "@@sov ok base", 1012);
+  ReadInstallLine(reader, flow, "@@sov step reality", 1013);
+  ReadInstallLine(reader, flow, "@@sov skip reality уже стоит", 1014);
+  CHECK(Step(flow, "reality").mark == OwnMark::Info && Step(flow, "reality").detail == "уже стоит");
+  ReadInstallLine(reader, flow, "@@sov step mystery", 1015);  // one the plan didn't have
+  CHECK(HasStep(flow.steps, "mystery") && Step(flow, "mystery").mark == OwnMark::Running);
+
+  // The client's config and the tg link stay in the reader: not in the flow, not in the log.
+  const std::string configSays = ReadInstallLine(reader, flow, "@@sov config", 1016);
+  CHECK(reader.inConfig && configSays.find("outbounds") == std::string::npos);
+  CHECK(ReadInstallLine(reader, flow, R"({"outbounds":[{"tag":"REALITY","password":"secret-key"}]})", 1017).empty());
+  CHECK(ReadInstallLine(reader, flow, "@@sov end", 1018) == "@@sov end");
+  CHECK(!reader.inConfig && reader.configEnded && reader.config.find("secret-key") != std::string::npos);
+  const std::string tgSays = ReadInstallLine(reader, flow, "@@sov tg tg://proxy?server=203.0.113.7&secret=ee11", 1019);
+  CHECK(flow.tgLink == "tg://proxy?server=203.0.113.7&secret=ee11" && tgSays.find("ee11") == std::string::npos);
+  ReadInstallLine(reader, flow, "@@sov tg http://not-a-tg-link", 1020);
+  CHECK(flow.tgLink == "tg://proxy?server=203.0.113.7&secret=ee11");
+  for (const std::string& line : flow.tail) {
+    CHECK(line.find("secret") == std::string::npos);
+  }
+  CHECK(ServerNames(reader.config) == "REALITY");
+
+  ReadInstallLine(reader, flow, "@@sov done", 1021);
+  CHECK(reader.done && Step(flow, "mystery").mark == OwnMark::Ok);
+  FinishInstall(flow, 1192);
+  CHECK(flow.stage == OwnStage::Done && flow.endedAt == 1192);
+  const UiOwnFlow done = ScreenOf(flow, Server(), false, true, false, 1200);
+  CHECK(done.strip == 4 && !done.stripFailed && done.tg && !done.vpnOn);
+  CHECK(done.banner.find(L"за 3:12") != std::wstring::npos);
+  CHECK(!done.rows.empty() && !done.changes.empty());
+  CHECK(!AnyRowHas(done.rows, L"secret") && !AnyRowHas(done.changes, L"secret") &&
+        done.log.find(L"secret") == std::wstring::npos);
+}
+
+void TestInstallEnds() {
+  // A protocol fails: the reason under its row, "Без …" when others are on.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    for (const std::string_view key : {"check", "fetch", "base", "reality"}) {
+      ReadInstallLine(reader, flow, "@@sov step " + std::string(key), 1100);
+    }
+    ReadInstallLine(reader, flow, "@@sov step hy2", 1110);
+    ReadInstallLine(reader, flow, "@@sov why порт 9445/UDP не открылся снаружи: хостер режет UDP?", 1111);
+    ReadInstallLine(reader, flow, "@@sov fail hy2", 1112);
+    CHECK(reader.failed && flow.failedKey == "hy2" && Step(flow, "hy2").mark == OwnMark::Fail);
+    FailInstall(flow, reader, {}, 1113);
+    CHECK(flow.stage == OwnStage::Failed && !flow.entering && !flow.busy);
+    CHECK(flow.message.starts_with("Hysteria2: порт 9445/UDP не открылся"));
+    CHECK(flow.message.find("UDP? Что успело") != std::string::npos);
+    CHECK(flow.message.find("Повторить") != std::string::npos);
+    CHECK(Step(flow, "reality").mark == OwnMark::Ok);
+    const UiOwnFlow ui = ScreenOf(flow, Server(), false, false, true, 1114);
+    CHECK(ui.strip == 3 && ui.stripFailed && ui.without == L"Без Hysteria2");
+    CHECK(AnyRowHas(ui.rows, L"порт 9445/UDP не открылся"));
+  }
+  // The check fails: nothing changed on the server.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step check", 1100);
+    ReadInstallLine(reader, flow, "@@sov fail check", 1101);
+    FailInstall(flow, reader, {}, 1102);
+    CHECK(flow.message.find("ничего не менялось") != std::string::npos);
+    CHECK(ScreenOf(flow, Server(), false, false, true, 1103).without.empty());
+  }
+  // Stopped when asked: nothing failed, "Повторить" goes on.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step check", 1100);
+    ReadInstallLine(reader, flow, "@@sov step fetch", 1101);
+    ReadInstallLine(reader, flow, "@@sov stopped", 1102);
+    FailInstall(flow, reader, {}, 1103);
+    CHECK(reader.stopped && flow.failedKey.empty() && flow.message.starts_with("Остановлено"));
+    CHECK(Step(flow, "fetch").mark == OwnMark::Ok);
+  }
+  // The connection dropped half way: the step it was on failed, ssh's words kept.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step check", 1100);
+    ReadInstallLine(reader, flow, "@@sov step fetch", 1101);
+    FailInstall(flow, reader, "Connection reset by peer", 1102);
+    CHECK(flow.failedKey == "fetch" && Step(flow, "fetch").mark == OwnMark::Fail);
+    CHECK(flow.message.find("Связь оборвалась") != std::string::npos && flow.why == "Connection reset by peer");
+  }
+  // Never begun: ssh's own words.
+  {
+    OwnFlow flow = Planned();
+    const InstallReader reader;
+    FailInstall(flow, reader, "Connection timed out", 1100);
+    CHECK(flow.message == "Connection timed out");
+  }
+}
+
+void TestAuthLog() {
+  const AuthLog keyed = ParseAuthLog(
+      "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2\r\n"
+      "debug1: Authentications that can continue: publickey,password\r\n"
+      "debug1: Offering public key: C:\\Users\\A B/.ssh/id_rsa RSA SHA256:aaa\r\n"
+      "debug1: Authentications that can continue: publickey,password\r\n"
+      "debug1: Offering public key: C:\\Users\\A B/.ssh/id_ed25519 ED25519 SHA256:bbb\r\n"
+      "debug1: Offering public key: C:\\Users\\A B/.ssh/id_ed25519 ED25519 SHA256:bbb\r\n"
+      "debug1: Server accepts key: C:\\Users\\A B/.ssh/id_ed25519 ED25519 SHA256:bbb\r\n"
+      "Authenticated to 203.0.113.7 ([203.0.113.7]:22) using \"publickey\".\r\n");
+  CHECK(keyed.offered == (std::vector<std::string>{"id_rsa", "id_ed25519"}));
+  CHECK(keyed.accepted == "C:\\Users\\A B/.ssh/id_ed25519");
+  CHECK(keyed.authenticated && !keyed.byPassword && keyed.passwordAllowed && !keyed.denied);
+
+  const AuthLog denied = ParseAuthLog(
+      "debug1: Authentications that can continue: publickey\n"
+      "debug1: Offering public key: sovereign ED25519 SHA256:ccc agent\n"
+      "root@203.0.113.7: Permission denied (publickey).\n");
+  CHECK(denied.denied && !denied.authenticated && !denied.passwordAllowed);
+  CHECK(denied.offered == (std::vector<std::string>{"sovereign"}));
+
+  const AuthLog password = ParseAuthLog("Authenticated to 203.0.113.7 ([203.0.113.7]:22) using \"password\".\n");
+  CHECK(password.authenticated && password.byPassword);
+  CHECK(ParseAuthLog("debug1: Authentications that can continue: publickey,keyboard-interactive\n").passwordAllowed);
+
+  CHECK(WithoutDebug("OpenSSH_9.5\ndebug1: x\n\nssh: connect to host 203.0.113.7 port 22: Connection refused\n") ==
+        "ssh: connect to host 203.0.113.7 port 22: Connection refused\n");
+}
+
+void TestHostKey() {
+  const std::string ed = "203.0.113.7 ssh-ed25519 " + std::string(kEd25519);
+  const std::string scan = "# 203.0.113.7:22 SSH-2.0-OpenSSH_10.0p2 Debian-7\n"
+                           "203.0.113.7 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7\n"
+                           "203.0.113.7 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=\n"
+                           "203.0.113.7 ssh-ed25519 not;base64\n" +
+                           ed + "\r\n";
+  CHECK(PickHostKey(scan) == ed);
+  CHECK(PickHostKey("203.0.113.7 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7\n") ==
+        "203.0.113.7 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7");
+  CHECK(PickHostKey("# nothing\n\n").empty());
+  CHECK(PickHostKey("203.0.113.7 ssh-dss AAAAB3NzaC1kc3M=\n").empty());
+
+  CHECK(HostKeyAlgorithms(ed) == "ssh-ed25519");
+  CHECK(HostKeyAlgorithms("h ecdsa-sha2-nistp256 AAAA") == "ecdsa-sha2-nistp256");
+  CHECK(HostKeyAlgorithms("h ssh-rsa AAAA") == "rsa-sha2-512,rsa-sha2-256");
+  CHECK(HostKeyAlgorithms("h ssh-dss AAAA").empty());
+
+  OwnServer onPort = Server();
+  CHECK(KnownHostName(onPort) == "203.0.113.7");
+  onPort.sshPort = 2222;
+  CHECK(KnownHostName(onPort) == "[203.0.113.7]:2222");
+
+  const std::string other = "198.51.100.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther\n";
+  CHECK(KnownHostState("", ed) == 0);
+  CHECK(KnownHostState(other, ed) == 0);
+  CHECK(KnownHostState(other + ed + "\n", ed) == 1);
+  CHECK(KnownHostState("198.51.100.2,203.0.113.7 ssh-ed25519 " + std::string(kEd25519) + "\n", ed) == 1);
+  CHECK(KnownHostState("203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 2);
+  CHECK(KnownHostState("203.0.113.7 ecdsa-sha2-nistp256 AAAAE2Vj\n", ed) == 0);  // another kind of key: not a change
+  CHECK(KnownHostState("# 203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 0);
+  CHECK(KnownHostState("@revoked 203.0.113.7 ssh-ed25519 " + std::string(kEd25519) + "\n", ed) == 0);
+  CHECK(KnownHostState("[203.0.113.7]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 0);
+
+  // Trusted: the server's old lines out, the others and comments kept, the new one last; twice is once.
+  const std::string known = "# mine\n" + other + "203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n" +
+                            "203.0.113.7 ecdsa-sha2-nistp256 AAAAE2Vj\n";
+  const std::string trusted = WithHostKey(known, ed);
+  CHECK(trusted == "# mine\n" + other + ed + "\n");
+  CHECK(KnownHostState(trusted, ed) == 1);
+  CHECK(WithHostKey(trusted, ed) == trusted);
+  CHECK(WithHostKey("", ed) == ed + "\n");
+
+  CHECK(FingerprintFrom("256 SHA256:q3Vb0f7mN1pX root@vps (ED25519)\r\n") == "ED25519 SHA256:q3Vb0f7mN1pX");
+  CHECK(FingerprintFrom("256 SHA256:q3Vb0f7mN1pX no comment\n") == "SHA256:q3Vb0f7mN1pX");
+  CHECK(FingerprintFrom("(stdin) is not a public key file.\n").empty());
+  CHECK(FingerprintFrom("").empty());
+}
+
+void TestScripts() {
+  const std::string_view look = LookScript();
+  CHECK(look.starts_with("#!/bin/sh\n") && look.find('\r') == std::string_view::npos);
+  CHECK(look.find("@@look end") != std::string_view::npos);
+  CHECK(InstallScriptV3().find('\r') == std::string_view::npos && !InstallScriptV3().empty());
+
+  const std::string key = "ssh-ed25519 " + std::string(kEd25519) + " sovereign";
+  const std::string withKey = KeyThenLookScript(key + "\r\n");
+  CHECK(withKey.starts_with("#!/bin/sh\nKEY='" + key + "'"));
+  CHECK(withKey.find("@@look end") != std::string::npos && withKey.find('\r') == std::string::npos);
+  // Anything but one plain key line: no script at all (it goes into sh between quotes).
+  CHECK(KeyThenLookScript("ssh-ed25519 AAAA' ; reboot ; ' sovereign").empty());
+  CHECK(KeyThenLookScript("ssh-rsa " + std::string(kEd25519) + " sovereign").empty());
+  CHECK(KeyThenLookScript("ssh-ed25519 " + std::string(kEd25519) + " other").empty());
+  CHECK(KeyThenLookScript("ssh-ed25519  sovereign").empty());
+  CHECK(KeyThenLookScript("").empty());
+
+  CHECK(ServerNames(R"({"outbounds":[{"tag":"Hysteria2"},{"tag":"REALITY"},{"type":"direct"}]})") ==
+        "Hysteria2, REALITY");
+  CHECK(ServerNames("not json").empty() && ServerNames(R"({"outbounds":{}})").empty());
+  CHECK(StripAnsi("\x1b[1;32m✓\x1b[0m done\r") == "✓ done");
+  CHECK(StripAnsi("\x1b").empty());
+  CHECK(ChangeFromBaseLine("  ✓ открыты: SSH (22, 2222) и 443/TCP") ==
+        "ufw сброшен и включён: открыты SSH 22, 2222 и 443/TCP, порты протоколов — при их установке");
+  CHECK(ChangeFromBaseLine("✓ sing-box 1.12.4") == "поставлен sing-box 1.12.4");
+  CHECK(ChangeFromBaseLine("✓ sing-box 1.12.4 уже стоит").empty());
+  CHECK(ChangeFromBaseLine("просто строка").empty());
+  CHECK(InstalledProtocols() == (std::vector<std::string>{"packetlab", "script-" + std::to_string(kOwnScriptVersion)}));
+  CHECK(PacketlabRef().size() >= 7);
+}
+
+void TestScreens() {
+  const OwnServer server = Server();
+  OwnFlow flow;
+  UiOwnFlow ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.stage == 0 && ui.strip == 0 && !ui.stripFailed);
+  CHECK(!ui.rows.empty() && ui.rows[0].title == L"root@203.0.113.7");
+  CHECK(ScreenOf(flow, server, false, true, true, 0).rows.size() == 2);  // installed before: said
+  CHECK(!ScreenOf(flow, server, true, false, true, 0).message.empty());  // a subscription: only the look
+
+  flow.stage = OwnStage::Trust;
+  flow.fingerprint = "ED25519 SHA256:q3Vb";
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.strip == 0 && AnyRowHas(ui.rows, L"ED25519 SHA256:q3Vb") && !ui.hostChanged);
+  flow.hostChanged = true;
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.hostChanged && ui.rows.size() == 2 && ui.rows[1].mark == static_cast<int>(OwnMark::Fail));
+
+  flow = {};
+  flow.stage = OwnStage::Password;
+  flow.keysTried = {"id_ed25519", "ключ Sovereign"};
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(AnyRowHas(ui.rows, L"id_ed25519, ключ Sovereign") && ui.message.find(L"никуда не записывается") != std::wstring::npos);
+
+  flow = {};
+  flow.stage = OwnStage::Look;
+  flow.look = ParseLook(kFresh);
+  flow.facts = LookFacts(flow.look, flow, flow.blocked);
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.strip == 1 && ui.canNext && ui.rows.size() == flow.facts.size());
+  CHECK(!ScreenOf(flow, server, true, false, true, 0).canNext);  // a subscription
+  flow.busy = true;
+  CHECK(!ScreenOf(flow, server, false, false, true, 0).canNext);
+  flow.busy = false;
+  flow.blocked = true;
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(!ui.canNext && !ui.message.empty());
+
+  flow.blocked = false;
+  flow.stage = OwnStage::Choose;
+  flow.choices = PlanChoices(flow.look);
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.strip == 2 && ui.canInstall && ui.choices.size() == flow.choices.size() && !ui.note.empty());
+  CHECK(std::count_if(ui.choices.begin(), ui.choices.end(), [](const UiOwnSwitch& s) { return s.server; }) == 3);
+  for (const std::string_view key : {"reality", "hy2", "anytls-reality"}) {
+    Choice(flow.choices, key).on = false;
+  }
+  Choice(flow.choices, "telemt").on = true;
+  CHECK(!ScreenOf(flow, server, false, false, true, 0).canInstall);  // MTProxy alone: nothing for the client
+
+  flow = Planned();
+  InstallReader reader;
+  ReadInstallLine(reader, flow, "@@sov step check", 1010);
+  ReadInstallLine(reader, flow, "the server says", 1020);
+  flow.stopAsked = true;
+  ui = ScreenOf(flow, server, false, false, true, 1050);
+  CHECK(ui.strip == 3 && ui.stopAsked && ui.rows.size() == flow.steps.size());
+  CHECK(!ui.rows.empty() && ui.rows[0].mark == static_cast<int>(OwnMark::Running) &&
+        ui.rows[0].detail == L"the server says" &&
+        ui.rows[0].value == L"0:40");
+  CHECK(ui.logHead == L"Журнал сервера · 1 строка, последняя 30 с назад" && ui.log == L"the server says");
+
+  flow = {};
+  flow.stage = OwnStage::Failed;
+  flow.entering = true;
+  flow.message = "ssh: connect to host 203.0.113.7 port 22: Connection timed out";
+  ui = ScreenOf(flow, server, false, false, true, 0);
+  CHECK(ui.strip == 0 && ui.stripFailed && ui.entering && AnyRowHas(ui.rows, L"Connection timed out"));
+}
+
+void TestClock() {
+  CHECK(Clock(0) == "0:00");
+  CHECK(Clock(192) == "3:12");
+  CHECK(Clock(3725) == "1:02:05");
+  CHECK(Clock(-5) == "0:00");
+}
+
+}  // namespace
+
+int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
+  try {
+    TestParseLook();
+    TestLookFacts();
+    TestPlan();
+    TestInstallLines();
+    TestInstallEnds();
+    TestAuthLog();
+    TestHostKey();
+    TestScripts();
+    TestScreens();
+    TestClock();
+  } catch (const std::exception& e) {
+    std::cerr << "unexpected exception: " << e.what() << "\n";
+    return 1;
+  }
+  return sovereign::test::Failures() == 0 ? 0 : 1;
+}
+

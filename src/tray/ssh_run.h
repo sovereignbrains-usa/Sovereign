@@ -3,31 +3,71 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "profiles.h"
+#include "ssh_probe.h"
 
-// Runs the system's ssh.exe against a server of the user's own and returns what it
-// printed (ssh_probe.h makes the arguments and reads the answer). Blocks: for a
-// worker thread, never the UI's.
+// Runs Windows' own OpenSSH (System32\OpenSSH: ssh, ssh-keyscan, ssh-keygen) for "Свой сервер"
+// (own_flow.h): what it printed, line by line as it comes if asked. ssh_probe.h makes the
+// arguments and reads the answers. Blocks: for a thread of its own, never the UI's.
+//
+// The password, the one time it goes, goes through SSH_ASKPASS: ssh starts this very exe with the
+// prompt, and the exe (AnswerAskpass, first thing in wWinMain) prints the password it found in its
+// environment - put there for that one ssh and nothing else, never on a disk.
 
 namespace sovereign::tray {
 
 struct SshResult {
-  bool started = false;    // ssh.exe could be run at all
+  bool started = false;    // the program could be run at all
   bool timedOut = false;   // killed after `timeoutSeconds`
-  int exitCode = -1;       // ssh's own: 255 = it couldn't connect
-  std::string output;      // stdout, at most 256 KB
+  int exitCode = -1;       // its own: ssh's 255 = it couldn't connect
+  std::string output;      // stdout, at most 256 KB (onLine gets all of it)
   std::string error;       // stderr, at most 256 KB
 };
 
-// `remote` is the shell line to run there; `identityFile` empty = ssh's defaults.
-// `input` goes to its stdin, which is then closed (none: stdin on NUL); `onLine` gets each
-// line of its stdout as it comes, on a thread of RunSsh's own.
-SshResult RunSsh(const OwnServer& server, std::string_view identityFile, std::string_view remote,
-                 int timeoutSeconds, std::string_view input = {},
-                 const std::function<void(std::string_view)>& onLine = {});
+using SshLine = std::function<void(std::string_view)>;
+
+// A variable for the child: set, or taken out of what it inherits when the value is empty.
+using EnvChange = std::pair<std::wstring, std::wstring>;
+
+// System32\OpenSSH\<name>.
+std::wstring OpenSshTool(std::wstring_view name);
+
+// Runs `exe` with `args` (UTF-8), no window. `input` goes to its stdin, which is then closed (none:
+// stdin on NUL); `onLine` gets each line of its stdout as it comes, on a thread of RunProcess's own.
+SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& args, int timeoutSeconds,
+                     std::string_view input = {}, const SshLine& onLine = {}, const std::vector<EnvChange>& env = {});
+
+// ssh to `server` running `remote` there. `password` set (auth.password then): answered through SSH_ASKPASS.
+SshResult RunSsh(const OwnServer& server, const SshAuth& auth, std::string_view remote, int timeoutSeconds,
+                 std::string_view input = {}, const SshLine& onLine = {}, std::string_view password = {});
 
 // The words for a result that isn't an answer: "" when it is one (exit 0).
 std::string SshProblem(const SshResult& result);
+
+// The client's own: %LOCALAPPDATA%\Sovereign\ssh\id_ed25519 and known_hosts (UTF-8 paths).
+std::string OwnKeyPath();
+std::string KnownHostsPath();
+
+// The keys ssh tries, in order: ~\.ssh\id_ed25519, id_ecdsa, id_rsa that are there, then the client's own if it is.
+std::vector<std::string> SshIdentities();
+
+// The client's key's public line ("ssh-ed25519 AAAA... sovereign"), made first if there's none; "" when it can't be.
+std::string OwnPublicKey();
+
+// What ssh-keyscan says about the server's keys ("" nothing: not up, or no SSH there).
+std::string HostKeyScan(const OwnServer& server, int timeoutSeconds);
+
+// "ED25519 SHA256:..." for a known_hosts line.
+std::string HostFingerprint(std::string_view hostLine);
+
+// known_hosts' text, "" when there's none yet; and written whole (false: couldn't).
+std::string ReadKnownHosts();
+bool WriteKnownHosts(std::string_view text);
+
+// Started by ssh as its SSH_ASKPASS: answers and returns the exit code. -1: this isn't that, go on.
+int AnswerAskpass();
 
 }  // namespace sovereign::tray

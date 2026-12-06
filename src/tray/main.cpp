@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
 #include <charconv>
 #include <chrono>
@@ -67,7 +68,7 @@
 #include "effective_config.h"
 #include "exit_ip.h"
 #include "fetch.h"
-#include "own_install.h"
+#include "own_flow.h"
 #include "ssh_probe.h"
 #include "ssh_run.h"
 #include "protocol_choice.h"
@@ -114,6 +115,10 @@ constexpr UINT kAutoCheckMessage = WM_APP + 4;
 constexpr WPARAM kAutoCheckExposure = 1;  // kAutoCheckMessage's wParam: the exposure alone
 // The service's answer to update_install (LaunchUpdate): wParam 1 - it runs.
 constexpr UINT kUpdateLaunchedMessage = WM_APP + 5;
+// "Свой сервер": a flow moved on (OwnFlows) - one queued at a time, however many lines the install says.
+constexpr UINT kOwnChangedMessage = WM_APP + 6;
+// While an install runs: its clocks move once a second.
+constexpr UINT_PTR kOwnTimer = 2;
 // While a downloaded update waits for the computer to be quiet: a look a minute.
 constexpr UINT_PTR kUpdateTimer = 1;
 constexpr wchar_t kTrayClassName[] = L"SovereignTrayWindow";
@@ -362,10 +367,8 @@ struct View {
     std::uint64_t trafficTotal = 0;
     std::int64_t expire = 0;
     std::int64_t paidTill = 0;     // the user's own say (profiles.h)
-    std::string ownProbe;          // what the last look over ssh said; "__probing__" while it is on its way
     std::string ownHost;           // set: a server of the user's own (profiles.h OwnServer), at this host
-    bool ownInstalling = false;    // the installer is on its way; ownProbe says its step
-    bool ownInstalled = false;     // the installer has put the VPN on it once
+    std::optional<sovereign::tray::OwnServer> own;  // ...and how to get in; its flow is the UI thread's (OwnFlows)
   };
   std::vector<ProfileView> profiles;
   // A balloon to show once: the UI shows it when noticeId changes.
@@ -438,11 +441,7 @@ struct ProfileChange {
     Server,      // text: a server's tag, on
     Via,         // text: the configuration to connect through; "" = directly
     PaidTill,    // text: unix seconds the user paid their server till; "" = not said
-    OwnProbe,    // ask the server over ssh what it is (a worker thread); the answer comes back as OwnProbeResult
-    OwnProbeResult,  // on: the server fits; text: what to say
-    OwnInstall,  // put the VPN on the server over ssh (own_install.h; a worker thread): OwnInstallStep..., OwnInstallResult
-    OwnInstallStep,    // hours: the step that began
-    OwnInstallResult,  // on: it went; text: what to say, then on success a NUL and the client's outbounds
+    OwnInstallResult,  // the install went (own_flow.h): text, the client's outbounds; hours: the flow's run
     OwnServer,   // on: this config is a server of the user's own (its host taken from its servers); off: not
     OwnAdd,      // text: [user@]host[:port] - a new configuration for a server of the user's own, nothing on it yet
   };
@@ -597,6 +596,80 @@ struct Shared {
 Shared& State() {
   static Shared shared;
   return shared;
+}
+
+// "Свой сервер" (own_flow.h), a flow per configuration: the UI thread starts them, ssh threads move
+// them on, the page is drawn from a copy. Not the worker's: an install says lines by the hundred and
+// the worker has the box to look after.
+struct OwnFlows {
+  std::mutex mutex;
+  std::map<std::string, sovereign::tray::OwnFlow> flows;
+  std::uint64_t runs = 0;
+  std::atomic<bool> posted{false};
+};
+
+OwnFlows& Flows() {
+  static OwnFlows flows;
+  return flows;
+}
+
+void PostOwnChanged() {
+  if (!Flows().posted.exchange(true)) {
+    HWND window = nullptr;
+    {
+      const std::scoped_lock lock(State().mutex);
+      window = State().window;
+    }
+    if (window == nullptr || !PostMessageW(window, kOwnChangedMessage, 0, 0)) {
+      Flows().posted = false;
+    }
+  }
+}
+
+// `edit` on the flow, if it's still run `run` (0: whichever); false when a newer one took its place.
+bool EditFlow(const std::string& id, std::uint64_t run, const std::function<void(sovereign::tray::OwnFlow&)>& edit) {
+  {
+    const std::scoped_lock lock(Flows().mutex);
+    auto it = Flows().flows.find(id);
+    if (it == Flows().flows.end() || (run != 0 && it->second.run != run)) {
+      return false;
+    }
+    edit(it->second);
+  }
+  PostOwnChanged();
+  return true;
+}
+
+// The flow anew, a new run (the old one's threads write nothing more), `edit` on it; its number.
+// 0, nothing changed, while an install runs: that one is stopped, not dropped.
+std::uint64_t StartFlow(const std::string& id, const std::function<void(sovereign::tray::OwnFlow&)>& edit) {
+  std::uint64_t run = 0;
+  {
+    const std::scoped_lock lock(Flows().mutex);
+    sovereign::tray::OwnFlow& flow = Flows().flows[id];
+    if (flow.stage == sovereign::tray::OwnStage::Installing) {
+      return 0;
+    }
+    run = ++Flows().runs;
+    flow = sovereign::tray::OwnFlow{};
+    flow.run = run;
+    edit(flow);
+  }
+  PostOwnChanged();
+  return run;
+}
+
+sovereign::tray::OwnFlow FlowOf(const std::string& id) {
+  const std::scoped_lock lock(Flows().mutex);
+  const auto it = Flows().flows.find(id);
+  return it == Flows().flows.end() ? sovereign::tray::OwnFlow{} : it->second;
+}
+
+bool AnyInstalling() {
+  const std::scoped_lock lock(Flows().mutex);
+  return std::any_of(Flows().flows.begin(), Flows().flows.end(), [](const auto& entry) {
+    return entry.second.stage == sovereign::tray::OwnStage::Installing;
+  });
 }
 
 // "" on success, otherwise why not - from the service's error response or ours.
@@ -1047,9 +1120,6 @@ class Worker {
     std::size_t taken = 0;      // and how many of them became outbounds
     std::string choiceError;              // why the last choice about a waiting version didn't go through
     std::vector<std::string> mergeNotes;  // where the last carry-over met changes on both sides
-    std::string ownProbe;                 // what the last look at its own server said (ssh_probe.h)
-    bool ownProbing = false;              // a look is on its way
-    bool ownInstalling = false;           // the installer is on its way; ownProbe says its step
     std::optional<std::string> seenOriginal;  // the texts below were computed from
     std::optional<std::string> seenConfig;
     bool edited = false;   // config.json differs from the subscription it's based on
@@ -1723,58 +1793,6 @@ class Worker {
     }
   }
 
-  // The installer (own_install.h) on a thread of its own: the script over ssh, its steps to the page as
-  // they come, install.log in the configuration's folder (the client's keys cut out), the result
-  // through the change queue - the config is written on the tray's side, not here.
-  static void InstallOwnServer(const std::string& id, const sovereign::tray::OwnServer& own) {
-    const std::string command = sovereign::tray::InstallCommand(own);
-    sovereign::tray::SshResult got;
-    if (!command.empty()) {
-      got = sovereign::tray::RunSsh(own, {}, command, sovereign::tray::kInstallTimeoutSeconds,
-                                    sovereign::tray::InstallScript(), [&id](std::string_view line) {
-                                      const auto event = sovereign::tray::ParseInstallLine(line);
-                                      if (event.kind == sovereign::tray::InstallEvent::Kind::Step) {
-                                        RequestProfileChange({.id = id, .what = ProfileChange::What::OwnInstallStep,
-                                                              .on = false, .text = {}, .hours = event.step});
-                                      }
-                                    });
-    }
-    const sovereign::tray::InstallOutcome outcome = sovereign::tray::ReadInstallOutput(got.output);
-    const std::string summary =
-        command.empty() ? std::string("Адрес сервера не годится для ssh")
-                        : sovereign::tray::InstallSummary(outcome, outcome.lastStep == 0 ? sovereign::tray::SshProblem(got)
-                                                                                         : std::string(),
-                                                          got.error);
-    try {
-      const auto dir = DirOf(id);
-      if (dir) {
-        std::filesystem::create_directories(*dir);
-        std::ofstream log(*dir / "install.log", std::ios::binary | std::ios::trunc);
-        const std::time_t now = std::time(nullptr);
-        std::tm local{};
-        localtime_s(&local, &now);
-        char when[32]{};
-        std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &local);
-        log << "Sovereign " << Narrow(SOVEREIGN_VERSION_W) << ", " << when << ": " << own.sshUser << "@" << own.host << ":"
-            << own.sshPort << "\n"
-            << "ssh: started " << got.started << ", exit " << got.exitCode << (got.timedOut ? ", timed out" : "")
-            << "\n\n"
-            << outcome.log << "\n--- ssh stderr ---\n"
-            << got.error << "\n--- result ---\n"
-            << summary << "\n";
-      }
-    } catch (...) {
-      LOG_CAUGHT_EXCEPTION_MSG("writing install.log failed");
-    }
-    std::string text = summary;
-    if (outcome.done) {
-      text.push_back('\0');
-      text += outcome.outbounds;
-    }
-    RequestProfileChange(
-        {.id = id, .what = ProfileChange::What::OwnInstallResult, .on = outcome.done, .text = std::move(text), .hours = 0});
-  }
-
   // config.json becomes `text`; the one it replaces goes to history.
   static void ReplaceConfig(const std::filesystem::path& dir, const std::optional<std::string>& old,
                             const std::string& text) {
@@ -2088,9 +2106,8 @@ class Worker {
   }
 
   // A server of the user's own, typed in: a configuration with no config yet
-  // and off (it has no servers), its page opened - there 'Поставить VPN' puts
-  // them on it (his, 06.11.2026: 'поставил нету кнопок и профиль я удалил').
-  // The same address again: that one, opened.
+  // and off (it has no servers), its page opened - there «Войти» gets in, looks
+  // and asks what goes on it (own_flow.h). The same address again: that one, opened.
   void AddOwn(const std::string& typed) {
     auto own = sovereign::tray::ParseOwnAddress(typed);
     if (!own) {
@@ -2098,7 +2115,7 @@ class Worker {
     }
     for (const Profile& existing : settings_.profiles) {
       if (existing.own && existing.own->host == own->host) {
-        Notify(L"Sovereign: этот сервер уже есть", L"«" + Widen(existing.name) + L"» — там «Поставить VPN».", false,
+        Notify(L"Sovereign: этот сервер уже есть", L"«" + Widen(existing.name) + L"» — там «Войти».", false,
                UiPage::Subscription);
         return;
       }
@@ -2111,7 +2128,8 @@ class Worker {
     settings_.profiles.push_back(std::move(profile));
     Save();
     Notify(L"Sovereign: свой сервер добавлен",
-           L"Нажми «Поставить VPN» — клиент зайдёт по ssh-ключу и поставит всё сам.", false, UiPage::Subscription);
+           L"Нажми «Войти»: клиент зайдёт по ssh, покажет, что на сервере, и спросит, что ставить.", false,
+           UiPage::Subscription);
   }
 
   // A change to one configuration from the window. A running box picks up
@@ -2160,73 +2178,31 @@ class Worker {
           delays_.clear();  // its servers measure through another path now
         }
         break;
-      case ProfileChange::What::OwnProbe: {
-        ProfileRuntime& state = runtime_[change.id];
-        if (!profile->own || state.ownProbing || state.ownInstalling) {
-          return;
-        }
-        state.ownProbing = true;
-        state.ownProbe = "__probing__";
-        // ssh.exe takes seconds to a minute: a thread of its own, its answer through the same queue.
-        std::thread([id = change.id, own = *profile->own] {
-          const sovereign::tray::SshResult got = sovereign::tray::RunSsh(own, {}, sovereign::tray::ProbeCommand(), 30);
-          std::string problem = sovereign::tray::SshProblem(got);
-          bool ok = false;
-          if (problem.empty()) {
-            const sovereign::tray::ProbeVerdict verdict = sovereign::tray::JudgeProbe(sovereign::tray::ParseProbe(got.output));
-            ok = verdict.ok;
-            problem = verdict.text;
-          }
-          RequestProfileChange({.id = id, .what = ProfileChange::What::OwnProbeResult, .on = ok,
-                                .text = std::move(problem), .hours = 0});
-        }).detach();
-        return;  // nothing to save
-      }
-      case ProfileChange::What::OwnProbeResult: {
-        ProfileRuntime& state = runtime_[change.id];
-        state.ownProbing = false;
-        state.ownProbe = change.text;
-        return;
-      }
-      case ProfileChange::What::OwnInstall: {
-        ProfileRuntime& state = runtime_[change.id];
-        // A subscription marked one's own isn't installed over: its config is the link's.
-        if (!profile->own || !profile->url.empty() || state.ownProbing || state.ownInstalling) {
-          return;
-        }
-        state.ownInstalling = true;
-        state.ownProbe = sovereign::tray::InstallProgressText(0);
-        std::thread([id = change.id, own = *profile->own] { InstallOwnServer(id, own); }).detach();
-        return;
-      }
-      case ProfileChange::What::OwnInstallStep: {
-        ProfileRuntime& state = runtime_[change.id];
-        if (state.ownInstalling) {
-          state.ownProbe = sovereign::tray::InstallProgressText(change.hours);
-        }
-        return;
-      }
       case ProfileChange::What::OwnInstallResult: {
-        ProfileRuntime& state = runtime_[change.id];
-        state.ownInstalling = false;
-        const std::size_t nul = change.text.find('\0');
-        state.ownProbe = change.text.substr(0, nul);
-        if (!change.on || nul == std::string::npos || !profile->own) {
+        // The client's side of what went on the server: this configuration's config from now on.
+        const auto run = static_cast<std::uint64_t>(change.hours);
+        const auto fail = [&](std::string why) {
+          EditFlow(change.id, run, [&why](sovereign::tray::OwnFlow& flow) {
+            flow.stage = sovereign::tray::OwnStage::Failed;
+            flow.entering = false;
+            flow.message = std::move(why);
+          });
+        };
+        if (!profile->own || !profile->url.empty()) {
           return;
         }
-        // The client's side of what went on the server: this configuration's config from now on.
-        const auto made = sovereign::tray::ConfigFromSubscription(std::string_view(change.text).substr(nul + 1));
+        const auto made = sovereign::tray::ConfigFromSubscription(change.text);
         const auto dir = DirOf(change.id);
         if (!made.config || !dir) {
-          state.ownProbe = "Сервер готов, но его ответ не разобрать: " +
-                           (made.errors.empty() ? std::string("не конфиг sing-box") : made.errors.front());
+          fail("VPN на сервере встал, но его ответ не разобрать: " +
+               (made.errors.empty() ? std::string("не конфиг sing-box") : made.errors.front()));
           return;
         }
         try {
           ReplaceConfig(*dir, sovereign::tray::LoadConfig(*dir), *made.config);
         } catch (...) {
           LOG_CAUGHT_EXCEPTION_MSG("saving the own server's config failed");
-          state.ownProbe = "Сервер готов, но config.json не записался в %LOCALAPPDATA%\\Sovereign";
+          fail("VPN на сервере встал, но config.json не записался в %LOCALAPPDATA%\\Sovereign");
           return;
         }
         profile->own->protocols = sovereign::tray::InstalledProtocols();
@@ -3570,10 +3546,8 @@ class Worker {
                                 .trafficTotal = profile.trafficTotal,
                                 .expire = profile.expire,
                                 .paidTill = profile.paidTill,
-                                .ownProbe = runtime_[profile.id].ownProbe,
                                 .ownHost = profile.own ? profile.own->host : std::string(),
-          .ownInstalling = runtime_[profile.id].ownInstalling,
-          .ownInstalled = profile.own && !profile.own->protocols.empty()};
+                                .own = profile.own};
         for (const auto& server : state.servers) {
           shown.servers.push_back(
               {.tag = server.tag, .label = server.label, .enabled = sovereign::tray::IsServerEnabled(profile, server.tag)});
@@ -5519,10 +5493,11 @@ UiContent ContentFrom(const View& v) {
     shown.enabled = profile.enabled;
     shown.subscription = !profile.url.empty();
     shown.ownHost = Widen(profile.ownHost);
-    shown.ownProbing = profile.ownProbe == "__probing__";
-    shown.ownInstalling = profile.ownInstalling;
-    shown.ownInstalled = profile.ownInstalled;
-    shown.ownProbe = shown.ownProbing ? std::wstring() : Widen(profile.ownProbe);
+    if (profile.own) {
+      shown.own = sovereign::tray::ScreenOf(FlowOf(profile.id), *profile.own, !profile.url.empty(),
+                                            !profile.own->protocols.empty(), v.display == Display::On,
+                                            static_cast<std::int64_t>(std::time(nullptr)));
+    }
     shown.failed = !profile.error.empty();
     shown.host = sovereign::tray::UrlHost(Widen(profile.url));
     shown.updated = profile.lastRefresh ? FreshTime(profile.lastRefresh) : L"ещё не загружена";
@@ -6128,6 +6103,466 @@ void FinishPendingReport(const View& view) {
   }
 }
 
+// ---- "Свой сервер" step by step (own_flow.h): the threads that get in, look, install ----
+
+std::int64_t UnixNow() { return static_cast<std::int64_t>(std::time(nullptr)); }
+
+// A key ssh offered, as the page names it: the client's own is "Sovereign".
+std::string KeyName(std::string_view path, bool list) {
+  const std::size_t slash = path.find_last_of("/\\");
+  std::string name(slash == std::string_view::npos ? path : path.substr(slash + 1));
+  if (name == "sovereign_ed25519") {
+    return list ? "ключ Sovereign" : "Sovereign";
+  }
+  return name;
+}
+
+std::filesystem::path OwnLogPath(const std::string& id) { return sovereign::tray::ProfileDir(id) / "install.log"; }
+
+// install.log in the configuration's folder: what the client and the server said - the client's keys,
+// the tg link and the password never in it (ReadInstallLine; ssh's -v doesn't say a password).
+// `fresh`: begun anew (getting in), else added to (the install after the look).
+std::ofstream OpenOwnLog(const std::string& id, const sovereign::tray::OwnServer& server, std::string_view what,
+                         bool fresh) {
+  std::ofstream log;
+  try {
+    const std::filesystem::path path = OwnLogPath(id);
+    std::filesystem::create_directories(path.parent_path());
+    log.open(path, std::ios::binary | (fresh ? std::ios::trunc : std::ios::app));
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char when[32]{};
+    std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &local);
+    log << (fresh ? "" : "\n") << "=== Sovereign " << Narrow(SOVEREIGN_VERSION_W) << ", " << when << ": " << what << ", "
+        << server.sshUser << "@" << server.host << ":" << server.sshPort << "\n";
+    log.flush();
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("opening install.log failed");
+  }
+  return log;
+}
+
+// How ssh gets in once the server's key is known: strictly that key, the user's keys and the client's.
+sovereign::tray::SshAuth OwnAuth(std::string_view hostLine, bool verbose) {
+  return {.identities = sovereign::tray::SshIdentities(),
+          .knownHosts = sovereign::tray::KnownHostsPath(),
+          .hostKeyAlgorithms = sovereign::tray::HostKeyAlgorithms(hostLine),
+          .password = false,
+          .verbose = verbose};
+}
+
+enum class OwnEnter : std::uint8_t {
+  Fresh,     // the server's key looked at first
+  Trusted,   // the user trusted the key the flow holds: into known_hosts, then in
+  Password,  // the one time, with a password
+};
+
+// Getting in and the look, on a thread of its own. `password` is zeroed when done with.
+void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server, OwnEnter how,
+                    std::string password) {
+  namespace st = sovereign::tray;
+  const auto say = [&](std::string text) {
+    return EditFlow(id, run, [&text](st::OwnFlow& flow) { flow.message = std::move(text); });
+  };
+  const auto fail = [&](std::string text) {
+    EditFlow(id, run, [&text](st::OwnFlow& flow) {
+      flow.stage = st::OwnStage::Failed;
+      flow.entering = true;
+      flow.busy = false;
+      flow.message = std::move(text);
+    });
+  };
+  std::ofstream log = OpenOwnLog(id, server, how == OwnEnter::Password ? "вход по паролю" : "вход", how == OwnEnter::Fresh);
+
+  // The server's key: the first time asked about, then held to.
+  std::string hostLine = FlowOf(id).hostLine;
+  if (how == OwnEnter::Fresh) {
+    const std::string scan = st::HostKeyScan(server, 10);
+    hostLine = st::PickHostKey(scan);
+    log << "ssh-keyscan: " << (hostLine.empty() ? std::string("no key") : hostLine) << "\n";
+    if (hostLine.empty()) {
+      fail(std::format("Сервер не ответил по ssh на порту {}: выключен, порт другой или его закрывает firewall",
+                       server.sshPort));
+      return;
+    }
+    const int known = st::KnownHostState(st::ReadKnownHosts(), hostLine);
+    if (known != 1) {
+      const std::string fingerprint = st::HostFingerprint(hostLine);
+      EditFlow(id, run, [&](st::OwnFlow& flow) {
+        flow.stage = st::OwnStage::Trust;
+        flow.busy = false;
+        flow.hostLine = hostLine;
+        flow.hostAlgorithms = st::HostKeyAlgorithms(hostLine);
+        flow.fingerprint = fingerprint.empty() ? hostLine.substr(0, 80) : fingerprint;
+        flow.hostChanged = known == 2;
+        flow.message.clear();
+      });
+      return;
+    }
+    EditFlow(id, run, [&hostLine](st::OwnFlow& flow) {
+      flow.hostLine = hostLine;
+      flow.hostAlgorithms = st::HostKeyAlgorithms(hostLine);
+    });
+  } else if (how == OwnEnter::Trusted) {
+    if (hostLine.empty() || !st::WriteKnownHosts(st::WithHostKey(st::ReadKnownHosts(), hostLine))) {
+      fail("Ключ сервера не записался в known_hosts клиента (%LOCALAPPDATA%\\Sovereign\\ssh)");
+      return;
+    }
+  }
+
+  st::SshAuth auth = OwnAuth(hostLine, true);
+  std::string script(st::LookScript());
+  if (how == OwnEnter::Password) {
+    const std::string publicKey = st::OwnPublicKey();
+    script = st::KeyThenLookScript(publicKey);
+    if (script.empty()) {
+      SecureZeroMemory(password.data(), password.size());
+      fail("Не вышло сделать ключ Sovereign: ssh-keygen из OpenSSH Windows не сработал");
+      return;
+    }
+    auth.identities.clear();
+    auth.password = true;
+    say("Вхожу с паролем и смотрю сервер…");
+  } else {
+    say("Вхожу по ключу и смотрю сервер…");
+  }
+  const st::SshResult result = st::RunSsh(server, auth, "sh -s", st::kLookTimeoutSeconds, script, {}, password);
+  SecureZeroMemory(password.data(), password.size());
+  const st::AuthLog said = st::ParseAuthLog(result.error);
+  log << "ssh: started " << result.started << ", exit " << result.exitCode << (result.timedOut ? ", timed out" : "")
+      << "\n--- ssh stderr ---\n"
+      << result.error.substr(0, std::size_t{64} * 1024) << "\n--- look ---\n"
+      << result.output.substr(0, std::size_t{64} * 1024) << "\n";
+  log.flush();
+
+  std::vector<std::string> tried;
+  tried.reserve(said.offered.size());
+  for (const std::string& key : said.offered) {
+    tried.push_back(KeyName(key, true));
+  }
+  const st::ServerLook look = st::ParseLook(result.output);
+  if (said.authenticated && look.read) {
+    EditFlow(id, run, [&](st::OwnFlow& flow) {
+      flow.keysTried = tried;
+      flow.byPassword = how == OwnEnter::Password || said.byPassword;
+      flow.keyUsed = flow.byPassword ? std::string() : KeyName(said.accepted, false);
+      flow.passwordAllowed = said.passwordAllowed || flow.passwordAllowed;
+      flow.look = look;
+      flow.facts = st::LookFacts(look, flow, flow.blocked);
+      flow.choices = st::PlanChoices(look);
+      flow.stage = st::OwnStage::Look;
+      flow.entering = false;
+      flow.busy = false;
+      flow.message.clear();
+    });
+    return;
+  }
+  if (said.authenticated) {
+    const std::string problem = st::SshProblem(result);
+    fail("Вошёл, но осмотр не дошёл до конца" + (problem.empty() ? std::string(": повтори") : ": " + problem));
+    return;
+  }
+  if (said.denied) {
+    if (how == OwnEnter::Password) {
+      EditFlow(id, run, [](st::OwnFlow& flow) {
+        flow.stage = st::OwnStage::Password;
+        flow.busy = false;
+        flow.message = "Пароль не подошёл";
+      });
+      return;
+    }
+    if (!said.passwordAllowed) {
+      EditFlow(id, run, [&tried](st::OwnFlow& flow) { flow.keysTried = tried; });
+      fail("Ключи не подошли, а вход по паролю сервер не принимает: положи свой открытый ключ в "
+           "/root/.ssh/authorized_keys через панель хостера");
+      return;
+    }
+    EditFlow(id, run, [&tried](st::OwnFlow& flow) {
+      flow.stage = st::OwnStage::Password;
+      flow.busy = false;
+      flow.keysTried = tried;
+      flow.passwordAllowed = true;
+      flow.message.clear();
+    });
+    return;
+  }
+  const std::string problem = st::SshProblem(result);
+  fail(problem.empty() ? std::string("ssh не вошёл, а почему — не сказал: смотри журнал") : problem);
+}
+
+// The install on a thread of its own: the script over ssh, its lines into the flow as they come,
+// install.log; the client's config through the worker's queue (it writes config.json).
+void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server,
+                      const std::string& line, const std::string& hostLine) {
+  namespace st = sovereign::tray;
+  std::ofstream log = OpenOwnLog(id, server, "установка", false);
+  log << line << "\n";
+  st::InstallReader reader;
+  const st::SshResult result =
+      st::RunSsh(server, OwnAuth(hostLine, false), line, st::kInstallTimeoutSeconds, st::InstallScriptV3(),
+                 [&](std::string_view text) {
+                   std::string said;
+                   const bool ours = EditFlow(id, run, [&](st::OwnFlow& flow) {
+                     said = st::ReadInstallLine(reader, flow, text, UnixNow());
+                   });
+                   if (!ours) {  // started over: the lines still go through a reader, for the config's sake
+                     st::OwnFlow away;
+                     said = st::ReadInstallLine(reader, away, text, UnixNow());
+                   }
+                   if (!said.empty() && log) {
+                     log << said << "\n";
+                     log.flush();
+                   }
+                 });
+  log << "--- ssh: started " << result.started << ", exit " << result.exitCode
+      << (result.timedOut ? ", timed out" : "") << " ---\n"
+      << st::WithoutDebug(result.error).substr(0, std::size_t{64} * 1024) << "\n";
+  log.flush();
+  const std::int64_t now = UnixNow();
+  if (reader.done && reader.configEnded && !reader.config.empty()) {
+    if (EditFlow(id, run, [now](st::OwnFlow& flow) { st::FinishInstall(flow, now); })) {
+      RequestProfileChange({.id = id,
+                            .what = ProfileChange::What::OwnInstallResult,
+                            .on = true,
+                            .text = std::move(reader.config),
+                            .hours = static_cast<int>(run)});
+    }
+  } else {
+    const std::string problem = st::SshProblem(result);
+    EditFlow(id, run, [&](st::OwnFlow& flow) { st::FailInstall(flow, reader, problem, now); });
+  }
+  SecureZeroMemory(reader.config.data(), reader.config.size());
+}
+
+// The install's stop: a file the script looks for between two steps.
+void OwnStopThread(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server,
+                   const std::string& hostLine) {
+  namespace st = sovereign::tray;
+  const st::SshResult result =
+      st::RunSsh(server, OwnAuth(hostLine, false), "touch /run/sovereign-install.stop", 30);
+  if (const std::string problem = st::SshProblem(result); !problem.empty()) {
+    EditFlow(id, run, [&problem](st::OwnFlow& flow) {
+      flow.stopAsked = false;
+      flow.why = "Остановить не вышло: " + problem;
+    });
+  }
+}
+
+// The install, from the choice (or again, after it failed): the steps planned, the thread off.
+// `without`: a protocol to leave out this time (the "Без …" of a failed one).
+void StartOwnInstall(const View::ProfileView& profile, std::string_view without) {
+  namespace st = sovereign::tray;
+  if (!profile.own || !profile.url.empty()) {
+    return;
+  }
+  const st::OwnServer server = *profile.own;
+  std::string line;
+  std::string hostLine;
+  std::uint64_t run = 0;
+  EditFlow(profile.id, 0, [&](st::OwnFlow& flow) {
+    const bool again = flow.stage == st::OwnStage::Failed && !flow.entering;
+    if (flow.busy || (flow.stage != st::OwnStage::Choose && !again)) {
+      return;
+    }
+    for (st::OwnChoice& choice : flow.choices) {
+      if (!without.empty() && choice.key == without) {
+        choice.on = false;
+      }
+    }
+    line = st::InstallLine(server, flow.choices);
+    if (line.empty()) {
+      flow.stage = st::OwnStage::Choose;
+      flow.message = "Выбери хотя бы один протокол";
+      return;
+    }
+    const std::int64_t now = UnixNow();
+    flow.stage = st::OwnStage::Installing;
+    flow.busy = true;
+    flow.entering = false;
+    flow.steps = st::PlanSteps(flow.choices, flow.look);
+    flow.tail.clear();
+    flow.lines = 0;
+    flow.lastLineAt = now;
+    flow.startedAt = now;
+    flow.endedAt = 0;
+    flow.stopAsked = false;
+    flow.changes.clear();
+    flow.why.clear();
+    flow.failedKey.clear();
+    flow.tgLink.clear();
+    flow.message.clear();
+    hostLine = flow.hostLine;
+    run = flow.run;
+  });
+  if (run != 0 && !line.empty()) {
+    // Init-captures: a const copy would be a const member, copied (not moved) into the thread.
+    std::thread([id = profile.id, run, own = server, line, hostLine] {
+      try {
+        OwnInstallThread(id, run, own, line, hostLine);
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("own server: install thread failed");
+      }
+    }).detach();
+  }
+}
+
+// A command of the "Свой сервер" flow on the configuration's page.
+void OnOwnCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& args, const View::ProfileView& profile) {
+  namespace st = sovereign::tray;
+  if (!profile.own) {
+    return;
+  }
+  const st::OwnServer server = *profile.own;
+  const std::string& id = profile.id;
+  const auto enter = [&](std::uint64_t run, OwnEnter how, std::string password) {
+    if (run == 0) {
+      SecureZeroMemory(password.data(), password.size());
+      return;
+    }
+    std::thread([id = std::string(id), run, own = server, how, typed = std::move(password)]() mutable {
+      try {
+        OwnEnterThread(id, run, own, how, std::move(typed));
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("own server: enter thread failed");
+      }
+    }).detach();
+  };
+  switch (command) {
+    case UiCommand::OwnLogin:
+      enter(StartFlow(id,
+                      [](st::OwnFlow& flow) {
+                        flow.stage = st::OwnStage::Entering;
+                        flow.busy = true;
+                        flow.message = "Смотрю ключ сервера…";
+                      }),
+            OwnEnter::Fresh, {});
+      break;
+    case UiCommand::OwnRetry: {
+      const st::OwnFlow now = FlowOf(id);
+      if (now.stage == st::OwnStage::Failed && !now.entering) {
+        StartOwnInstall(profile, {});
+      } else {
+        OnOwnCommand(owner, UiCommand::OwnLogin, args, profile);
+      }
+      break;
+    }
+    case UiCommand::OwnTrust: {
+      std::uint64_t run = 0;
+      EditFlow(id, 0, [&run](st::OwnFlow& flow) {
+        if (flow.stage == st::OwnStage::Trust && !flow.busy) {
+          flow.stage = st::OwnStage::Entering;
+          flow.busy = true;
+          flow.message = "Запоминаю ключ сервера…";
+          run = flow.run;
+        }
+      });
+      enter(run, OwnEnter::Trusted, {});
+      break;
+    }
+    case UiCommand::OwnPassword:  // typed over its button, hidden; Enter sends OwnPasswordText
+      if (g_mainWindow != nullptr && FlowOf(id).stage == st::OwnStage::Password) {
+        g_mainWindow->EditInPlace(UiCommand::OwnPassword, args.index, UiCommand::OwnPasswordText, L"", false);
+      }
+      break;
+    case UiCommand::OwnPasswordText: {
+      if (args.text.empty()) {
+        break;
+      }
+      std::uint64_t run = 0;
+      EditFlow(id, 0, [&run](st::OwnFlow& flow) {
+        if (flow.stage == st::OwnStage::Password && !flow.busy) {
+          flow.stage = st::OwnStage::Entering;
+          flow.busy = true;
+          flow.message = "Вхожу с паролем…";
+          run = flow.run;
+        }
+      });
+      enter(run, OwnEnter::Password, Narrow(args.text));
+      break;
+    }
+    case UiCommand::OwnNext:
+      EditFlow(id, 0, [](st::OwnFlow& flow) {
+        if (flow.stage == st::OwnStage::Look && !flow.blocked && !flow.busy) {
+          flow.stage = st::OwnStage::Choose;
+          flow.message.clear();
+        }
+      });
+      break;
+    case UiCommand::OwnBack:
+      EditFlow(id, 0, [](st::OwnFlow& flow) {
+        if (flow.stage == st::OwnStage::Choose && !flow.busy) {
+          flow.stage = st::OwnStage::Look;
+        }
+      });
+      break;
+    case UiCommand::OwnPlanToggle:
+      EditFlow(id, 0, [&args](st::OwnFlow& flow) {
+        if (flow.stage != st::OwnStage::Choose || flow.busy || args.sub < 0 ||
+            static_cast<std::size_t>(args.sub) >= flow.choices.size()) {
+          return;
+        }
+        st::OwnChoice& choice = flow.choices[static_cast<std::size_t>(args.sub)];
+        if (choice.can) {
+          choice.on = !choice.on;
+          flow.message.clear();
+        }
+      });
+      break;
+    case UiCommand::OwnInstall:
+      StartOwnInstall(profile, {});
+      break;
+    case UiCommand::OwnWithout:
+      StartOwnInstall(profile, FlowOf(id).failedKey);
+      break;
+    case UiCommand::OwnStop: {
+      std::uint64_t run = 0;
+      std::string hostLine;
+      EditFlow(id, 0, [&](st::OwnFlow& flow) {
+        if (flow.stage == st::OwnStage::Installing && !flow.stopAsked) {
+          flow.stopAsked = true;
+          run = flow.run;
+          hostLine = flow.hostLine;
+        }
+      });
+      if (run != 0) {
+        std::thread([id = std::string(id), run, own = server, hostLine] {
+          try {
+            OwnStopThread(id, run, own, hostLine);
+          } catch (...) {
+            LOG_CAUGHT_EXCEPTION_MSG("own server: stop thread failed");
+          }
+        }).detach();
+      }
+      break;
+    }
+    case UiCommand::OwnLog:
+      try {
+        const std::filesystem::path path = OwnLogPath(id);
+        if (std::error_code error; std::filesystem::is_regular_file(path, error)) {
+          ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + path.wstring() + L"\"").c_str(), nullptr,
+                        SW_SHOWNORMAL);
+        }
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("opening install.log failed");
+      }
+      break;
+    case UiCommand::OwnDone:
+    case UiCommand::OwnCancel:
+      StartFlow(id, [](st::OwnFlow&) {});
+      break;
+    case UiCommand::OwnCopyTg:
+      if (const st::OwnFlow now = FlowOf(id); !now.tgLink.empty() && CopyText(owner, Widen(now.tgLink)) &&
+                                              g_trayIcon != nullptr) {
+        g_trayIcon->Balloon(L"Sovereign: ссылка Telegram скопирована",
+                            L"В ней секрет прокси — отдавай только своим.", NIIF_INFO);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
 // A command from the window. `trayWindow` is the hidden
 // window that owns the icon; menus and dialogs belong to args.owner if set.
 // A command about one configuration, from its row or its page.
@@ -6282,14 +6717,28 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
                             .hours = hours});
       break;
     }
-    case UiCommand::ProbeOwnServer:
-      RequestProfileChange({.id = profile.id, .what = ProfileChange::What::OwnProbe, .on = false, .text = {}, .hours = 0});
-      break;
-    case UiCommand::InstallOwnServer:
-      RequestProfileChange({.id = profile.id, .what = ProfileChange::What::OwnInstall, .on = false, .text = {}, .hours = 0});
+    case UiCommand::OwnLogin:
+    case UiCommand::OwnTrust:
+    case UiCommand::OwnPassword:
+    case UiCommand::OwnPasswordText:
+    case UiCommand::OwnNext:
+    case UiCommand::OwnBack:
+    case UiCommand::OwnPlanToggle:
+    case UiCommand::OwnInstall:
+    case UiCommand::OwnStop:
+    case UiCommand::OwnLog:
+    case UiCommand::OwnWithout:
+    case UiCommand::OwnRetry:
+    case UiCommand::OwnDone:
+    case UiCommand::OwnCancel:
+    case UiCommand::OwnCopyTg:
+      OnOwnCommand(owner, command, args, profile);
       break;
     case UiCommand::ToggleOwnServer:
-      RequestProfileChange({.id = profile.id, .what = ProfileChange::What::OwnServer, .on = profile.ownHost.empty(),
+      if (profile.own && FlowOf(profile.id).busy) {
+        break;  // not while a thread is on it
+      }
+      RequestProfileChange({.id = profile.id, .what = ProfileChange::What::OwnServer, .on = !profile.own,
                             .text = {}, .hours = 0});
       break;
     case UiCommand::CopyProfileLink:
@@ -7207,8 +7656,21 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::PaidMenu:
     case UiCommand::PaidDateText:
     case UiCommand::ToggleOwnServer:
-    case UiCommand::ProbeOwnServer:
-    case UiCommand::InstallOwnServer:
+    case UiCommand::OwnLogin:
+    case UiCommand::OwnTrust:
+    case UiCommand::OwnPassword:
+    case UiCommand::OwnPasswordText:
+    case UiCommand::OwnNext:
+    case UiCommand::OwnBack:
+    case UiCommand::OwnPlanToggle:
+    case UiCommand::OwnInstall:
+    case UiCommand::OwnStop:
+    case UiCommand::OwnLog:
+    case UiCommand::OwnWithout:
+    case UiCommand::OwnRetry:
+    case UiCommand::OwnDone:
+    case UiCommand::OwnCancel:
+    case UiCommand::OwnCopyTg:
     case UiCommand::CopyProfileLink:
     case UiCommand::RemoveProfile:
     case UiCommand::ToggleServer:
@@ -7761,9 +8223,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case kUpdateChangedMessage:
       OnUpdateChanged(window);
       return 0;
+    case kOwnChangedMessage:
+      Flows().posted = false;  // what moves on from here posts again
+      UpdateWindows();
+      if (AnyInstalling()) {
+        SetTimer(window, kOwnTimer, 1000, nullptr);
+      } else {
+        KillTimer(window, kOwnTimer);
+      }
+      return 0;
     case WM_TIMER:
       if (wParam == kUpdateTimer) {
         OnUpdateChanged(window);  // a downloaded update waits for a quiet moment: a look a minute
+      } else if (wParam == kOwnTimer) {
+        if (AnyInstalling()) {
+          UpdateWindows();  // the install's clocks
+        } else {
+          KillTimer(window, kOwnTimer);
+        }
       }
       return 0;
     case kUpdateLaunchedMessage:
@@ -7841,6 +8318,10 @@ static void DarkMenus() {
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int) {
+  // Started by ssh.exe as its SSH_ASKPASS (ssh_run.h): the password said and out, before anything else.
+  if (const int code = sovereign::tray::AnswerAskpass(); code >= 0) {
+    return code;
+  }
   // Sharp at any scaling: the window sizes itself for its monitor's DPI.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   DarkMenus();

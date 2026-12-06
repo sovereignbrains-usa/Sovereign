@@ -32,6 +32,7 @@
 
 #include "icons.h"
 #include "main_window.h"
+#include "own_flow.h"
 #include "routing.h"
 #include "ui_content.h"
 
@@ -71,6 +72,80 @@ std::vector<sovereign::tray::UiChip> SampleBoard() {
   };
 }
 
+// A fresh Debian 13 VPS as the look script says it (own_flow.h LookScript).
+constexpr std::string_view kOwnLook =
+    "@@look 1\nos=debian\nver=13\npretty=Debian GNU/Linux 13 (trixie)\narch=x86_64\nuid=0\n"
+    "kernel=6.12.57+deb13-amd64\ncpus=1\nmem=1967\ndisk=24310\nlisten=t 22 sshd\nlisten=u 68 dhclient\n"
+    "sshports=22\nufw=none\ncc=cubic\nupgrades=14\n@@look end\n";
+
+// "Свой сервер" at stage, made the way main.cpp makes it: the look parsed, the plan made, the
+// install script's lines read one by one (own_flow.h).
+sovereign::tray::UiOwnFlow OwnFlowAt(sovereign::tray::OwnStage stage, bool subscription = false, bool vpnOn = true) {
+  using sovereign::tray::OwnStage;
+  sovereign::tray::OwnServer server;
+  server.host = "203.0.113.7";
+  sovereign::tray::OwnFlow flow;
+  flow.stage = stage;
+  flow.busy = stage == OwnStage::Entering || stage == OwnStage::Installing;
+  flow.fingerprint = "ED25519 SHA256:q3Vb0f7mN1pXcZ8kR2tYw4uE6iO9aSdFgHjKlZxCvBn";
+  flow.keysTried = {"id_ed25519", "ключ Sovereign"};
+  flow.keyUsed = "id_ed25519";
+  if (stage == OwnStage::Entering) {
+    flow.message = "Смотрю, что на сервере…";
+  }
+  flow.look = sovereign::tray::ParseLook(kOwnLook);
+  bool blocked = false;
+  flow.facts = sovereign::tray::LookFacts(flow.look, flow, blocked);
+  flow.blocked = blocked;
+  flow.choices = sovereign::tray::PlanChoices(flow.look);
+  constexpr std::int64_t kStarted = 1'796'000'000;
+  std::int64_t now = kStarted;
+  if (stage == OwnStage::Installing || stage == OwnStage::Done || stage == OwnStage::Failed) {
+    flow.steps = sovereign::tray::PlanSteps(flow.choices, flow.look);
+    flow.startedAt = kStarted;
+    sovereign::tray::InstallReader reader;
+    const auto say = [&](std::string_view line) {
+      now += 7;
+      sovereign::tray::ReadInstallLine(reader, flow, line, now);
+    };
+    // Installing: on the second protocol; Failed: that one fails.
+    std::size_t modules = 0;
+    const std::vector<sovereign::tray::OwnStep> plan = flow.steps;
+    for (const sovereign::tray::OwnStep& planned : plan) {
+      const bool module = planned.key == "reality" || planned.key == "hy2" || planned.key == "anytls-reality";
+      modules += module ? 1 : 0;
+      say("@@sov step " + planned.key);
+      if (planned.key == "base") {
+        for (const std::string_view line :
+             {"  ✓ система обновлена", "  ✓ базовые пакеты", "  ✓ sing-box 1.12.12",
+              "  ✓ bbr + fq, буферы 32 МБ, очереди и таймауты",
+              "  ✓ открыты: SSH (22), 443/tcp. Порты протоколов откроются при их установке",
+              "  ✓ haproxy поднят", "  ✓ конфиг создан", "  ✓ sing-box запущен"}) {
+          say(line);
+        }
+      }
+      if (module && modules == 2 && stage != OwnStage::Done) {
+        say("Get:12 http://deb.debian.org/debian trixie/main amd64 libev4t64 amd64 1:4.33-2.1 [41.6 kB]");
+        say("Setting up hysteria (2.6.5) ...");
+        if (stage == OwnStage::Failed) {
+          say("@@sov why порт 9445/UDP не открылся снаружи: хостер режет UDP?");
+          say("@@sov fail " + planned.key);
+        }
+        break;
+      }
+      say("@@sov ok " + planned.key);
+    }
+    if (stage == OwnStage::Done) {
+      say("@@sov tg tg://proxy?server=203.0.113.7&port=443&secret=ee000000000000000000000000000000");
+      say("@@sov done");
+      sovereign::tray::FinishInstall(flow, now);
+    } else if (stage == OwnStage::Failed) {
+      sovereign::tray::FailInstall(flow, reader, {}, now);
+    }
+  }
+  return sovereign::tray::ScreenOf(flow, server, subscription, stage == OwnStage::Done, vpnOn, now + 2);
+}
+
 // A VPS of the user's own, the VPN on it put by the client: the "Мои серверы" tab's (12.11.2026).
 sovereign::tray::UiProfile OwnServerSample() {
   using sovereign::tray::UiServer;
@@ -78,8 +153,7 @@ sovereign::tray::UiProfile OwnServerSample() {
   own.id = "p4";
   own.name = L"Мой VPS";
   own.ownHost = L"203.0.113.7";
-  own.ownInstalled = true;
-  own.ownProbe = L"Debian 12, вход root, порт 443 свободен — можно ставить";
+  own.own = OwnFlowAt(sovereign::tray::OwnStage::Done, false, false);
   own.detail = L"203.0.113.7 · 3 сервера";
   own.paidTill = L"01.12.2026";
   own.daysLeft = 19;
@@ -286,6 +360,31 @@ int Snapshots(const std::wstring& dir) {
     owned.profileTab = 0;
     sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Subscription, logs, 400, 620, 96,
                                               dir + L"\\subscription-none.png");
+  });  // "Свой сервер" stage by stage (docs/design/self-hosted-concept.html), then the narrow window's
+  // choice, install, failure and end, where the keys go one under another.
+  variant([&](UiContent& owned) {
+    using sovereign::tray::OwnStage;
+    owned.profiles.insert(owned.profiles.begin(), OwnServerSample());
+    owned.profileTab = 1;
+    constexpr std::array<std::pair<OwnStage, const wchar_t*>, 9> kStages = {{{OwnStage::Idle, L"idle"},
+                                                                             {OwnStage::Entering, L"entering"},
+                                                                             {OwnStage::Trust, L"trust"},
+                                                                             {OwnStage::Password, L"password"},
+                                                                             {OwnStage::Look, L"look"},
+                                                                             {OwnStage::Choose, L"choose"},
+                                                                             {OwnStage::Installing, L"installing"},
+                                                                             {OwnStage::Done, L"done"},
+                                                                             {OwnStage::Failed, L"failed"}}};
+    for (const auto& [stage, name] : kStages) {
+      owned.profiles.front().own = OwnFlowAt(stage);
+      sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
+                                                dir + L"\\own-" + name + L".png");
+      if (stage == OwnStage::Choose || stage == OwnStage::Installing || stage == OwnStage::Done ||
+          stage == OwnStage::Failed) {
+        sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 360, 1100, 96,
+                                                  dir + L"\\own-" + name + L"-narrow.png");
+      }
+    }
   });
   // The first screen: nothing yet - what the clipboard holds offered, or the ways to bring one.
   // Off on auto (20.11.2026): "Авто" and what it will do, not the last pick's network and latency as if it ran.
@@ -1369,7 +1468,7 @@ int LayoutTest(const std::wstring& dir) {
   owned.profileTab = 1;
   UiContent& ownedSubscription = variants[10];
   ownedSubscription.profiles.front().ownHost = L"packetlab.tech";
-  ownedSubscription.profiles.front().ownProbe = L"Debian 12, вход root, порт 443 занят";
+  ownedSubscription.profiles.front().own = OwnFlowAt(sovereign::tray::OwnStage::Look, true);
   // His narrow settings (20.11.2026): the router alone let in, ads blocked, three cut just now.
   UiContent& lanNarrow = variants[15];
   lanNarrow.lanHosts.resize(1);

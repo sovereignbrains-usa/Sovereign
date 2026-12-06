@@ -120,6 +120,49 @@ struct UiServer {
   bool enabled = true;
 };
 
+// "Свой сервер" on its page (own_flow.h ScreenOf): a row - a dot, a title, a line under it, a value.
+struct UiOwnRow {
+  int mark = 1;  // own_flow.h OwnMark: 0 waits, 1 says, 2 runs, 3 ok, 4 worth a look, 5 failed
+  std::wstring title;
+  std::wstring detail;
+  std::wstring value;
+};
+
+// A thing to put on the server, or a way to set it up.
+struct UiOwnSwitch {
+  std::wstring title;
+  std::wstring detail;
+  bool on = false;
+  bool enabled = true;
+  bool server = false;  // under "Сервер", not "Протоколы"
+};
+
+// The flow at its stage, as the page shows it.
+struct UiOwnFlow {
+  int stage = 0;  // own_flow.h OwnStage
+  int strip = 0;  // the strip's cell: 0 Вход, 1 Осмотр, 2 Выбор, 3 Установка, 4 Итог
+  bool stripFailed = false;
+  bool busy = false;         // a thread is on it: the buttons wait
+  bool entering = false;     // Failed while getting in
+  bool hostChanged = false;  // Trust: the server's key isn't the one it was
+  bool canNext = false;      // Look: on to the choice
+  bool canInstall = false;   // Choose: something to do
+  bool stopAsked = false;
+  bool tg = false;           // Done: a tg:// link to copy
+  bool vpnOn = false;
+  bool subscription = false;  // a subscription from one's own server: only the look
+  bool installed = false;     // the VPN went on it before
+  std::wstring message;       // a paragraph under the rows
+  std::vector<UiOwnRow> rows;  // the stage's facts, or the install's steps
+  std::vector<UiOwnSwitch> choices;
+  std::wstring note;          // Choose: what goes away, how long
+  std::wstring logHead;       // Installing: "Журнал сервера · строка 214, 2 с назад"
+  std::wstring log;           // its last lines
+  std::wstring banner;        // Done: "VPN на сервере работает · за 3:12"
+  std::vector<UiOwnRow> changes;
+  std::wstring without;       // Failed: the protocol "Без …" leaves out; empty: none
+};
+
 // A configuration (profiles.h): its line in the list and its page.
 struct UiProfile {
   std::string id;          // which one a page shows, across updates
@@ -127,11 +170,8 @@ struct UiProfile {
   std::wstring detail;     // the list's line: "подписка · 8 серверов · 30.09 14:20"
   bool enabled = true;     // its servers are in the config the box runs
   bool subscription = false;
-  std::wstring ownProbe;   // what the last look at the server over ssh said
-  bool ownProbing = false; // a look is on its way
   std::wstring ownHost;    // set: a server of the user's own, at this host (profiles.h OwnServer)
-  bool ownInstalling = false;  // the installer is on its way; ownProbe says its step
-  bool ownInstalled = false;   // the installer has put the VPN on it once
+  UiOwnFlow own;           // its flow, when ownHost is set
   bool failed = false;     // its last refresh failed
   std::wstring host;       // the subscription server's name only - the URL's path is a secret
   std::wstring updated;    // "30.09 14:20" / "ещё не загружена"
@@ -519,8 +559,22 @@ enum class UiCommand : std::uint8_t {
   LanAdd,             // anchor: who to let into the closed network - a device around, an address typed
   AddLanHostText,     // text: the address
   PaidMenu,           // index: a configuration; what the user paid its server till - typed, a month more, none
-  InstallOwnServer,   // index: a server of the user's own: put the VPN on it over ssh (own_install.h)
-  ProbeOwnServer,     // index: a server of the user's own: look at it over ssh (the system, the user, the ports)
+  // "Свой сервер" (own_flow.h), index: the configuration.
+  OwnLogin,         // get in over ssh and look
+  OwnTrust,         // the server's key is the user's to trust: trusted
+  OwnPassword,      // starts typing root's password over the button
+  OwnPasswordText,  // text: the password (once: not kept)
+  OwnNext,          // the look -> the choice
+  OwnBack,          // the choice -> the look
+  OwnPlanToggle,    // sub: the choice's index, on or off
+  OwnInstall,       // the choice goes on the server
+  OwnStop,          // the install stops after the step it's on
+  OwnLog,           // install.log opened
+  OwnWithout,       // again, without the protocol that failed
+  OwnRetry,         // again: the install, or the getting in
+  OwnDone,          // back to the start
+  OwnCancel,        // the flow dropped
+  OwnCopyTg,        // the tg:// link on the clipboard
   ToggleOwnServer,    // index: a configuration of the user's own: mark it as their server (host from its servers) or not
   PaidDateText,       // index: a configuration; text: the date, "15.11" or "15.11.2026"
   EditRelayUrl,       // starts typing the relay's address over its row
@@ -821,7 +875,6 @@ inline const wchar_t* WaysWord(std::size_t n) {
 // A way with trouble (WayToneOf Warn) isn't "работают" with the rest (04.12.2026).
 inline std::wstring ServerSummary(const UiContent& c, const std::vector<std::size_t>& ways) {
   std::size_t ok = 0;
-  std::size_t failed = 0;
   std::size_t pending = 0;
   std::size_t warn = 0;
   int fastest = 0;
@@ -840,7 +893,6 @@ inline std::wstring ServerSummary(const UiContent& c, const std::vector<std::siz
         }
         break;
       case UiDelay::State::Failed:
-        ++failed;
         firstFailed = firstFailed != nullptr ? firstFailed : &delay;
         break;
       case UiDelay::State::Pending: ++pending; break;

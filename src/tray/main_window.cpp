@@ -42,6 +42,7 @@
 #include "flags.h"
 #include "icons.h"
 #include "log_events.h"
+#include "own_flow.h"
 #include "resource.h"
 #include "ui_style.h"
 #include "vitrine.h"
@@ -270,6 +271,10 @@ enum class Kind : std::uint8_t {
   Days,          // a configuration's days left: a capsule, a lit dot, filled by how much of a month is left
                  // (fold: its share, 0..1; sub: 0 plenty, 1 running out, 2 almost gone or gone, 3 not known: a dashed
                  // one with a calendar's glyph); clickable where the date is the user's to say
+  FlowStep,      // a cell of "Свой сервер"'s strip (sub: 0 done, 1 the one it's on, 2 ahead, 3 it stopped there)
+  FlowRow,       // a row of "Свой сервер": a dot (index: own_flow.h OwnMark), the title, what it means wrapped
+                 // under it, a value on the right (text2); a Command: a switch on the right, no dot (`checked`: on)
+  FlowLog,       // the server's last lines, monospaced on a dark plate
 };
 
 // A server's latency at its head's (Choice) right edge, as wide as its figure (PlaceHead).
@@ -1520,7 +1525,9 @@ class Painter {
       case Kind::AppRow:
       case Kind::ServerCard:
       case Kind::Way:
-      case Kind::Instrument: return at(left, 4) && at(right, 4);
+      case Kind::Instrument:
+      case Kind::FlowRow: return at(left, 4) && at(right, 4);
+      case Kind::FlowLog: return at(left, 8) && at(right, 8);  // a plate
       case Kind::Link:  // in a way's speed cell, on the row's inner edge
       case Kind::ServerColumns: return right >= 16 - 0.5f;  // over a way's figures: their right edges
       case Kind::ProfileRow: return at(left, 4) && right >= 4 - 0.5f;  // cut short by its switch
@@ -1542,16 +1549,16 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 47> kNames = {
+    static constexpr std::array<const wchar_t*, 50> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
         L"Check",    L"Segment",  L"Chip",     L"App",      L"Log",      L"Hint",   L"Value",   L"Meter",  L"Tag",
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
-        L"Readout",  L"Find",     L"Days"};
+        L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
-    static_assert(kNames.size() == static_cast<std::size_t>(Kind::Days) + 1);
+    static_assert(kNames.size() == static_cast<std::size_t>(Kind::FlowLog) + 1);
     std::wstring out;
     for (std::size_t i = 0; i < l.items.size(); ++i) {
       const Item& it = l.items[i];
@@ -1614,6 +1621,7 @@ class Painter {
           need = it.stacked ? std::max(TextWidth(it.text, body_.get()) + 6 + kHint, TextWidth(it.detail, trailing_.get()))
                             : TextWidth(it.text, body_.get()) + 6 + kHint + 8 + TextWidth(it.detail, trailing_.get());
           break;
+        case Kind::FlowStep: room = w; need = TextWidth(it.text, micro_.get()); break;
         case Kind::Muted:  // a line of its own; a taller one wraps
           if (it.rect.bottom - it.rect.top <= 24 && it.text.find(L'\n') == std::wstring::npos) {
             room = w;
@@ -4291,6 +4299,10 @@ class Painter {
       y = Paragraph(l, Kind::Wrap, p.name, x0, x1, y) + kGap;
     }
     const float mid = (x0 + x1) / 2;
+    // Its own server: where getting in and putting the VPN on it stand - first, it's what the page is for then.
+    if (!p.ownHost.empty()) {
+      y = OwnSection(l, p, index, x0, x1, y) + 4;
+    }
 
     // The switches: on, refreshing by itself (a subscription), and which tab it is on - a server
     // of one's own goes to "Мои серверы" (12.11.2026), a subscription from it too.
@@ -4318,7 +4330,7 @@ class Painter {
                              UiCommand::ToggleOwnServer, index);
       own.detail = !p.ownHost.empty() ? L"в «Моих серверах» · " + p.ownHost : std::wstring(L"включи, если сервер твой");
       own.tip = p.ownHost.empty()
-                    ? L"Включи, если это твой VPS: запись переедет в «Мои серверы», клиент сможет проверить его по ssh. "
+                    ? L"Включи, если это твой VPS: запись переедет в «Мои серверы», клиент зайдёт на него по ssh и поставит VPN. "
                       L"Адрес берётся из конфига"
                     : L"Выключи — запись вернётся в «Подписки». Сам сервер не меняется";
       own.checked = !p.ownHost.empty();
@@ -4397,48 +4409,6 @@ class Painter {
       l.items.push_back(std::move(period));
     }
     y += kButton + kGap + 4;
-
-    // A server of their own: a look at it over ssh - what the system is, whether the installer can go on.
-    // A subscription from it only the look: the installer would put its own config in place of the link's.
-    if (p.subscription && !p.ownHost.empty()) {
-      Item probe = CommandItem(Kind::Button, {x0, y, x1, y + kButton},
-                               p.ownProbing ? L"Смотрю на сервер…" : L"Проверить сервер", nullptr,
-                               UiCommand::ProbeOwnServer, index);
-      probe.tip = L"Зайти по ssh (ключ из ssh-agent или ~\\.ssh) и посмотреть: система, root, занятые порты";
-      probe.enabled = !p.ownProbing && !p.ownInstalling;
-      l.items.push_back(std::move(probe));
-      y += kButton + 8;
-      if (!p.ownProbe.empty()) {
-        y = Paragraph(l, Kind::Caption, p.ownProbe, x0 + 4, x1, y) + kGap;
-      }
-      y += kGap;
-    }
-    if (!p.subscription && !p.ownHost.empty()) {
-      const bool busy = p.ownProbing || p.ownInstalling;
-      Item probe = CommandItem(Kind::Button, {x0, y, mid - 4, y + kButton},
-                               p.ownProbing ? L"Смотрю на сервер…" : L"Проверить сервер", nullptr,
-                               UiCommand::ProbeOwnServer, index);
-      probe.tip = L"Зайти по ssh (ключ из ssh-agent или ~\\.ssh) и посмотреть: система, root, занятые порты";
-      probe.enabled = !busy;
-      l.items.push_back(std::move(probe));
-      // The installer (own_install.h): the VPN on the server, the config here becomes its client side.
-      Item install = CommandItem(Kind::Button, {mid + 4, y, x1, y + kButton},
-                                 p.ownInstalling ? L"Ставлю…"
-                                 : p.ownInstalled ? L"Переустановить VPN"
-                                                  : L"Поставить VPN",
-                                 nullptr, UiCommand::InstallOwnServer, index);
-      install.tip = L"Поставить на сервер packetlab: Hysteria2 с salamander на 443/UDP и перескоком портов, "
-                    L"REALITY и AnyTLS + REALITY на 443/TCP — и взять их в этот конфиг. Только на чистый Debian: "
-                    L"firewall сервера packetlab настроит заново, ssh останется открыт. Сбой — нажми ещё раз, "
-                    L"установка продолжится. Журнал — install.log в папке конфигурации";
-      install.enabled = !busy;
-      l.items.push_back(std::move(install));
-      y += kButton + 8;
-      if (!p.ownProbe.empty()) {
-        y = Paragraph(l, Kind::Caption, p.ownProbe, x0 + 4, x1, y) + kGap;
-      }
-      y += kGap;
-    }
 
     // A chain (combine.h): its servers connect through another configuration's.
     {
@@ -4605,6 +4575,269 @@ class Painter {
     const float room = ChipTextRoom(width);
     const float detail = chip.detail.empty() ? 0.0f : TextHeight(chip.detail, captionWrap_.get(), room);
     return std::max(kTag, TextHeight(chip.text, wrap_.get(), room) + detail + 12);
+  }
+
+  // Where a FlowRow's words go in its zone: from past the dot (34 in; a switch's row 16, the line 20 of the card)
+  // to the value's or the switch's left, and how tall the title and the detail are wrapped there.
+  struct FlowRowRoom {
+    float left = 0;
+    float right = 0;
+    float title = 0;
+    float detail = 0;
+  };
+  FlowRowRoom FlowRowPlace(const Item& it) const {
+    FlowRowRoom room;
+    const bool toggle = it.action == ItemAction::Command;
+    room.left = it.rect.left + (toggle ? 16.0f : 34.0f);
+    room.right = it.rect.right - 16 - (toggle ? 40.0f + 12 : 0.0f) -
+                 (it.text2.empty() ? 0.0f : TextWidthNumbers(it.text2, trailing_.get()) + 8);
+    room.title = TextHeight(it.text, wrap_.get(), room.right - room.left);
+    room.detail = it.detail.empty() ? 0.0f : TextHeight(it.detail, captionWrap_.get(), room.right - room.left);
+    return room;
+  }
+  // Its height: 11 over and under the words, 44 at least (a list row's).
+  float FlowRowHeight(const Item& it) const {
+    const FlowRowRoom room = FlowRowPlace(it);
+    return std::max(44.0f, 11 + room.title + (it.detail.empty() ? 0.0f : 2 + room.detail) + 11);
+  }
+
+  // Rows on a card of their own, a divider between; the bottom of the card.
+  float FlowRows(Layout& l, const std::vector<UiOwnRow>& rows, float x0, float x1, float y) const {
+    if (rows.empty()) {
+      return y;
+    }
+    std::vector<Item> items;
+    float h = 0;
+    for (const UiOwnRow& row : rows) {
+      Item item = Make(Kind::FlowRow, {x0 + 4, 0, x1 - 4, 0}, row.title);
+      item.detail = row.detail;
+      item.text2 = row.value;
+      item.index = row.mark;
+      const float rowHeight = FlowRowHeight(item);
+      item.rect.top = y + h;
+      item.rect.bottom = y + h + rowHeight;
+      h += rowHeight;
+      items.push_back(std::move(item));
+    }
+    l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) {
+        l.items.push_back(Make(Kind::Divider, {x0 + 20, items[i].rect.top, x1 - 20, items[i].rect.top + 1}));
+      }
+      l.items.push_back(std::move(items[i]));
+    }
+    return y + h;
+  }
+
+  // Keys side by side on one line (each at least 96 wide), else one under the other; the bottom.
+  struct FlowKey {
+    Kind kind = Kind::Button;
+    std::wstring text;
+    UiCommand command = UiCommand::OwnLogin;
+    bool enabled = true;
+    std::wstring tip;
+  };
+  float FlowKeys(Layout& l, const std::vector<FlowKey>& keys, int index, float x0, float x1, float y) const {
+    if (keys.empty()) {
+      return y;
+    }
+    const auto n = static_cast<float>(keys.size());
+    const float each = (x1 - x0 - 8 * (n - 1)) / n;
+    float widest = 0;
+    for (const FlowKey& key : keys) {
+      widest = std::max(widest, TextWidth(key.text, body_.get()) + 24);
+    }
+    const bool inRow = each >= std::max(96.0f, widest);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      const float at = static_cast<float>(i);
+      const D2D1_RECT_F rect = inRow ? D2D1_RECT_F{x0 + at * (each + 8), y, x0 + at * (each + 8) + each, y + kButton}
+                                     : D2D1_RECT_F{x0, y + at * (kButton + 8), x1, y + at * (kButton + 8) + kButton};
+      Item key = CommandItem(keys[i].kind, rect, keys[i].text, nullptr, keys[i].command, index);
+      key.enabled = keys[i].enabled;
+      key.tip = keys[i].tip;
+      l.items.push_back(std::move(key));
+    }
+    return inRow ? y + kButton : y + n * kButton + (n - 1) * 8;
+  }
+
+  // "Свой сервер" step by step (own_flow.h, docs/design/self-hosted-concept.html): the strip says where it is,
+  // the rows what it found or does, the keys what's next. Before "Поставить" nothing on the server changes.
+  // His, 06.12.2026: "не понятно как законектилось ... какие шаги ... выбора не дано, сразу установка".
+  float OwnSection(Layout& l, const UiProfile& p, int index, float x0, float x1, float y) const {
+    using sovereign::tray::OwnStage;
+    const UiOwnFlow& f = p.own;
+    const auto stage = static_cast<OwnStage>(f.stage);
+
+    static constexpr std::array<const wchar_t*, 5> kSteps = {L"Вход", L"Осмотр", L"Выбор", L"Установка", L"Итог"};
+    const float cell = (x1 - x0 - 4 * 4) / 5;
+    for (std::size_t i = 0; i < kSteps.size(); ++i) {
+      const float left = x0 + static_cast<float>(i) * (cell + 4);
+      Item step = Make(Kind::FlowStep, {left, y, left + cell, y + 24}, kSteps[i]);
+      const int at = static_cast<int>(i);
+      step.sub = at < f.strip ? 0 : at > f.strip ? 2 : f.stripFailed ? 3 : 1;
+      l.items.push_back(std::move(step));
+    }
+    y += 24 + kGap;
+
+    const auto paragraph = [&](const std::wstring& text, Kind kind) {
+      if (!text.empty()) {
+        y = Paragraph(l, kind, text, x0 + 4, x1 - 4, y) + kGap;
+      }
+    };
+    const auto log = [&] {
+      if (f.logHead.empty()) {
+        return;
+      }
+      const bool live = stage == OwnStage::Installing;
+      const float logHeight = f.log.empty() ? 0.0f : TextHeight(f.log, mono_.get(), x1 - x0 - 16 - 20) + 16;
+      const float h = 36 + (f.log.empty() ? 0.0f : logHeight + 8);
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
+      Item head = Make(Kind::Muted, {x0 + 20, y + 8, x1 - 20, y + 28}, f.logHead);
+      head.lamp = live ? 1 : 0;
+      l.items.push_back(std::move(head));
+      if (!f.log.empty()) {
+        l.items.push_back(Make(Kind::FlowLog, {x0 + 8, y + 36, x1 - 8, y + 36 + logHeight}, f.log));
+      }
+      y += h + kGap;
+    };
+    const auto rows = [&](const std::vector<UiOwnRow>& list) {
+      if (!list.empty()) {
+        y = FlowRows(l, list, x0, x1, y) + kGap;
+      }
+    };
+    const auto keys = [&](const std::vector<FlowKey>& list) { y = FlowKeys(l, list, index, x0, x1, y) + kGap; };
+
+    switch (stage) {
+      case OwnStage::Idle:
+        rows(f.rows);
+        paragraph(f.message, Kind::Caption);
+        keys({{Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
+               L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
+        break;
+      case OwnStage::Entering:
+        rows(f.rows);
+        keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, true, {}}});
+        break;
+      case OwnStage::Trust:
+        rows(f.rows);
+        paragraph(f.message, f.hostChanged ? Kind::ErrorText : Kind::Caption);
+        keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, true, {}},
+              {f.hostChanged ? Kind::Button : Kind::AccentButton,
+               f.hostChanged ? L"Доверяю новому" : L"Доверяю, войти", UiCommand::OwnTrust, !f.busy,
+               L"Запомнить ключ сервера в known_hosts Sovereign и войти"}});
+        break;
+      case OwnStage::Password:
+        rows(f.rows);
+        paragraph(f.message, Kind::Caption);
+        keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, true, {}},
+              {Kind::AccentButton, L"Ввести пароль root", UiCommand::OwnPassword, !f.busy,
+               L"Пароль вводится один раз и нигде не сохраняется. Enter — войти, Esc — передумать"}});
+        break;
+      case OwnStage::Look:
+        rows(f.rows);
+        paragraph(f.message, Kind::Caption);
+        if (f.subscription) {
+          keys({{Kind::Button, L"Готово", UiCommand::OwnDone, true, {}}});
+        } else {
+          keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, true, {}},
+                {Kind::AccentButton, L"Дальше: выбрать", UiCommand::OwnNext, f.canNext,
+                 L"Выбрать, что ставить. На сервере пока ничего не меняется"}});
+        }
+        break;
+      case OwnStage::Choose:
+        for (const bool server : {false, true}) {
+          std::vector<Item> items;
+          float h = 0;
+          for (std::size_t i = 0; i < f.choices.size(); ++i) {
+            const UiOwnSwitch& choice = f.choices[i];
+            if (choice.server != server) {
+              continue;
+            }
+            Item item = CommandItem(Kind::FlowRow, {x0 + 4, 0, x1 - 4, 0}, choice.title, nullptr,
+                                    UiCommand::OwnPlanToggle, index);
+            item.sub = static_cast<int>(i);
+            item.detail = choice.detail;
+            item.checked = choice.on;
+            item.enabled = choice.enabled;
+            const float rowHeight = FlowRowHeight(item);
+            item.rect.top = h;
+            item.rect.bottom = h + rowHeight;
+            h += rowHeight;
+            items.push_back(std::move(item));
+          }
+          if (items.empty()) {
+            continue;
+          }
+          y = Heading(l, server ? L"Сервер" : L"Протоколы", x0, x1, y);
+          l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
+          for (std::size_t i = 0; i < items.size(); ++i) {
+            items[i].rect.top += y;
+            items[i].rect.bottom += y;
+            if (i > 0) {
+              l.items.push_back(Make(Kind::Divider, {x0 + 20, items[i].rect.top, x1 - 20, items[i].rect.top + 1}));
+            }
+            l.items.push_back(std::move(items[i]));
+          }
+          y += h + kGap;
+        }
+        paragraph(f.note, Kind::Caption);
+        paragraph(f.message, Kind::ErrorText);
+        keys({{Kind::Button, L"Назад", UiCommand::OwnBack, !f.busy, {}},
+              {Kind::AccentButton, L"Поставить", UiCommand::OwnInstall, f.canInstall,
+               L"Поставить выбранное на сервер. Журнал — по ходу и в install.log папки конфигурации"}});
+        break;
+      case OwnStage::Installing:
+        rows(f.rows);
+        log();
+        paragraph(f.message, Kind::Caption);
+        keys({{Kind::Button, f.stopAsked ? L"Остановится после шага" : L"Остановить после шага", UiCommand::OwnStop,
+               !f.stopAsked, L"Сервер закончит текущий шаг и остановится; «Повторить» продолжит"},
+              {Kind::Button, L"Весь журнал", UiCommand::OwnLog, true, L"install.log в папке конфигурации"}});
+        break;
+      case OwnStage::Done: {
+        rows({UiOwnRow{.mark = 3, .title = f.banner, .detail = {}, .value = {}}});
+        if (!f.rows.empty()) {
+          y = Heading(l, L"Протоколы", x0, x1, y);
+          rows(f.rows);
+        }
+        if (!f.changes.empty()) {
+          y = Heading(l, L"Что изменилось на сервере", x0, x1, y);
+          rows(f.changes);
+        }
+        std::vector<FlowKey> done = {{Kind::Button, L"Журнал", UiCommand::OwnLog, true, L"install.log в папке конфигурации"}};
+        if (f.tg) {
+          done.push_back({Kind::Button, L"Ссылка tg://", UiCommand::OwnCopyTg, true,
+                          L"Скопировать ссылку Telegram MTProxy с этого сервера"});
+        }
+        done.push_back(f.vpnOn ? FlowKey{Kind::AccentButton, L"Готово", UiCommand::OwnDone, true, {}}
+                               : FlowKey{Kind::AccentButton, L"Включить VPN", UiCommand::Toggle, true,
+                                         L"Его серверы уже в общем списке"});
+        keys(done);
+        break;
+      }
+      case OwnStage::Failed:
+        rows(f.rows);
+        if (!f.entering) {
+          log();
+        }
+        paragraph(f.message, Kind::ErrorText);
+        if (f.entering) {
+          keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, true, {}},
+                {Kind::AccentButton, L"Повторить", UiCommand::OwnRetry, !f.busy, L"Войти заново"}});
+        } else {
+          std::vector<FlowKey> failed = {{Kind::Button, L"Журнал", UiCommand::OwnLog, true, {}}};
+          if (!f.without.empty()) {
+            failed.push_back({Kind::Button, f.without, UiCommand::OwnWithout, !f.busy,
+                              L"Поставить заново, без протокола, который не встал"});
+          }
+          failed.push_back({Kind::AccentButton, L"Повторить", UiCommand::OwnRetry, !f.busy,
+                            L"Поставить то же ещё раз: готовые шаги пройдут быстро"});
+          keys(failed);
+          keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, !f.busy, L"Назад, к «Войти»"}});
+        }
+        break;
+    }
+    return y;
   }
 
   float StackExtra(const Item& it) const {
@@ -6005,6 +6238,59 @@ class Painter {
         }
         break;
       }
+      case Kind::FlowStep: {
+        // A bar over the word: done in the green, the one it's on lit, ahead a hairline, a stop red.
+        const std::array<D2D1_COLOR_F, 4> bars = {FromColorRef(ui::kUpload, 0.8f), lit, Rgb(255, 255, 255, 0.12f),
+                                                  FromColorRef(ui::kDanger)};
+        const auto state = static_cast<std::size_t>(std::clamp(it.sub, 0, 3));
+        k.t->FillRectangle({r.left, r.top, r.right, r.top + 2}, k.Color(bars[state]));
+        const D2D1_COLOR_F ink = state == 1 ? primary : state == 3 ? FromColorRef(ui::kDanger) : secondary;
+        k.Text(it.text, micro_.get(), {r.left, r.top + 6, r.right, r.bottom}, ink);
+        break;
+      }
+      case Kind::FlowRow: {
+        const FlowRowRoom room = FlowRowPlace(it);
+        if (it.action == ItemAction::Command) {
+          if (hoverAlpha > 0) {
+            k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
+          }
+          const float cy = (r.top + r.bottom) / 2;
+          DrawSwitch(k, {r.right - 16 - 40, cy - 10, r.right - 16, cy + 10}, it.checked);
+        } else {
+          // own_flow.h OwnMark: waits (a faint ring), says (a lit ring), runs (lit, a halo, the row lifted),
+          // ok, worth a look, failed.
+          const D2D1_POINT_2F dot{r.left + 20.5f, r.top + 21};
+          switch (std::clamp(it.index, 0, 5)) {
+            case 0: k.t->DrawEllipse(D2D1::Ellipse(dot, 3.75f, 3.75f), k.Color(Rgb(255, 255, 255, 0.3f)), 1.5f); break;
+            case 1: k.t->DrawEllipse(D2D1::Ellipse(dot, 3.75f, 3.75f), k.Color(FromColorRef(ui::kLit, 0.6f)), 1.5f); break;
+            case 2:
+              k.Round(r, 6, Rgb(255, 255, 255, 0.035f));
+              k.t->DrawEllipse(D2D1::Ellipse(dot, 7.0f, 7.0f), k.Color(FromColorRef(ui::kLit, 0.25f)), 1.5f);
+              k.t->FillEllipse(D2D1::Ellipse(dot, 4.0f, 4.0f), k.Color(lit));
+              break;
+            case 3: k.t->FillEllipse(D2D1::Ellipse(dot, 4.0f, 4.0f), k.Color(FromColorRef(ui::kUpload))); break;
+            case 4: k.t->FillEllipse(D2D1::Ellipse(dot, 4.0f, 4.0f), k.Color(FromColorRef(ui::kWarning))); break;
+            default: k.t->FillEllipse(D2D1::Ellipse(dot, 4.0f, 4.0f), k.Color(FromColorRef(ui::kDanger))); break;
+          }
+        }
+        const bool waits = it.action != ItemAction::Command && it.index == 0;
+        const bool off = it.action == ItemAction::Command && !it.enabled;
+        k.Text(it.text, wrap_.get(), {room.left, r.top + 11, room.right, r.top + 11 + room.title},
+               waits || off ? secondary : primary);
+        if (!it.detail.empty()) {
+          k.Text(it.detail, captionWrap_.get(),
+                 {room.left, r.top + 11 + room.title + 2, room.right, r.top + 11 + room.title + 2 + room.detail},
+                 it.index == 5 && it.action != ItemAction::Command ? FromColorRef(ui::kDanger) : secondary);
+        }
+        if (!it.text2.empty()) {
+          k.TextNumbers(it.text2, trailing_.get(), {room.right, r.top + 11, r.right - 16, r.top + 31}, secondary);
+        }
+        break;
+      }
+      case Kind::FlowLog:
+        k.Round(r, 6, Rgb(0, 0, 0, 0.28f));
+        k.Text(it.text, mono_.get(), {r.left + 10, r.top + 8, r.right - 10, r.bottom - 8}, secondary);
+        break;
       case Kind::Hint: {
         const D2D1_POINT_2F center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
         const D2D1_COLOR_F ink = hovered ? primary : FromColorRef(ui::kSecondaryText, 0.85f);
@@ -8597,6 +8883,7 @@ struct MainWindow::Impl {
     UiCommand onEnter = UiCommand::RenameProfile;
     int index = 0;
     bool search = false;  // the log's: what's typed filters the rows as it's typed, nothing goes to the tray
+    bool secret = false;  // a password (OwnPasswordText): dots, as typed, not kept past Enter
   };
   InlineEdit edit;
   wil::unique_hfont editFont;
@@ -8632,15 +8919,18 @@ struct MainWindow::Impl {
     const int right = Scale(rect.right, dpi);
     const int height = fontHeight + Scale(10, dpi);
     const int top = Scale((rect.top + rect.bottom) / 2, dpi) - height / 2;
-    edit.box.reset(CreateWindowExW(0, L"EDIT", initial.c_str(),
-                                   WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (digitsOnly ? ES_NUMBER : 0), left, top,
-                                   right - left, height, hwnd, nullptr, instance, nullptr));
+    const bool secret = onEnter == UiCommand::OwnPasswordText;
+    edit.box.reset(CreateWindowExW(
+        0, L"EDIT", initial.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (digitsOnly ? ES_NUMBER : 0) | (secret ? ES_PASSWORD : 0), left, top,
+        right - left, height, hwnd, nullptr, instance, nullptr));
     if (!edit.box) {
       return;
     }
     edit.onEnter = onEnter;
     edit.index = index;
     edit.search = false;
+    edit.secret = secret;
     SendMessageW(edit.box.get(), WM_SETFONT, reinterpret_cast<WPARAM>(editFont.get()), TRUE);
     SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(8, dpi), Scale(8, dpi)));
     // A name is short; a rule's sites, a DNS server's URL may be long (64 cut
@@ -8662,6 +8952,10 @@ struct MainWindow::Impl {
     const UiCommand command = edit.onEnter;
     const int index = edit.index;
     const bool search = std::exchange(edit.search, false);
+    const bool secret = std::exchange(edit.secret, false);
+    if (secret) {
+      SetWindowTextW(edit.box.get(), L"");  // the box's own copy, before it goes
+    }
     edit.box.reset();  // its WM_KILLFOCUS finds no box: nothing twice
     in.edit.reset();
     in.editFind = false;
@@ -8672,6 +8966,18 @@ struct MainWindow::Impl {
       if (keep) {
         SetLogSearch(text);  // as typed already (EN_CHANGE); Esc emptied it
       }
+      return;
+    }
+    if (secret) {  // as typed - a space in a password is the password's
+      if (keep && !text.empty()) {
+        UiArgs args;
+        args.index = index;
+        args.owner = hwnd;
+        args.text = text;
+        onCommand(command, args);
+        SecureZeroMemory(args.text.data(), args.text.size() * sizeof(wchar_t));
+      }
+      SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
       return;
     }
     const auto first = text.find_first_not_of(L" \t");
@@ -9062,7 +9368,7 @@ struct MainWindow::Impl {
         return DefWindowProcW(w, message, wParam, lParam);
       case kEndEditMessage:
         if (edit.box && GetFocus() != edit.box.get()) {
-          EndEdit(true);
+          EndEdit(!edit.secret);  // a password goes only by Enter: a click on "Отмена" isn't a login
         }
         return 0;
       case WM_CTLCOLOREDIT:

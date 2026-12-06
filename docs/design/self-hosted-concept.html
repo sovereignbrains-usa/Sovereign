@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Sovereign — свой сервер: по шагам</title>
+<style>
+/* «Свой сервер» (06.12.2026, его: «не понятно как законектилось, какие шаги, делает ли вообще, выбора не дано»).
+   Цвета и меры - из ui_style.h, как configs-concept.html. Адреса - документационные, цифры - с живой установки. */
+@font-face { font-family: "Geist"; src: url("../../assets/fonts/Geist.ttf") format("truetype"); font-weight: 100 900; }
+:root {
+  color-scheme: dark;
+  --window: rgb(14 14 15); --card: rgb(24 24 26); --raised: rgb(44 44 49);
+  --ink-1: rgb(242 244 248); --ink-2: rgb(156 158 164);
+  --vpn: 76 146 255; --block: 240 96 96; --ok: 64 196 140; --warn: 240 196 64; --lit: 226 229 235;
+  --hair: rgb(255 255 255 / .08); --desk: rgb(29 32 38);
+  --font: "Geist", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --icons: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: #070708; color: var(--ink-1); font: 14px/1.4 var(--font); }
+main { max-width: 1440px; margin: 0 auto; padding: 32px 24px 64px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+.lede { color: var(--ink-2); max-width: 980px; margin: 0 0 6px; }
+.lede b { color: var(--ink-1); font-weight: 600; }
+.desk { background: var(--desk); border-radius: 8px; padding: 28px; margin-top: 22px;
+        display: grid; grid-template-columns: repeat(auto-fill, 440px); gap: 36px 40px; justify-content: center; align-items: start; }
+.cap { color: var(--ink-2); font-size: 13px; margin: 0 0 10px; min-height: 72px; }
+.cap b { color: var(--ink-1); font-weight: 600; }
+.gl { font-family: var(--icons); font-style: normal; }
+.dim { color: var(--ink-2); }
+
+.win { width: 440px; background: var(--window); border: 1px solid rgb(255 255 255 / .1); border-radius: 8px; overflow: hidden; }
+.bar { height: 40px; display: flex; align-items: center; }
+.bar .k { width: 36px; height: 36px; display: grid; place-items: center; font-family: var(--icons); font-size: 13px; color: var(--ink-2); }
+.bar .title { font-weight: 600; font-size: 17.75px; margin-left: 2px; white-space: nowrap; }
+.bar .sp { flex: 1; }
+.body { padding: 4px 16px 18px; display: flex; flex-direction: column; gap: 8px; }
+.card { background: var(--card); border-radius: 8px; outline: 1px solid var(--hair); outline-offset: -1px; }
+.line + .line { border-top: 1px solid var(--hair); }
+.head { font-weight: 600; font-size: 15.75px; margin: 8px 0 0 4px; display: flex; align-items: baseline; gap: 8px; }
+.head small { font-weight: 400; font-size: 12.5px; color: var(--ink-2); }
+.note { font-size: 12.5px; color: var(--ink-2); margin: 0 4px; }
+.note b { color: var(--ink-1); font-weight: 500; }
+
+/* шаги сверху: где я и что дальше */
+.steps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; margin: 2px 0 6px; }
+.steps span { font-size: 11px; color: var(--ink-2); padding-top: 6px; border-top: 2px solid rgb(255 255 255 / .12); }
+.steps .done { color: var(--ink-2); border-color: rgb(var(--ok) / .8); }
+.steps .now { color: var(--ink-1); font-weight: 600; border-color: rgb(var(--lit)); }
+.steps .fail { color: rgb(var(--block)); font-weight: 600; border-color: rgb(var(--block)); }
+
+/* строка: значок/точка, текст в две строки, значение справа */
+.r { display: flex; align-items: center; gap: 12px; padding: 9px 16px 9px 16px; min-height: 44px; }
+.r .t { flex: 1; min-width: 0; }
+.r .t small { display: block; color: var(--ink-2); font-size: 12.5px; }
+.r .v { color: var(--ink-2); font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.r .v.ok { color: rgb(var(--ok)); }
+.mono { font-family: var(--mono); font-size: 12px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: rgb(var(--c, var(--lit)) / .9); }
+.dot.ok { --c: var(--ok); } .dot.warn { --c: var(--warn); } .dot.bad { --c: var(--block); } .dot.info { --c: var(--lit); background: none; outline: 1.5px solid rgb(var(--lit) / .6); outline-offset: -1.5px; }
+
+/* переключатель как в клиенте */
+.sw { width: 40px; height: 20px; border-radius: 10px; background: rgb(255 255 255 / .55); position: relative; flex: none; }
+.sw::after { content: ""; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #111; top: 4px; right: 5px; }
+.sw.off { background: none; outline: 1.5px solid rgb(255 255 255 / .45); outline-offset: -1.5px; }
+.sw.off::after { background: rgb(255 255 255 / .55); right: auto; left: 5px; }
+
+/* кнопки и поле */
+.btn { height: 34px; border-radius: 6px; outline: 1px solid rgb(255 255 255 / .13); outline-offset: -1px; background: rgb(255 255 255 / .045);
+       display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 13.5px; flex: 1; white-space: nowrap; }
+.btn .gl { font-size: 13px; }
+.btn.main { background: rgb(var(--lit)); outline: none; color: rgb(16 17 20); font-weight: 600; }
+.btn.off { color: rgb(242 244 248 / .5); }
+.btns { display: flex; gap: 8px; margin-top: 4px; }
+.in { height: 34px; border-radius: 6px; background: rgb(0 0 0 / .22); outline: 1px solid rgb(255 255 255 / .16); outline-offset: -1px;
+      display: flex; align-items: center; padding: 0 10px; color: var(--ink-1); letter-spacing: 2px; flex: 1; }
+.in .caret { width: 1px; height: 16px; background: var(--ink-1); margin-left: 2px; animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+/* ход установки */
+.st { display: flex; gap: 12px; padding: 8px 16px; align-items: flex-start; }
+.st .i { width: 16px; height: 16px; flex: none; margin-top: 2px; display: grid; place-items: center; font-size: 12px; }
+.st .i.ok { color: rgb(var(--ok)); font-family: var(--icons); }
+.st .i.wait::before { content: ""; width: 8px; height: 8px; border-radius: 50%; outline: 1.5px solid rgb(255 255 255 / .3); outline-offset: -1.5px; }
+.st .i.bad { color: rgb(var(--block)); font-family: var(--icons); }
+.st .i.run::before { content: ""; width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgb(var(--lit) / .2); border-top-color: rgb(var(--lit)); animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.st .t { flex: 1; min-width: 0; }
+.st .t small { display: block; color: var(--ink-2); font-size: 12.5px; }
+.st.pend .t { color: var(--ink-2); }
+.st .v { color: var(--ink-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.st.now { background: rgb(255 255 255 / .035); }
+.bar-p { height: 3px; border-radius: 2px; background: rgb(255 255 255 / .08); margin-top: 6px; overflow: hidden; }
+.bar-p i { display: block; height: 100%; width: 46%; background: rgb(var(--lit) / .8); }
+
+.log { font: 11.5px/1.55 var(--mono); color: var(--ink-2); background: rgb(0 0 0 / .28); border-radius: 6px; margin: 0 8px 8px; padding: 8px 10px;
+       white-space: pre; overflow: hidden; }
+.log .ok { color: rgb(var(--ok)); } .log .bad { color: rgb(var(--block)); } .log .me { color: var(--ink-1); }
+.loghead { display: flex; align-items: center; gap: 8px; padding: 8px 16px 6px; font-size: 12.5px; color: var(--ink-2); }
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--ok)); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+.loghead .sp { flex: 1; }
+
+/* было */
+.old .cap2 { font-size: 12.5px; color: var(--ink-2); margin: 0 4px; }
+.banner { display: flex; gap: 10px; align-items: center; padding: 10px 16px; }
+.banner .big { font-weight: 600; }
+ul.chg { margin: 0; padding: 8px 16px 10px 32px; font-size: 13px; }
+ul.chg li { margin: 3px 0; } ul.chg li small { color: var(--ink-2); }
+</style>
+</head>
+<body>
+<main>
+<h1>Свой сервер: что клиент делает и что спрашивает</h1>
+<p class="lede">Пять шагов, и сверху всегда видно, на каком ты. <b>Вход</b>: каким ключом, чей сервер. <b>Осмотр</b>: что уже стоит. <b>Выбор</b>: что ставить и что на сервере изменится. <b>Установка</b>: каждый шаг со временем и живой журнал. <b>Итог</b>: каждый протокол проверен с этого компьютера и записан список изменений.
+Без нажатия «Поставить» на сервере ничего не меняется.</p>
+<p class="lede">Цифры с живой установки на тестовом сервере 06.12: 35 обновлений, чужой shadowsocks на 8080, выключенный firewall. Всё это клиент молча сделал сам. И ещё два протокола (ShadowTLS, MTProxy), которые в клиент не попадают.</p>
+
+<div class="desk">
+
+<!-- 0. было -->
+<div>
+<p class="cap"><b>Было.</b> Вход молча первым подошедшим ключом из ~\.ssh, отпечаток сервера принят без вопроса. Сразу <span class="dim">install all</span>. Потом минуты одной строкой «Шаг 3 из 6», и не понять, жив ли процесс. Журнал записывается только в конце и только в папку профиля.</p>
+<div class="win old">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="btns"><div class="btn">Проверить сервер</div><div class="btn off">Ставлю…</div></div>
+    <p class="cap2">Шаг 3 из 6 · ставлю packetlab</p>
+  </div>
+</div>
+</div>
+
+<!-- 1. вход -->
+<div>
+<p class="cap"><b>1. Вход.</b> Сначала отпечаток сервера, и пока ты не скажешь «доверяю», вход не начнётся. Потом ключи по очереди, и видно, какие пробовали. Если ни один не подошёл, клиент один раз спросит пароль и положит на сервер свой ключ. Сам пароль нигде не хранится.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="now">Вход</span><span>Осмотр</span><span>Выбор</span><span>Установка</span><span>Итог</span></div>
+    <div class="card">
+      <div class="r line"><span class="dot info"></span><div class="t">Адрес<small>root@203.0.113.10, порт 22</small></div></div>
+      <div class="r line"><span class="dot warn"></span><div class="t">Сервер видим впервые<small class="mono">ED25519 SHA256:q7Nf2c…V0kKx2E</small><small>Если хостер показывает отпечаток в панели, сверь. Дальше клиент примет только этот.</small></div></div>
+      <div class="r line"><span class="dot bad"></span><div class="t">Ключи не подошли<small>id_ed25519, id_rsa из C:\Users\…\.ssh, ключ Sovereign</small></div></div>
+    </div>
+    <div class="head">Пароль root <small>один раз</small></div>
+    <div class="btns"><div class="in">••••••••••<span class="caret"></span></div></div>
+    <p class="note">Клиент зайдёт с паролем, положит на сервер <b>ключ Sovereign</b> и дальше будет входить по нему. Пароль никуда не записывается, вход по паролю на сервере остаётся как был.</p>
+    <div class="btns"><div class="btn">Отмена</div><div class="btn main">Доверяю, войти</div></div>
+  </div>
+</div>
+</div>
+
+<!-- 2. осмотр -->
+<div>
+<p class="cap"><b>2. Осмотр</b> идёт сам сразу после входа: только чтение, на сервере ничего не меняется. Что помешает или будет изменено, отмечено жёлтым: здесь чужой sing-box с shadowsocks на 8080, который установщик уберёт.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="done">Вход</span><span class="now">Осмотр</span><span>Выбор</span><span>Установка</span><span>Итог</span></div>
+    <div class="card">
+      <div class="r line"><span class="dot ok"></span><div class="t">Вошёл как root<small>по ключу Sovereign · отпечаток совпал</small></div></div>
+      <div class="r line"><span class="dot ok"></span><div class="t">Debian 13 · x86_64<small>1 ядро · 2 ГБ памяти · свободно 17 ГБ</small></div></div>
+      <div class="r line"><span class="dot ok"></span><div class="t">Порты 443/TCP и 443/UDP свободны<small>SSH слушает 22</small></div></div>
+      <div class="r line"><span class="dot warn"></span><div class="t">Уже стоит sing-box<small>shadowsocks на 8080: установщик уберёт его из конфига, копия останется рядом</small></div></div>
+      <div class="r line"><span class="dot info"></span><div class="t">Firewall выключен<small>ufw стоит, правил нет</small></div></div>
+      <div class="r line"><span class="dot info"></span><div class="t">Обновлений системы: 35<small>в том числе ядро: новое заработает после перезагрузки</small></div></div>
+      <div class="r line"><span class="dot info"></span><div class="t">packetlab не стоит<small>поставлю версию b96ea83</small></div></div>
+    </div>
+    <div class="btns"><div class="btn">Отмена</div><div class="btn main">Дальше: выбрать</div></div>
+  </div>
+</div>
+</div>
+
+<!-- 3. выбор -->
+<div>
+<p class="cap"><b>3. Выбор.</b> Включено только то, что клиент действительно возьмёт. ShadowTLS не ставится, потому что «Серверы» его не держат. MTProxy выключен: это ссылка для Telegram, в VPN он не входит. Под каждым пунктом написано, что он поменяет на сервере.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="done">Вход</span><span class="done">Осмотр</span><span class="now">Выбор</span><span>Установка</span><span>Итог</span></div>
+    <div class="head">Протоколы</div>
+    <div class="card">
+      <div class="r line"><div class="t">VLESS + REALITY<small>443/TCP · основной, выглядит как чужой сайт</small></div><span class="sw"></span></div>
+      <div class="r line"><div class="t">Hysteria2<small>443/UDP и 20000–20100/UDP · быстрый, если UDP не режут</small></div><span class="sw"></span></div>
+      <div class="r line"><div class="t">AnyTLS + REALITY<small>443/TCP · запасной, если режут первый</small></div><span class="sw"></span></div>
+      <div class="r line"><div class="t">Telegram MTProxy<small>443/TCP · ссылка tg:// для Telegram, в VPN не входит</small></div><span class="sw off"></span></div>
+    </div>
+    <div class="head">Сервер</div>
+    <div class="card">
+      <div class="r line"><div class="t">Обновить систему<small>35 пакетов · службы перезапустятся, сервер нет</small></div><span class="sw"></span></div>
+      <div class="r line"><div class="t">Закрыть лишние порты<small>ufw: открыты только SSH 22 и порты выбранных протоколов</small></div><span class="sw"></span></div>
+      <div class="r line"><div class="t">Ускорить TCP<small>BBR и буферы 32 МБ</small></div><span class="sw"></span></div>
+    </div>
+    <p class="note"><span style="color:rgb(var(--warn))">●</span> shadowsocks на 8080 будет убран, копия конфига останется на сервере. Займёт около 4 минут.</p>
+    <div class="btns"><div class="btn">Назад</div><div class="btn main">Поставить</div></div>
+  </div>
+</div>
+</div>
+
+<!-- 4. установка -->
+<div>
+<p class="cap"><b>4. Установка.</b> Каждый шаг со своим временем, а под текущим последняя строка сервера. Журнал живой: «строка 1 с назад» показывает, что процесс не завис. «Прервать» дождётся конца текущего шага, а «Поставить» потом продолжит с того же места.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="done">Вход</span><span class="done">Осмотр</span><span class="done">Выбор</span><span class="now">Установка</span><span>Итог</span></div>
+    <div class="card">
+      <div class="st line"><span class="i ok">&#xE73E;</span><div class="t">packetlab b96ea83 скачан</div><span class="v">0:02</span></div>
+      <div class="st line now"><span class="i run"></span><div class="t">Обновляю систему<small>пакет 16 из 35 · linux-image-6.12.57</small><div class="bar-p"><i></i></div></div><span class="v">1:12</span></div>
+      <div class="st line pend"><span class="i wait"></span><div class="t">sing-box 1.14.7, haproxy, firewall</div></div>
+      <div class="st line pend"><span class="i wait"></span><div class="t">VLESS + REALITY, Hysteria2, AnyTLS + REALITY</div></div>
+      <div class="st line pend"><span class="i wait"></span><div class="t">Проверка: порты слушаются</div></div>
+      <div class="st line pend"><span class="i wait"></span><div class="t">Конфигурация в клиент</div></div>
+    </div>
+    <div class="card">
+      <div class="loghead"><span class="pulse"></span>Журнал сервера · строка 1 с назад<span class="sp"></span><span>Весь журнал</span></div>
+<div class="log">  · apt update…
+  · обновляю систему: пакетов к обновлению — 35…
+<span class="me">  Unpacking linux-image-6.12.57+deb13-amd64 …</span></div>
+    </div>
+    <div class="btns"><div class="btn">Прервать после шага</div></div>
+  </div>
+</div>
+</div>
+
+<!-- 5. итог -->
+<div>
+<p class="cap"><b>5. Итог.</b> Каждый протокол клиент проверил сам с этого компьютера, «порт слушается» на сервере ещё не значит, что дойдёт. Ниже весь список того, что поменялось на сервере. Журнал установки откроется одной кнопкой.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="done">Вход</span><span class="done">Осмотр</span><span class="done">Выбор</span><span class="done">Установка</span><span class="now">Итог</span></div>
+    <div class="card"><div class="banner"><span class="dot ok"></span><span class="big">VPN на сервере работает</span><span class="sp" style="flex:1"></span><span class="dim" style="font-size:12.5px">за 3:48</span></div></div>
+    <div class="head">Протоколы <small>проверено отсюда</small></div>
+    <div class="card">
+      <div class="r line"><span class="dot ok"></span><div class="t">VLESS + REALITY<small>443/TCP</small></div><span class="v">142 мс</span></div>
+      <div class="r line"><span class="dot ok"></span><div class="t">Hysteria2<small>443/UDP</small></div><span class="v">138 мс</span></div>
+      <div class="r line"><span class="dot ok"></span><div class="t">Hysteria2 с перескоком<small>20000–20100/UDP</small></div><span class="v">140 мс</span></div>
+      <div class="r line"><span class="dot ok"></span><div class="t">AnyTLS + REALITY<small>443/TCP</small></div><span class="v">151 мс</span></div>
+    </div>
+    <div class="head">Что изменилось на сервере</div>
+    <div class="card">
+      <ul class="chg">
+        <li>обновлено 35 пакетов <small>· новое ядро после перезагрузки</small></li>
+        <li>ufw включён: 22, 443/TCP, 443/UDP, 20000–20100/UDP</li>
+        <li>BBR и буферы 32 МБ</li>
+        <li>убран shadowsocks :8080 <small>· копия /etc/sing-box/config.json.bak-…</small></li>
+        <li>в authorized_keys добавлен ключ Sovereign</li>
+      </ul>
+    </div>
+    <div class="btns"><div class="btn">Журнал установки</div><div class="btn main">Включить VPN</div></div>
+  </div>
+</div>
+</div>
+
+<!-- 6. сбой -->
+<div>
+<p class="cap"><b>Если сломалось</b>, видно, на каком шаге и почему, теми же словами, что пишет сервер. Тут же два выхода: повторить с этого шага или поставить без сломавшегося протокола.</p>
+<div class="win">
+  <div class="bar"><span class="k">&#xE72B;</span><span class="title">Свой сервер 203.0.113.10</span><span class="sp"></span><span class="k">&#xE712;</span></div>
+  <div class="body">
+    <div class="steps"><span class="done">Вход</span><span class="done">Осмотр</span><span class="done">Выбор</span><span class="fail">Установка</span><span>Итог</span></div>
+    <div class="card">
+      <div class="st line"><span class="i ok">&#xE73E;</span><div class="t">Система, sing-box, haproxy, firewall</div><span class="v">2:31</span></div>
+      <div class="st line"><span class="i ok">&#xE73E;</span><div class="t">VLESS + REALITY</div><span class="v">0:04</span></div>
+      <div class="st line now"><span class="i bad">&#xE711;</span><div class="t">Hysteria2 не встал<small>443/UDP занят программой xray: на нём должен быть Hysteria2</small></div><span class="v">0:01</span></div>
+      <div class="st line pend"><span class="i wait"></span><div class="t">AnyTLS + REALITY</div></div>
+    </div>
+    <div class="btns"><div class="btn">Журнал</div><div class="btn">Без Hysteria2</div><div class="btn main">Повторить</div></div>
+  </div>
+</div>
+</div>
+
+</div>
+</main>
+</body>
+</html>

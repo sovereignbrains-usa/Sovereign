@@ -1,0 +1,1613 @@
+#include "own_flow.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <format>
+#include <utility>
+
+#include "ssh_probe.h"
+
+namespace sovereign::tray {
+
+namespace {
+
+// packetlab (github.com/sovereignbrains-usa/packetlab) from one commit: install.sh with PL_REF, so its
+// modules come from the same one, and its `packetlab state` (62f9410 has it) the look reads.
+constexpr std::string_view kRef = "62f9410fc1f36bbb3d7cb4eca95605b812c66eaa";
+
+// The packetlab modules the page offers. REALITY, Hysteria2 and AnyTLS + REALITY are what the client
+// takes (one UDP way, TCP ones beside it for a network that filters UDP); MTProxy is a link for
+// Telegram, outside the VPN. ShadowTLS isn't offered: "Серверы" can't hold its detour. The port is
+// the module's own (haproxy takes 443/TCP and hands the TCP ones over by SNI).
+struct ModuleInfo {
+  std::string_view id;
+  std::string_view name;
+  std::string_view proto;
+  int port;
+  bool on;
+  std::string_view detail;
+  std::string_view ports;  // for the Done rows
+};
+constexpr std::array<ModuleInfo, 4> kModules{{
+    {"reality", "VLESS + REALITY", "tcp", 8443, true, "443/TCP · основной, выглядит как чужой сайт", "443/TCP"},
+    {"hy2", "Hysteria2", "udp", 9445, true, "9445/UDP и 20000–20100/UDP · быстрый, если UDP не режут",
+     "9445/UDP · с перескоком 20000–20100/UDP"},
+    {"anytls-reality", "AnyTLS + REALITY", "tcp", 8448, true, "443/TCP · запасной, если режут первый", "443/TCP"},
+    {"telemt", "Telegram MTProxy", "tcp", 8450, false, "443/TCP · ссылка tg:// для Telegram, в VPN не входит",
+     "443/TCP · ссылка tg://"},
+}};
+
+const ModuleInfo* FindModule(std::string_view id) {
+  for (const ModuleInfo& module : kModules) {
+    if (module.id == id) {
+      return &module;
+    }
+  }
+  return nullptr;
+}
+
+bool ClientModule(std::string_view id) { return id == "reality" || id == "hy2" || id == "anytls-reality"; }
+
+std::string_view TrimRight(std::string_view text) {
+  while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' ' || text.back() == '\t')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::string_view Trim(std::string_view text) {
+  text = TrimRight(text);
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+    text.remove_prefix(1);
+  }
+  return text;
+}
+
+template <typename T>
+bool ToNumber(std::string_view text, T& out) {
+  const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), out);
+  return error == std::errc() && at == text.data() + text.size();
+}
+
+std::string_view NextWord(std::string_view& rest, char separator = ' ') {
+  const std::size_t at = rest.find(separator);
+  const std::string_view word = rest.substr(0, at);
+  rest = at == std::string_view::npos ? std::string_view() : rest.substr(at + 1);
+  return word;
+}
+
+template <typename Each>
+void EachLine(std::string_view text, const Each& each) {
+  while (!text.empty()) {
+    const std::size_t end = text.find('\n');
+    each(TrimRight(text.substr(0, end)));
+    if (end == std::string_view::npos) {
+      break;
+    }
+    text = text.substr(end + 1);
+  }
+}
+
+bool Contains(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+// After `head`, up to `tail` (or the end).
+std::string_view Between(std::string_view text, std::string_view head, std::string_view tail) {
+  const std::size_t from = text.find(head);
+  if (from == std::string_view::npos) {
+    return {};
+  }
+  text = text.substr(from + head.size());
+  return text.substr(0, text.find(tail));
+}
+
+// The last part of a path, Windows' or ssh's (no rfind: MSVC's with a position walks the wrong way).
+std::string_view BaseName(std::string_view path) {
+  std::size_t at = path.size();
+  while (at > 0 && path[at - 1] != '/' && path[at - 1] != '\\') {
+    --at;
+  }
+  return path.substr(at);
+}
+
+std::string_view Plural(std::int64_t n, std::string_view one, std::string_view few, std::string_view many) {
+  const std::int64_t tens = n % 100;
+  const std::int64_t units = n % 10;
+  if (tens >= 11 && tens <= 14) {
+    return many;
+  }
+  if (units == 1) {
+    return one;
+  }
+  if (units >= 2 && units <= 4) {
+    return few;
+  }
+  return many;
+}
+
+// "1,9 ГБ", "17 ГБ", "512 МБ".
+std::string Size(std::int64_t mb) {
+  if (mb < 1024) {
+    return std::format("{} МБ", mb);
+  }
+  const std::int64_t tenths = (mb * 10 + 512) / 1024;
+  if (tenths >= 100 || tenths % 10 == 0) {
+    return std::format("{} ГБ", (mb + 512) / 1024);
+  }
+  return std::format("{},{} ГБ", tenths / 10, tenths % 10);
+}
+
+// "3 с", "2 мин".
+std::string Ago(std::int64_t seconds) {
+  seconds = std::max<std::int64_t>(seconds, 0);
+  return seconds < 120 ? std::format("{} с", seconds) : std::format("{} мин", seconds / 60);
+}
+
+std::string Join(const std::vector<std::string>& parts, std::string_view between) {
+  std::string out;
+  for (const std::string& part : parts) {
+    if (!out.empty()) {
+      out += between;
+    }
+    out += part;
+  }
+  return out;
+}
+
+std::string Upper(std::string_view text) {
+  std::string out(text);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; });
+  return out;
+}
+
+bool Base64(std::string_view text) {
+  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+           c == '=';
+  });
+}
+
+std::string WithoutCr(std::string_view text) {
+  std::string out(text);
+  std::erase(out, '\r');
+  return out;
+}
+
+const ServerLook::Module* ModuleOf(const ServerLook& look, std::string_view id) {
+  for (const ServerLook::Module& module : look.modules) {
+    if (module.id == id) {
+      return &module;
+    }
+  }
+  return nullptr;
+}
+
+bool Installed(const ServerLook& look, std::string_view id) {
+  const ServerLook::Module* module = ModuleOf(look, id);
+  return module != nullptr && module->status != "off";
+}
+
+// packetlab is there with a domain: its installer isn't run again (it would take the domain away),
+// only its protocols are asked for.
+bool KeepMode(const ServerLook& look) { return look.packetlab && !look.packetlabDomain.empty(); }
+
+std::string NameOf(const ServerLook& look, std::string_view id) {
+  if (const ModuleInfo* info = FindModule(id)) {
+    return std::string(info->name);
+  }
+  if (const ServerLook::Module* module = ModuleOf(look, id); module != nullptr && !module->name.empty()) {
+    return module->name;
+  }
+  return std::string(id);
+}
+
+// "shadowsocks:8080" -> "shadowsocks на 8080".
+std::string ForeignText(const std::vector<std::string>& foreign) {
+  std::vector<std::string> parts;
+  for (const std::string& inbound : foreign) {
+    const std::size_t colon = inbound.find(':');
+    if (colon == std::string::npos || inbound.substr(colon + 1) == "None") {
+      parts.push_back(inbound.substr(0, colon));
+    } else {
+      parts.push_back(inbound.substr(0, colon) + " на " + inbound.substr(colon + 1));
+    }
+  }
+  return Join(parts, ", ");
+}
+
+// The port is sing-box's because of an inbound the installer drops: it'll be free.
+bool FreedByInstall(const ServerLook& look, std::string_view holder, int port) {
+  if (holder != "sing-box" || KeepMode(look)) {
+    return false;
+  }
+  const std::string tail = ":" + std::to_string(port);
+  return std::any_of(look.foreign.begin(), look.foreign.end(),
+                     [&tail](const std::string& inbound) { return inbound.ends_with(tail); });
+}
+
+const OwnChoice* ChoiceOf(const std::vector<OwnChoice>& choices, std::string_view key) {
+  for (const OwnChoice& choice : choices) {
+    if (choice.key == key) {
+      return &choice;
+    }
+  }
+  return nullptr;
+}
+
+bool ChoiceOn(const std::vector<OwnChoice>& choices, std::string_view key) {
+  const OwnChoice* choice = ChoiceOf(choices, key);
+  return choice != nullptr && choice->on && choice->can;
+}
+
+OwnStep* StepOf(OwnFlow& flow, std::string_view key) {
+  for (OwnStep& step : flow.steps) {
+    if (step.key == key) {
+      return &step;
+    }
+  }
+  return nullptr;
+}
+
+void CloseRunning(OwnFlow& flow, OwnMark mark, std::int64_t now) {
+  for (OwnStep& step : flow.steps) {
+    if (step.mark == OwnMark::Running) {
+      step.mark = mark;
+      step.ended = now;
+    }
+  }
+}
+
+// What the server says while the look runs (nothing is changed but apt's package lists): key=value
+// lines between "@@look 1" and "@@look end". stderr goes nowhere - a missing tool is a missing line.
+constexpr std::string_view kLook = R"sh(#!/bin/sh
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export LC_ALL=C
+exec 2>/dev/null
+
+look() {
+  echo "@@look 1"
+  if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    echo "os=${ID:-}"
+    echo "ver=${VERSION_ID:-}"
+    echo "pretty=${PRETTY_NAME:-}"
+  fi
+  echo "arch=$(uname -m)"
+  echo "uid=$(id -u)"
+  echo "kernel=$(uname -r)"
+  echo "cpus=$(nproc)"
+  echo "mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+  echo "disk=$(df -Pm / | awk 'NR == 2 {print $4}')"
+  for p in t u; do
+    ss -H "-l${p}np" | awk -v p="$p" '{n = split($4, a, ":"); u = $0; sub(/.*users:\(\("/, "", u); sub(/".*/, "", u); if (u == $0) u = "?"; print "listen=" p " " a[n] " " u}'
+  done
+  echo "sshports=$( { sshd -T | awk '$1 == "port" {print $2}'; ss -H -ltnp | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}'; systemctl show -p Listen ssh.socket | grep -o '[0-9]* (Stream)' | cut -d' ' -f1; } | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')"
+  if command -v sing-box >/dev/null; then
+    echo "singbox=$(sing-box version | awk 'NR == 1 {print $3}')"
+    python3 -c 'import json; d = json.load(open("/etc/sing-box/config.json")); print("foreign=" + " ".join("%s:%s" % (i.get("type"), i.get("listen_port")) for i in d.get("inbounds", []) if not i.get("tag")))'
+  fi
+  if ! command -v ufw >/dev/null; then
+    echo "ufw=none"
+  elif ufw status | grep -q '^Status: active'; then
+    echo "ufw=active"
+    echo "ufwrules=$(ufw status | sed '1,/^--/d' | grep -v '(v6)' | grep -c .)"
+  else
+    echo "ufw=inactive"
+  fi
+  echo "cc=$(sysctl -n net.ipv4.tcp_congestion_control)"
+  k="$(ls -1 /boot/vmlinuz-* | sed 's|.*/vmlinuz-||' | sort -V | tail -n1)"
+  [ -z "$k" ] || [ "$k" = "$(uname -r)" ] || echo "reboot=1"
+  if [ -f /etc/packetlab/meta.json ]; then
+    echo "packetlab=1"
+    python3 -c 'import json; m = json.load(open("/etc/packetlab/meta.json")); print("plref=" + str(m.get("ref") or "")); print("pldomain=" + str(m.get("domain") or ""))'
+    command -v packetlab >/dev/null && packetlab state | sed 's/^/pl=/'
+  fi
+  if command -v apt-get >/dev/null; then
+    timeout 60 apt-get update -qq >/dev/null
+    s="$(apt-get -s upgrade)"
+    echo "upgrades=$(printf '%s\n' "$s" | grep -c '^Inst ')"
+    printf '%s\n' "$s" | grep -q '^Inst linux-image' && echo "kernelup=1"
+  fi
+  echo "@@look end"
+}
+
+look </dev/null
+)sh";
+
+// The client's key into root's authorized_keys, before the look - the password goes once.
+constexpr std::string_view kAddKey = R"sh(
+addkey() {
+  umask 077
+  mkdir -p "$HOME/.ssh" || return 1
+  f="$HOME/.ssh/authorized_keys"
+  if [ -f "$f" ] && grep -qxF "$KEY" "$f"; then
+    echo "@@key had"
+    return 0
+  fi
+  if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >>"$f"; fi
+  echo "$KEY" >>"$f" || return 1
+  echo "@@key added"
+}
+addkey </dev/null || echo "@@key failed"
+)sh";
+
+// The install, version 3: packetlab from one commit (install.sh with PL_REF, no domain, no
+// questions - there is no terminal over ssh), then each protocol the user picked, one by one, then
+// its own `packetlab outbounds` - the client's side, the server field made the address the client
+// dials. Every step says itself ("@@sov step <key>"), and between two steps the script looks for
+// the client's stop (a file a second ssh puts). packetlab with a domain already there is left as
+// it is: only its protocols. The whole of it is one function read before it runs, its stdin on
+// /dev/null: apt or dpkg reading stdin would eat the script's own text.
+constexpr std::string_view kInstall = R"sh(#!/bin/sh
+set -u
+exec 2>&1
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+REF=62f9410fc1f36bbb3d7cb4eca95605b812c66eaa
+ADDR="${ADDR:?}"
+MODS="${SOV_MODS:-}"
+DROP="${SOV_DROP:-}"
+RAW="https://raw.githubusercontent.com/sovereignbrains-usa/packetlab/$REF"
+STOP=/run/sovereign-install.stop
+key=check
+said=0
+work=
+
+say() { echo "@@sov $*"; }
+
+# A step begins - unless the client asked to stop: then it stops between two steps.
+go() {
+  if [ -e "$STOP" ]; then
+    rm -f "$STOP"
+    said=1
+    say stopped "$1"
+    exit 3
+  fi
+  key=$1
+  say step "$1"
+}
+stop() { said=1; say fail "$key"; exit 1; }
+fail() { say why "$1"; stop; }
+
+finish() {
+  code=$?
+  [ -z "$work" ] || rm -rf "$work"
+  if [ "$code" != 0 ] && [ "$said" = 0 ]; then say fail "$key"; fi
+  exit "$code"
+}
+
+# A module's line from packetlab state: id, status, can, port/proto, name - tabs between.
+state() { packetlab state </dev/null 2>/dev/null | awk -F '\t' -v m="$1" '$1 == m' | head -n1; }
+field() { printf '%s\n' "$1" | cut -f "$2"; }
+# packetlab's "blocked" is up with ufw not allowing its port - with ufw off nothing is closed.
+status() {
+  v="$(field "$1" 2)"
+  if [ "$v" = blocked ] && ! ufw status 2>/dev/null | grep -q '^Status: active'; then v=up; fi
+  printf '%s\n' "$v"
+}
+
+main() {
+  rm -f "$STOP"
+  go check
+  [ "$(id -u)" = 0 ] || fail "Нужен вход под root"
+  [ -r /etc/os-release ] || fail "Не понять, что за система: нет /etc/os-release"
+  . /etc/os-release
+  [ "${ID:-}" = debian ] || fail "Система ${PRETTY_NAME:-неизвестная}: packetlab ставится только на Debian (лучше 13)"
+  [ "${VERSION_ID:-0}" -ge 12 ] 2>/dev/null || fail "Debian ${VERSION_ID:-без номера}: нужен 12 или новее, лучше 13"
+  [ "$(uname -m)" = x86_64 ] || fail "Процессор $(uname -m): packetlab ставится только на x86_64"
+  command -v systemctl >/dev/null 2>&1 || fail "Нет systemd"
+  command -v ss >/dev/null 2>&1 || fail "Нет ss (пакет iproute2)"
+  case "$MODS,$DROP" in *[!a-z0-9,-]*) fail "Список протоколов не разобрать" ;; esac
+  [ -n "$MODS" ] || fail "Не выбран ни один протокол"
+  t="$(ss -H -ltnp 'sport = :443' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx haproxy | head -n1)"
+  [ -z "$t" ] || fail "Порт 443/TCP занят программой $t: на нём будет haproxy packetlab — освободи порт"
+  mode=fresh
+  domain=
+  if [ -f /etc/packetlab/meta.json ]; then
+    mode=again
+    domain="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("domain") or "")' /etc/packetlab/meta.json 2>/dev/null)"
+    [ -z "$domain" ] || mode=keep
+  fi
+  echo "packetlab on the server: $mode"
+  work="$(mktemp -d)" || fail "Не создать временную папку"
+
+  if [ "$mode" != keep ]; then
+    go fetch
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --retry 3 -o "$work/install.sh" "$RAW/install.sh"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -q -O "$work/install.sh" "$RAW/install.sh"
+    else
+      fail "Нет ни curl, ни wget: нечем скачать packetlab"
+    fi || fail "packetlab не скачался: сервер не достаёт до raw.githubusercontent.com"
+    head -n1 "$work/install.sh" | grep -q '^#!/usr/bin/env bash' || fail "Вместо установщика packetlab пришло что-то другое"
+    command -v bash >/dev/null 2>&1 || fail "Нет bash"
+
+    go base
+    # Its own last line ("✗ ...") is the reason the page shows.
+    PL_REF="$REF" PL_NO_DOMAIN=1 PL_YES=1 PL_UPGRADE="${SOV_UPGRADE:-0}" PL_UFW="${SOV_UFW:-keep}" \
+      PL_TUNE="${SOV_TUNE:-1}" bash "$work/install.sh" </dev/null || stop
+  else
+    echo "packetlab is set up with the domain $domain: left as it is"
+  fi
+  command -v packetlab >/dev/null 2>&1 || fail "packetlab не встал: команды packetlab нет"
+  packetlab state >/dev/null 2>&1 </dev/null ||
+    fail "packetlab на сервере старый, без команды state: обнови его (install.sh) и повтори"
+
+  for m in $(printf '%s' "$DROP" | tr ',' ' '); do
+    go "drop:$m"
+    s="$(state "$m")"
+    if [ -z "$s" ] || [ "$(field "$s" 2)" = off ]; then
+      say skip "drop:$m" "и так не стоит"
+      continue
+    fi
+    packetlab remove "$m" </dev/null || fail "$(field "$s" 5) не убрался"
+    say ok "drop:$m"
+  done
+
+  for m in $(printf '%s' "$MODS" | tr ',' ' '); do
+    go "$m"
+    s="$(state "$m")"
+    [ -n "$s" ] || fail "В packetlab нет протокола $m"
+    st="$(status "$s")"
+    if [ "$st" = up ]; then
+      say skip "$m" "уже стоит и работает"
+      continue
+    fi
+    if [ "$st" != off ]; then
+      echo "$m: $st, putting it again"
+      packetlab remove "$m" </dev/null || fail "$(field "$s" 5): состояние $st, и убрать его не вышло"
+      s="$(state "$m")"
+    fi
+    [ "$(field "$s" 3)" = 1 ] ||
+      fail "$(field "$s" 5) на этом сервере не поставить: нужен домен или занят порт $(field "$s" 4)"
+    packetlab install "$m" </dev/null || stop
+    s="$(state "$m")"
+    st="$(status "$s")"
+    case "$st" in
+      up) say ok "$m" ;;
+      blocked) say warn "$m" "стоит, но firewall закрывает его порт $(field "$s" 4)" ;;
+      *) fail "$(field "$s" 5) поставлен, но не работает (состояние ${st:-неизвестно})" ;;
+    esac
+  done
+
+  go verify
+  systemctl is-active -q sing-box ||
+    fail "sing-box не запущен: $(journalctl -u sing-box -n 3 --no-pager -o cat 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+  packetlab outbounds >"$work/all.json" </dev/null || fail "packetlab не выдал ни одного протокола для клиента"
+  got="$(python3 - "$ADDR" "$work/all.json" "$work/client.json" <<'PY'
+import json, sys
+addr, src, dst = sys.argv[1:4]
+keep = []
+with open(src, encoding="utf-8") as f:
+    every = json.load(f).get("outbounds", [])
+for o in every:
+    kind = o.get("type")
+    if kind not in ("hysteria2", "vless", "anytls") or o.get("detour"):
+        continue
+    if kind == "hysteria2" and (o.get("obfs") or {}).get("type") != "salamander":
+        print("left out %s: its obfs is not salamander" % o.get("tag"), file=sys.stderr)
+        continue
+    o["server"] = addr
+    keep.append(o)
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump({"outbounds": keep}, f, ensure_ascii=False, indent=2)
+udp = [o["server_port"] for o in keep if o["type"] == "hysteria2" and o.get("server_port")]
+print(udp[0] if udp else 0, sum(o["type"] != "hysteria2" for o in keep), len(keep))
+PY
+)" || fail "Ответ packetlab не разобрать"
+  set -- $got
+  [ "$#" = 3 ] || fail "Ответ packetlab не разобрать"
+  [ "$3" -gt 0 ] || fail "На сервере не встал ни один протокол, который понимает клиент"
+  if [ "$1" != 0 ]; then
+    ss -H -lunp "sport = :$1" | grep -q '"sing-box"' || fail "Hysteria2 в конфиге, но sing-box не слушает $1/UDP"
+  fi
+  if [ "$2" != 0 ]; then
+    ss -H -ltnp "sport = :443" | grep -q '"haproxy"' || fail "haproxy не слушает 443/TCP: REALITY и AnyTLS не дойдут"
+  fi
+  case ",$MODS," in
+    *,telemt,*)
+      l="$(packetlab link uri </dev/null 2>/dev/null | grep -m1 '^tg://')"
+      [ -z "$l" ] || say tg "$l"
+      ;;
+  esac
+
+  go config
+  say config
+  cat "$work/client.json"
+  echo
+  say end
+  say done
+}
+
+trap finish EXIT
+main </dev/null
+)sh";
+
+UiOwnRow Row(OwnMark mark, std::string_view title, std::string_view detail = {}, std::string_view value = {}) {
+  return {static_cast<int>(mark), WidenUtf8(title), WidenUtf8(detail), WidenUtf8(value)};
+}
+
+std::string Login(const OwnServer& server) { return server.sshUser + "@" + server.host; }
+
+std::string PortText(const OwnServer& server) { return std::format("порт {}", server.sshPort); }
+
+// The install's steps as rows: a dot, the name, what the server said last under the one that runs, the time.
+void StepRows(const OwnFlow& flow, std::int64_t now, UiOwnFlow& ui) {
+  for (const OwnStep& step : flow.steps) {
+    std::string detail = step.detail;
+    if (step.mark == OwnMark::Running && detail.empty() && !flow.tail.empty()) {
+      detail = flow.tail.back().substr(0, 160);
+    }
+    if (step.mark == OwnMark::Fail && step.key == flow.failedKey && !flow.why.empty()) {
+      detail = flow.why;
+    }
+    std::string value;
+    if (step.started > 0) {
+      value = Clock((step.ended > 0 ? step.ended : now) - step.started);
+    }
+    ui.rows.push_back(Row(step.mark, step.name, detail, value));
+  }
+}
+
+void LogOf(const OwnFlow& flow, std::int64_t now, UiOwnFlow& ui) {
+  ui.logHead = flow.lines == 0 ? std::wstring(L"Журнал сервера · строк ещё нет")
+                               : WidenUtf8(std::format("Журнал сервера · {} {}, последняя {} назад", flow.lines,
+                                                       Plural(flow.lines, "строка", "строки", "строк"),
+                                                       Ago(now - flow.lastLineAt)));
+  ui.log = WidenUtf8(Join(flow.tail, "\n"));
+}
+
+}  // namespace
+
+std::string Holder(const ServerLook& look, std::string_view proto, int port) {
+  for (const ServerLook::Listener& listener : look.listening) {
+    if (listener.proto == proto && listener.port == port) {
+      return listener.program;
+    }
+  }
+  return {};
+}
+
+std::vector<std::string> InstalledProtocols() { return {"packetlab", std::format("script-{}", kOwnScriptVersion)}; }
+
+std::string ServerNames(std::string_view outbounds) {
+  const nlohmann::json json = nlohmann::json::parse(outbounds, nullptr, /*allow_exceptions=*/false);
+  std::string names;
+  if (!json.is_object() || !json.contains("outbounds") || !json["outbounds"].is_array()) {
+    return names;
+  }
+  for (const auto& outbound : json["outbounds"]) {
+    if (outbound.is_object() && outbound.contains("tag") && outbound["tag"].is_string()) {
+      names += (names.empty() ? "" : ", ") + outbound["tag"].get<std::string>();
+    }
+  }
+  return names;
+}
+
+std::string_view PacketlabRef() { return kRef; }
+
+// A checkout with CRLF (git's autocrlf on Windows) would put a CR at the end of every line of the
+// raw strings - and sh reads "fi\r" as a word, not "fi". The scripts go out with LF whatever the checkout.
+std::string_view LookScript() {
+  static const std::string script = WithoutCr(kLook);
+  return script;
+}
+
+std::string KeyThenLookScript(std::string_view publicKey) {
+  const std::string_view key = TrimRight(publicKey);
+  constexpr std::string_view kHead = "ssh-ed25519 ";
+  constexpr std::string_view kTail = " sovereign";
+  if (!key.starts_with(kHead) || !key.ends_with(kTail) || key.size() <= kHead.size() + kTail.size() ||
+      !Base64(key.substr(kHead.size(), key.size() - kHead.size() - kTail.size()))) {
+    return {};
+  }
+  const std::string_view look = LookScript();
+  const std::size_t body = look.find('\n') + 1;  // after the shebang
+  std::string script(look.substr(0, body));
+  script += "KEY='" + std::string(key) + "'";
+  script += WithoutCr(kAddKey);
+  script += look.substr(body);
+  return script;
+}
+
+ServerLook ParseLook(std::string_view output) {
+  ServerLook look;
+  bool begun = false;
+  EachLine(output, [&look, &begun](std::string_view line) {
+    if (line == "@@key added" || line == "@@key had" || line == "@@key failed") {
+      look.authorizedKey = std::string(line.substr(6));
+      return;
+    }
+    if (line == "@@look 1") {
+      begun = true;
+      return;
+    }
+    if (!begun || look.read) {
+      return;
+    }
+    if (line == "@@look end") {
+      look.read = true;
+      return;
+    }
+    const std::size_t eq = line.find('=');
+    if (eq == std::string_view::npos) {
+      return;
+    }
+    const std::string_view key = line.substr(0, eq);
+    std::string_view value = line.substr(eq + 1);
+    if (key == "os") {
+      look.os = std::string(value.substr(0, 32));
+    } else if (key == "ver") {
+      look.version = std::string(value.substr(0, 16));
+    } else if (key == "pretty") {
+      look.pretty = std::string(value.substr(0, 80));
+    } else if (key == "arch") {
+      look.arch = std::string(value.substr(0, 16));
+    } else if (key == "uid") {
+      ToNumber(value, look.uid);
+    } else if (key == "kernel") {
+      look.kernel = std::string(value.substr(0, 80));
+    } else if (key == "cpus") {
+      ToNumber(value, look.cpus);
+    } else if (key == "mem") {
+      ToNumber(value, look.memoryMb);
+    } else if (key == "disk") {
+      ToNumber(value, look.diskMb);
+    } else if (key == "listen") {
+      ServerLook::Listener listener;
+      const std::string_view proto = NextWord(value);
+      listener.proto = proto == "t" ? "tcp" : proto == "u" ? "udp" : "";
+      if (ToNumber(NextWord(value), listener.port) && !listener.proto.empty() && look.listening.size() < 400) {
+        listener.program = value.empty() ? std::string("?") : std::string(value.substr(0, 40));
+        look.listening.push_back(std::move(listener));
+      }
+    } else if (key == "sshports") {
+      while (!value.empty()) {
+        int port = 0;
+        if (ToNumber(NextWord(value), port) && port > 0 &&
+            std::find(look.sshPorts.begin(), look.sshPorts.end(), port) == look.sshPorts.end()) {
+          look.sshPorts.push_back(port);
+        }
+      }
+    } else if (key == "singbox") {
+      look.singbox = std::string(value.substr(0, 32));
+    } else if (key == "foreign") {
+      while (!value.empty()) {
+        const std::string_view inbound = NextWord(value);
+        if (!inbound.empty() && look.foreign.size() < 32) {
+          look.foreign.emplace_back(inbound.substr(0, 60));
+        }
+      }
+    } else if (key == "ufw") {
+      look.ufw = std::string(value.substr(0, 16));
+    } else if (key == "ufwrules") {
+      ToNumber(value, look.ufwRules);
+    } else if (key == "cc") {
+      look.congestion = std::string(value.substr(0, 16));
+    } else if (key == "reboot") {
+      look.rebootPending = value == "1";
+    } else if (key == "packetlab") {
+      look.packetlab = value == "1";
+    } else if (key == "plref") {
+      look.packetlabRef = std::string(value.substr(0, 64));
+    } else if (key == "pldomain") {
+      look.packetlabDomain = std::string(value.substr(0, 253));
+    } else if (key == "pl") {
+      ServerLook::Module module;
+      module.id = std::string(NextWord(value, '\t'));
+      module.status = std::string(NextWord(value, '\t'));
+      module.can = NextWord(value, '\t') == "1";
+      module.port = std::string(NextWord(value, '\t'));
+      module.name = std::string(value.substr(0, 60));
+      if (!module.id.empty() && look.modules.size() < 32) {
+        look.modules.push_back(std::move(module));
+      }
+    } else if (key == "upgrades") {
+      ToNumber(value, look.upgrades);
+    } else if (key == "kernelup") {
+      look.kernelUpgrade = value == "1";
+    }
+  });
+  // packetlab's "blocked" is up with ufw not allowing the port: with ufw off nothing is closed.
+  if (look.ufw != "active") {
+    for (ServerLook::Module& module : look.modules) {
+      if (module.status == "blocked") {
+        module.status = "up";
+      }
+    }
+  }
+  return look;
+}
+
+std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, bool& blocked) {
+  blocked = false;
+  std::vector<OwnFact> facts;
+  const auto add = [&facts, &blocked](OwnMark mark, std::string title, std::string detail = {}) {
+    if (mark == OwnMark::Fail) {
+      blocked = true;
+    }
+    facts.push_back({mark, std::move(title), std::move(detail), {}});
+  };
+  if (!look.read) {
+    add(OwnMark::Fail, "Сервер не ответил на осмотр", "ответ оборвался на полпути: повтори");
+    return facts;
+  }
+
+  // How it got in.
+  std::string how = login.byPassword ? std::string("по паролю")
+                    : login.keyUsed.empty() ? std::string("по ключу из ssh-agent")
+                                            : "по ключу " + login.keyUsed;
+  how += " · ключ сервера совпал";
+  if (look.uid != 0) {
+    add(OwnMark::Fail, "Вошёл не под root", "packetlab ставится только под root: войди как root");
+  } else if (login.byPassword && look.authorizedKey == "failed") {
+    add(OwnMark::Warn, "Вошёл как root", how + " · ключ Sovereign положить не вышло: в следующий раз снова пароль");
+  } else {
+    add(OwnMark::Ok, "Вошёл как root", how);
+  }
+
+  // The system.
+  int version = 0;
+  const bool numbered = ToNumber(look.version, version);
+  const std::string system = look.os == "debian" && numbered ? "Debian " + look.version
+                             : !look.pretty.empty()          ? look.pretty
+                                                             : std::string("Система не назвалась");
+  std::string machine = look.cpus > 0 ? std::format("{} {}", look.cpus, Plural(look.cpus, "ядро", "ядра", "ядер"))
+                                      : std::string();
+  if (look.memoryMb > 0) {
+    machine += (machine.empty() ? "" : " · ") + Size(look.memoryMb) + " памяти";
+  }
+  if (look.diskMb > 0) {
+    machine += std::string(machine.empty() ? "" : " · ") + "свободно " + Size(look.diskMb);
+  }
+  const std::string title = system + " · " + (look.arch.empty() ? std::string("?") : look.arch);
+  if (look.os != "debian") {
+    add(OwnMark::Fail, title, "packetlab ставится только на Debian (лучше 13)");
+  } else if (!numbered || version < 12) {
+    add(OwnMark::Fail, title, "нужен Debian 12 или новее, лучше 13");
+  } else if (look.arch != "x86_64") {
+    add(OwnMark::Fail, title, "packetlab ставится только на x86_64");
+  } else if (look.diskMb > 0 && look.diskMb < 1024) {
+    add(OwnMark::Warn, title, machine + " · места мало, пакетам может не хватить");
+  } else if (version == 12) {
+    add(OwnMark::Warn, title, machine + " · packetlab писался под 13, на 12 обычно встаёт");
+  } else {
+    add(OwnMark::Ok, title, machine);
+  }
+
+  // 443/TCP: haproxy's.
+  std::vector<std::string> ssh;
+  ssh.reserve(look.sshPorts.size());
+  for (const int port : look.sshPorts) {
+    ssh.push_back(std::to_string(port));
+  }
+  const std::string sshLine = ssh.empty() ? std::string("SSH-порт не назвался") : "SSH слушает " + Join(ssh, ", ");
+  const std::string holder = Holder(look, "tcp", 443);
+  if (holder.empty()) {
+    add(OwnMark::Ok, "Порт 443/TCP свободен", sshLine);
+  } else if (holder == "haproxy") {
+    add(OwnMark::Ok, "Порт 443/TCP держит haproxy", sshLine);
+  } else {
+    add(OwnMark::Fail, "Порт 443/TCP занят: " + holder,
+        "на нём будет haproxy packetlab — освободи порт и войди снова · " + sshLine);
+  }
+
+  // sing-box and what's in it that isn't packetlab's.
+  if (look.singbox.empty()) {
+    add(OwnMark::Info, "sing-box не стоит", "поставлю свежий с GitHub SagerNet");
+  } else if (!look.foreign.empty()) {
+    add(OwnMark::Warn, "Уже стоит sing-box " + look.singbox,
+        ForeignText(look.foreign) +
+            (KeepMode(look) ? std::string(": packetlab с доменом, не трогаю")
+                            : std::string(": установщик уберёт из конфига, копия останется рядом")));
+  } else {
+    add(OwnMark::Info, "Уже стоит sing-box " + look.singbox,
+        look.packetlab ? "его ставил packetlab" : "чужих инбаундов нет, оставлю как есть");
+  }
+
+  // The firewall.
+  if (look.ufw == "active") {
+    add(OwnMark::Info, "Firewall включён",
+        look.ufwRules > 0 ? std::format("ufw, {} {}", look.ufwRules, Plural(look.ufwRules, "правило", "правила", "правил"))
+                          : std::string("ufw, правил нет"));
+  } else if (look.ufw == "inactive") {
+    add(OwnMark::Info, "Firewall выключен", "ufw стоит, не работает");
+  } else {
+    add(OwnMark::Info, "Firewall не стоит", "packetlab поставит ufw");
+  }
+
+  // Updates, the kernel.
+  if (look.upgrades < 0) {
+    add(OwnMark::Info, "Обновления не узнать", "apt не ответил за минуту");
+  } else if (look.upgrades == 0) {
+    add(OwnMark::Ok, "Система обновлена", "обновлений нет");
+  } else {
+    add(OwnMark::Info, std::format("Обновлений системы: {}", look.upgrades),
+        look.kernelUpgrade ? "в том числе ядро: новое заработает после перезагрузки" : "");
+  }
+  if (look.rebootPending) {
+    add(OwnMark::Warn, "Сервер ждёт перезагрузки",
+        "работает ядро " + look.kernel + ", стоит новее: перезагрузи, когда удобно");
+  }
+
+  // packetlab.
+  const std::string ref7(kRef.substr(0, 7));
+  if (!look.packetlab) {
+    add(OwnMark::Info, "packetlab не стоит", "поставлю версию " + ref7);
+  } else {
+    std::vector<std::string> up;
+    for (const ServerLook::Module& module : look.modules) {
+      if (module.status != "off") {
+        up.push_back(module.name + (module.status == "up" ? "" : " (" + module.status + ")"));
+      }
+    }
+    const std::string has = up.empty() ? std::string("протоколов нет") : "стоят: " + Join(up, ", ");
+    const std::string at = look.packetlabRef.size() >= 7 ? "версия " + look.packetlabRef.substr(0, 7) : "версия ?";
+    if (look.modules.empty() && KeepMode(look)) {
+      add(OwnMark::Fail, "packetlab с доменом, но старый",
+          at + ": нет команды state — обнови его на сервере (install.sh) и войди снова");
+    } else if (KeepMode(look)) {
+      add(OwnMark::Info, "packetlab стоит, с доменом " + look.packetlabDomain, at + " · не трогаю, только протоколы · " + has);
+    } else {
+      add(OwnMark::Info, "packetlab стоит", at + (look.packetlabRef.starts_with(ref7) ? "" : " → обновлю до " + ref7) +
+                                                 " · " + has);
+    }
+  }
+
+  // Something to install at all.
+  if (!blocked) {
+    const std::vector<OwnChoice> choices = PlanChoices(look);
+    const bool any = std::any_of(choices.begin(), choices.end(), [](const OwnChoice& choice) {
+      return ClientModule(choice.key) && (choice.can || choice.installed);
+    });
+    if (!any) {
+      add(OwnMark::Fail, "Ни один протокол для клиента не встанет", "их порты заняты или packetlab не может их поставить");
+    }
+  }
+  return facts;
+}
+
+std::vector<OwnChoice> PlanChoices(const ServerLook& look) {
+  std::vector<OwnChoice> choices;
+  const bool anyInstalled = std::any_of(kModules.begin(), kModules.end(),
+                                        [&look](const ModuleInfo& info) { return Installed(look, info.id); });
+  for (const ModuleInfo& info : kModules) {
+    OwnChoice choice;
+    choice.key = std::string(info.id);
+    choice.name = std::string(info.name);
+    choice.detail = std::string(info.detail);
+    choice.installed = Installed(look, info.id);
+    if (!choice.installed) {
+      const ServerLook::Module* module = ModuleOf(look, info.id);
+      const std::string holder = Holder(look, info.proto, info.port);
+      if (module != nullptr && !module->can) {
+        choice.can = false;
+        choice.why = "packetlab не может поставить его на этом сервере";
+      } else if (!holder.empty() && !FreedByInstall(look, holder, info.port)) {
+        choice.can = false;
+        choice.why = std::format("{}/{} занят программой {}", info.port, Upper(info.proto), holder);
+      }
+    }
+    choice.on = choice.can && (anyInstalled ? choice.installed : info.on);
+    choices.push_back(std::move(choice));
+  }
+
+  const bool keep = KeepMode(look);
+  OwnChoice upgrade;
+  upgrade.key = "upgrade";
+  upgrade.name = "Обновить систему";
+  upgrade.server = true;
+  if (look.upgrades > 0) {
+    upgrade.detail = std::format("{} {} · без перезагрузки сервера", look.upgrades,
+                                 Plural(look.upgrades, "пакет", "пакета", "пакетов"));
+    if (look.kernelUpgrade) {
+      upgrade.detail += " · новое ядро после перезагрузки";
+    }
+  } else if (look.upgrades == 0) {
+    upgrade.detail = "обновлять нечего";
+  } else {
+    upgrade.detail = "сколько обновлений, не узнать";
+  }
+  upgrade.can = !keep && look.upgrades != 0;
+  upgrade.why = keep ? "packetlab с доменом: систему не трогаю" : "обновлять нечего";
+  upgrade.on = upgrade.can && !look.packetlab;
+  choices.push_back(std::move(upgrade));
+
+  OwnChoice firewall;
+  firewall.key = "firewall";
+  firewall.name = "Закрыть лишние порты";
+  firewall.server = true;
+  std::vector<std::string> ssh;
+  ssh.reserve(look.sshPorts.size());
+  for (const int port : look.sshPorts) {
+    ssh.push_back(std::to_string(port));
+  }
+  firewall.detail = "ufw: открыты только SSH " + (ssh.empty() ? std::string("22") : Join(ssh, ", ")) +
+                    " и порты выбранных протоколов";
+  if (look.ufw == "active" && look.ufwRules > 0) {
+    firewall.detail += std::format(" · сейчас {} {}, они пропадут", look.ufwRules,
+                                   Plural(look.ufwRules, "правило", "правила", "правил"));
+  }
+  firewall.can = !keep;
+  firewall.why = "packetlab с доменом: firewall не трогаю";
+  firewall.on = !keep && !(look.ufw == "active" && look.ufwRules > 0 && !look.packetlab);
+  choices.push_back(std::move(firewall));
+
+  OwnChoice tune;
+  tune.key = "tune";
+  tune.name = "Ускорить TCP";
+  tune.server = true;
+  tune.detail = "BBR и буферы 32 МБ";
+  if (!look.congestion.empty() && look.congestion != "bbr") {
+    tune.detail += " · сейчас " + look.congestion;
+  }
+  tune.can = !keep;
+  tune.why = "packetlab с доменом: ядро не трогаю";
+  tune.on = !keep;
+  choices.push_back(std::move(tune));
+  return choices;
+}
+
+std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& look) {
+  std::vector<std::string> parts;
+  const bool keep = KeepMode(look);
+  if (!keep && !look.foreign.empty()) {
+    parts.push_back(ForeignText(look.foreign) + " будет убран из sing-box, копия конфига останется на сервере.");
+  }
+  std::vector<std::string> drops;
+  for (const OwnChoice& choice : choices) {
+    if (!choice.server && choice.installed && !choice.on) {
+      drops.push_back(choice.name);
+    }
+  }
+  if (!drops.empty()) {
+    parts.push_back(Join(drops, ", ") + (drops.size() == 1 ? " будет убран с сервера." : " будут убраны с сервера."));
+  }
+  if (ChoiceOn(choices, "firewall") && look.ufw == "active" && look.ufwRules > 0) {
+    parts.push_back("Правила ufw сбросятся.");
+  }
+  if (!ChoiceOn(choices, "firewall") && !keep) {
+    parts.push_back(look.ufw == "active" ? "В ufw добавятся SSH, 443/TCP и порты протоколов, остальное как есть."
+                                         : "Firewall останется выключенным.");
+  }
+  std::int64_t seconds = keep ? 0 : look.packetlab ? 60 : 150;
+  if (ChoiceOn(choices, "upgrade")) {
+    seconds += look.upgrades > 0 ? std::min<std::int64_t>(600, 30 + 3 * static_cast<std::int64_t>(look.upgrades)) : 120;
+  }
+  for (const OwnChoice& choice : choices) {
+    if (!choice.server && choice.on && choice.can) {
+      seconds += 20;
+    }
+  }
+  seconds += 10 * static_cast<std::int64_t>(drops.size()) + 15;
+  const std::int64_t minutes = (seconds + 30) / 60;
+  parts.push_back(minutes < 1 ? std::string("Займёт меньше минуты.")
+                              : std::format("Займёт около {} {}.", minutes, Plural(minutes, "минуты", "минут", "минут")));
+  return Join(parts, " ");
+}
+
+std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const ServerLook& look) {
+  std::vector<OwnStep> steps;
+  const auto add = [&steps](std::string key, std::string name) {
+    OwnStep step;
+    step.key = std::move(key);
+    step.name = std::move(name);
+    steps.push_back(std::move(step));
+  };
+  add("check", "Проверяю сервер");
+  if (!KeepMode(look)) {
+    add("fetch", "Скачиваю packetlab " + std::string(kRef.substr(0, 7)));
+    add("base", ChoiceOn(choices, "upgrade") ? "Система, sing-box, haproxy, firewall" : "sing-box, haproxy, firewall");
+  }
+  for (const OwnChoice& choice : choices) {
+    if (!choice.server && choice.installed && !choice.on) {
+      add("drop:" + choice.key, "Убираю " + choice.name);
+    }
+  }
+  for (const OwnChoice& choice : choices) {
+    if (!choice.server && choice.on && choice.can) {
+      add(choice.key, choice.name);
+    }
+  }
+  add("verify", "Проверка: порты слушаются");
+  add("config", "Конфигурация в клиент");
+  return steps;
+}
+
+std::string_view InstallScriptV3() {
+  static const std::string script = WithoutCr(kInstall);
+  return script;
+}
+
+std::string InstallLine(const OwnServer& server, const std::vector<OwnChoice>& choices) {
+  if (!IsOwnHost(server.host)) {
+    return {};
+  }
+  std::vector<std::string> mods;
+  std::vector<std::string> drop;
+  for (const OwnChoice& choice : choices) {
+    if (choice.server || FindModule(choice.key) == nullptr) {
+      continue;
+    }
+    if (choice.on && choice.can) {
+      mods.push_back(choice.key);
+    } else if (choice.installed) {
+      drop.push_back(choice.key);
+    }
+  }
+  if (std::none_of(mods.begin(), mods.end(), [](const std::string& id) { return ClientModule(id); })) {
+    return {};
+  }
+  return std::format("ADDR={} SOV_MODS={} SOV_DROP={} SOV_UPGRADE={} SOV_UFW={} SOV_TUNE={} sh -s", server.host,
+                     Join(mods, ","), Join(drop, ","), ChoiceOn(choices, "upgrade") ? 1 : 0,
+                     ChoiceOn(choices, "firewall") ? "reset" : "keep", ChoiceOn(choices, "tune") ? 1 : 0);
+}
+
+std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_view raw, std::int64_t now) {
+  const std::string clean = StripAnsi(TrimRight(raw));
+  const std::string_view line = clean;
+  if (reader.inConfig) {
+    if (line == "@@sov end") {
+      reader.inConfig = false;
+      reader.configEnded = true;
+      return "@@sov end";
+    }
+    if (reader.config.size() < std::size_t{1024} * 1024) {
+      reader.config.append(line).push_back('\n');
+    }
+    return {};
+  }
+  constexpr std::string_view kMark = "@@sov ";
+  if (!line.starts_with(kMark)) {
+    const std::string_view text = Trim(line);
+    if (text.empty()) {
+      return {};
+    }
+    ++flow.lines;
+    flow.lastLineAt = now;
+    reader.lastNoise = std::string(text.substr(0, 300));
+    flow.tail.emplace_back(text.substr(0, 300));
+    if (flow.tail.size() > 4) {
+      flow.tail.erase(flow.tail.begin());
+    }
+    if (const OwnStep* base = StepOf(flow, "base"); base != nullptr && base->mark == OwnMark::Running) {
+      std::string change = ChangeFromBaseLine(text);
+      if (!change.empty() && std::find(flow.changes.begin(), flow.changes.end(), change) == flow.changes.end()) {
+        flow.changes.push_back(std::move(change));
+      }
+    }
+    return std::string(line);
+  }
+  flow.lastLineAt = now;
+  std::string_view rest = line.substr(kMark.size());
+  const std::string_view word = NextWord(rest);
+  if (word == "step") {
+    CloseRunning(flow, OwnMark::Ok, now);
+    OwnStep* step = StepOf(flow, rest);
+    if (step == nullptr) {  // one the plan didn't have: shown anyway
+      OwnStep extra;
+      extra.key = std::string(rest.substr(0, 40));
+      extra.name = extra.key;
+      flow.steps.push_back(std::move(extra));
+      step = &flow.steps.back();
+    }
+    step->mark = OwnMark::Running;
+    step->started = now;
+    step->ended = 0;
+    step->detail.clear();
+    flow.tail.clear();
+  } else if (word == "ok" || word == "skip" || word == "warn") {
+    const std::string_view key = NextWord(rest);
+    if (OwnStep* step = StepOf(flow, key)) {
+      step->mark = word == "ok" ? OwnMark::Ok : word == "skip" ? OwnMark::Info : OwnMark::Warn;
+      step->detail = std::string(rest.substr(0, 300));
+      step->ended = now;
+    }
+  } else if (word == "fail") {
+    reader.failed = true;
+    flow.failedKey = std::string(rest.substr(0, 40));
+    if (OwnStep* step = StepOf(flow, rest)) {
+      step->mark = OwnMark::Fail;
+      step->ended = now;
+    }
+  } else if (word == "why") {
+    flow.why = std::string(rest.substr(0, 400));
+  } else if (word == "stopped") {
+    reader.stopped = true;
+  } else if (word == "tg") {
+    if (rest.starts_with("tg://")) {
+      flow.tgLink = std::string(rest.substr(0, 2000));
+    }
+    return "(a tg:// link: not kept here, it holds the secret)";
+  } else if (word == "config") {
+    reader.inConfig = true;
+    reader.config.clear();
+    return "(the client's config: not kept here, it holds the keys)";
+  } else if (word == "done") {
+    reader.done = true;
+    CloseRunning(flow, OwnMark::Ok, now);
+  }
+  return std::string(line);
+}
+
+void FailInstall(OwnFlow& flow, const InstallReader& reader, std::string_view sshProblem, std::int64_t now) {
+  flow.stage = OwnStage::Failed;
+  flow.entering = false;
+  flow.busy = false;
+  flow.endedAt = now;
+  std::string running;
+  for (const OwnStep& step : flow.steps) {
+    if (step.mark == OwnMark::Running) {
+      running = step.name;
+      if (flow.failedKey.empty() && !reader.stopped) {
+        flow.failedKey = step.key;
+      }
+    }
+  }
+  if (reader.stopped) {
+    CloseRunning(flow, OwnMark::Ok, now);
+    flow.failedKey.clear();
+    flow.message = "Остановлено, как ты просил: что успело встать, осталось. «Повторить» продолжит с того же места.";
+    return;
+  }
+  CloseRunning(flow, OwnMark::Fail, now);
+  const bool begun = std::any_of(flow.steps.begin(), flow.steps.end(), [](const OwnStep& step) { return step.started > 0; });
+  if (reader.failed) {
+    std::string why = flow.why.empty() ? reader.lastNoise : flow.why;
+    if (why.empty()) {
+      why = "Сервер не сказал почему: смотри журнал";
+    }
+    flow.why = why;
+    // "…хостер режет UDP?" ends a sentence itself: no ". " after it.
+    const bool ended = why.ends_with('.') || why.ends_with('?') || why.ends_with('!') || why.ends_with("…");
+    const std::string after = ended ? " " : ". ";
+    std::string whose;  // "Hysteria2: порт…": the step said first, its "why" starting small
+    for (const OwnStep& step : flow.steps) {
+      if (step.key == flow.failedKey && flow.failedKey != "check") {
+        whose = step.name + ": ";
+      }
+    }
+    flow.message = flow.failedKey == "check" ? why + after + "На сервере ничего не менялось."
+                                             : whose + why + after + "Что успело встать, осталось: «Повторить» продолжит.";
+  } else if (!begun) {
+    flow.message = sshProblem.empty() ? std::string("Сервер не начал установку") : std::string(sshProblem);
+  } else {
+    flow.message = "Связь оборвалась" + (running.empty() ? std::string() : " на шаге «" + running + "»") +
+                   ": что успело встать, осталось. «Повторить» продолжит.";
+    if (!sshProblem.empty()) {
+      flow.why = std::string(sshProblem);
+    }
+  }
+}
+
+void FinishInstall(OwnFlow& flow, std::int64_t now) {
+  flow.stage = OwnStage::Done;
+  flow.busy = false;
+  flow.endedAt = now;
+  CloseRunning(flow, OwnMark::Ok, now);
+  for (const OwnStep& step : flow.steps) {
+    if (step.key.starts_with("drop:")) {
+      if (step.mark == OwnMark::Ok) {
+        flow.changes.push_back("убран " + NameOf(flow.look, step.key.substr(5)));
+      }
+    } else if (FindModule(step.key) != nullptr) {
+      if (step.mark == OwnMark::Ok) {
+        flow.changes.push_back("поставлен " + step.name);
+      } else if (step.mark == OwnMark::Warn) {
+        flow.changes.push_back("! " + step.name + ": " + step.detail);
+      }
+    }
+  }
+  if (flow.byPassword && flow.look.authorizedKey == "added") {
+    flow.changes.emplace_back("в authorized_keys root добавлен ключ Sovereign");
+  }
+}
+
+std::string ChangeFromBaseLine(std::string_view line) {
+  line = Trim(line);
+  constexpr std::array<std::string_view, 4> kMarks = {"✓ ", "! ", "· ", "✗ "};
+  std::string_view mark;
+  for (const std::string_view candidate : kMarks) {
+    if (line.starts_with(candidate)) {
+      mark = candidate;
+      line.remove_prefix(candidate.size());
+      break;
+    }
+  }
+  if (mark.empty()) {
+    return {};
+  }
+  const bool good = mark == "✓ ";
+  if (good && line == "система обновлена") {
+    return "обновлены пакеты системы";
+  }
+  if (line.starts_with("часть пакетов не обновилась")) {
+    return "! часть пакетов системы не обновилась";
+  }
+  if (good && line == "базовые пакеты") {
+    return "пакеты packetlab: haproxy, ufw, nftables, python3, jq, qrencode";
+  }
+  if (good && line.starts_with("sing-box ") && !Contains(line, "уже стоит") && !Contains(line, "запущен") &&
+      !Contains(line, "работает") && !Contains(line, "перезапущен")) {
+    return "поставлен " + std::string(line);
+  }
+  if (good && line.starts_with("удалён ")) {
+    return std::string(line);
+  }
+  if (good && line.starts_with("bbr + fq")) {
+    return "BBR, буферы 32 МБ, очереди и таймауты ядра";
+  }
+  if (line.starts_with("наш 99-packetlab.conf убран")) {
+    return "настройки ядра packetlab убраны, прежние вернутся после перезагрузки";
+  }
+  if (good && line.starts_with("открыты: SSH (")) {
+    return "ufw сброшен и включён: открыты SSH " + std::string(Between(line, "SSH (", ")")) +
+           " и 443/TCP, порты протоколов — при их установке";
+  }
+  if (good && line.starts_with("firewall не сбрасываю")) {
+    return "в ufw добавлены SSH и 443/TCP, прежние правила целы";
+  }
+  if (good && line == "haproxy поднят") {
+    return "haproxy на 443/TCP";
+  }
+  if (good && line.starts_with("убраны чужие инбаунды: ")) {
+    return "из sing-box убраны " + std::string(Between(line, ": ", " (")) + " · копия /etc/sing-box/config.json.bak-*";
+  }
+  if (good && line == "конфиг создан") {
+    return "создан конфиг sing-box";
+  }
+  if (good && line.starts_with("сервер подписок")) {
+    return "сервер подписок packetlab (:9999)";
+  }
+  if (good && line.starts_with("фильтр рекламы собран")) {
+    return "фильтр рекламы packetlab, обновляется раз в сутки";
+  }
+  if (line.starts_with("ядро обновлено")) {
+    return "! новое ядро " + std::string(Between(line, "установлено ", " ")) + " заработает после перезагрузки";
+  }
+  if (mark == "! ") {
+    return "! " + std::string(line.substr(0, 200));
+  }
+  return {};
+}
+
+std::string StripAnsi(std::string_view line) {
+  std::string out;
+  out.reserve(line.size());
+  std::size_t i = 0;
+  while (i < line.size()) {
+    const char c = line[i];
+    if (c == '\x1b') {
+      ++i;
+      if (i < line.size() && line[i] == '[') {
+        ++i;
+        while (i < line.size() && !(line[i] >= 0x40 && line[i] <= 0x7e)) {
+          ++i;
+        }
+      }
+      ++i;  // the final byte, or the one after a bare ESC
+      continue;
+    }
+    if (c != '\r') {
+      out.push_back(c);
+    }
+    ++i;
+  }
+  return out;
+}
+
+AuthLog ParseAuthLog(std::string_view error) {
+  AuthLog log;
+  EachLine(error, [&log](std::string_view line) {
+    constexpr std::string_view kOffering = "Offering public key: ";
+    constexpr std::string_view kAccepts = "Server accepts key: ";
+    constexpr std::string_view kCan = "Authentications that can continue: ";
+    // "<path> <TYPE> SHA256:..." -> the path (it may hold spaces).
+    const auto keyPath = [](std::string_view text) {
+      const std::size_t sha = text.find(" SHA256:");
+      std::string_view head = TrimRight(text.substr(0, sha));
+      std::size_t at = head.size();
+      while (at > 0 && head[at - 1] != ' ') {
+        --at;
+      }
+      return at > 0 ? TrimRight(head.substr(0, at)) : head;
+    };
+    if (const std::size_t at = line.find(kOffering); at != std::string_view::npos) {
+      std::string name(BaseName(keyPath(line.substr(at + kOffering.size()))));
+      if (!name.empty() && std::find(log.offered.begin(), log.offered.end(), name) == log.offered.end()) {
+        log.offered.push_back(std::move(name));
+      }
+    } else if (const std::size_t at2 = line.find(kAccepts); at2 != std::string_view::npos) {
+      log.accepted = std::string(keyPath(line.substr(at2 + kAccepts.size())));
+    } else if (const std::size_t at3 = line.find(kCan); at3 != std::string_view::npos) {
+      const std::string_view methods = line.substr(at3 + kCan.size());
+      log.passwordAllowed = log.passwordAllowed || Contains(methods, "password") || Contains(methods, "keyboard-interactive");
+    } else if (line.starts_with("Authenticated to ")) {
+      log.authenticated = true;
+      log.byPassword = Contains(line, "\"password\"") || Contains(line, "\"keyboard-interactive\"");
+    } else if (Contains(line, "Permission denied")) {
+      log.denied = true;
+    }
+  });
+  return log;
+}
+
+std::string WithoutDebug(std::string_view error) {
+  std::string out;
+  EachLine(error, [&out](std::string_view line) {
+    if (line.empty() || line.starts_with("debug") || line.starts_with("OpenSSH_") ||
+        line.starts_with("Authenticated to ") || line.starts_with("Transferred: ") ||
+        line.starts_with("Bytes per second")) {
+      return;
+    }
+    out.append(line).push_back('\n');
+  });
+  return out;
+}
+
+std::string PickHostKey(std::string_view keyscan) {
+  std::string best;
+  int bestRank = 0;
+  EachLine(keyscan, [&best, &bestRank](std::string_view line) {
+    line = Trim(line);
+    if (line.empty() || line.front() == '#') {
+      return;
+    }
+    std::string_view rest = line;
+    const std::string_view host = NextWord(rest);
+    const std::string_view alg = NextWord(rest);
+    const std::string_view blob = NextWord(rest);
+    if (host.empty() || !Base64(blob)) {
+      return;
+    }
+    const int rank = alg == "ssh-ed25519" ? 3 : alg.starts_with("ecdsa-sha2-") ? 2 : alg == "ssh-rsa" ? 1 : 0;
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = std::string(host) + " " + std::string(alg) + " " + std::string(blob);
+    }
+  });
+  return best;
+}
+
+std::string HostKeyAlgorithms(std::string_view hostLine) {
+  std::string_view rest = hostLine;
+  NextWord(rest);
+  const std::string_view alg = NextWord(rest);
+  if (alg == "ssh-ed25519" || alg.starts_with("ecdsa-sha2-")) {
+    return std::string(alg);
+  }
+  if (alg == "ssh-rsa") {
+    return "rsa-sha2-512,rsa-sha2-256";
+  }
+  return {};
+}
+
+std::string KnownHostName(const OwnServer& server) {
+  return server.sshPort == 22 ? server.host : std::format("[{}]:{}", server.host, server.sshPort);
+}
+
+namespace {
+
+// Does a known_hosts line's first field (names, by commas) have `name`?
+bool NamesHave(std::string_view names, std::string_view name) {
+  while (!names.empty()) {
+    if (NextWord(names, ',') == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+int KnownHostState(std::string_view knownHosts, std::string_view hostLine) {
+  std::string_view want = hostLine;
+  const std::string_view name = NextWord(want);
+  const std::string_view alg = NextWord(want);
+  const std::string_view blob = NextWord(want);
+  int state = 0;
+  EachLine(knownHosts, [&](std::string_view line) {
+    line = Trim(line);
+    if (state == 1 || line.empty() || line.front() == '#' || line.front() == '@') {
+      return;
+    }
+    std::string_view rest = line;
+    if (!NamesHave(NextWord(rest), name)) {
+      return;
+    }
+    const std::string_view lineAlg = NextWord(rest);
+    const std::string_view lineBlob = NextWord(rest);
+    if (lineAlg == alg) {
+      state = lineBlob == blob ? 1 : 2;
+    }
+  });
+  return state;
+}
+
+std::string WithHostKey(std::string_view knownHosts, std::string_view hostLine) {
+  std::string_view want = hostLine;
+  const std::string_view name = NextWord(want);
+  std::string out;
+  EachLine(knownHosts, [&out, name](std::string_view line) {
+    std::string_view rest = Trim(line);
+    if (rest.empty()) {
+      return;
+    }
+    if (rest.front() != '#' && rest.front() != '@' && NamesHave(NextWord(rest), name)) {
+      return;
+    }
+    out.append(line).push_back('\n');
+  });
+  out.append(TrimRight(hostLine)).push_back('\n');
+  return out;
+}
+
+std::string FingerprintFrom(std::string_view keygen) {
+  std::string_view line = Trim(keygen.substr(0, keygen.find('\n')));
+  std::string fingerprint;
+  std::string type;
+  while (!line.empty()) {
+    const std::string_view word = NextWord(line);
+    if (word.starts_with("SHA256:")) {
+      fingerprint = std::string(word);
+    } else if (word.size() > 2 && word.front() == '(' && word.back() == ')') {
+      type = std::string(word.substr(1, word.size() - 2));
+    }
+  }
+  if (fingerprint.empty()) {
+    return {};
+  }
+  return type.empty() ? fingerprint : type + " " + fingerprint;
+}
+
+UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscription, bool installed, bool vpnOn,
+                   std::int64_t now) {
+  UiOwnFlow ui;
+  ui.stage = static_cast<int>(flow.stage);
+  ui.busy = flow.busy;
+  ui.entering = flow.entering;
+  ui.hostChanged = flow.hostChanged;
+  ui.stopAsked = flow.stopAsked;
+  ui.vpnOn = vpnOn;
+  ui.subscription = subscription;
+  ui.installed = installed;
+  const std::string login = Login(server);
+  const std::string tried = flow.keysTried.empty() ? std::string("ключей нет") : Join(flow.keysTried, ", ");
+
+  switch (flow.stage) {
+    case OwnStage::Idle:
+      ui.strip = 0;
+      ui.rows.push_back(Row(OwnMark::Info, login, PortText(server) + " · вход по ssh-ключу; не подойдёт — пароль один раз"));
+      if (installed) {
+        ui.rows.push_back(Row(OwnMark::Ok, "VPN на сервер уже ставили",
+                              "войди — посмотреть, что там сейчас, и поменять протоколы или поставить заново"));
+      }
+      if (subscription) {
+        ui.message = L"Это подписка: клиент только посмотрит сервер. Ставить VPN — из конфигурации «Свой сервер».";
+      }
+      break;
+    case OwnStage::Entering:
+      ui.strip = 0;
+      ui.rows.push_back(Row(OwnMark::Running, flow.message.empty() ? std::string("Вхожу…") : flow.message,
+                            login + " · " + PortText(server)));
+      if (!flow.keysTried.empty()) {
+        ui.rows.push_back(Row(OwnMark::Info, "Ключи", tried));
+      }
+      break;
+    case OwnStage::Trust:
+      ui.strip = 0;
+      ui.rows.push_back(Row(OwnMark::Info, login, PortText(server)));
+      ui.rows.push_back(Row(flow.hostChanged ? OwnMark::Fail : OwnMark::Warn,
+                            flow.hostChanged ? "Ключ сервера сменился" : "Сервер видим впервые", flow.fingerprint));
+      ui.message = flow.hostChanged
+                       ? L"Клиент знал этот сервер с другим ключом. Так бывает после переустановки системы на "
+                         L"сервере — или кто-то встал между тобой и им. Не переставлял сервер — не входи."
+                       : L"Если хостер показывает отпечаток в панели, сверь. Дальше клиент примет только этот.";
+      break;
+    case OwnStage::Password:
+      ui.strip = 0;
+      ui.rows.push_back(Row(OwnMark::Info, login, PortText(server) + " · ключ сервера совпал"));
+      ui.rows.push_back(Row(OwnMark::Warn, "Ключи не подошли", tried));
+      if (!flow.message.empty()) {
+        ui.rows.push_back(Row(OwnMark::Fail, flow.message));
+      }
+      ui.message = L"Клиент зайдёт с паролем, положит на сервер ключ Sovereign и дальше будет входить по нему. "
+                   L"Пароль никуда не записывается, вход по паролю на сервере остаётся как был.";
+      break;
+    case OwnStage::Look:
+      ui.strip = 1;
+      for (const OwnFact& fact : flow.facts) {
+        ui.rows.push_back(Row(fact.mark, fact.title, fact.detail, fact.value));
+      }
+      ui.canNext = !flow.blocked && !flow.busy && !subscription;
+      if (flow.blocked) {
+        ui.message = L"Поставить VPN на этот сервер нельзя: что мешает, отмечено красным.";
+      } else if (subscription) {
+        ui.message = L"Это подписка: ставить VPN — из конфигурации «Свой сервер».";
+      }
+      break;
+    case OwnStage::Choose: {
+      ui.strip = 2;
+      for (const OwnChoice& choice : flow.choices) {
+        UiOwnSwitch item;
+        item.title = WidenUtf8(choice.name);
+        item.detail = WidenUtf8(!choice.can          ? choice.why
+                                : choice.installed ? "стоит · " + choice.detail
+                                                   : choice.detail);
+        item.on = choice.on && choice.can;
+        item.enabled = choice.can && !flow.busy;
+        item.server = choice.server;
+        ui.choices.push_back(std::move(item));
+      }
+      ui.note = WidenUtf8(PlanNote(flow.choices, flow.look));
+      ui.canInstall = !flow.busy && std::any_of(flow.choices.begin(), flow.choices.end(), [](const OwnChoice& choice) {
+                        return ClientModule(choice.key) && choice.on && choice.can;
+                      });
+      ui.message = WidenUtf8(flow.message);
+      break;
+    }
+    case OwnStage::Installing:
+      ui.strip = 3;
+      StepRows(flow, now, ui);
+      LogOf(flow, now, ui);
+      if (flow.stopAsked) {
+        ui.message = L"Остановится после текущего шага.";
+      }
+      break;
+    case OwnStage::Done: {
+      ui.strip = 4;
+      ui.banner = WidenUtf8(std::format("VPN на сервере работает · за {}", Clock(flow.endedAt - flow.startedAt)));
+      for (const OwnStep& step : flow.steps) {
+        if (const ModuleInfo* info = FindModule(step.key)) {
+          ui.rows.push_back(Row(step.mark == OwnMark::Info ? OwnMark::Ok : step.mark, step.name,
+                                step.mark == OwnMark::Info ? std::string(info->ports) + " · " + step.detail
+                                                           : std::string(info->ports)));
+        }
+      }
+      for (const std::string& change : flow.changes) {
+        ui.changes.push_back(change.starts_with("! ") ? Row(OwnMark::Warn, change.substr(2)) : Row(OwnMark::Info, change));
+      }
+      ui.tg = !flow.tgLink.empty();
+      LogOf(flow, now, ui);
+      break;
+    }
+    case OwnStage::Failed:
+      ui.stripFailed = true;
+      if (flow.entering) {
+        ui.strip = 0;
+        ui.rows.push_back(Row(OwnMark::Info, login, PortText(server)));
+        if (!flow.keysTried.empty()) {
+          ui.rows.push_back(Row(OwnMark::Info, "Ключи", tried));
+        }
+        ui.rows.push_back(Row(OwnMark::Fail, "Не вошёл", flow.message));
+      } else {
+        ui.strip = 3;
+        StepRows(flow, now, ui);
+        LogOf(flow, now, ui);
+        ui.message = WidenUtf8(flow.message);
+        if (const ModuleInfo* failed = FindModule(flow.failedKey)) {
+          const bool others = std::any_of(flow.choices.begin(), flow.choices.end(), [&failed](const OwnChoice& choice) {
+            return ClientModule(choice.key) && choice.key != failed->id && choice.on && choice.can;
+          });
+          if (others) {
+            ui.without = WidenUtf8("Без " + std::string(failed->name));
+          }
+        }
+      }
+      break;
+  }
+  return ui;
+}
+
+std::string Clock(std::int64_t seconds) {
+  seconds = std::max<std::int64_t>(seconds, 0);
+  const std::int64_t hours = seconds / 3600;
+  const std::int64_t minutes = seconds % 3600 / 60;
+  const std::int64_t rest = seconds % 60;
+  return hours > 0 ? std::format("{}:{:02}:{:02}", hours, minutes, rest) : std::format("{}:{:02}", minutes, rest);
+}
+
+}  // namespace sovereign::tray

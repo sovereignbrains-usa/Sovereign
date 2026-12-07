@@ -144,3 +144,24 @@ func TestBlockedRecent(t *testing.T) {
 		t.Fatalf("box_blocked without recent")
 	}
 }
+
+// A connection to a bare address the core sniffed a name for: the name after it; a name already,
+// an unknown request, another line - as it was.
+func TestWithSiteName(t *testing.T) {
+	w := newBlockedWatch()
+	at := time.Unix(1_800_000_000, 0)
+	w.notice("DEBUG [42 0ms] router: sniffed protocol: tls, domain: YouTube.com", at)
+	cases := map[string]string{
+		"INFO [42 3ms] outbound/anytls[AnyTLS + ECH]: outbound connection to 142.250.1.1:443\n": "INFO [42 3ms] outbound/anytls[AnyTLS + ECH]: outbound connection to 142.250.1.1:443 (youtube.com)\n",
+		"INFO [42 3ms] outbound/direct[direct]: outbound packet connection to [2a00::1]:443":    "INFO [42 3ms] outbound/direct[direct]: outbound packet connection to [2a00::1]:443 (youtube.com)",
+		"INFO [42 3ms] endpoint/wireguard[warp]: outbound connection to 1.1.1.1:443":            "INFO [42 3ms] endpoint/wireguard[warp]: outbound connection to 1.1.1.1:443 (youtube.com)",
+		"INFO [42 3ms] outbound/direct[direct]: outbound connection to youtube.com:443":         "INFO [42 3ms] outbound/direct[direct]: outbound connection to youtube.com:443",
+		"INFO [43 3ms] outbound/direct[direct]: outbound connection to 142.250.1.1:443":         "INFO [43 3ms] outbound/direct[direct]: outbound connection to 142.250.1.1:443",
+		"INFO [42 3ms] inbound/tun[tun-in]: inbound connection to 142.250.1.1:443":              "INFO [42 3ms] inbound/tun[tun-in]: inbound connection to 142.250.1.1:443",
+	}
+	for in, want := range cases {
+		if got := w.withSiteName(in); got != want {
+			t.Errorf("%q:\n got %q\nwant %q", in, got, want)
+		}
+	}
+}

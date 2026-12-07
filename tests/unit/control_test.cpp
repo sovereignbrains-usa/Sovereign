@@ -873,6 +873,24 @@ void TestLogsSurviveBadUtf8() {
   CHECK(response.value("cmd", "") == "box_logs" && response["entries"].size() == 1);
 }
 
+// Folded repeats travel as a number, not as a sentence: the reader is told of
+// them at once, and an ordinary line carries no "repeats" at all.
+void TestLogsRepeats() {
+  LogRing log(10);
+  log.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:443: timeout");
+  log.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:444: timeout");
+  log.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:445: timeout");
+  std::optional<std::string> lastConfig;
+  ControlHandler handler(nullptr, log, lastConfig);
+  const json response = Send(handler, R"({"cmd":"box_logs","since":0})");
+  CHECK(response["entries"].size() == 2 && response["next"] == 2);
+  if (response["entries"].size() == 2) {
+    CHECK(!response["entries"][0].contains("repeats"));
+    CHECK(response["entries"][1]["repeats"] == 2);
+    CHECK(response["entries"][1]["message"] == "dial 1.2.3.4:445: timeout");
+  }
+}
+
 void TestReaderBehindRingDrop() {
   LogRing log(2);
   for (int i = 0; i < 5; ++i) {
@@ -1150,6 +1168,7 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestSha256KnownVectors();
     TestLogsPaging();
     TestLogsSurviveBadUtf8();
+    TestLogsRepeats();
     TestReaderBehindRingDrop();
     TestReaderAheadAfterRestart();
     TestLogsCarryTime();

@@ -24,6 +24,22 @@ void TestParsesAPage() {
   CHECK(page->lines[0].level == "error" && page->lines[0].timeMs == 1790000000123);
   CHECK(page->lines[0].message == "outbound/naive[Naive]: dial failed");
   CHECK(page->lines[1].timeMs == 0 && page->lines[1].message == "started");  // an older service: no time
+  CHECK(page->lines[0].repeats == 0 && page->lines[1].repeats == 0);
+}
+
+void TestRepeats() {
+  const auto page = ParseLogsResponse(
+      R"({"cmd":"box_logs","entries":[)"
+      R"({"seq":3,"level":"error","message":"ERROR[0002] dial 1.2.3.4:443: timeout","repeats":766},)"
+      R"({"seq":4,"level":"error","message":"x","repeats":-1},)"
+      R"({"seq":5,"level":"error","message":"y","repeats":"7"}],"next":5})");
+  CHECK(page.has_value());
+  if (page && page->lines.size() == 3) {
+    CHECK(page->lines[0].repeats == 766 && page->lines[0].message == "dial 1.2.3.4:443: timeout");
+    CHECK(page->lines[1].repeats == 0 && page->lines[2].repeats == 0);
+  } else {
+    CHECK(false);
+  }
 }
 
 void TestRejectsWhatIsNotAPage() {
@@ -73,6 +89,7 @@ void TestHarmlessErrorsAreDebug() {
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestParsesAPage();
+    TestRepeats();
     TestRejectsWhatIsNotAPage();
     TestStripsOnlyTheLevelPrefix();
     TestHarmlessErrorsAreDebug();

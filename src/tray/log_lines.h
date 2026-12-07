@@ -13,6 +13,9 @@ struct LogLine {
   std::int64_t timeMs = 0;  // Unix time in milliseconds; 0 = unknown
   std::string level;        // "error", "warn", "info"...
   std::string message;      // UTF-8, without sing-box's own level prefix
+  // Non-zero: the service folded that many repeats of the line before this one
+  // into this line (the last of them).
+  std::uint64_t repeats = 0;
 };
 
 // One box_logs response: the lines, and where the next request starts.

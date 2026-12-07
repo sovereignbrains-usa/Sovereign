@@ -40,9 +40,11 @@ struct LogEvent {
   std::wstring way;     // the way's tag it is about; empty: none
   LogRoute route = LogRoute::None;  // a site opened or cut: which way it went (title: the site)
   bool hidden = false;  // nothing of its own to say (a connection's other lines): only in the lines as they are
+  int count = 1;        // how many times it happened: the service folds repeats into one line ("×766 ...")
 };
 
-// `line` as FormatLogLine (main.cpp) writes it: "19:22:40  ERROR  outbound/...".
+// `line` as FormatLogLine (main.cpp) writes it: "19:22:40  ERROR  outbound/...",
+// a folded one "19:22:40  ERROR  ×766 outbound/...".
 LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways);
 
 }  // namespace sovereign::tray

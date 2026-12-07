@@ -40,24 +40,68 @@ void TestEffectiveLevel() {
   CHECK(EffectiveLevel(LogLevel::Error, "network: missing default interface") == LogLevel::Error);
 }
 
+void TestCollapseKey() {
+  using sovereign::service::CollapseKey;
+  // Level, seconds and the connection's [id age] are not part of the line.
+  CHECK(CollapseKey("ERROR[10857] [733181642 1m9s] connection: upload closed: stream 548 canceled") ==
+        "connection: upload closed: stream # canceled");
+  CHECK(CollapseKey("ERROR[0489] dial 5.45.215.23:443: timeout") == CollapseKey("ERROR[0494] dial 5.45.215.23:8443: timeout"));
+  // Another address is another line: IPv4, IPv6, a host with digits.
+  CHECK(CollapseKey("dial 5.45.215.23:443: timeout") != CollapseKey("dial 5.45.215.24:443: timeout"));
+  CHECK(CollapseKey("dial [2001:db8::1]:443: x") != CollapseKey("dial [2001:db8::2]:443: x"));
+  CHECK(CollapseKey("dial [2001:db8::1]:443: x") == CollapseKey("dial [2001:db8::1]:8443: x"));
+  CHECK(CollapseKey("dial [2a00:1450:4010::65]:443") != CollapseKey("dial [2a00:1450:4011::65]:443"));
+  CHECK(CollapseKey("lookup s1.example.com") != CollapseKey("lookup s2.example.com"));
+  CHECK(CollapseKey("outbound/tuic[TUIC]: h3 failed") == "outbound/tuic[TUIC]: h3 failed");
+  // Not a prefix: kept as it is.
+  CHECK(CollapseKey("[TUIC] x") == "[TUIC] x");
+  CHECK(CollapseKey("ERROR x") == "ERROR x");
+}
+
 void TestAppendCollapsed() {
   LogRing ring(10);
   ring.AppendCollapsed(LogLevel::Error, "ERROR[0489] dial 5.45.215.23:443: timeout");
   ring.AppendCollapsed(LogLevel::Error, "ERROR[0494] dial 5.45.215.23:8443: timeout");
   ring.AppendCollapsed(LogLevel::Error, "ERROR[0501] dial 5.45.215.23:443: timeout");
   CHECK(ring.LastSeq() == 1);
-  // A different line closes the run with one summary line.
+  // A different line closes the run with one entry: the last repeat's text,
+  // and how many were left out.
   ring.AppendCollapsed(LogLevel::Error, "other failure");
   const auto all = ring.Since(0);
   CHECK(all.size() == 3);
-  CHECK(all[1].message.find("2 more") != std::string::npos);
-  CHECK(all[2].message == "other failure");
+  if (all.size() == 3) {
+    CHECK(all[0].repeats == 0);
+    CHECK(all[1].repeats == 2 && all[1].message == "ERROR[0501] dial 5.45.215.23:443: timeout");
+    CHECK(all[1].level == LogLevel::Error && all[1].timeMs >= all[0].timeMs);
+    CHECK(all[2].message == "other failure" && all[2].repeats == 0);
+  }
   // The same text at another level is another line.
   ring.AppendCollapsed(LogLevel::Warn, "other failure");
   CHECK(ring.Since(0).size() == 4);
+  // Another address is another line.
+  ring.AppendCollapsed(LogLevel::Warn, "dial 5.45.215.23:443: timeout");
+  ring.AppendCollapsed(LogLevel::Warn, "dial 5.45.215.24:443: timeout");
+  CHECK(ring.LastSeq() == 6);
 }
 
-void TestAppendAndSince() {  LogRing ring(3);
+// A reader is told of repeats still being counted; the run goes on and its
+// next repeats come in another entry.
+void TestCollapsedFlushOnRead() {
+  LogRing ring(10);
+  ring.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:443: timeout");
+  ring.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:444: timeout");
+  ring.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:445: timeout");
+  const auto first = ring.Since(1);
+  CHECK(first.size() == 1 && first[0].repeats == 2 && first[0].message == "dial 1.2.3.4:445: timeout");
+  CHECK(ring.Since(2).empty());
+  ring.AppendCollapsed(LogLevel::Error, "dial 1.2.3.4:446: timeout");
+  CHECK(ring.LastSeq() == 2);
+  const auto second = ring.Since(2);
+  CHECK(second.size() == 1 && second[0].repeats == 1);
+}
+
+void TestAppendAndSince() {
+  LogRing ring(3);
   CHECK(ring.LastSeq() == 0);
   CHECK(ring.Since(0).empty());
 
@@ -136,7 +180,9 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
   try {
     TestTruncateUtf8();
     TestEffectiveLevel();
+    TestCollapseKey();
     TestAppendCollapsed();
+    TestCollapsedFlushOnRead();
     TestAppendAndSince();
     TestLongLineIsCut();
     TestConcurrentAppend();

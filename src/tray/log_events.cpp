@@ -1,5 +1,6 @@
 #include "log_events.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <initializer_list>
 
@@ -42,7 +43,7 @@ std::wstring_view StripContext(std::wstring_view message) {
     return message;
   }
   const std::size_t close = message.find(L"] ");
-  if (close == kNone || close > 32) {
+  if (close == kNone || close > 48) {  // "[4294967295 1h23m45.678s] " fits
     return message;
   }
   return message.substr(close + 2);
@@ -63,7 +64,12 @@ bool TypeTag(std::wstring_view text, Who& who) {
   if (open == kNone || open == 0 || (space != kNone && space < open)) {
     return false;
   }
-  const std::size_t close = text.find(L']', open);
+  // The tag's own ']' is the one the colon or the end follows: a tag may hold
+  // brackets ("[2001:db8::1]" in a server's name), the rest may too.
+  std::size_t close = text.find(L']', open);
+  while (close != kNone && close + 1 < text.size() && text[close + 1] != L':' && text[close + 1] != L' ') {
+    close = text.find(L']', close + 1);
+  }
   if (close == kNone) {
     return false;
   }
@@ -154,6 +160,19 @@ std::wstring TargetOf(std::wstring_view text, bool dialled) {
   return {};
 }
 
+bool Alnum(wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'); }
+
+// `word` in `text` on its own, not inside another ("eof", not "geofeed").
+bool Word(std::wstring_view text, std::wstring_view word) {
+  for (std::size_t at = text.find(word); at != kNone; at = text.find(word, at + 1)) {
+    const std::size_t end = at + word.size();
+    if ((at == 0 || !Alnum(text[at - 1])) && (end == text.size() || !Alnum(text[end]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 struct Reason {
   std::wstring_view text;
   LogTone tone = LogTone::Bad;
@@ -189,12 +208,16 @@ Reason ReasonOf(std::wstring_view message) {
   if (any({L"no such host", L"server misbehaving", L"nxdomain"})) {
     return {L"не нашёл адрес"};
   }
-  if (any({L"authentication", L"auth failed", L"unauthorized", L"invalid user", L"bad password", L"wrong password",
-           L"forbidden"})) {
+  if (any({L"authentication", L"auth failed", L"unauthorized", L"invalid user", L"bad password", L"wrong password"})) {
     return {L"не принял ключ"};
   }
-  if (any({L"connection reset", L"forcibly closed", L"closed network connection", L"broken pipe", L"eof",
-           L"connection aborted"})) {
+  // A site's (or a CDN's) 403 is not the server's key: the key let it in, the far end said no.
+  if (any({L"forbidden"})) {
+    return {L"доступ запрещён", LogTone::Warn};
+  }
+  if (any({L"connection reset", L"forcibly closed", L"closed network connection", L"broken pipe",
+           L"connection aborted"}) ||
+      Word(lower, L"eof")) {
     return {L"закрыл соединение"};
   }
   if (any({L"no route", L"unreachable", L"network is down"})) {
@@ -264,6 +287,141 @@ std::wstring Concat(std::initializer_list<std::wstring_view> parts) {
   return out;
 }
 
+// Which way a site went, as the log says it: "напрямую", "через WARP",
+// "через VPN · TUIC" (a server of the profile), "через VPN" (a group of them).
+std::wstring Via(std::wstring_view type, std::wstring_view tag, const std::vector<LogWay>& ways) {
+  const WayName name = NameOf(type, tag, ways);
+  if (name.direct) {
+    return L"напрямую";
+  }
+  if (!name.proxy) {
+    return L"в блок";
+  }
+  if (tag == L"warp" || (type == L"wireguard" && Starts(tag, L"warp"))) {
+    return L"через WARP";
+  }
+  for (const LogWay& way : ways) {
+    if (way.tag == tag) {
+      return Concat({L"через VPN · ", name.title});
+    }
+  }
+  return L"через VPN";
+}
+
+// What the smart way (gocore/smart.go) says went wrong on a way: "dial",
+// "silent", ... - one or a list "dial, silent".
+std::wstring SmartWhy(std::wstring_view whys) {
+  std::wstring out;
+  while (!whys.empty()) {
+    const std::size_t comma = whys.find(L',');
+    const std::wstring_view why = Trim(whys.substr(0, comma));
+    whys = comma == kNone ? std::wstring_view() : whys.substr(comma + 1);
+    std::wstring_view said = why;
+    if (why == L"dial") {
+      said = L"не подключился";
+    } else if (why == L"silent") {
+      said = L"не ответил";
+    } else if (why == L"reset") {
+      said = L"сбросил соединение";
+    } else if (why == L"alert" || why == L"not tls") {
+      said = L"подменил ответ";
+    } else if (why == L"cut") {
+      said = L"оборвал";
+    } else if (why == L"slow") {
+      said = L"замедлил";
+    } else if (why == L"panic") {
+      said = L"сбой";
+    }
+    if (said.empty() || out.find(said) != std::wstring::npos) {
+      continue;
+    }
+    out += out.empty() ? L"" : L", ";
+    out += said;
+  }
+  return out;
+}
+
+// A site's name as the smart way keeps it: "ip:1.2.3.4" is 1.2.3.4.
+std::wstring_view SmartName(std::wstring_view key) {
+  for (const std::wstring_view prefix : {L"ip:", L"host:", L"hoster:"}) {
+    if (Starts(key, prefix)) {
+      return key.substr(prefix.size());
+    }
+  }
+  return key;
+}
+
+// What the smart way decided by itself ("В обход блокировок", gocore/smart.go):
+//   "youtube.com answered by no way (dial, silent)"
+//   "youtube.com ip:1.2.3.4 hoster:x cut after the handshake on direct, now via proxy"
+//   "ip:1.2.3.4 did not connect on direct (silent), now via proxy"
+//   "youtube.com via proxy: dial, silent"
+bool Smart(LogEvent& event, std::wstring_view text, const std::vector<LogWay>& ways) {
+  event.topic = LogTopic::Site;
+  event.tone = LogTone::Neutral;
+  if (const std::size_t at = text.find(L" answered by no way ("); at != kNone) {
+    const std::wstring_view name = SmartName(text.substr(0, at));
+    std::wstring_view whys = text.substr(at + 21);
+    if (!whys.empty() && whys.back() == L')') {
+      whys.remove_suffix(1);
+    }
+    event.tone = LogTone::Warn;
+    event.title = std::wstring(name);
+    event.detail = Concat({L"не открылся ни напрямую, ни через VPN: ", SmartWhy(whys)});
+    event.key = Concat({L"smart|none|", name});
+    return true;
+  }
+  const std::size_t nowVia = text.find(L", now via ");
+  if (const std::size_t at = text.find(L" after the handshake on "); at != kNone && nowVia != kNone && nowVia > at) {
+    const std::wstring_view head = Trim(text.substr(0, at));
+    const std::wstring_view name = SmartName(head.substr(0, head.find(L' ')));
+    const std::size_t lastSpace = head.rfind(L' ');
+    const std::wstring_view why = lastSpace == kNone ? std::wstring_view() : head.substr(lastSpace + 1);
+    const std::wstring_view from = text.substr(at + 24, nowVia - at - 24);
+    const std::wstring_view next = Trim(text.substr(nowVia + 10));
+    event.title = std::wstring(name);
+    const std::wstring said = why == L"cut"    ? std::wstring(L"обрыв после рукопожатия")
+                              : why == L"slow" ? std::wstring(L"замедление после рукопожатия")
+                                               : SmartWhy(why);
+    event.detail = Concat({Via({}, from, ways), L": ", said, L" — теперь ", Via({}, next, ways)});
+    event.key = Concat({L"smart|moved|", name, L"|", next});
+    return true;
+  }
+  if (const std::size_t at = text.find(L" did not connect on "); at != kNone && nowVia != kNone && nowVia > at) {
+    const std::wstring_view name = SmartName(text.substr(0, at));
+    std::wstring_view on = text.substr(at + 20, nowVia - at - 20);  // "direct (silent)"
+    std::wstring_view why;
+    if (const std::size_t open = on.find(L" ("); open != kNone) {
+      why = on.substr(open + 2);
+      if (!why.empty() && why.back() == L')') {
+        why.remove_suffix(1);
+      }
+      on = on.substr(0, open);
+    }
+    const std::wstring_view next = Trim(text.substr(nowVia + 10));
+    event.title = std::wstring(name);
+    const std::wstring said = why.empty() ? std::wstring(L"не подключился") : SmartWhy(why);
+    event.detail = Concat({Via({}, on, ways), L": ", said, L" — теперь ", Via({}, next, ways)});
+    event.key = Concat({L"smart|moved|", name, L"|", next});
+    return true;
+  }
+  if (const std::size_t at = text.find(L" via "); at != kNone) {
+    const std::wstring_view name = SmartName(text.substr(0, at));
+    std::wstring_view tag = text.substr(at + 5);
+    std::wstring_view whys;
+    if (const std::size_t colon = tag.find(L": "); colon != kNone) {
+      whys = tag.substr(colon + 2);
+      tag = tag.substr(0, colon);
+    }
+    event.title = std::wstring(name);
+    const std::wstring why = SmartWhy(whys);
+    event.detail = why.empty() ? Via({}, tag, ways) : Concat({Via({}, tag, ways), L" (напрямую ", why, L")"});
+    event.key = Concat({L"smart|via|", name, L"|", tag});
+    return true;
+  }
+  return false;
+}
+
 LogTone ToneOf(std::wstring_view level) {
   if (level == L"ERROR" || level == L"FATAL" || level == L"PANIC") {
     return LogTone::Bad;
@@ -329,6 +487,19 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     message = line.substr(17);
   }
   message = Trim(message);
+  // "×766 dial ...": the service folded the repeats into one line.
+  if (Starts(message, L"×") && message.size() > 2 && message[1] >= L'0' && message[1] <= L'9') {
+    std::size_t end = 1;
+    long long times = 0;
+    while (end < message.size() && message[end] >= L'0' && message[end] <= L'9') {
+      times = std::min<long long>(times * 10 + (message[end] - L'0'), 1'000'000'000);
+      ++end;
+    }
+    if (end < message.size() && message[end] == L' ') {
+      event.count = static_cast<int>(std::max<long long>(times, 1));
+      message = Trim(message.substr(end + 1));
+    }
+  }
   event.tone = ToneOf(level);
   const bool trouble = event.tone != LogTone::Neutral;
 
@@ -390,8 +561,28 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
       event.key = L"tun";
       return event;
     }
-    if (Has(rest, L"inbound connection") || Has(rest, L"inbound packet connection")) {
-      event.hidden = true;
+    // Every connection and DNS question the adapter took ("inbound DNS packet
+    // from", "inbound connection to", "inbound redirect ..."): what came of
+    // it is said by the way it went.
+    event.hidden = true;
+    return event;
+  }
+  if (who.kind == L"smart" || (Starts(rest, L"smart: ") && (who.kind == L"outbound" || who.kind == L"endpoint"))) {
+    if (Smart(event, who.kind == L"smart" ? rest : rest.substr(7), ways)) {
+      return event;
+    }
+  }
+  if (Starts(rest, L"auto: ") || who.kind == L"auto") {
+    // gocore/auto.go: "auto: TUIC did not open a tcp connection (dial: ...), the next way takes them".
+    const std::wstring_view text = who.kind == L"auto" ? rest : rest.substr(6);
+    if (const std::size_t at = text.find(L" did not open a "); at != kNone) {
+      const std::wstring_view tag = text.substr(0, at);
+      event.tone = LogTone::Neutral;
+      event.topic = LogTopic::Server;
+      event.way = std::wstring(tag);
+      event.title = Concat({NameOf({}, tag, ways).title, L": не открыл соединение"});
+      event.detail = L"«Авто» взял следующий сервер";
+      event.key = Concat({L"auto|", tag});
       return event;
     }
   }
@@ -425,7 +616,14 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
           event.hidden = true;
           return event;
         }
-        const std::wstring host = HostOf(rest.substr(said.size()));
+        // "1.2.3.4:443 (youtube.com)": gocore names the site an address was
+        // for (what the core sniffed), the site is the row.
+        const std::wstring_view target = rest.substr(said.size());
+        std::wstring host = HostOf(target);
+        if (const std::size_t open = target.rfind(L" ("); open != kNone && target.back() == L')' &&
+                                                          target.size() > open + 3) {
+          host = std::wstring(target.substr(open + 2, target.size() - open - 3));
+        }
         event.topic = LogTopic::Site;
         event.title = host;
         event.way = std::wstring(who.tag);
@@ -438,7 +636,7 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
           event.detail = L"заблокирован";
           event.route = LogRoute::Block;
         } else {
-          event.detail = Concat({L"через ", name.title});
+          event.detail = Via(who.type, who.tag, ways);
           event.route = warp ? LogRoute::Warp : LogRoute::Proxy;
         }
         event.key = Concat({L"site|", host, L"|", who.tag});
@@ -446,10 +644,21 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
       }
     }
   }
-  if (who.kind == L"connection" && (Has(rest, L"upload closed") || Has(rest, L"download closed") ||
-                                    Has(rest, L"connection closed"))) {
+  if (who.kind == L"connection" &&
+      (Starts(rest, L"connection upload ") || Starts(rest, L"connection download ") ||
+       Starts(rest, L"packet upload ") || Starts(rest, L"packet download ") || Starts(rest, L"connection closed"))) {
+    // An ending as usual ("upload finished", a stream closed with no error):
+    // only in the lines as they are.
+    if (!trouble) {
+      event.hidden = true;
+      return event;
+    }
+    // Ended with an error: a problem only when the far end could not be
+    // reached or talked to; closed or cancelled - a site done with it.
     const Reason reason = ReasonOf(rest);
-    event.tone = LogTone::Neutral;
+    const bool ordinary =
+        reason.text.empty() || reason.text == L"закрыл соединение" || reason.text == L"соединение отменено";
+    event.tone = ordinary ? LogTone::Neutral : LogTone::Warn;
     event.title = L"Соединение оборвалось";
     event.detail = reason.text.empty() ? std::wstring(Trim(Tail(rest))) : std::wstring(reason.text);
     event.key = Concat({L"closed|", event.detail});

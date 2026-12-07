@@ -61,19 +61,21 @@ func (w platformWriter) WriteMessage(level log.Level, message string) {
 	// What the ads lists block, from the debug lines too (blocked.go): one
 	// line of its own, whatever log.level says - the tray lists the names.
 	// (sing-box colours the request's ID too: the line read without colours.)
-	if notice := blocked.notice(ansiEscape.ReplaceAllString(message, ""), time.Now()); notice != "" {
+	plain := ansiEscape.ReplaceAllString(message, "")
+	if notice := blocked.notice(plain, time.Now()); notice != "" {
 		sayToHost(log.LevelInfo, notice)
 	}
-	if harmlessWarpNoise(ansiEscape.ReplaceAllString(message, "")) {
+	if harmlessWarpNoise(plain) {
 		level = log.LevelDebug
 	}
 	// Platform writers receive every level, whatever log.level says (see
 	// output() in sing-box log/observable.go) — filter here so the host sees
-	// exactly what `sing-box run` with the same config would print.
+	// exactly what `sing-box run` with the same config would print (and the
+	// site's name after a bare address, blocked.go withSiteName).
 	if level > w.factory.Level() {
 		return
 	}
-	sayToHost(level, message)
+	sayToHost(level, blocked.withSiteName(plain))
 }
 
 // harmlessWarpNoise: two lines of the WireGuard endpoint (WARP) that sing-box prints as

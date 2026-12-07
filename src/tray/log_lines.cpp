@@ -26,6 +26,7 @@ std::optional<LogsPage> ParseLogsResponse(std::string_view response) {
     LogLine line;
     line.timeMs = Field<std::int64_t>(entry, "time", 0);
     line.level = Field<std::string>(entry, "level", {});
+    line.repeats = Field<std::uint64_t>(entry, "repeats", 0);
     const std::string message = Field<std::string>(entry, "message", {});
     line.message = std::string(StripCoreLevelPrefix(message));
     if (Harmless(line.message)) {

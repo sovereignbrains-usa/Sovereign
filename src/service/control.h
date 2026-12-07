@@ -88,7 +88,7 @@ class ControlHandler {
   // updates may be null too: update_install then answers an error. It runs
   // outside the state lock. A signed description (release) is checked again
   // there; without one, a tray from before that, it downloads a checksum.
-  ControlHandler(ICore* core, const LogRing& coreLog, std::optional<std::string>& lastConfig,
+  ControlHandler(ICore* core, LogRing& coreLog, std::optional<std::string>& lastConfig,
                  CommandObserver observer = {}, IKillSwitch* killSwitch = nullptr, IBootStore* boot = nullptr,
                  IUpdateRunner* updates = nullptr);
 
@@ -143,7 +143,7 @@ class ControlHandler {
   [[nodiscard]] std::string ApplyKillSwitch(const KillSwitchSettings& settings);
 
   ICore* core_;
-  const LogRing& coreLog_;
+  LogRing& coreLog_;
   std::optional<std::string>& lastConfig_;
   CommandObserver observer_;
   IKillSwitch* killSwitch_;

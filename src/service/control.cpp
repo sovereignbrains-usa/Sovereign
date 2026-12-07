@@ -43,7 +43,7 @@ Json StatsResponse(const CoreStats& stats) {
   return response;
 }
 
-Json LogsResponse(const LogRing& log, std::uint64_t since) {
+Json LogsResponse(LogRing& log, std::uint64_t since) {
   // A reader ahead of the newest line kept its place from before a service
   // restart (numbering starts over with the service): read from the start,
   // or it would wait for the new numbers to catch up with the old ones.
@@ -61,6 +61,9 @@ Json LogsResponse(const LogRing& log, std::uint64_t since) {
     item["level"] = std::string(LogLevelName(entry.level));
     item["message"] = entry.message;
     item["time"] = entry.timeMs;
+    if (entry.repeats > 0) {
+      item["repeats"] = entry.repeats;
+    }
     const std::size_t itemSize = Dump(item).size() + 1;
     if (size + itemSize > ControlHandler::kMaxLogsResponseBytes) {
       more = true;
@@ -195,7 +198,7 @@ bool IsTestUrl(const Json& url) {
 
 }  // namespace
 
-ControlHandler::ControlHandler(ICore* core, const LogRing& coreLog,
+ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
                                std::optional<std::string>& lastConfig, CommandObserver observer,
                                IKillSwitch* killSwitch, IBootStore* boot, IUpdateRunner* updates)
     : core_(core),

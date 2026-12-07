@@ -271,7 +271,8 @@ std::wstring FreshTime(std::int64_t unixSeconds) {
   return std::wstring(date) + L" в " + clock;
 }
 
-// "05:07:30  ERROR  outbound/naive[Naive]: ..." - a line of the log window.
+// "05:07:30  ERROR  outbound/naive[Naive]: ..." - a line of the log window; a
+// line the service folded repeats into starts with their number: "×766 dial ...".
 std::wstring FormatLogLine(const sovereign::tray::LogLine& line) {
   std::wstring time = L"--:--:--";
   if (line.timeMs > 0) {
@@ -285,6 +286,9 @@ std::wstring FormatLogLine(const sovereign::tray::LogLine& line) {
   std::wstring level = Widen(line.level);
   std::transform(level.begin(), level.end(), level.begin(),
                  [](wchar_t c) { return c >= L'a' && c <= L'z' ? static_cast<wchar_t>(c - L'a' + L'A') : c; });
+  if (line.repeats > 0) {
+    return std::format(L"{}  {:<5}  ×{} {}", time, level, line.repeats, Widen(line.message));
+  }
   return std::format(L"{}  {:<5}  {}", time, level, Widen(line.message));
 }
 
@@ -3243,7 +3247,8 @@ class Worker {
   // The core's log says WARP stalls: checked at once, unless just checked.
   // "ads: blocked ads.example.com" (gocore/blocked.go, a name once in ten
   // minutes): the newest first, each once, the last kBlockedKeep.
-  void WatchBlocked(std::string_view line) {
+  // `times`: the line stands for that many (repeats the service folded).
+  void WatchBlocked(std::string_view line, std::uint64_t times) {
     constexpr std::string_view kSaid = "ads: blocked ";
     const std::size_t at = line.find(kSaid);
     if (at == std::string_view::npos) {
@@ -3256,7 +3261,7 @@ class Worker {
     if (name.empty()) {
       return;
     }
-    ++blockedCount_;
+    blockedCount_ += times;
     std::erase(blocked_, name);
     blocked_.push_front(std::move(name));
     if (blocked_.size() > kBlockedKeep) {
@@ -3303,7 +3308,7 @@ class Worker {
   // Not more than once in two minutes; the system's resolver is the last -
   // with no internet at all every one fails, and going round again helps
   // nothing. The user's pick stays; picking one by hand starts over.
-  void WatchLocalDns(std::string_view line) {
+  void WatchLocalDns(std::string_view line, std::uint64_t times) {
     using sovereign::tray::RoutingSettings;
     const auto order = sovereign::tray::LocalDnsOrder(settings_.routing.localDns, LanClosedNow());
     const RoutingSettings::LocalDns now = DnsInstead().value_or(order.front());
@@ -3322,7 +3327,9 @@ class Worker {
     }
     const auto clock = TrayModel::Clock::now();
     std::erase_if(dnsFailures_, [&](const auto& at) { return clock - at > kDnsFailureWindow; });
-    dnsFailures_.push_back(clock);
+    for (std::uint64_t i = 0; i < times && dnsFailures_.size() < kDnsFailuresToSwitch; ++i) {
+      dnsFailures_.push_back(clock);
+    }
     if (dnsFailures_.size() < kDnsFailuresToSwitch || (lastDnsSwitch_ && clock - *lastDnsSwitch_ < kDnsSwitchGap)) {
       return;
     }
@@ -3352,9 +3359,10 @@ class Worker {
         break;
       }
       for (const auto& line : parsed->lines) {
-        WatchLocalDns(line.message);
+        const std::uint64_t times = line.repeats > 0 ? line.repeats : 1;
+        WatchLocalDns(line.message, times);
         WatchWarpLog(line.message);
-        WatchBlocked(line.message);
+        WatchBlocked(line.message, times);
         fresh.push_back(FormatLogLine(line));
       }
       logSince_ = parsed->next;

@@ -67,7 +67,7 @@ void TestADirectSite() {
   CHECK(event.detail == L"напрямую, мимо VPN");
   const LogEvent proxied =
       Of(L"19:22:40  INFO   [8 0ms] outbound/anytls[AnyTLS-ECH]: outbound connection to youtube.com:443");
-  CHECK(proxied.detail == L"через AnyTLS + ECH");
+  CHECK(proxied.detail == L"через VPN · AnyTLS + ECH");
   CHECK(proxied.key != event.key);
   // Which branch of the routing page's each went by: its "сейчас:" line.
   CHECK(event.route == LogRoute::Direct);
@@ -102,6 +102,100 @@ void TestPlainEvents() {
   CHECK(dns.title == L"DNS не ответил вовремя" && dns.detail == L"example.org");
 }
 
+// "×766 ...": the service's folded repeats - the count, and the line as one.
+void TestRepeatsFolded() {
+  const wchar_t* const plain =
+      L"19:22:40  ERROR  outbound/anytls[AnyTLS-ECH]: open connection to youtube.com:443: dial tcp "
+      L"198.51.100.210:443: i/o timeout";
+  const LogEvent folded = Of(
+      L"19:22:40  ERROR  ×766 outbound/anytls[AnyTLS-ECH]: open connection to youtube.com:443: dial tcp "
+      L"198.51.100.210:443: i/o timeout");
+  CHECK(folded.count == 766);
+  CHECK(folded.key == Of(plain).key);
+  CHECK(folded.title == L"AnyTLS + ECH: не ответил вовремя");
+  CHECK(Of(plain).count == 1);
+  CHECK(Of(L"19:22:40  ERROR  ×99999999999999 трей: служба не отвечает").count == 1'000'000'000);
+  // Not a count: "×" with no number, or no space after it.
+  CHECK(Of(L"19:22:40  INFO   ×abc").count == 1);
+  CHECK(Of(L"19:22:40  INFO   ×12abc").count == 1);
+}
+
+// What the adapter took and how a connection ended as usual: hidden.
+void TestTheAdaptersLinesAndEndings() {
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] inbound/tun[tun-in]: inbound DNS packet from 172.19.0.1:5353").hidden);
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] inbound/tun[tun-in]: inbound redirect to 172.19.0.2:53").hidden);
+  const LogEvent up = Of(L"19:22:40  INFO   inbound/tun[tun-in]: started at tun0");
+  CHECK(!up.hidden && up.tone == LogTone::Ok);
+  CHECK(Of(L"19:22:40  INFO   [7 1m2s] connection: connection upload finished").hidden);
+  CHECK(Of(L"19:22:40  INFO   [7 1m2s] connection: packet download closed").hidden);
+  // Ended with an error: closed or cancelled is a site done with it; a timeout is a problem.
+  const LogEvent reset = Of(
+      L"19:22:40  ERROR  [7 1m2s] connection: connection download closed: wsarecv: An existing connection was "
+      L"forcibly closed by the remote host.");
+  CHECK(!reset.hidden && reset.tone == LogTone::Neutral);
+  CHECK(reset.title == L"Соединение оборвалось" && reset.detail == L"закрыл соединение");
+  CHECK(Of(L"19:22:40  ERROR  [7 1m2s] connection: connection upload closed: EOF").tone == LogTone::Neutral);
+  CHECK(Of(L"19:22:40  ERROR  [7 1m2s] connection: connection upload closed: context canceled").tone ==
+        LogTone::Neutral);
+  const LogEvent timeout = Of(L"19:22:40  ERROR  [7 1m2s] connection: connection download closed: i/o timeout");
+  CHECK(timeout.tone == LogTone::Warn && timeout.detail == L"не ответил вовремя");
+}
+
+// 403 is the far end's no, not the server's key; "eof" only as a word.
+void TestReasons() {
+  const LogEvent forbidden = Of(
+      L"19:22:40  ERROR  outbound/naive[Naive]: open connection to x.com:443: unexpected HTTP response status: "
+      L"403 Forbidden");
+  CHECK(forbidden.title == L"NaiveProxy: доступ запрещён");
+  CHECK(forbidden.tone == LogTone::Warn);
+  CHECK(Of(L"19:22:40  ERROR  outbound/naive[Naive]: open connection to a.com:443: EOF").title ==
+        L"NaiveProxy: закрыл соединение");
+  CHECK(Of(L"19:22:40  ERROR  outbound/naive[Naive]: open connection to a.com:443: geofeed stale").title ==
+        L"NaiveProxy: ошибка");
+}
+
+// A server's tag with brackets of its own; the site gocore named after a bare address.
+void TestTagsAndNames() {
+  const LogEvent bracketed =
+      Of(L"19:22:40  INFO   [8 0ms] outbound/vless[VLESS [2001:db8::1]]: outbound connection to youtube.com:443");
+  CHECK(bracketed.way == L"VLESS [2001:db8::1]");
+  CHECK(bracketed.title == L"youtube.com");
+  CHECK(bracketed.detail == L"через VPN");
+  const LogEvent named = Of(
+      L"19:22:40  INFO   [8 0ms] outbound/anytls[AnyTLS-ECH]: outbound connection to 142.250.1.1:443 (youtube.com)");
+  CHECK(named.title == L"youtube.com");
+  CHECK(named.detail == L"через VPN · AnyTLS + ECH");
+  CHECK(Of(L"19:22:40  INFO   [8 0ms] outbound/direct[direct]: outbound connection to 142.250.1.1:443").title ==
+        L"142.250.1.1");
+}
+
+// What "В обход блокировок" and "Авто" decided by themselves (gocore/smart.go, auto.go).
+void TestSmartAndAuto() {
+  const LogEvent none = Of(
+      L"19:22:40  INFO   [5 2s] outbound/sov-smart[smart]: smart: youtube.com answered by no way (dial, silent, dial)");
+  CHECK(none.title == L"youtube.com" && none.tone == LogTone::Warn && none.topic == LogTopic::Site);
+  CHECK(none.detail == L"не открылся ни напрямую, ни через VPN: не подключился, не ответил");
+  const LogEvent cut = Of(
+      L"19:22:40  INFO   outbound/sov-smart[smart]: smart: youtube.com ip:142.250.1.1 hoster:google cut after the "
+      L"handshake on direct, now via AnyTLS-ECH");
+  CHECK(cut.title == L"youtube.com" && cut.tone == LogTone::Neutral);
+  CHECK(cut.detail == L"напрямую: обрыв после рукопожатия — теперь через VPN · AnyTLS + ECH");
+  const LogEvent dial = Of(
+      L"19:22:40  INFO   [6 1s] outbound/sov-smart[smart]: smart: 142.250.1.1 did not connect on direct (silent), now "
+      L"via AnyTLS-ECH");
+  CHECK(dial.title == L"142.250.1.1");
+  CHECK(dial.detail == L"напрямую: не ответил — теперь через VPN · AnyTLS + ECH");
+  const LogEvent via =
+      Of(L"19:22:40  INFO   [6 1s] outbound/sov-smart[smart]: smart: host:discord.com via AnyTLS-ECH: dial");
+  CHECK(via.title == L"discord.com");
+  CHECK(via.detail == L"через VPN · AnyTLS + ECH (напрямую не подключился)");
+  const LogEvent next = Of(
+      L"19:22:40  INFO   outbound/sov-auto[Авто]: auto: Naive did not open a tcp connection (dial: i/o timeout), the "
+      L"next way takes them");
+  CHECK(next.title == L"NaiveProxy: не открыл соединение");
+  CHECK(next.topic == LogTopic::Server && next.tone == LogTone::Neutral && next.way == L"Naive");
+}
+
 void TestWhatItCannotRead() {
   const LogEvent event = Of(L"--:--:--  WARN   something new happened");
   CHECK(event.time.empty());
@@ -121,6 +215,11 @@ int main() {  // NOLINT(bugprone-exception-escape)
     TestADirectSite();
     TestWhatSaysNothingOfItsOwn();
     TestPlainEvents();
+    TestRepeatsFolded();
+    TestTheAdaptersLinesAndEndings();
+    TestReasons();
+    TestTagsAndNames();
+    TestSmartAndAuto();
     TestWhatItCannotRead();
   } catch (const std::exception& e) {
     std::cerr << "exception: " << e.what() << "\n";

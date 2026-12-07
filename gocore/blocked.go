@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"regexp"
 	"sort"
 	"strings"
@@ -19,9 +20,11 @@ import (
 //
 //	[3712645 1ms] dns: match[9] rule_set=[sov-ads sov-ads-adguard] => predefined(rcode=NOERROR)
 //
-// Platform writers get every level, so platformWriter shows every line here;
-// a blocked name comes back as one info line of its own, "ads: blocked
-// ads.example.com", at most once in blockedRepeat whatever log.level is.
+// Platform writers get every level (log.level filters after, in
+// platformWriter), so every line comes here first; a blocked name comes back
+// as one info line of its own, "ads: blocked ads.example.com", at most once in
+// blockedRepeat whatever log.level is. The names asked also name the sites
+// behind bare addresses (withSiteName).
 
 const (
 	adsListPrefix = "sov-ads"        // routing.cpp's ads lists: sov-ads, sov-ads-adguard
@@ -299,6 +302,37 @@ func (w *blockedWatch) notice(message string, now time.Time) string {
 	}
 	w.count(category(text), name, "", false, now)
 	return w.say(name, now)
+}
+
+// outboundTo: a way's line that a connection went out - "[id age] outbound/tuic[TUIC]: outbound
+// connection to 1.2.3.4:443" (or "outbound packet connection", or an endpoint's).
+// A tag may hold spaces ("AnyTLS + ECH"), so up to the first ": outbound ".
+var outboundTo = regexp.MustCompile(`\[(\d+) [^\]]+\] (?:outbound|endpoint)/.+?: outbound (?:packet )?connection to (\S+)$`)
+
+// withSiteName: `message` (without colours), and when it is a connection to a bare address the
+// core sniffed a name for (the sniff rule doesn't put the name in the destination, routing.cpp),
+// the name after it: "... outbound connection to 1.2.3.4:443 (youtube.com)". The log page shows
+// the site, not its address.
+func (w *blockedWatch) withSiteName(message string) string {
+	line := strings.TrimRight(message, "\r\n")
+	if !strings.Contains(line, " connection to ") {
+		return message
+	}
+	m := outboundTo.FindStringSubmatch(line)
+	if m == nil {
+		return message
+	}
+	host, _, err := net.SplitHostPort(m[2])
+	if err != nil || net.ParseIP(host) == nil {
+		return message // a name already, or not an address
+	}
+	w.mu.Lock()
+	name := w.asked[m[1]]
+	w.mu.Unlock()
+	if name == "" || name == host {
+		return message
+	}
+	return line + " (" + name + ")" + message[len(line):]
 }
 
 // russiaRule: a match line of the rule that blocks the Russian sites - routing.cpp makes them one

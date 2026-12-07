@@ -30,6 +30,8 @@ T Field(const nlohmann::json& object, const char* key, T fallback) {
     return it->is_boolean() ? it->template get<bool>() : fallback;
   } else if constexpr (std::is_same_v<T, std::int64_t>) {
     return it->is_number_integer() ? it->template get<std::int64_t>() : fallback;
+  } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+    return it->is_number_unsigned() ? it->template get<std::uint64_t>() : fallback;
   } else {
     static_assert(std::is_same_v<T, void>, "Field<T>: add the type check for T");
   }

@@ -529,7 +529,8 @@ struct LogView {
   std::deque<LogEvent> events;  // one per line
   std::vector<LogWay> ways;     // what the events name the servers' ways by
   std::vector<int> shown;       // a row's newest line, oldest row first
-  std::vector<int> repeats;     // how many lines a row stands for
+  std::vector<int> repeats;     // how many times a row happened: its lines, each with its count (folded repeats)
+  static constexpr int kMaxRepeats = 1'000'000'000;
   int filter = 0;               // kLogFilterNames
   std::wstring only;            // a kind's key: its lines one by one, nothing else; empty: all
   std::wstring onlyTitle;       // what that kind is
@@ -639,12 +640,12 @@ struct LogView {
       }
       if (merge) {
         if (const auto [at, fresh] = rows.try_emplace(event.key, shown.size()); !fresh) {
-          ++repeats[at->second];
+          repeats[at->second] = std::min(repeats[at->second], kMaxRepeats - event.count) + event.count;
           continue;
         }
       }
       shown.push_back(static_cast<int>(i));
-      repeats.push_back(1);
+      repeats.push_back(event.count);
     }
     std::reverse(shown.begin(), shown.end());
     std::reverse(repeats.begin(), repeats.end());

@@ -18,6 +18,13 @@ target_link_libraries(unit-boot-store PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-boot-store)
 add_test(NAME unit-boot-store COMMAND unit-boot-store)
 
+# The tray's files sealed by the service (seal.h) - the real DPAPI, as the
+# test's user: Windows only, control_test drives seal/unseal with a fake.
+add_executable(unit-seal seal_test.cpp check.h)
+target_link_libraries(unit-seal PRIVATE sovereign_service_lib)
+sovereign_copy_asan_runtime(unit-seal)
+add_test(NAME unit-seal COMMAND unit-seal)
+
 add_executable(unit-control control_test.cpp check.h)
 target_link_libraries(unit-control PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-control)

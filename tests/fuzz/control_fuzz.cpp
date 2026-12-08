@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "control.h"
@@ -78,12 +79,25 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
   bool active_ = false;
 };
 
+// Seals by tagging with the owner: seal/unseal get past the base64 to a sealer.
+class FakeSealer final : public sovereign::service::ISealer {
+ public:
+  std::optional<std::string> Seal(std::string_view data, std::string_view owner) override {
+    return std::string(owner) + '|' + std::string(data);
+  }
+  std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) override {
+    const std::string prefix = std::string(owner) + '|';
+    return blob.starts_with(prefix) ? std::optional<std::string>(blob.substr(prefix.size())) : std::nullopt;
+  }
+};
+
 struct World {
   FakeCore core;
   FakeKillSwitch killSwitch;
+  FakeSealer sealer;
   LogRing log{16};
   std::optional<std::string> lastConfig;
-  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch};
+  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, &sealer};
 
   World() {
     log.Append(LogLevel::Info, "started");
@@ -97,7 +111,7 @@ struct World {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
   static World world;
   const std::string request(reinterpret_cast<const char*>(data), size);
-  const std::string response = world.handler.Handle(request);
+  const std::string response = world.handler.Handle(request, "S-1-5-21-1-2-3-1001");
   const auto json = nlohmann::json::parse(response, nullptr, /*allow_exceptions=*/false);
   if (!json.is_object() || !json.contains("cmd") || !json["cmd"].is_string()) {
     std::abort();

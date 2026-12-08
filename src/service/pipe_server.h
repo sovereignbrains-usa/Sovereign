@@ -7,6 +7,8 @@
 #include <stop_token>
 #include <string>
 
+#include "pipe_access.h"
+
 namespace sovereign::service {
 
 // Однопоточный echo-сервер именованного канала. Принимает один запрос за
@@ -16,7 +18,9 @@ namespace sovereign::service {
 // остановиться, пока не подключится клиент.
 class PipeServer {
  public:
-  using RequestHandler = std::function<std::string(const std::string& request)>;
+  // `client`: who sent it, as IsAllowedPipeClient saw it - seal/unseal serve
+  // its user (seal.h).
+  using RequestHandler = std::function<std::string(const std::string& request, const PipeClient& client)>;
 
   // `trustedClientImage`: the one program that may use the pipe besides
   // elevated processes (pipe_access.h); none - anyone the DACL lets in.

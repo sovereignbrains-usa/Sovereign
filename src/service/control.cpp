@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "base64.h"
 #include "sha256.h"
 
 #include <algorithm>
@@ -200,7 +201,8 @@ bool IsTestUrl(const Json& url) {
 
 ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
                                std::optional<std::string>& lastConfig, CommandObserver observer,
-                               IKillSwitch* killSwitch, IBootStore* boot, IUpdateRunner* updates)
+                               IKillSwitch* killSwitch, IBootStore* boot, IUpdateRunner* updates,
+                               ISealer* sealer)
     : core_(core),
       coreLog_(coreLog),
       lastConfig_(lastConfig),
@@ -208,6 +210,7 @@ ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
       killSwitch_(killSwitch),
       boot_(boot),
       updates_(updates),
+      sealer_(sealer),
       killActive_(killSwitch != nullptr && killSwitch->Active()) {
   // Filters in place, from before a restart: what they keep says what they
   // are. Taken for the kill switch's when they keep nothing (a version from
@@ -281,10 +284,10 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
   return outcome;
 }
 
-std::string ControlHandler::Handle(const std::string& request) {
+std::string ControlHandler::Handle(const std::string& request, std::string_view caller) {
   const auto started = std::chrono::steady_clock::now();
   Outcome outcome;
-  std::string response = Dispatch(request, outcome);
+  std::string response = Dispatch(request, caller, outcome);
   if (observer_) {
     observer_(CommandRecord{
         .cmd = outcome.cmd,
@@ -297,7 +300,7 @@ std::string ControlHandler::Handle(const std::string& request) {
   return response;
 }
 
-std::string ControlHandler::Dispatch(const std::string& request, Outcome& outcome) {
+std::string ControlHandler::Dispatch(const std::string& request, std::string_view caller, Outcome& outcome) {
   const auto fail = [&outcome](std::string message) {
     outcome.error = std::move(message);
     return Dump(Error(outcome.error));
@@ -326,7 +329,8 @@ std::string ControlHandler::Dispatch(const std::string& request, Outcome& outcom
   const std::string cmd = parsed.value("cmd", "");
   for (const std::string_view known :
        {"box_ping", "box_start", "box_stop", "box_stats", "box_logs", "box_urltest", "box_delays", "box_exitip",
-        "box_sites", "box_speed", "box_select", "box_route", "box_smart", "box_blocked", "box_boot", "kill_switch", "update_install"}) {
+        "box_sites", "box_speed", "box_select", "box_route", "box_smart", "box_blocked", "box_boot", "kill_switch", "update_install",
+        "seal", "unseal"}) {
     if (cmd == known) {
       outcome.cmd = known;
     }
@@ -341,6 +345,38 @@ std::string ControlHandler::Dispatch(const std::string& request, Outcome& outcom
                              cmd == "box_smart" || cmd == "box_blocked";
   if (isCoreCommand && core_ == nullptr) {
     return fail("gocore not loaded");
+  }
+
+  // The tray's files: never written to the log, nor the error the observer
+  // gets - what they hold isn't the service's to know.
+  if (cmd == "seal" || cmd == "unseal") {
+    const bool sealing = cmd == "seal";
+    if (sealer_ == nullptr) {
+      return fail("sealing unavailable");
+    }
+    if (caller.empty()) {
+      return fail("whose files these are is unknown");
+    }
+    const char* field = sealing ? "data" : "blob";
+    const auto it = parsed.find(field);
+    const std::size_t limit = sealing ? kMaxSealBytes : kMaxSealBytes + 4096;
+    if (it == parsed.end() || !it->is_string() || it->get_ref<const std::string&>().size() > (limit + 2) / 3 * 4) {
+      return fail(std::string(field) + " must be base64 of up to " + std::to_string(limit) + " bytes");
+    }
+    std::optional<std::string> bytes = base64::Decode(it->get_ref<const std::string&>());
+    if (!bytes || bytes->size() > limit || (!sealing && bytes->empty())) {
+      return fail(std::string(field) + " must be base64 of up to " + std::to_string(limit) + " bytes");
+    }
+    std::optional<std::string> result = sealing ? sealer_->Seal(*bytes, caller) : sealer_->Unseal(*bytes, caller);
+    std::fill(bytes->begin(), bytes->end(), '\0');
+    if (!result) {
+      return fail(sealing ? std::string("sealing failed") : std::string(kUnsealRefused));
+    }
+    Json response;
+    response["cmd"] = sealing ? "sealed" : "unsealed";
+    response[sealing ? "blob" : "data"] = base64::Encode(*result);
+    std::fill(result->begin(), result->end(), '\0');
+    return Dump(response);
   }
 
   if (cmd == "box_ping") {

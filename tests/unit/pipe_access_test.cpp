@@ -7,16 +7,19 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
 
 #include <wil/resource.h>
 
 #include <atomic>
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "check.h"
 #include "pipe_access.h"
@@ -100,16 +103,36 @@ std::optional<std::string> Request(const std::wstring& pipeName, const std::stri
   return std::string(buffer, read);
 }
 
+// This process's user as a SID string: what the server should see of us.
+std::string OwnSid() {
+  wil::unique_handle token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return {};
+  }
+  DWORD needed = 0;
+  GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed);
+  std::vector<std::byte> buffer(needed);
+  char* text = nullptr;
+  if (needed == 0 || !GetTokenInformation(token.get(), TokenUser, buffer.data(), needed, &needed) ||
+      !ConvertSidToStringSidA(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &text)) {
+    return {};
+  }
+  const wil::unique_hlocal owned(text);
+  return text;
+}
+
 // Runs a PipeServer that answers "served" to anything and counts its calls.
 struct Served {
   std::atomic<int> calls{0};
+  std::string sid;  // the last client's, as the server saw it (written before `calls` counts it)
   std::jthread thread;
   Served(const std::wstring& pipeName, const std::optional<std::wstring>& trusted) {
     // An exception out of the server ends the run (std::terminate) - loud, as it should be.
     thread = std::jthread([this, pipeName, trusted](const std::stop_token& stop) {  // NOLINT(bugprone-exception-escape)
       PipeServer server(
           pipeName,
-          [this](const std::string&) {
+          [this](const std::string&, const PipeClient& client) {
+            sid = client.sid;
             ++calls;
             return std::string("served");
           },
@@ -133,6 +156,8 @@ void TestServer() {
     CHECK(Request(base + L"-self", "{}") == "served");
     CHECK(Request(base + L"-self", "{}") == "served");  // and again: the instance is reused
     CHECK(served.calls == 2);
+    // Whose request it was, for seal/unseal: this process's user.
+    CHECK(served.sid.starts_with("S-1-") && served.sid == OwnSid());
   }
   {  // Another program is trusted; this one is a stranger - unless it is elevated.
     Served served(base + L"-other", std::wstring(kTray));

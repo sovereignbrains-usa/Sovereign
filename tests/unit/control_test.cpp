@@ -10,9 +10,11 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base64.h"
 #include "check.h"
 #include "control.h"
 #include "core.h"
@@ -1156,6 +1158,114 @@ void TestUpdateHoldsKillSwitch() {
   }
 }
 
+// Seals by tagging with the owner and reversing: enough to tell whose a blob
+// is and that the handler carries bytes both ways untouched.
+class FakeSealer final : public sovereign::service::ISealer {
+ public:
+  std::optional<std::string> Seal(std::string_view data, std::string_view owner) override {
+    if (fail) {
+      return std::nullopt;
+    }
+    std::string blob = std::string(owner) + '|';
+    blob.append(data.rbegin(), data.rend());
+    return blob;
+  }
+  std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) override {
+    const std::string prefix = std::string(owner) + '|';
+    if (!blob.starts_with(prefix)) {
+      return std::nullopt;
+    }
+    const std::string_view body = blob.substr(prefix.size());
+    return std::string(body.rbegin(), body.rend());
+  }
+  bool fail = false;
+};
+
+void TestBase64() {
+  namespace base64 = sovereign::base64;
+  // RFC 4648, section 10.
+  const std::vector<std::pair<std::string, std::string>> vectors{
+      {"", ""},         {"f", "Zg=="},         {"fo", "Zm8="},        {"foo", "Zm9v"},
+      {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"}};
+  for (const auto& [plain, encoded] : vectors) {
+    CHECK(base64::Encode(plain) == encoded);
+    CHECK(base64::Decode(encoded) == plain);
+  }
+  std::string bytes;
+  for (int i = 0; i < 256; ++i) {
+    bytes += static_cast<char>(i);
+  }
+  CHECK(base64::Decode(base64::Encode(bytes)) == bytes);
+  // Only what Encode writes: no missing padding, no URL alphabet, no spaces,
+  // no padding inside, no bits left over.
+  for (const char* bad : {"Zg=", "Zg", "Zh==", "Zm9=", "Zm9v\n", " Zm9v", "Zm=v", "Zg==Zg==", "-_8=", "====", "A==="}) {
+    CHECK(!base64::Decode(bad).has_value());
+  }
+}
+
+void TestSeal() {
+  namespace base64 = sovereign::base64;
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  const std::string owner = "S-1-5-21-1-2-3-1001";
+  const std::string secret = R"({"outbounds":[{"password":"hunter2"}]})";
+  const auto seal = [&](ControlHandler& handler, std::string_view data, std::string_view caller) {
+    return json::parse(handler.Handle(json{{"cmd", "seal"}, {"data", base64::Encode(data)}}.dump(), caller));
+  };
+  const auto unseal = [&](ControlHandler& handler, std::string_view blob, std::string_view caller) {
+    return json::parse(handler.Handle(json{{"cmd", "unseal"}, {"blob", base64::Encode(blob)}}.dump(), caller));
+  };
+
+  {
+    ControlHandler handler(nullptr, log, lastConfig);
+    CHECK(IsError(seal(handler, secret, owner), "sealing unavailable"));
+    CHECK(IsError(unseal(handler, "x", owner), "sealing unavailable"));
+  }
+
+  FakeSealer sealer;
+  std::vector<std::string> errors;
+  ControlHandler handler(
+      nullptr, log, lastConfig,
+      [&errors](const sovereign::service::CommandRecord& record) { errors.emplace_back(record.error); }, nullptr,
+      nullptr, nullptr, &sealer);
+
+  // A client whose user isn't known gets nothing sealed or opened.
+  CHECK(IsError(seal(handler, secret, ""), "whose files these are is unknown"));
+  CHECK(IsError(unseal(handler, owner + "|x", ""), "whose files these are is unknown"));
+
+  const json sealed = seal(handler, secret, owner);
+  CHECK(sealed.value("cmd", "") == "sealed");
+  const auto blob = base64::Decode(sealed.value("blob", ""));
+  CHECK(blob.has_value() && blob->starts_with(owner + "|"));
+
+  const json opened = unseal(handler, blob.value_or(""), owner);
+  CHECK(opened.value("cmd", "") == "unsealed");
+  CHECK(base64::Decode(opened.value("data", "")) == secret);
+
+  // Another user's tray, or a blob that isn't one: refused, in the words the tray tells apart.
+  CHECK(IsError(unseal(handler, blob.value_or(""), "S-1-5-21-1-2-3-1002"), std::string(ControlHandler::kUnsealRefused)));
+  CHECK(IsError(unseal(handler, "garbage", owner), std::string(ControlHandler::kUnsealRefused)));
+
+  const std::string dataError = "data must be base64 of up to " + std::to_string(ControlHandler::kMaxSealBytes) + " bytes";
+  const std::string blobError =
+      "blob must be base64 of up to " + std::to_string(ControlHandler::kMaxSealBytes + 4096) + " bytes";
+  CHECK(IsError(json::parse(handler.Handle(R"({"cmd":"seal"})", owner)), dataError));
+  CHECK(IsError(json::parse(handler.Handle(R"({"cmd":"seal","data":5})", owner)), dataError));
+  CHECK(IsError(json::parse(handler.Handle(R"({"cmd":"seal","data":"Zg"})", owner)), dataError));
+  CHECK(IsError(json::parse(handler.Handle(R"({"cmd":"unseal","blob":""})", owner)), blobError));
+  CHECK(IsError(json::parse(handler.Handle(R"({"cmd":"unseal","blob":"!!!!"})", owner)), blobError));
+  const std::string tooBig(ControlHandler::kMaxSealBytes + 1, 'a');
+  CHECK(IsError(seal(handler, tooBig, owner), dataError));
+
+  sealer.fail = true;
+  CHECK(IsError(seal(handler, secret, owner), "sealing failed"));
+
+  // What the observer (ETW) gets never carries the contents.
+  for (const std::string& error : errors) {
+    CHECK(error.find("hunter2") == std::string::npos && error.find(base64::Encode(secret)) == std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
@@ -1183,6 +1293,8 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestResumeKeepsKillSwitch();
     TestUpdateInstall();
     TestUpdateHoldsKillSwitch();
+    TestBase64();
+    TestSeal();
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;

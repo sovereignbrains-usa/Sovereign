@@ -5,6 +5,8 @@
 #include <wil/result.h>
 
 #include <array>
+#include <cstddef>
+#include <vector>
 
 #include "pipe_access.h"
 #include "protocol.h"
@@ -107,9 +109,23 @@ PipeClient QueryPipeClient(HANDLE pipe, ULONG* processId) {
   wil::unique_handle token;
   TOKEN_ELEVATION elevation{};
   DWORD returned = 0;
-  if (OpenProcessToken(process.get(), TOKEN_QUERY, &token) &&
-      GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation, &returned)) {
+  if (!OpenProcessToken(process.get(), TOKEN_QUERY, &token)) {
+    return client;
+  }
+  if (GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation, &returned)) {
     client.elevated = elevation.TokenIsElevated != 0;
+  }
+  // Whose it is: TOKEN_USER and the SID after it, in one buffer.
+  DWORD needed = 0;
+  GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed);
+  if (needed >= sizeof(TOKEN_USER) && needed <= 1024) {
+    std::vector<std::byte> buffer(needed);
+    char* text = nullptr;
+    if (GetTokenInformation(token.get(), TokenUser, buffer.data(), needed, &needed) &&
+        ConvertSidToStringSidA(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &text)) {
+      const wil::unique_hlocal owned(text);
+      client.sid = text;
+    }
   }
   return client;
 }
@@ -186,7 +202,8 @@ void PipeServer::Run(const std::stop_token& stopToken) {
     // Before reading a byte: a client that isn't allowed doesn't get to hold
     // the single instance with a half-sent message either.
     ULONG clientProcess = 0;
-    if (!IsAllowedPipeClient(QueryPipeClient(pipe.get(), &clientProcess), trustedClientImage_)) {
+    const PipeClient client = QueryPipeClient(pipe.get(), &clientProcess);
+    if (!IsAllowedPipeClient(client, trustedClientImage_)) {
       LOG_WIN32_MSG(ERROR_ACCESS_DENIED, "pipe client %lu refused: not the tray, not elevated", clientProcess);
       DisconnectNamedPipe(pipe.get());
       continue;
@@ -194,7 +211,7 @@ void PipeServer::Run(const std::stop_token& stopToken) {
 
     try {
       const std::string request = ReadMessage(pipe.get());
-      const std::string response = handler_(request);
+      const std::string response = handler_(request, client);
       WriteMessage(pipe.get(), response);
       // WriteFile-overlapped завершается, как только данные попали в буфер
       // пайпа, а не когда клиент их забрал. Без этого FlushFileBuffers

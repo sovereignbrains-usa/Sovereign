@@ -25,6 +25,7 @@
 #include "log_ring.h"
 #include "pipe_server.h"
 #include "protocol.h"
+#include "seal.h"
 #include "self_update_win.h"
 #include "trace.h"
 
@@ -80,6 +81,7 @@ class ServiceState {
   std::optional<sovereign::service::WfpKillSwitch> killSwitch;  // the handler's; holds only a path
   std::optional<sovereign::service::FileBootStore> bootStore;   // the handler's: the config started at boot
   std::optional<sovereign::service::SelfUpdate> selfUpdate;     // the handler's: update_install
+  sovereign::service::DpapiSealer sealer;                       // the handler's: seal/unseal
   std::optional<sovereign::service::ControlHandler> handler;
   std::atomic<bool> handlerReady{false};
 };
@@ -195,7 +197,7 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,
       [](const sovereign::service::CommandRecord& record) { trace::Command(record); }, &killSwitch, &bootStore,
-      &selfUpdate);
+      &selfUpdate, &state.sealer);
   state.handlerReady.store(true, std::memory_order_release);
   return handler;
 }
@@ -230,7 +232,10 @@ void RunPipeServer(const std::stop_token& stopToken, sovereign::service::Control
                    std::optional<std::wstring> trustedClientImage) {
   sovereign::service::PipeServer server(
       sovereign::ipc::kPipeName,
-      [&handler](const std::string& request) { return handler.Handle(request); }, std::move(trustedClientImage));
+      [&handler](const std::string& request, const sovereign::service::PipeClient& client) {
+        return handler.Handle(request, client.sid);
+      },
+      std::move(trustedClientImage));
   server.Run(stopToken);
 }
 

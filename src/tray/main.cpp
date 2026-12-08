@@ -60,6 +60,7 @@
 
 #include "app_rules.h"
 #include "autostart.h"
+#include "base64.h"
 #include "capture.h"
 #include "combine.h"
 #include "diagnose.h"
@@ -81,6 +82,7 @@
 #include "pipe_client.h"
 #include "profiles.h"
 #include "relay.h"
+#include "sealing.h"
 #include "settings.h"
 #include "share_links.h"
 #include "sha256.h"
@@ -692,6 +694,47 @@ std::string ServiceCall(const nlohmann::json& request, const char* successCmd) {
   return "непонятный ответ службы";
 }
 
+// Why a sealed configuration can't be read just now (settings.h).
+constexpr std::string_view kSealedWait =
+    "служба Sovereign не отвечает, а конфиги зашифрованы ею — откроются, как только ответит";
+
+// The configs at rest are sealed by the service, as SYSTEM and for this user
+// (settings.h, src/service/seal.h): the pipe's seal and unseal.
+sovereign::tray::Sealer ServiceSealer() {
+  using sovereign::tray::SealError;
+  const auto ask = [](const char* cmd, const char* field, std::string_view bytes) {
+    const nlohmann::json request = {{"cmd", cmd}, {field, sovereign::base64::Encode(bytes)}};
+    const auto response = sovereign::tray::RequestService(request.dump());
+    return response ? nlohmann::json::parse(*response, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
+  };
+  return {
+      .seal = [ask](std::string_view plain) -> std::optional<std::string> {
+        const nlohmann::json json = ask("seal", "data", plain);
+        if (sovereign::tray::Field<std::string>(json, "cmd", {}) != "sealed") {
+          return std::nullopt;  // no service, an old one, or it failed: kept in the clear for now
+        }
+        auto blob = sovereign::base64::Decode(sovereign::tray::Field<std::string>(json, "blob", {}));
+        if (!blob || blob->empty()) {
+          return std::nullopt;
+        }
+        return blob;
+      },
+      .unseal = [ask](std::string_view blob) -> std::expected<std::string, SealError> {
+        const nlohmann::json json = ask("unseal", "blob", blob);
+        const std::string cmd = sovereign::tray::Field<std::string>(json, "cmd", {});
+        if (cmd == "unsealed") {
+          if (auto data = sovereign::base64::Decode(sovereign::tray::Field<std::string>(json, "data", {}))) {
+            return std::move(*data);
+          }
+        } else if (cmd == "error" &&
+                   sovereign::tray::Field<std::string>(json, "message", {}) == sovereign::ipc::kUnsealRefused) {
+          return std::unexpected(SealError::Refused);
+        }
+        return std::unexpected(SealError::Unavailable);
+      },
+  };
+}
+
 // An up sing-tun adapter that isn't ours: another sing-box client's TUN (only
 // asked while our box isn't running, so it can't be ours). Two of them fight
 // over the default route and the machine loses its internet.
@@ -806,9 +849,12 @@ std::optional<sovereign::tray::Stats> PollStats() {
   };
 }
 
-void Execute(TrayModel& model, Action action, const std::optional<std::string>& config, bool atBoot) {
+// `noConfig`: why there's no config, if not the usual - none added or on.
+void Execute(TrayModel& model, Action action, const std::optional<std::string>& config, bool atBoot,
+             std::string_view noConfig = {}) {
   if (action == Action::Start) {
-    model.OnStartResult(StartBox(config, atBoot), TrayModel::Clock::now());
+    model.OnStartResult(!config && !noConfig.empty() ? std::string(noConfig) : StartBox(config, atBoot),
+                        TrayModel::Clock::now());
   } else if (action == Action::Stop) {
     model.OnStopResult(StopBox(), TrayModel::Clock::now());
   }
@@ -934,10 +980,12 @@ class Worker {
           settings_.relayUrl = std::move(*relay->url);
           if (settings_.relayUrl.empty()) {
             settings_.relayKey.clear();  // no address: no relay at all
+            sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);
           }
         }
         if (relay->key) {
           settings_.relayKey = std::move(*relay->key);
+          sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);  // a new one instead
         }
         if (relay->shared) {
           settings_.sharedRelay = *relay->shared;
@@ -975,19 +1023,28 @@ class Worker {
         autoPick_ = {};
         PickAutoServer();
       }
-      const auto config = EffectiveConfig();
+      KeepSealed();
+      auto config = EffectiveConfig();
       // Nothing left to run - every configuration off, every server off: the
       // box stops rather than go on with a config that isn't wanted any more.
-      if (!config && model_.WantOn()) {
+      // (Not one sealed while the service is away: it's there, it waits.)
+      if (!config && model_.WantOn() && !configsLocked_) {
         settings_.wantOn = false;
         Save();
         Execute(model_, model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
         Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
                UiPage::Subscription);
       }
-      const std::string expected = ExpectedConfigHash(config);
+      std::string expected = ExpectedConfigHash(config);
       model_.SetExpectedConfig(expected);
       const auto stats = PollStats();
+      if (configsLocked_ && stats) {
+        // The service answers again: the sealed configs open now - what it
+        // should run is them, not nothing.
+        config = EffectiveConfig();
+        expected = ExpectedConfigHash(config);
+        model_.SetExpectedConfig(expected);
+      }
       const Action action = model_.OnPoll(stats, TrayModel::Clock::now());
       // The kill switch stands before the box does, not after the steps that
       // follow its start: the tunnel comes up behind it. (The service puts
@@ -997,7 +1054,8 @@ class Worker {
         UpdateKillSwitch(stats);
         killSwitchDone = killSwitchError_.empty();
       }
-      Execute(model_, action, config, AtBoot());
+      Execute(model_, action, config, AtBoot(),
+              configsLocked_ ? std::string_view(combineError_) : std::string_view());
       SyncBoot();
       ScheduleProtectionCheck(stats);
       // The box runs this very config: its subscription hosts go through the proxy.
@@ -1149,12 +1207,23 @@ class Worker {
     std::vector<sovereign::tray::ProfileConfig> parts;
     std::vector<std::string> notes;
     std::vector<std::string> rulesFrom;
+    configsLocked_ = false;
     for (const Profile& profile : settings_.profiles) {
       if (!profile.enabled) {
         continue;
       }
       const auto dir = DirOf(profile.id);
-      const auto config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
+      std::optional<std::string> config;
+      try {
+        config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
+      } catch (const sovereign::tray::SealedLocked&) {
+        // Sealed, and the service isn't there to open it: what ran stays
+        // (nothing at a start before the service) until it answers - not a
+        // config without this one.
+        configsLocked_ = true;
+        combineError_ = std::string(kSealedWait);
+        return combined_;
+      }
       if (!config) {
         notes.push_back(profile.name + ": ещё нет конфига");
         continue;
@@ -1592,7 +1661,13 @@ class Worker {
         if (const auto dir = sovereign::tray::FindProfile(settings_.profiles, change.text) != nullptr
                                  ? DirOf(change.text)
                                  : std::nullopt) {
-          if (const auto config = sovereign::tray::LoadConfig(*dir)) {
+          std::optional<std::string> config;
+          try {
+            config = sovereign::tray::LoadConfig(*dir);
+          } catch (const sovereign::tray::SealedLocked&) {
+            Notify(L"Sovereign: правила не взяты", Widen(std::string(kSealedWait)), true, UiPage::Routing);
+          }
+          if (config) {
             const std::size_t before = r.rules.size();
             sovereign::tray::MergeRules(r.rules, sovereign::tray::ImportRules(*config));
             Notify(L"Sovereign: правила взяты", std::format(L"новых правил: {}", r.rules.size() - before), false,
@@ -1744,6 +1819,33 @@ class Worker {
     } catch (...) {
       // Still applies for this session; WIL has reported the cause.
       LOG_CAUGHT_EXCEPTION_MSG("saving tray.json failed");
+    }
+  }
+
+  // Sealing (settings.h), every round: what was sealed while the service was
+  // away opens once it answers; what's still in the clear - a tray from
+  // before sealing, a write while the service was away - gets sealed; files
+  // that won't open (another Windows' or damaged) are said, once.
+  void KeepSealed() {
+    const auto now = TrayModel::Clock::now();
+    if (!settings_.locked.empty() && now >= nextUnlock_) {
+      nextUnlock_ = now + std::chrono::seconds(5);
+      if (sovereign::tray::UnlockSettings(settings_)) {
+        Save();
+      }
+    }
+    if (sovereign::tray::PlainLeft() && now >= nextSealTry_) {
+      nextSealTry_ = now + std::chrono::seconds(30);
+      if (sovereign::tray::SealLeftovers()) {
+        Save();  // tray.json's own: the addresses, the relay key
+      }
+    }
+    if (const int refused = sovereign::tray::TakeRefused(); refused > 0) {
+      Notify(L"Sovereign: конфиги не открываются",
+             std::format(L"Зашифрованных файлов, которые не открываются: {}. Они с другой установки Windows "
+                         L"или повреждены — добавь эти подписки и конфиги заново.",
+                         refused),
+             true, UiPage::Subscription);
     }
   }
 
@@ -1967,6 +2069,10 @@ class Worker {
           break;
         }
       }
+    } catch (const sovereign::tray::SealedLocked&) {
+      state.lastFailure = TrayModel::Clock::now();  // tried again once the service answers
+      state.error = std::string(kSealedWait);
+      return false;
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("saving the subscription failed");
       state.error = "не удалось сохранить конфиг в %LOCALAPPDATA%\\Sovereign";
@@ -2018,6 +2124,11 @@ class Worker {
   // when that link is already one, that one switched on and refreshed.
   // `direct`: fetched directly whatever the way (RequestSubscription asked).
   void AddSubscription(const std::string& url, bool direct) {
+    if (!settings_.locked.empty()) {
+      // The links are sealed and not open yet: this one may be one of them.
+      Notify(L"Sovereign: подписка не добавлена", Widen(std::string(kSealedWait)), true, UiPage::Subscription);
+      return;
+    }
     if (Profile* known = sovereign::tray::FindProfile(settings_.profiles,
                                                      FindIdByUrl(url))) {
       known->enabled = true;
@@ -2075,7 +2186,13 @@ class Worker {
     // The same config pasted again: that one, not a copy of it.
     for (Profile& existing : settings_.profiles) {
       const auto dir = existing.url.empty() ? DirOf(existing.id) : std::nullopt;
-      const auto config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
+      std::optional<std::string> config;
+      try {
+        config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
+      } catch (const sovereign::tray::SealedLocked&) {
+        Notify(L"Sovereign: конфиг не загружен", Widen(std::string(kSealedWait)), true, UiPage::Subscription);
+        return;
+      }
       if (config && sovereign::tray::SameConfig(*config, text)) {
         existing.enabled = true;
         Save();
@@ -2204,6 +2321,9 @@ class Worker {
         }
         try {
           ReplaceConfig(*dir, sovereign::tray::LoadConfig(*dir), *made.config);
+        } catch (const sovereign::tray::SealedLocked&) {
+          fail("VPN на сервере встал, но " + std::string(kSealedWait));
+          return;
         } catch (...) {
           LOG_CAUGHT_EXCEPTION_MSG("saving the own server's config failed");
           fail("VPN на сервере встал, но config.json не записался в %LOCALAPPDATA%\\Sovereign");
@@ -2260,13 +2380,12 @@ class Worker {
     }
     try {
       if (const auto dir = DirOf(id)) {
-        if (const auto config = sovereign::tray::LoadConfig(*dir)) {
-          sovereign::tray::SaveHistory(sovereign::tray::DataDir(), *config);
-        }
+        sovereign::tray::ArchiveConfig(*dir);  // as it is on disk: sealed or not, nothing to open
       }
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("keeping the removed configuration failed");
     }
+    sovereign::tray::DropLocked(settings_, sovereign::tray::LockedUrlKey(id));
     ForgetProfile(id);
     delays_.clear();
     lastDelays_.clear();
@@ -2341,6 +2460,8 @@ class Worker {
           break;
         }
       }
+    } catch (const sovereign::tray::SealedLocked&) {
+      state.choiceError = std::string(kSealedWait);
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("applying the config choice failed");
       state.choiceError = "не удалось записать конфиг в %LOCALAPPDATA%\\Sovereign";
@@ -2363,6 +2484,8 @@ class Worker {
           config = sovereign::tray::LoadConfig(*dir);
         }
         state.waiting = dir && sovereign::tray::LoadPending(*dir).has_value();
+      } catch (const sovereign::tray::SealedLocked&) {
+        continue;  // as it was until the service answers - every poll, so not logged
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("reading the config failed");
         continue;
@@ -3652,7 +3775,7 @@ class Worker {
       v.lanAllowed = settings_.lanAllowed;
       v.lanDevices = lanDevices_;
       v.relayUrl = settings_.relayUrl;
-      v.relayKeySet = !settings_.relayKey.empty();
+      v.relayKeySet = !settings_.relayKey.empty() || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedRelayKey);
       v.sharedRelay = settings_.sharedRelay;
       v.killSwitchActive = killSwitchActive_;
       v.killSwitchError = killSwitchError_;
@@ -3717,6 +3840,9 @@ class Worker {
   std::map<std::string, int> brokenLists_;  // tag -> the starts it failed (DropBrokenRuleSet)
   std::int64_t rulesUpdated_ = 0;  // unix seconds of the last list downloaded
   std::string combineError_;             // why there's none
+  bool configsLocked_ = false;  // a sealed config waits for the service (Combined)
+  TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
+  TrayModel::Clock::time_point nextSealTry_{};  // and seals what's in the clear then
   std::vector<std::string> combineNotes_;
   std::string rejectedRouting_;
   std::string rejectedWhy_;
@@ -8375,6 +8501,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   }
   sovereign::tray::RefreshAutostart();
 
+  // The configurations' files and secret fields go through the service
+  // (settings.h): before anything reads them.
+  sovereign::tray::SetSealer(ServiceSealer());
   TraySettings settings;
   try {
     settings = sovereign::tray::LoadSettings();

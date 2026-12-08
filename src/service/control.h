@@ -13,6 +13,8 @@
 #include "core.h"
 #include "kill_switch.h"
 #include "log_ring.h"
+#include "seal.h"
+#include "sealing.h"
 #include "self_update.h"
 
 namespace sovereign::service {
@@ -43,7 +45,8 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // box_stats, box_logs {since}, box_urltest {tags, url?, timeout_ms?},
 // box_delays, box_exitip {tag, refresh?}, box_sites {tag, refresh?}, box_speed {tag, start?}, box_route {targets}, box_smart,
 // kill_switch {enabled, allow_lan?, lan_closed?, lan_allowed?},
-// update_install {version, installer, session, release?}.
+// update_install {version, installer, session, release?},
+// seal {data} -> sealed {blob}, unseal {blob} -> unsealed {data} (base64 both ways; seal.h).
 class ControlHandler {
  public:
   // box_urltest's limits: what one test may ask of the core.
@@ -88,9 +91,13 @@ class ControlHandler {
   // updates may be null too: update_install then answers an error. It runs
   // outside the state lock. A signed description (release) is checked again
   // there; without one, a tray from before that, it downloads a checksum.
+  //
+  // sealer may be null too: seal and unseal then answer an error. They need
+  // to know whose files they serve - Handle's `caller`, the client's SID
+  // (pipe_access.h) - and are refused without one. Outside the state lock.
   ControlHandler(ICore* core, LogRing& coreLog, std::optional<std::string>& lastConfig,
                  CommandObserver observer = {}, IKillSwitch* killSwitch = nullptr, IBootStore* boot = nullptr,
-                 IUpdateRunner* updates = nullptr);
+                 IUpdateRunner* updates = nullptr, ISealer* sealer = nullptr);
 
   // update_install's limit on the installer's path.
   static constexpr std::size_t kMaxInstallerPathBytes = 2048;
@@ -102,7 +109,12 @@ class ControlHandler {
   // its box is up, or this long.
   static constexpr std::chrono::minutes kUpdateHold{3};
 
-  std::string Handle(const std::string& request);
+  // seal's and unseal's limit, and unseal's "not this caller's" (sealing.h).
+  static constexpr std::size_t kMaxSealBytes = ipc::kMaxSealBytes;
+  static constexpr std::string_view kUnsealRefused = ipc::kUnsealRefused;
+
+  // `caller`: the SID of the client's user (PipeClient::sid); empty - unknown.
+  std::string Handle(const std::string& request, std::string_view caller = {});
 
   struct ResumeOutcome {
     bool replayed = false;  // false: no core, or no config to replay
@@ -138,7 +150,7 @@ class ControlHandler {
     std::string error;
   };
 
-  std::string Dispatch(const std::string& request, Outcome& outcome);
+  std::string Dispatch(const std::string& request, std::string_view caller, Outcome& outcome);
   // The kill switch's rules for `settings` over the running config's tunnel.
   [[nodiscard]] std::string ApplyKillSwitch(const KillSwitchSettings& settings);
 
@@ -149,6 +161,7 @@ class ControlHandler {
   IKillSwitch* killSwitch_;
   IBootStore* boot_;
   IUpdateRunner* updates_;
+  ISealer* sealer_;
   KillSwitchSettings killSettings_;  // as last applied
   bool killActive_ = false;          // filters in place
   bool bootDone_ = false;            // StartAtBoot started it, or the tray took over

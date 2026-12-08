@@ -10,6 +10,9 @@ namespace sovereign::service {
 struct PipeClient {
   std::wstring image;      // full Win32 path of its executable; empty if it could not be read
   bool elevated = false;   // its token is an elevated one (an administrator's, SYSTEM)
+  // Its token's user as a SID string ("S-1-5-21-..."): whose files seal/unseal
+  // serve (seal.h). Empty if it could not be read.
+  std::string sid;
 };
 
 // Whether the service takes requests from `client`. The pipe's DACL only keeps

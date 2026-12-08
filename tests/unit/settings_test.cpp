@@ -12,15 +12,19 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "check.h"
+#include "sealing.h"
 #include "settings.h"
 
 namespace {
@@ -227,6 +231,179 @@ void TestFiles(const fs::path& data) {
   CHECK(threw);
 }
 
+// The service's sealing, played here: up, away (not answering), or refusing
+// (a file from another Windows).
+enum class Service : std::uint8_t { Up, Away, Refuse };
+Service g_service = Service::Up;
+int g_unseals = 0;
+
+std::string Scramble(std::string_view text) {
+  std::string out(text);
+  for (char& c : out) {
+    c = static_cast<char>(c ^ 0x5A);
+  }
+  return out;
+}
+
+Sealer FakeService() {
+  return {.seal = [](std::string_view plain) -> std::optional<std::string> {
+            if (g_service != Service::Up) {
+              return std::nullopt;
+            }
+            return "FAKE" + Scramble(plain);
+          },
+          .unseal = [](std::string_view blob) -> std::expected<std::string, SealError> {
+            ++g_unseals;
+            if (g_service == Service::Away) {
+              return std::unexpected(SealError::Unavailable);
+            }
+            if (g_service == Service::Refuse || !blob.starts_with("FAKE")) {
+              return std::unexpected(SealError::Refused);
+            }
+            return Scramble(blob.substr(4));
+          }};
+}
+
+bool LoadConfigLocked(const fs::path& dir) {
+  try {
+    (void)LoadConfig(dir);
+  } catch (const SealedLocked&) {
+    return true;
+  }
+  return false;
+}
+
+// Every file under `data` - none may hold `secret` in the clear.
+bool AnywhereInClear(const fs::path& data, const std::string& secret) {
+  for (const auto& entry : fs::recursive_directory_iterator(data)) {
+    if (entry.is_regular_file() && Read(entry.path()).find(secret) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Sealing (settings.h): a tray from before it is sealed in place - files,
+// history, links, the relay key - and reads back the same; with the service
+// away the sealed waits (locked, kept verbatim through a save) and opens once
+// it answers; a write meanwhile stays in the clear until then; what never
+// opens is counted; too big for the pipe stays as it is.
+void TestSealed(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  const std::string url = "https://sub.example.com/s?token=sub-secret";
+  const std::string key = "abcdefghijkmnpqrstuvwxyz23456789abcdefgh";
+  const std::string relay = "https://fetch.example.workers.dev/";
+
+  // Before sealing: the link in the clear, the key under the user's DPAPI.
+  SetSealer({});
+  Write(data / "tray.json", R"({"wantOn":false,"profiles":[{"id":"s1","name":"S","url":")" + url +
+                                R"(","enabled":true}]})");
+  {
+    TraySettings s = LoadSettings();
+    s.relayUrl = relay;
+    s.relayKey = key;
+    SaveSettings(s);
+  }
+  const fs::path dir = ProfileDir("s1");
+  SaveConfig(dir, "CONFIG-SECRET");
+  SaveOriginal(dir, "ORIGINAL-SECRET");
+  Write(dir / "history" / "20261201-120000-000.json", "HISTORY-SECRET");
+  Write(data / "history" / "20261201-120000-000.json", "REMOVED-SECRET");
+
+  SetSealer(FakeService());
+  g_service = Service::Up;
+  {
+    const TraySettings s = LoadSettings();
+    CHECK(s.profiles.size() == 1 && s.profiles.front().url == url);
+    CHECK(s.relayUrl == relay && s.relayKey == key);  // the old key still opens
+    CHECK(PlainLeft());
+    CHECK(SealLeftovers());
+    SaveSettings(s);
+    CHECK(!PlainLeft());
+  }
+  for (const std::string& secret :
+       {url, key, std::string("CONFIG-SECRET"), std::string("ORIGINAL-SECRET"), std::string("HISTORY-SECRET"),
+        std::string("REMOVED-SECRET")}) {
+    CHECK(!AnywhereInClear(data, secret));
+  }
+  CHECK(Read(dir / "config.json").starts_with("sovereign-sealed/1\n"));
+  const auto tray = nlohmann::json::parse(Read(data / "tray.json"));
+  const std::string sealedUrl = tray["profiles"][0]["url"].get<std::string>();
+  const std::string sealedKey = tray["relay"]["key"].get<std::string>();
+  CHECK(sealedUrl.starts_with("sealed:") && sealedKey.starts_with("sealed:"));
+  {
+    const TraySettings s = LoadSettings();
+    CHECK(s.profiles.size() == 1 && s.profiles.front().url == url);
+    CHECK(s.relayKey == key && s.locked.empty());
+  }
+  CHECK(LoadConfig(dir) == std::optional<std::string>("CONFIG-SECRET"));
+  CHECK(LoadOriginal(dir) == std::optional<std::string>("ORIGINAL-SECRET"));
+  const int unseals = g_unseals;
+  CHECK(LoadConfig(dir) == std::optional<std::string>("CONFIG-SECRET"));
+  CHECK(g_unseals == unseals);  // opened once, not every poll
+
+  // The service away at the start: the sealed wait, and stay as they were.
+  SetSealer(FakeService());
+  g_service = Service::Away;
+  TraySettings away = LoadSettings();
+  CHECK(away.profiles.size() == 1 && away.profiles.front().url.empty());
+  CHECK(IsLocked(away, LockedUrlKey("s1")) && IsLocked(away, kLockedRelayKey));
+  CHECK(away.relayUrl == relay && away.relayKey.empty());
+  CHECK(LoadConfigLocked(dir));
+  SaveSettings(away);
+  {
+    const auto kept = nlohmann::json::parse(Read(data / "tray.json"));
+    CHECK(kept["profiles"][0]["url"] == sealedUrl);
+    CHECK(kept["relay"]["key"] == sealedKey);
+  }
+  CHECK(!UnlockSettings(away));
+  g_service = Service::Up;
+  CHECK(UnlockSettings(away));
+  CHECK(away.profiles.front().url == url && away.relayKey == key && away.locked.empty());
+  CHECK(LoadConfig(dir) == std::optional<std::string>("CONFIG-SECRET"));
+  DropLocked(away, kLockedRelayKey);  // none: nothing happens
+
+  // Written while it's away: in the clear, sealed once it's back.
+  g_service = Service::Away;
+  SaveConfig(dir, "NEWER-SECRET");
+  CHECK(Read(dir / "config.json") == "NEWER-SECRET");
+  CHECK(PlainLeft());
+  CHECK(!SealLeftovers());
+  g_service = Service::Up;
+  CHECK(SealLeftovers());
+  CHECK(!AnywhereInClear(data, "NEWER-SECRET"));
+  CHECK(LoadConfig(dir) == std::optional<std::string>("NEWER-SECRET"));
+
+  // A removed configuration's file goes to history as it is: sealed.
+  ArchiveConfig(dir);
+  CHECK(!AnywhereInClear(data, "NEWER-SECRET"));
+
+  // Another Windows' files: nothing, said once - not a wait.
+  SetSealer(FakeService());
+  g_service = Service::Refuse;
+  {
+    const TraySettings s = LoadSettings();
+    CHECK(s.profiles.size() == 1 && s.profiles.front().url.empty());
+    CHECK(s.locked.empty() && s.relayKey.empty());
+  }
+  CHECK(!LoadConfigLocked(dir));
+  CHECK(LoadConfig(dir) == std::nullopt);
+  CHECK(TakeRefused() >= 3);
+  CHECK(TakeRefused() == 0);
+
+  // Too big for the pipe: as it is.
+  SetSealer(FakeService());
+  g_service = Service::Up;
+  const std::string big(sovereign::ipc::kMaxSealBytes + 1, 'x');
+  SaveConfig(dir, big);
+  CHECK(Read(dir / "config.json") == big);
+  CHECK(LoadConfig(dir) == std::optional<std::string>(big));
+
+  SetSealer({});
+  fs::remove_all(data, ec);
+}
+
 }  // namespace
 
 // `--migrate <dir>`: LoadSettings on a copy of a real %LOCALAPPDATA% (<dir>
@@ -265,6 +442,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestFrom043(data);
     TestRelay(data);
     TestFiles(data);
+    TestSealed(data);
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

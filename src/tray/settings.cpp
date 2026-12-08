@@ -1,7 +1,10 @@
 #include "settings.h"
 
+#include "base64.h"
+#include "json_field.h"
 #include "log_level.h"
 #include "relay.h"
+#include "sealing.h"
 #include "share_links.h"
 
 #include <windows.h>
@@ -17,6 +20,8 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 #include <vector>
@@ -45,7 +50,199 @@ void WriteTextAtomically(const std::filesystem::path& path, const std::string& t
   THROW_IF_WIN32_BOOL_FALSE(MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING));
 }
 
+// Sealing (settings.h). A file: the header, base64 of the service's blob, a
+// newline. A tray.json field: the prefix, base64.
+constexpr std::string_view kSealedHeader = "sovereign-sealed/1\n";
+constexpr std::string_view kSealedField = "sealed:";
+constexpr std::string_view kLockedUrlPrefix = "url:";  // TraySettings::locked
+
+struct SealState {
+  Sealer sealer;  // set before any thread (SetSealer): read without the lock
+  std::mutex mutex;
+  // What each file read held on disk, and what it opened to (nullopt:
+  // refused) - the tray reads its configs every poll, the service opens
+  // each once. Only the configurations' own three files are kept.
+  std::map<std::filesystem::path, std::pair<std::string, std::optional<std::string>>> files;
+  std::map<std::string, std::string> fields;  // a field's clear text -> as stored: tray.json stays the same
+  bool plainLeft = false;
+  int refused = 0;
+};
+
+SealState& Seal() {
+  static SealState state;
+  return state;
+}
+
+bool CanSeal() { return static_cast<bool>(Seal().sealer.seal); }
+
+void MarkPlain() {
+  if (CanSeal()) {
+    const std::scoped_lock lock(Seal().mutex);
+    Seal().plainLeft = true;
+  }
+}
+
+void CountRefused() {
+  const std::scoped_lock lock(Seal().mutex);
+  ++Seal().refused;
+}
+
+// `text` sealed, as a file holds it; nullopt: not now (no service, too big).
+std::optional<std::string> SealedFile(std::string_view text) {
+  if (!CanSeal() || text.size() > ipc::kMaxSealBytes) {
+    return std::nullopt;
+  }
+  const auto blob = Seal().sealer.seal(text);
+  if (!blob || blob->empty()) {
+    return std::nullopt;
+  }
+  return std::string(kSealedHeader) + base64::Encode(*blob) + "\n";
+}
+
+// A sealed body (base64, maybe a newline after it) opened.
+std::expected<std::string, SealError> Open(std::string_view body) {
+  if (body.ends_with('\n')) {
+    body.remove_suffix(1);
+  }
+  const auto blob = base64::Decode(body);
+  if (!blob || blob->empty()) {
+    return std::unexpected(SealError::Refused);  // not ours: never opens
+  }
+  if (!Seal().sealer.unseal) {
+    return std::unexpected(SealError::Unavailable);
+  }
+  return Seal().sealer.unseal(*blob);
+}
+
+// A configuration file's text: as it is, or opened. nullopt: none, or one
+// that never opens here (counted). Throws SealedLocked: sealed, and the
+// service isn't answering.
+std::optional<std::string> ReadSecret(const std::filesystem::path& path) {
+  auto stored = ReadText(path);
+  if (!stored) {
+    return std::nullopt;
+  }
+  if (!stored->starts_with(kSealedHeader)) {
+    if (stored->size() <= ipc::kMaxSealBytes) {
+      MarkPlain();
+    }
+    return stored;
+  }
+  SealState& state = Seal();
+  {
+    const std::scoped_lock lock(state.mutex);
+    if (const auto it = state.files.find(path); it != state.files.end() && it->second.first == *stored) {
+      return it->second.second;
+    }
+  }
+  auto opened = Open(std::string_view(*stored).substr(kSealedHeader.size()));
+  if (!opened && opened.error() == SealError::Unavailable) {
+    throw SealedLocked();
+  }
+  std::optional<std::string> plain;
+  if (opened) {
+    plain = std::move(*opened);
+  } else {
+    LOG_HR_MSG(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "a sealed file doesn't open here: %ls", path.c_str());
+    CountRefused();
+  }
+  const std::scoped_lock lock(state.mutex);
+  state.files.insert_or_assign(path, std::pair(std::move(*stored), plain));
+  return plain;
+}
+
+// Written sealed; in the clear if the service doesn't seal just now (sealed
+// later: PlainLeft). `remember`: read again soon, keep it opened.
+void WriteSecret(const std::filesystem::path& path, const std::string& text, bool remember) {
+  auto sealed = SealedFile(text);
+  WriteTextAtomically(path, sealed ? *sealed : text);
+  SealState& state = Seal();
+  const std::scoped_lock lock(state.mutex);
+  if (sealed && remember) {
+    state.files.insert_or_assign(path, std::pair(std::move(*sealed), std::optional(text)));
+  } else {
+    state.files.erase(path);
+  }
+  if (!sealed && CanSeal() && text.size() <= ipc::kMaxSealBytes) {
+    state.plainLeft = true;
+  }
+}
+
+void ForgetFile(const std::filesystem::path& path) {
+  const std::scoped_lock lock(Seal().mutex);
+  Seal().files.erase(path);
+}
+
+// A tray.json field sealed; nullopt: not now.
+std::optional<std::string> SealField(const std::string& plain) {
+  SealState& state = Seal();
+  {
+    const std::scoped_lock lock(state.mutex);
+    if (const auto it = state.fields.find(plain); it != state.fields.end()) {
+      return it->second;
+    }
+  }
+  if (!CanSeal() || plain.size() > ipc::kMaxSealBytes) {
+    return std::nullopt;
+  }
+  const auto blob = state.sealer.seal(plain);
+  if (!blob || blob->empty()) {
+    return std::nullopt;
+  }
+  std::string stored = std::string(kSealedField) + base64::Encode(*blob);
+  const std::scoped_lock lock(state.mutex);
+  state.fields.insert_or_assign(plain, stored);
+  return stored;
+}
+
+// A sealed field (`stored` starts with kSealedField) opened; refusals counted.
+std::expected<std::string, SealError> OpenField(const std::string& stored) {
+  auto opened = Open(std::string_view(stored).substr(kSealedField.size()));
+  if (opened) {
+    const std::scoped_lock lock(Seal().mutex);
+    Seal().fields.insert_or_assign(*opened, stored);
+  } else if (opened.error() == SealError::Refused) {
+    LOG_HR_MSG(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "a sealed tray.json field doesn't open here");
+    CountRefused();
+  }
+  return opened;
+}
+
+const std::string* LockedValue(const TraySettings& settings, std::string_view key) {
+  const auto it = std::find_if(settings.locked.begin(), settings.locked.end(),
+                               [&](const auto& entry) { return entry.first == key; });
+  return it == settings.locked.end() ? nullptr : &it->second;
+}
+
 }  // namespace
+
+void SetSealer(Sealer sealer) {
+  SealState& state = Seal();
+  const std::scoped_lock lock(state.mutex);
+  state.sealer = std::move(sealer);
+  state.files.clear();
+  state.fields.clear();
+  state.plainLeft = static_cast<bool>(state.sealer.seal);
+  state.refused = 0;
+}
+
+bool PlainLeft() {
+  const std::scoped_lock lock(Seal().mutex);
+  return Seal().plainLeft;
+}
+
+int TakeRefused() {
+  const std::scoped_lock lock(Seal().mutex);
+  return std::exchange(Seal().refused, 0);
+}
+
+std::string LockedUrlKey(std::string_view profileId) { return std::string(kLockedUrlPrefix) + std::string(profileId); }
+
+bool IsLocked(const TraySettings& settings, std::string_view key) { return LockedValue(settings, key) != nullptr; }
+
+void DropLocked(TraySettings& settings, std::string_view key) {
+  std::erase_if(settings.locked, [&](const auto& entry) { return entry.first == key; });
+}
 
 std::filesystem::path DataDir() {
   wchar_t localAppData[MAX_PATH]{};
@@ -193,6 +390,27 @@ TraySettings LoadSettings() {
   if (profiles != json.end()) {
     settings.profiles = ProfilesFromJson(*profiles, legacyActive);
   }
+  // A subscription's address is its servers to anyone who has it: sealed.
+  bool away = false;  // the service didn't answer for one: the rest aren't asked either
+  for (Profile& profile : settings.profiles) {
+    if (!profile.url.starts_with(kSealedField)) {
+      if (!profile.url.empty()) {
+        MarkPlain();  // from before sealing: the next save seals it
+      }
+      continue;
+    }
+    std::string stored = std::exchange(profile.url, {});
+    std::expected<std::string, SealError> opened = std::unexpected(SealError::Unavailable);
+    if (!away) {
+      opened = OpenField(stored);
+    }
+    if (opened) {
+      profile.url = std::move(*opened);
+    } else if (opened.error() == SealError::Unavailable) {
+      away = true;
+      settings.locked.emplace_back(LockedUrlKey(profile.id), std::move(stored));
+    }
+  }
   if (const auto v = json.find("protocol"); v != json.end() && v->is_string()) {
     settings.protocol = v->get<std::string>();
   } else if (profiles != json.end() && profiles->is_array()) {
@@ -278,9 +496,22 @@ TraySettings LoadSettings() {
     settings.sharedRelay = v->get<bool>();
   }
   if (const auto v = json.find("relay"); v != json.end() && v->is_object()) {
-    const std::string url = v->value("url", std::string());
-    const std::string key = v->contains("key") && (*v)["key"].is_string() ? UnprotectSecret((*v)["key"].get<std::string>())
-                                                                          : std::string();
+    const std::string url = Field<std::string>(*v, "url", {});
+    const std::string stored = Field<std::string>(*v, "key", {});
+    std::string key;
+    if (stored.starts_with(kSealedField)) {
+      if (auto opened = OpenField(stored)) {
+        key = std::move(*opened);
+      } else if (opened.error() == SealError::Unavailable && IsRelayUrl(url)) {
+        settings.relayUrl = url;  // the key waits for the service (UnlockSettings)
+        settings.locked.emplace_back(std::string(kLockedRelayKey), stored);
+      }
+    } else {
+      key = UnprotectSecret(stored);  // this user's DPAPI: before sealing, or the service didn't answer
+      if (!key.empty()) {
+        MarkPlain();
+      }
+    }
     if (IsRelayUrl(url) && IsRelayKey(key)) {
       settings.relayUrl = url;
       settings.relayKey = key;
@@ -322,6 +553,18 @@ void SaveSettings(const TraySettings& settings) {
   nlohmann::json json;
   json["wantOn"] = settings.wantOn;
   json["profiles"] = ProfilesToJson(settings.profiles);
+  for (auto& entry : json["profiles"]) {
+    const std::string url = Field<std::string>(entry, "url", {});
+    if (url.empty()) {
+      if (const std::string* locked = LockedValue(settings, LockedUrlKey(Field<std::string>(entry, "id", {})))) {
+        entry["url"] = *locked;  // as it was: the service will open it
+      }
+    } else if (auto sealed = SealField(url)) {
+      entry["url"] = std::move(*sealed);
+    } else {
+      MarkPlain();
+    }
+  }
   json["protocol"] = settings.protocol;
   json["routing"] = RoutingToJson(settings.routing);
   json["appsMode"] = std::string(AppsModeName(settings.appsMode));
@@ -351,7 +594,15 @@ void SaveSettings(const TraySettings& settings) {
     json["sharedRelay"] = true;
   }
   if (!settings.relayUrl.empty() && !settings.relayKey.empty()) {
-    json["relay"] = {{"url", settings.relayUrl}, {"key", ProtectSecret(settings.relayKey)}};
+    auto key = SealField(settings.relayKey);
+    if (!key) {
+      key = ProtectSecret(settings.relayKey);  // this user's DPAPI meanwhile
+      MarkPlain();
+    }
+    json["relay"] = {{"url", settings.relayUrl}, {"key", std::move(*key)}};
+  } else if (const std::string* locked = LockedValue(settings, kLockedRelayKey);
+             locked != nullptr && !settings.relayUrl.empty()) {
+    json["relay"] = {{"url", settings.relayUrl}, {"key", *locked}};
   }
   // Names came from subscription servers: not UTF-8 must not throw.
   WriteTextAtomically(DataDir() / L"tray.json", json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
@@ -392,45 +643,54 @@ std::filesystem::path ProfileDir(const std::string& id) {
 void RemoveProfileDir(const std::string& id) {
   THROW_HR_IF(E_INVALIDARG, !IsProfileId(id));
   std::error_code ec;
-  std::filesystem::remove_all(DataDir() / L"profiles" / std::filesystem::path(id), ec);
+  const std::filesystem::path dir = DataDir() / L"profiles" / std::filesystem::path(id);
+  std::filesystem::remove_all(dir, ec);
   THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
+  const std::scoped_lock lock(Seal().mutex);
+  std::erase_if(Seal().files, [&](const auto& entry) { return entry.first.parent_path() == dir; });
 }
 
-std::optional<std::string> LoadConfig(const std::filesystem::path& dir) { return ReadText(dir / L"config.json"); }
+std::optional<std::string> LoadConfig(const std::filesystem::path& dir) { return ReadSecret(dir / L"config.json"); }
 
 void SaveConfig(const std::filesystem::path& dir, const std::string& text) {
-  WriteTextAtomically(dir / L"config.json", text);
+  WriteSecret(dir / L"config.json", text, /*remember=*/true);
 }
 
 std::optional<std::string> LoadOriginal(const std::filesystem::path& dir) {
-  return ReadText(dir / L"subscription.json");
+  return ReadSecret(dir / L"subscription.json");
 }
 
 void SaveOriginal(const std::filesystem::path& dir, const std::string& text) {
-  WriteTextAtomically(dir / L"subscription.json", text);
+  WriteSecret(dir / L"subscription.json", text, /*remember=*/true);
 }
 
 std::optional<std::string> LoadPending(const std::filesystem::path& dir) {
-  return ReadText(dir / L"subscription.new.json");
+  return ReadSecret(dir / L"subscription.new.json");
 }
 
 void SavePending(const std::filesystem::path& dir, const std::string& text) {
-  WriteTextAtomically(dir / L"subscription.new.json", text);
+  WriteSecret(dir / L"subscription.new.json", text, /*remember=*/true);
 }
 
 void ClearPending(const std::filesystem::path& dir) {
   std::error_code ec;
   std::filesystem::remove(dir / L"subscription.new.json", ec);  // no file: false, not an error
   THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
+  ForgetFile(dir / L"subscription.new.json");
 }
 
 void ClearOriginal(const std::filesystem::path& dir) {
   std::error_code ec;
   std::filesystem::remove(dir / L"subscription.json", ec);  // no file: false, not an error
   THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
+  ForgetFile(dir / L"subscription.json");
 }
 
-void SaveHistory(const std::filesystem::path& base, const std::string& text) {
+namespace {
+
+// `stored` - sealed already, or not - as base\history\<UTC time>.json; the
+// oldest beyond kHistoryKeep dropped.
+void WriteHistory(const std::filesystem::path& base, const std::string& stored) {
   const std::filesystem::path dir = base / L"history";
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
@@ -439,7 +699,7 @@ void SaveHistory(const std::filesystem::path& base, const std::string& text) {
   GetSystemTime(&now);
   WriteTextAtomically(dir / std::format(L"{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.json", now.wYear, now.wMonth, now.wDay,
                                          now.wHour, now.wMinute, now.wSecond, now.wMilliseconds),
-                      text);
+                      stored);
 
   // The names sort by time: drop the oldest. A file that won't go stays for
   // the next time.
@@ -454,4 +714,109 @@ void SaveHistory(const std::filesystem::path& base, const std::string& text) {
     std::filesystem::remove(kept[i], ec);
   }
 }
+
+}  // namespace
+
+void SaveHistory(const std::filesystem::path& base, const std::string& text) {
+  const auto sealed = SealedFile(text);
+  WriteHistory(base, sealed ? *sealed : text);
+  if (!sealed && text.size() <= ipc::kMaxSealBytes) {
+    MarkPlain();
+  }
+}
+
+void ArchiveConfig(const std::filesystem::path& dir) {
+  const auto stored = ReadText(dir / L"config.json");
+  if (!stored) {
+    return;
+  }
+  WriteHistory(DataDir(), *stored);
+  if (!stored->starts_with(kSealedHeader) && stored->size() <= ipc::kMaxSealBytes) {
+    MarkPlain();
+  }
+}
+
+bool SealLeftovers() {
+  if (!CanSeal()) {
+    return true;
+  }
+  SealState& state = Seal();
+  {
+    const std::scoped_lock lock(state.mutex);
+    state.plainLeft = false;
+  }
+  bool sealedAll = true;
+  // One file, if it's in the clear; `remember` as WriteSecret's.
+  const auto sealOne = [&](const std::filesystem::path& path, bool remember) {
+    const auto text = ReadText(path);
+    if (!text || text->starts_with(kSealedHeader) || text->size() > ipc::kMaxSealBytes) {
+      return;
+    }
+    auto sealed = SealedFile(*text);
+    if (!sealed) {
+      sealedAll = false;
+      return;
+    }
+    try {
+      WriteTextAtomically(path, *sealed);
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("sealing a configuration file failed");
+      sealedAll = false;
+      return;
+    }
+    if (remember) {
+      const std::scoped_lock lock(state.mutex);
+      state.files.insert_or_assign(path, std::pair(std::move(*sealed), std::optional(*text)));
+    }
+  };
+  const auto sealHistory = [&](const std::filesystem::path& base) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(base / L"history", ec)) {
+      if (entry.path().extension() == L".json") {
+        sealOne(entry.path(), false);
+      }
+    }
+  };
+  const std::filesystem::path data = DataDir();
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(data / L"profiles", ec)) {
+    if (!entry.is_directory(ec)) {
+      continue;
+    }
+    for (const wchar_t* name : {L"config.json", L"subscription.json", L"subscription.new.json"}) {
+      sealOne(entry.path() / name, true);
+    }
+    sealHistory(entry.path());
+  }
+  sealHistory(data);
+  if (!sealedAll) {
+    const std::scoped_lock lock(state.mutex);
+    state.plainLeft = true;
+  }
+  return sealedAll;
+}
+
+bool UnlockSettings(TraySettings& settings) {
+  bool changed = false;
+  for (auto it = settings.locked.begin(); it != settings.locked.end();) {
+    auto opened = OpenField(it->second);
+    if (!opened && opened.error() == SealError::Unavailable) {
+      break;  // still not answering: the rest wait too
+    }
+    if (opened && it->first == kLockedRelayKey) {
+      if (settings.relayKey.empty() && IsRelayUrl(settings.relayUrl) && IsRelayKey(*opened)) {
+        settings.relayKey = std::move(*opened);
+      }
+    } else if (opened && it->first.starts_with(kLockedUrlPrefix)) {
+      Profile* profile = FindProfile(settings.profiles, std::string_view(it->first).substr(kLockedUrlPrefix.size()));
+      if (profile != nullptr && profile->url.empty()) {
+        profile->url = std::move(*opened);
+      }
+    }
+    it = settings.locked.erase(it);  // opened, or refused: gone either way
+    changed = true;
+  }
+  return changed;
+}
+
 }  // namespace sovereign::tray

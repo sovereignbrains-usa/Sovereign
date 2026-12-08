@@ -3,9 +3,13 @@
 #include <cstddef>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,6 +47,46 @@ namespace sovereign::tray {
 // A tray from before profiles kept one configuration in the folder itself
 // (config.json... and "subscriptionUrl" in tray.json): LoadSettings moves it
 // into profiles\p1\ once.
+//
+// Sealed at rest: the configuration files, their history and, in tray.json,
+// a subscription's address and the relay's key. Not with this user's DPAPI -
+// anything running as the user (a stealer) opens that as easily as the tray
+// does - but by the service (src/service/seal.h): it seals as SYSTEM, bound to
+// the user, and answers only the installed tray. A file on disk:
+// "sovereign-sealed/1\n" + base64 + "\n"; a field: "sealed:" + base64. With
+// the service not answering, what's written stays in the clear (PlainLeft) and
+// is sealed once it answers; what's read waits for it (SealedLocked, locked).
+// Another Windows - a copied folder, a reinstall - can't open them at all.
+
+// What the service seals and opens through (main.cpp: the pipe). Without one
+// set - the tests - files are written and read as they are.
+enum class SealError {
+  Unavailable,  // no answer, or not now: try again
+  Refused,      // the service answered: this never opens here (another user's, another Windows', altered)
+};
+struct Sealer {
+  std::function<std::optional<std::string>(std::string_view plain)> seal;
+  std::function<std::expected<std::string, SealError>(std::string_view blob)> unseal;
+};
+// Once, before LoadSettings and before any thread; forgets what was opened.
+void SetSealer(Sealer sealer);
+
+// A sealed configuration file while the service isn't answering: thrown by
+// LoadConfig, LoadOriginal and LoadPending - it's there, not missing.
+struct SealedLocked : std::runtime_error {
+  SealedLocked() : std::runtime_error("sealed, and the service isn't answering") {}
+};
+
+// Something is in the clear that the service could seal: written while it
+// wasn't answering, or from before sealing. Set by SetSealer too - the first
+// SealLeftovers looks at everything.
+[[nodiscard]] bool PlainLeft();
+// Seals every configuration file left in the clear (tray.json's fields are
+// sealed by the next SaveSettings). false: some still are - try later.
+bool SealLeftovers();
+// How many sealed files and fields the service refused since the last call:
+// they're gone for this Windows; read as missing.
+[[nodiscard]] int TakeRefused();
 
 std::filesystem::path DataDir();  // created if missing
 // profiles\<id>\, created if missing; `id` must be IsProfileId.
@@ -98,15 +142,28 @@ struct TraySettings {
   bool lanClosed = false;
   std::vector<LanHost> lanAllowed;  // at most kMaxLanAllowed
   // The subscription relay (relay.h): with no connection up, subscriptions are
-  // fetched through it rather than directly. tray.json keeps the key
-  // encrypted for this Windows user (DPAPI); both empty = none.
+  // fetched through it rather than directly. tray.json keeps the key sealed
+  // (above), or with this user's DPAPI while the service doesn't answer;
+  // both empty = none.
   std::string relayUrl;
   std::string relayKey;
   // Sovereign's own relay (kSovereignRelayUrl) instead, when none of the user's
   // own is set: opt-in, asked about on the first subscription added with no
   // connection, or switched on in the settings.
   bool sharedRelay = false;
+  // Sealed fields the service didn't open at load (it wasn't answering), as
+  // stored, by LockedUrlKey(id) or kLockedRelayKey; their own field is empty
+  // meanwhile. SaveSettings writes them back as they were; UnlockSettings
+  // opens them.
+  std::vector<std::pair<std::string, std::string>> locked;
 };
+
+inline constexpr std::string_view kLockedRelayKey = "relay:key";
+[[nodiscard]] std::string LockedUrlKey(std::string_view profileId);
+[[nodiscard]] bool IsLocked(const TraySettings& settings, std::string_view key);
+void DropLocked(TraySettings& settings, std::string_view key);
+// Opens what the service can now; true if anything changed (save then).
+bool UnlockSettings(TraySettings& settings);
 
 // An app's remembered exe path, or null; and setting one (replacing).
 const std::string* AppPath(const TraySettings& settings, const std::string& app);
@@ -150,5 +207,9 @@ void ClearOriginal(const std::filesystem::path& dir);  // likewise: no subscript
 // `dir`\history\, dropping the oldest beyond kHistoryKeep.
 inline constexpr std::size_t kHistoryKeep = 20;
 void SaveHistory(const std::filesystem::path& dir, const std::string& text);
+// A configuration's config.json (`dir`, ProfileDir) into DataDir()\history\ as
+// it is on disk - sealed or not, opened or not: one the service can't open
+// just now isn't lost with its folder. Nothing if there is none.
+void ArchiveConfig(const std::filesystem::path& dir);
 
 }  // namespace sovereign::tray

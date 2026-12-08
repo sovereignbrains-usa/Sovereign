@@ -9781,7 +9781,7 @@ struct MainWindow::Impl {
       const auto find = std::find_if(layout.items.begin(), layout.items.end(),
                                      [](const Item& it) { return it.action == ItemAction::FindLog; });
       if (find != layout.items.end()) {
-        const Item item = *find;
+        const Item item = layout.items[static_cast<std::size_t>(find - layout.items.begin())];  // a copy: the command may relayout
         Activate(item);
       }
       return true;

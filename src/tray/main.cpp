@@ -4666,13 +4666,15 @@ void SaveConfigCopy(HWND owner, const View::ProfileView& profile, const std::wst
   }
 }
 
-// The Config page's texts as they were on disk when it opened, and the last handed over to be written, by
-// configuration: saving over a config that changed meanwhile (a refresh, "Вернуть", an edit by hand) asks.
+// The Config page's text as it was on disk when it opened, and the last handed over to be written - of the
+// one configuration whose page is open: saving over a config that changed meanwhile (a refresh, "Вернуть",
+// an edit by hand) asks. Strings alone: a global whose construction can't throw (a std::map's can, MSVC's).
 struct ConfigBase {
+  std::string id;
   std::string opened;
   std::string handed;
 };
-std::map<std::string, ConfigBase> g_configBase;
+ConfigBase g_configBase;
 
 // "Сегодня в 23:41" from FreshTime's "сегодня в 23:41": a menu's item starts with a capital.
 std::wstring Capitalized(std::wstring text) {
@@ -7021,7 +7023,7 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         break;
       }
       const std::string text = config.value_or(std::string());
-      g_configBase[profile.id] = {.opened = text, .handed = text};
+      g_configBase = {.id = profile.id, .opened = text, .handed = text};
       g_mainWindow->EditConfig(args.index, Widen(sovereign::tray::ReadableConfig(text)), {}, /*asChange=*/false);
       break;
     }
@@ -7031,18 +7033,20 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         break;  // the page says why
       }
       const auto write = [id = profile.id, text] {
-        g_configBase[id].handed = text;
+        if (g_configBase.id == id) {
+          g_configBase.handed = text;
+        }
         RequestProfileChange({.id = id, .what = ProfileChange::What::Config, .on = false, .text = text, .hours = 0});
       };
       // Changed on disk since the page opened, not by it: a refresh came, or "Вернуть", or a hand in the file.
       bool changed = false;
       try {
         const auto now = sovereign::tray::LoadConfig(sovereign::tray::ProfileDir(profile.id)).value_or(std::string());
-        const ConfigBase& base = g_configBase[profile.id];
+        const ConfigBase& base = g_configBase;
         const auto same = [&](const std::string& was) {
           return was == now || (!was.empty() && !now.empty() && sovereign::tray::SameConfig(was, now));
         };
-        changed = !same(base.opened) && !same(base.handed);
+        changed = base.id != profile.id || (!same(base.opened) && !same(base.handed));
       } catch (...) {
         changed = false;  // can't tell (sealed and the service away): the worker says if it can't write either
       }

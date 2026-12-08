@@ -541,6 +541,64 @@ int Snapshots(const std::wstring& dir) {
   });
   // A configuration's page: the first one's.
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Profile, logs, 400, 620, 96, dir + L"\\profile.png");
+  // Its Config page: the text as the editor's window would hold it (a window: drawn in its place here),
+  // as opened, typed in, written, a past version put in, broken, and too narrow for the past's words.
+  {
+    const std::vector<std::wstring> config = {
+        L"{",
+        L"  \"outbounds\": [",
+        L"    {",
+        L"      \"type\": \"vless\",",
+        L"      \"tag\": \"Германия · VLESS\",",
+        L"      \"server\": \"de.example.net\",",
+        L"      \"server_port\": 443,",
+        L"      \"uuid\": \"00000000-0000-4000-8000-000000000000\",",
+        L"      \"flow\": \"xtls-rprx-vision\",",
+        L"      \"tls\": {",
+        L"        \"enabled\": true,",
+        L"        \"server_name\": \"www.example.com\",",
+        L"        \"reality\": {\"enabled\": true, \"public_key\": \"AAAA\", \"short_id\": \"0123\"}",
+        L"      }",
+        L"    },",
+        L"    {",
+        L"      \"type\": \"hysteria2\",",
+        L"      \"tag\": \"Нидерланды · Hysteria2 — очень длинная строка, чтобы проверить прокрутку вбок\",",
+        L"      \"server\": \"nl.example.net\",",
+        L"      \"server_port\": 8443,",
+        L"      \"password\": \"example\"",
+        L"    }",
+        L"  ]",
+        L"}"};
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96, dir + L"\\config.png");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96, dir + L"\\config-dirty.png",
+                                              L"dirty");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96, dir + L"\\config-saved.png",
+                                              L"saved");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96, dir + L"\\config-note.png",
+                                              L"note:Открыта версия: вчера в 08:10");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 360, 620, 96, dir + L"\\config-360.png",
+                                              L"dirty");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 960, 700, 96, dir + L"\\config-wide.png");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96, dir + L"\\config-tip.png",
+                                              L"Каким конфиг был");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 360, 620, 96,
+                                              dir + L"\\config-360-tip.png", L"Прошлые версии конфига");
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96,
+                                              dir + L"\\config-tip-save.png", L"Проверить и записать");
+    std::vector<std::wstring> broken = config;
+    broken[6] = L"      \"server_port\": 443";  // the comma gone
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, broken, 400, 620, 96, dir + L"\\config-error.png",
+                                              L"dirty");
+    variant([&](UiContent& refused) {  // handed over, not written: the service away with the key
+      refused.profiles.front().configError =
+          L"Ключ к зашифрованным файлам у службы Sovereign, а она не отвечает — попробуй через минуту.";
+      sovereign::tray::RenderMainWindowSnapshot(refused, UiPage::Config, config, 400, 620, 96,
+                                                dir + L"\\config-refused.png", L"dirty");
+    });
+    // Its row on the configuration's page, tall enough to be in sight.
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Profile, logs, 400, 800, 96,
+                                              dir + L"\\profile-config-row.png");
+  }
   // The settings whole, one page: every group, the printer let in, an update waiting.
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Settings, logs, 400, 860, 96,
                                             dir + L"\\settings-full.png");

@@ -54,6 +54,15 @@ class MainWindow {
   // with the text in UiArgs::text and the same index; Esc drops it.
   void EditInPlace(UiCommand anchor, int index, UiCommand onEnter, const std::wstring& initial, bool digitsOnly);
 
+  // The Config page of the configuration at `index` (shown first if hidden),
+  // its text `text` in an editor over it. With asChange, `text` replaces
+  // what's in the editor as one undoable change, unsaved, with `note` saying
+  // where it's from ("Версия от …"). "Сохранить" (Ctrl+S) checks the text and
+  // sends SaveConfigText with it in UiArgs::text; the editor counts it saved
+  // once the configuration's configSaves grows, unsaved again with its
+  // configError. Leaving the page with the text unsaved asks first.
+  void EditConfig(int index, const std::wstring& text, const std::wstring& note, bool asChange);
+
   // Asks `question` on a dark card over the page (shown first if hidden), in
   // place of a MessageBox: the page under it takes no clicks or keys until
   // it's answered. Its yes button, or Enter, calls onYes; no, Esc or the
@@ -80,7 +89,9 @@ class MainWindow {
 // `tipFor`, if any: the tip shown is the first item's whose tip starts so;
 // "edit:" and a way's words: that line typed over; "vitrine:" and a script
 // ("off@0,starting!@1,on@4;4.3" - states at seconds, "!" a click on the
-// glass, then the moment drawn): the connect case mid-motion.
+// glass, then the moment drawn): the connect case mid-motion. On the Config
+// page `logs` are the config's lines (the first configuration's), and
+// "dirty", "saved" or "note:<which>" its editor's state.
 // Throws on failure, and if no tip starts so.
 void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::vector<std::wstring>& logs,
                               UINT width, UINT height, float dpi, const std::wstring& pngPath,

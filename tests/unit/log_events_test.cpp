@@ -253,7 +253,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     TestIpv6ThatIsNotThere();
     TestTheWayNamedInside();
     TestADirectSite();
-  TestNumberedSitesTogether();
+    TestNumberedSitesTogether();
     TestWhatSaysNothingOfItsOwn();
     TestPlainEvents();
     TestRepeatsFolded();

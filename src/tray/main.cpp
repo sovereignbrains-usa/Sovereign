@@ -65,6 +65,7 @@
 #include "combine.h"
 #include "diagnose.h"
 #include "config_sync.h"
+#include "config_text.h"
 #include "delays.h"
 #include "effective_config.h"
 #include "exit_ip.h"
@@ -375,6 +376,8 @@ struct View {
     std::int64_t paidTill = 0;     // the user's own say (profiles.h)
     std::string ownHost;           // set: a server of the user's own (profiles.h OwnServer), at this host
     std::optional<sovereign::tray::OwnServer> own;  // ...and how to get in; its flow is the UI thread's (OwnFlows)
+    std::string configError;       // why the Config page's text didn't get written
+    int configSaves = 0;           // the Config page's texts written (or not) so far
   };
   std::vector<ProfileView> profiles;
   // A balloon to show once: the UI shows it when noticeId changes.
@@ -450,6 +453,7 @@ struct ProfileChange {
     OwnInstallResult,  // the install went (own_flow.h): text, the client's outbounds; hours: the flow's run
     OwnServer,   // on: this config is a server of the user's own (its host taken from its servers); off: not
     OwnAdd,      // text: [user@]host[:port] - a new configuration for a server of the user's own, nothing on it yet
+    Config,      // text: config.json anew, typed on the Config page (checked there: CheckConfigText)
   };
   std::string id;
   What what = What::Enabled;
@@ -1187,6 +1191,8 @@ class Worker {
     bool edited = false;   // config.json differs from the subscription it's based on
     bool waiting = false;  // a newer subscription waits for the user's choice
     std::vector<sovereign::tray::ServerInfo> servers;  // in config.json
+    std::string configError;  // why the Config page's last text didn't get written; cleared by one that did
+    int configSaves = 0;      // the Config page's texts taken (written or not): the window's editor waits for it
   };
 
   // A configuration's folder; nullopt if it can't be made (the user's
@@ -2337,6 +2343,31 @@ class Worker {
       }
       case ProfileChange::What::OwnAdd:  // made in AddOwn, no profile of its own yet
         break;
+      case ProfileChange::What::Config: {
+        // The Config page's text: config.json from now on, the one before it in its history. A running
+        // box picks it up through its hash; its servers are listed anew on the next poll.
+        ProfileRuntime& state = runtime_[change.id];
+        ++state.configSaves;  // the window's editor hears back either way
+        const auto dir = DirOf(change.id);
+        if (!dir) {
+          state.configError = "не удалось записать конфиг в %LOCALAPPDATA%\\Sovereign";
+          return;
+        }
+        try {
+          ReplaceConfig(*dir, sovereign::tray::LoadConfig(*dir), change.text);
+          state.configError.clear();
+        } catch (const sovereign::tray::SealedLocked&) {
+          state.configError = std::string(kSealedWait);
+          return;
+        } catch (...) {
+          LOG_CAUGHT_EXCEPTION_MSG("saving the typed config failed");
+          state.configError = "не удалось записать конфиг в %LOCALAPPDATA%\\Sovereign";
+          return;
+        }
+        lastDelays_.clear();
+        delays_.clear();  // its servers may be others now: measured afresh
+        break;
+      }
       case ProfileChange::What::OwnServer:
         if (!change.on) {
           profile->own.reset();
@@ -3678,7 +3709,9 @@ class Worker {
                                 .expire = profile.expire,
                                 .paidTill = profile.paidTill,
                                 .ownHost = profile.own ? profile.own->host : std::string(),
-                                .own = profile.own};
+                                .own = profile.own,
+                                .configError = state.configError,
+                                .configSaves = state.configSaves};
         for (const auto& server : state.servers) {
           shown.servers.push_back(
               {.tag = server.tag, .label = server.label, .enabled = sovereign::tray::IsServerEnabled(profile, server.tag)});
@@ -4588,6 +4621,65 @@ void WriteSupportReport(HWND owner, const View::ProfileView& profile, const View
                             : L"Краткая версия скопирована, чат поддержки открыт — вставь её и приложи файл.",
                         NIIF_INFO);
   }
+}
+
+// The Config page's "Сохранить копию…": the text in sight, saved or not, as a file where the user says - in
+// the open, unlike config.json, which is sealed to this Windows account: a copy of the folder is no backup.
+void SaveConfigCopy(HWND owner, const View::ProfileView& profile, const std::wstring& text) {
+  std::wstring path;
+  try {
+    const auto dialog = wil::CoCreateInstance<IFileSaveDialog>(CLSID_FileSaveDialog);
+    const std::array<COMDLG_FILTERSPEC, 1> filters{{{L"Конфиг sing-box", L"*.json"}}};
+    THROW_IF_FAILED(dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data()));
+    THROW_IF_FAILED(dialog->SetDefaultExtension(L"json"));
+    THROW_IF_FAILED(dialog->SetTitle(L"Копия конфига"));
+    std::wstring name = Widen(profile.name) + L".json";
+    std::replace_if(
+        name.begin(), name.end(),
+        [](wchar_t c) { return std::wstring_view(L"\\/:*?\"<>|").find(c) != std::wstring_view::npos; }, L'_');
+    THROW_IF_FAILED(dialog->SetFileName(name.c_str()));
+    const HRESULT shownDialog = dialog->Show(owner);
+    if (shownDialog == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+      return;
+    }
+    THROW_IF_FAILED(shownDialog);
+    wil::com_ptr<IShellItem> item;
+    THROW_IF_FAILED(dialog->GetResult(&item));
+    wil::unique_cotaskmem_string chosen;
+    THROW_IF_FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen));
+    path = chosen.get();
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("the save dialog failed");
+    return;
+  }
+  std::ofstream file(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+  file << Narrow(text);
+  file.close();
+  if (g_trayIcon == nullptr) {
+    return;
+  }
+  if (file.fail()) {
+    g_trayIcon->Balloon(L"Sovereign: копия не сохранена", L"Не удалось записать " + path + L".", NIIF_WARNING);
+  } else {
+    g_trayIcon->Balloon(L"Sovereign: копия конфига сохранена",
+                        L"В ней ключи доступа к серверам открытым текстом — храни её как пароль.", NIIF_INFO);
+  }
+}
+
+// The Config page's texts as they were on disk when it opened, and the last handed over to be written, by
+// configuration: saving over a config that changed meanwhile (a refresh, "Вернуть", an edit by hand) asks.
+struct ConfigBase {
+  std::string opened;
+  std::string handed;
+};
+std::map<std::string, ConfigBase> g_configBase;
+
+// "Сегодня в 23:41" from FreshTime's "сегодня в 23:41": a menu's item starts with a capital.
+std::wstring Capitalized(std::wstring text) {
+  if (!text.empty()) {
+    CharUpperBuffW(text.data(), 1);
+  }
+  return text;
 }
 
 // A run of the checks (diagnose.h), on a thread of its own: they take
@@ -5643,6 +5735,8 @@ UiContent ContentFrom(const View& v) {
     shown.edited = profile.edited;
     shown.waiting = profile.waiting;
     shown.choiceError = Widen(profile.choiceError);
+    shown.configError = Widen(profile.configError);
+    shown.configSaves = profile.configSaves;
     shown.heldBack = profile.heldBack;
     shown.usage = Widen(sovereign::tray::UsageLine(profile.trafficUsed, profile.trafficTotal, profile.expire,
                                                    std::time(nullptr), UtcOffsetMinutes()));
@@ -6907,10 +7001,122 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::CarryOverEdits:
       RequestChoice(profile.id, ConfigChoice::CarryOver);
       break;
+    case UiCommand::OpenConfig: {  // its config.json on the Config page, laid out to be read
+      if (g_mainWindow == nullptr) {
+        break;
+      }
+      std::optional<std::string> config;
+      try {
+        config = sovereign::tray::LoadConfig(sovereign::tray::ProfileDir(profile.id));
+      } catch (const sovereign::tray::SealedLocked&) {
+        if (g_trayIcon != nullptr) {
+          g_trayIcon->Balloon(L"Sovereign: конфиг не открыт", Widen(std::string(kSealedWait)));
+        }
+        break;
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("reading the config for the editor failed");
+        if (g_trayIcon != nullptr) {
+          g_trayIcon->Balloon(L"Sovereign: конфиг не открыт", L"Не удалось прочитать его в %LOCALAPPDATA%\\Sovereign.");
+        }
+        break;
+      }
+      const std::string text = config.value_or(std::string());
+      g_configBase[profile.id] = {.opened = text, .handed = text};
+      g_mainWindow->EditConfig(args.index, Widen(sovereign::tray::ReadableConfig(text)), {}, /*asChange=*/false);
+      break;
+    }
+    case UiCommand::SaveConfigText: {  // checked by the page; written by the worker, the one before kept
+      std::string text = Narrow(args.text);
+      if (!sovereign::tray::CheckConfigText(text).ok) {
+        break;  // the page says why
+      }
+      const auto write = [id = profile.id, text] {
+        g_configBase[id].handed = text;
+        RequestProfileChange({.id = id, .what = ProfileChange::What::Config, .on = false, .text = text, .hours = 0});
+      };
+      // Changed on disk since the page opened, not by it: a refresh came, or "Вернуть", or a hand in the file.
+      bool changed = false;
+      try {
+        const auto now = sovereign::tray::LoadConfig(sovereign::tray::ProfileDir(profile.id)).value_or(std::string());
+        const ConfigBase& base = g_configBase[profile.id];
+        const auto same = [&](const std::string& was) {
+          return was == now || (!was.empty() && !now.empty() && sovereign::tray::SameConfig(was, now));
+        };
+        changed = !same(base.opened) && !same(base.handed);
+      } catch (...) {
+        changed = false;  // can't tell (sealed and the service away): the worker says if it can't write either
+      }
+      if (changed) {
+        Ask(owner,
+            {.title = L"Конфиг поменялся, пока шли правки",
+             .text = L"Его обновила подписка или изменили не здесь. Записать твой текст поверх? Тот, что сейчас, "
+                     L"останется в «Прошлых версиях».",
+             .yes = L"Записать мой",
+             .tone = sovereign::tray::UiQuestion::Tone::Warning,
+             .glyph = L"\xE7BA"},  // Warning
+            write);
+      } else {
+        write();
+      }
+      break;
+    }
+    case UiCommand::PastConfigs: {  // what it was before the last writes: one, picked, put on the page
+      if (g_mainWindow == nullptr) {
+        break;
+      }
+      std::vector<std::filesystem::path> files;
+      try {
+        files = sovereign::tray::ListHistory(sovereign::tray::ProfileDir(profile.id));
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("listing the config's history failed");
+      }
+      std::vector<std::wstring> names;
+      std::vector<std::filesystem::path> paths;
+      for (const auto& file : files) {
+        if (const auto when = sovereign::tray::HistoryTime(file.filename().wstring())) {
+          names.push_back(Capitalized(FreshTime(*when)));
+          paths.push_back(file);
+        }
+      }
+      std::vector<std::size_t> labels;
+      if (names.empty()) {
+        names.emplace_back(L"Прошлых версий пока нет — они появятся после сохранений и обновлений");
+        labels.push_back(0);
+      }
+      const auto picked = PickFromMenu(owner, args.anchor, names, -1, {}, labels);
+      if (!picked || *picked >= paths.size()) {
+        break;
+      }
+      std::optional<std::string> past;
+      try {
+        past = sovereign::tray::LoadPast(paths[*picked]);
+      } catch (const sovereign::tray::SealedLocked&) {
+        if (g_trayIcon != nullptr) {
+          g_trayIcon->Balloon(L"Sovereign: версия не открыта", Widen(std::string(kSealedWait)));
+        }
+        break;
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("reading a past config failed");
+      }
+      if (!past) {
+        if (g_trayIcon != nullptr) {
+          g_trayIcon->Balloon(L"Sovereign: версия не открыта", L"Её файла больше нет или он не читается.");
+        }
+        break;
+      }
+      g_mainWindow->EditConfig(args.index, Widen(sovereign::tray::ReadableConfig(*past)),
+                               L"Открыта версия: " + FreshTime(*sovereign::tray::HistoryTime(paths[*picked].filename().wstring())),
+                               /*asChange=*/true);
+      break;
+    }
+    case UiCommand::ExportConfig:
+      SaveConfigCopy(owner, profile, args.text);
+      break;
     case UiCommand::RevertConfig:
       Ask(owner,
           {.title = L"Вернуть конфиг к подписке?",
-           .text = L"Он станет таким, каким пришёл. Твои правки не пропадут: нынешний сохранится в истории.",
+           .text = L"Он станет таким, каким пришёл. Твои правки не пропадут: нынешний останется в «Прошлых версиях» "
+                   L"конфига.",
            .yes = L"Вернуть",
            .glyph = L"\xE7A7"},  // Undo
           [id = profile.id] { RequestChoice(id, ConfigChoice::Revert); });
@@ -7811,6 +8017,10 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::KeepConfig:
     case UiCommand::CarryOverEdits:
     case UiCommand::RevertConfig:
+    case UiCommand::OpenConfig:
+    case UiCommand::SaveConfigText:
+    case UiCommand::PastConfigs:
+    case UiCommand::ExportConfig:
       if (args.index >= 0 && static_cast<std::size_t>(args.index) < view.profiles.size()) {
         OnProfileCommand(owner, command, args, view.profiles[static_cast<std::size_t>(args.index)], view);
       }

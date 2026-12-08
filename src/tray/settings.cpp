@@ -725,6 +725,24 @@ void SaveHistory(const std::filesystem::path& base, const std::string& text) {
   }
 }
 
+std::vector<std::filesystem::path> ListHistory(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> files;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir / L"history", ec)) {
+    if (entry.path().extension() == L".json") {
+      files.push_back(entry.path());
+    }
+  }
+  std::sort(files.rbegin(), files.rend());  // the names sort by time
+  return files;
+}
+
+std::optional<std::string> LoadPast(const std::filesystem::path& path) {
+  auto text = ReadSecret(path);
+  ForgetFile(path);
+  return text;
+}
+
 void ArchiveConfig(const std::filesystem::path& dir) {
   const auto stored = ReadText(dir / L"config.json");
   if (!stored) {

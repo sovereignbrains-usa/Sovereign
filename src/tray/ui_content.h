@@ -179,6 +179,8 @@ struct UiProfile {
   std::wstring period;     // "каждые 12 ч (как советует сервер)"
   std::wstring error;      // why the last refresh failed
   bool edited = false;     // config.json has edits of the user's own (config_sync.h)
+  std::wstring configError;  // why the Config page's text wasn't written
+  int configSaves = 0;       // how many times it was: the editor's text is on disk once this grows
   bool waiting = false;    // a newer subscription waits for the user's choice
   std::wstring choiceError;
   std::vector<std::wstring> mergeNotes;  // where carrying the edits over met the subscription's changes
@@ -483,8 +485,9 @@ struct UiContent {
 
 // The window's pages: the overview, and the ones it opens (back with Esc).
 // Profile: one configuration's page, opened from the list on Subscription.
-// Routing: where traffic goes and DNS - the per-app list too.
-enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing };
+// Routing: where traffic goes and DNS - the per-app list too. Config: a
+// configuration's config.json, edited (MainWindow::EditConfig).
+enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config };
 inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to Settings
 
 enum class UiCommand : std::uint8_t {
@@ -549,6 +552,10 @@ enum class UiCommand : std::uint8_t {
   KeepConfig,        // the edited config stays
   CarryOverEdits,    // the edits, merged into the waiting subscription
   RevertConfig,      // the config back to the subscription as it arrived
+  OpenConfig,        // its config.json on the Config page
+  SaveConfigText,    // text: config.json as typed there, checked (config_text.h)
+  PastConfigs,       // anchor: the menu of its config.json's past versions - one picked goes into the editor
+  ExportConfig,      // text: the editor's text, saved where the user says
   ToggleExitIp,        // show or hide the exit's address
   ToggleDelayDetails,  // the servers' latency in full, or one rounded figure
   ToggleRouteDetails,  // the routing board: the scheme alone, or with what goes each way now and the counts

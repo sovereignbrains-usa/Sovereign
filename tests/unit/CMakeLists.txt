@@ -239,6 +239,11 @@ target_link_libraries(unit-log-events PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-log-events)
 add_test(NAME unit-log-events COMMAND unit-log-events)
 
+add_executable(unit-config-text config_text_test.cpp check.h)
+target_link_libraries(unit-config-text PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-config-text)
+add_test(NAME unit-config-text COMMAND unit-config-text)
+
 # gocore-stub.dll: sovereign-gocore.dll's C ABI with no Go runtime behind it, so
 # GoCore's C++ side runs under ASan too (why the real DLL can't: issue #9).
 add_library(gocore-stub SHARED gocore_stub.cpp)

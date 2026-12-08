@@ -5,9 +5,11 @@
 #include <d2d1.h>
 #include <dwmapi.h>
 #include <dwrite_3.h>
+#include <richedit.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <uxtheme.h>
 #include <wincodec.h>
 
 #include <wil/com.h>
@@ -39,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include "config_text.h"
 #include "diagnostics.h"
 #include "flags.h"
 #include "icons.h"
@@ -110,6 +113,8 @@ constexpr UINT_PTR kFlowTimer = 5;   // the routing scheme's traffic runs (MainW
 constexpr UINT kFlowFrameMs = 40;    // its frames: the dots go 10 px a second, 25 a second is smooth
 constexpr UINT_PTR kLidTimer = 4;    // the kill switch's lid lifted (ItemAction::LiftLid): it shuts again after this
 constexpr UINT kLidUpMs = 5000;
+constexpr UINT_PTR kCodeTimer = 6;   // the Config page's text checked: this long after the last key
+constexpr UINT kCodeCheckMs = 500;
 constexpr UINT kPanFrameMs = 16;
 constexpr float kPanStill = 10;
 constexpr ULONGLONG kPanHoldMs = 300;
@@ -118,6 +123,7 @@ constexpr ULONGLONG kPanHoldMs = 300;
 // The edit box typed in lost the focus: keep what's in it (posted - the box
 // can't be destroyed inside its own message).
 constexpr UINT kEndEditMessage = WM_APP + 41;
+constexpr UINT kCodeKeyMessage = WM_APP + 42;  // wParam: a key the Config page's text left to the page (Esc)
 
 constexpr UINT kLogMenuCopy = 1;
 constexpr UINT kLogMenuCopyAll = 2;
@@ -280,6 +286,8 @@ enum class Kind : std::uint8_t {
   FlowRow,       // a row of "Свой сервер": a dot (index: own_flow.h OwnMark), the title, what it means wrapped
                  // under it, a value on the right (text2); a Command: a switch on the right, no dot (`checked`: on)
   FlowLog,       // the server's last lines, monospaced on a dark plate
+  CodeBox,       // the Config page's text: a window of its own lies over it (Layout::codeBox); a snapshot,
+                 // having none, draws the lines it would show (text)
 };
 
 // A server's latency at its head's (Choice) right edge, as wide as its figure (PlaceHead).
@@ -453,6 +461,7 @@ struct Layout {
   float viewTop = 0;        // the scrolling viewport, in window DIPs
   float viewBottom = 0;
   std::optional<D2D1_RECT_F> logBox;
+  std::optional<D2D1_RECT_F> codeBox;  // the Config page's text: where its window lies
   std::optional<D2D1_RECT_F> glow;  // the main screen's switch: a light behind it, under it all (DrawBackdrop)
   float boardLeft = 0;              // the routing scheme's ways, left to right: a site is typed across them
   float boardRight = 0;
@@ -821,6 +830,33 @@ struct LogState {
   UiPage back = UiPage::Overview;  // where the log's "Назад" leads: the routing board's "ещё N" opened it from there
 };
 
+// What the Config page's layout shows of its editor (the text itself is a window over Layout::codeBox).
+struct ConfigState {
+  bool dirty = false;     // typed in since it was opened or written
+  bool saved = false;     // written, nothing typed since
+  std::wstring error;     // what the check says is wrong, with the line; empty: it's a config
+  std::wstring note;      // a past version is in it: which, and how to get one's own back
+  std::wstring preview;   // a snapshot's: the lines the window would show
+};
+
+std::string Utf8Of(std::wstring_view text) {
+  std::string utf8;
+  if (text.empty()) {
+    return utf8;
+  }
+  const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (n > 0) {
+    utf8.resize(static_cast<std::size_t>(n));
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), utf8.data(), n, nullptr, nullptr);
+  }
+  return utf8;
+}
+
+// The check's verdict as the page says it: "Строка 12: …"; empty for a config.
+std::wstring CheckWords(const ConfigTextCheck& check) {
+  return check.ok ? std::wstring() : check.line > 0 ? std::format(L"Строка {}: {}", check.line, check.error) : check.error;
+}
+
 // What a paint depends on besides the layout.
 struct Interaction {
   int hover = -1;
@@ -1035,6 +1071,7 @@ bool AnyWaiting(const UiContent& c) {
 UiPage BackOf(UiPage page, UiPage logFrom = UiPage::Overview) {
   switch (page) {
     case UiPage::Profile: return UiPage::Subscription;
+    case UiPage::Config: return UiPage::Profile;  // the configuration it's the text of
     case UiPage::Logs: return logFrom;  // the board's "ещё N" opened it: back to the board, not round by the overview
     default: return UiPage::Overview;  // the routing and the log too: the title bar's keys open them
   }
@@ -1256,6 +1293,10 @@ class Painter {
     captionWrap_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
     mono_ = MakeFormat(L"Consolas", 12.5f);
     monoWrap_ = MakeFormat(L"Consolas", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
+    code_ = MakeFormat(L"Consolas", 13);  // the editor's (FontCode), from the top as it shows its text
+    code_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    const DWRITE_TRIMMING cut{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};  // cut at the edge, no "…"
+    code_->SetTrimming(&cut, nullptr);
     trailing_ = MakeFormat(Text(), 12.5f);
     trailing_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     pill_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -1283,10 +1324,11 @@ class Painter {
   // The layout of `page` in a client area of `width` x `height` DIPs, the
   // page scrolled by `scroll` (clamped here).
   Layout Build(const UiContent& c, UiPage page, const std::string& profile, float width, float height, float& scroll,
-               const LogState& logState) const {
+               const LogState& logState, const ConfigState& config = ConfigState{}) const {
     Layout l;
-    // The log takes a wide window whole: its lines are long.
-    const float pageWidth = std::min(page == UiPage::Logs ? width : kMaxPage, std::max(280.0f, width - 2 * kPad));
+    // The log and the config take a wide window whole: their lines are long.
+    const bool wide = page == UiPage::Logs || page == UiPage::Config;
+    const float pageWidth = std::min(wide ? width : kMaxPage, std::max(280.0f, width - 2 * kPad));
     const float x0 = std::max(kPad, (width - pageWidth) / 2);
     const float x1 = x0 + pageWidth;
     l.viewTop = kCaption;  // the page scrolls under our title bar
@@ -1305,6 +1347,7 @@ class Painter {
       case UiPage::Settings: y = Settings(l, c, x0, x1, y); break;
       case UiPage::Profile: y = ProfilePage(l, c, profile, x0, x1, y, nameWhole); break;
       case UiPage::Routing: y = Routing(l, c, x0, x1, y); break;
+      case UiPage::Config: y = ConfigPage(l, c, profile, config, x0, x1, y, height); break;
     }
     l.contentHeight = y + kPad - l.viewTop;  // from under our title bar, as the viewport
 
@@ -1317,6 +1360,10 @@ class Painter {
     if (l.logBox) {
       l.logBox->top -= scroll;
       l.logBox->bottom -= scroll;
+    }
+    if (l.codeBox) {
+      l.codeBox->top -= scroll;
+      l.codeBox->bottom -= scroll;
     }
     if (l.glow) {
       l.glow->top -= scroll;
@@ -1660,7 +1707,8 @@ class Painter {
         return std::min(left, right) + bleed >= 20 - 0.5f;
       }
       case Kind::Banner:
-      case Kind::LogBox: return true;  // not on a card's lines: a card of its own, or the page's
+      case Kind::LogBox:
+      case Kind::CodeBox: return true;  // not on a card's lines: a card of its own, or the page's
       default: return left >= 20 - 0.5f && right >= 20 - 0.5f;
     }
   }
@@ -1670,16 +1718,16 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 50> kNames = {
+    static constexpr std::array<const wchar_t*, 51> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
         L"Check",    L"Segment",  L"Chip",     L"App",      L"Log",      L"Hint",   L"Value",   L"Meter",  L"Tag",
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
-        L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog"};
+        L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
-    static_assert(kNames.size() == static_cast<std::size_t>(Kind::FlowLog) + 1);
+    static_assert(kNames.size() == static_cast<std::size_t>(Kind::CodeBox) + 1);
     std::wstring out;
     for (std::size_t i = 0; i < l.items.size(); ++i) {
       const Item& it = l.items[i];
@@ -2202,6 +2250,12 @@ class Painter {
                 L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи "
                 L"на сайт или программу — подсветится её путь. Нажми — перенести или убрать."};
       case UiPage::Logs: return {L"Журнал", {}};
+      case UiPage::Config: {
+        // No "?": its tip would fall under the text's window; the line under the text says it instead.
+        const auto found =
+            std::find_if(c.profiles.begin(), c.profiles.end(), [&](const UiProfile& p) { return p.id == profile; });
+        return {found == c.profiles.end() ? std::wstring(L"Конфиг") : L"Конфиг · " + found->name, {}};
+      }
       case UiPage::Settings:
         return {L"Настройки",
                 L"Крестик закрывает клиент совсем, чёрточка прячет окно в трей. Подключение остаётся и после "
@@ -4463,7 +4517,6 @@ class Painter {
       const std::vector<std::pair<const wchar_t*, std::wstring>> fields = {
           {L"Обновлена", p.failed ? std::wstring(L"не удалась") : p.updated},
           {L"Откуда", p.host.empty() ? std::wstring(L"—") : p.host},
-          {L"Конфиг", p.edited ? L"с твоими правками" : L"без правок, как в подписке"},
       };
       const float h = static_cast<float>(fields.size()) * kRow;
       l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
@@ -4512,7 +4565,7 @@ class Painter {
       if (p.edited || p.waiting) {
         Item revert =
             CommandItem(Kind::Button, {x0, y, x1, y + kButton}, L"Как в подписке", kGlyphUndo, UiCommand::RevertConfig, index);
-        revert.tip = L"Вернуть конфиг из подписки; твой останется в истории";
+        revert.tip = L"Вернуть конфиг из подписки; твой останется в «Прошлых версиях» конфига";
         l.items.push_back(std::move(revert));
         y += kButton + 8;
       }
@@ -4531,19 +4584,25 @@ class Painter {
     }
     y += kButton + kGap + 4;
 
-    // A chain (combine.h): its servers connect through another configuration's.
+    // A chain (combine.h): its servers connect through another configuration's; under it, the config's
+    // text (the Config page).
     {
-      Item via = CommandItem(Kind::ValueRow, {x0, y, x1, y + kRow}, L"Подключаться через", nullptr,
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + 2 * kRow}));
+      Item via = CommandItem(Kind::ValueRow, {x0 + 4, y + 2, x1 - 4, y + kRow - 2}, L"Подключаться через", nullptr,
                              UiCommand::ChooseVia, index);
       via.detail = p.via.empty() ? std::wstring(L"напрямую") : p.via;
-      l.items.push_back(Make(Kind::Card, via.rect));
-      via.rect = {x0 + 4, via.rect.top + 2, x1 - 4, via.rect.bottom - 2};
       l.items.push_back(std::move(via));
       HintAfter(l, L"Подключаться через", body_.get(), x0 + 20, x1 - 120, y + kRow / 2,
                 L"Напрямую — серверы этой конфигурации видят твой настоящий IP. Через другую твою конфигурацию — "
                 L"они видят адрес её сервера, а не твой: для сервисов, которым не хочется показывать себя.\n\n"
                 L"Если та конфигурация выключена или удалена, серверы этой не подключаются вовсе — не напрямую.");
-      y += kRow + 6;
+      l.items.push_back(Make(Kind::Divider, {x0 + 20, y + kRow, x1 - 20, y + kRow + 1}));
+      Item text = CommandItem(Kind::ValueRow, {x0 + 4, y + kRow + 2, x1 - 4, y + 2 * kRow - 2}, L"Конфиг", nullptr,
+                              UiCommand::OpenConfig, index);
+      text.detail = !p.subscription ? std::wstring(L"JSON") : p.edited ? L"с твоими правками" : L"как в подписке";
+      text.tip = L"Текст конфига: поправить, вернуть прошлую версию, сохранить копию";
+      l.items.push_back(std::move(text));
+      y += 2 * kRow + 6;
       if (p.viaBroken) {
         y = Paragraph(l, Kind::ErrorText, L"«" + p.via + L"» выключена или удалена — серверы этой конфигурации не работают.",
                       x0, x1, y) + 6;
@@ -4599,7 +4658,7 @@ class Painter {
     const float right = x1 - 16;
     const wchar_t* explain = L"В конфиге есть твои правки, поэтому он не заменён сам — пока работает прежний. "
                              L"Перенести: твои правки лягут поверх новой версии. Что бы ты ни выбрал, "
-                             L"прежний конфиг сохранится в папке history.";
+                             L"прежний конфиг останется в «Прошлых версиях» конфига.";
     const float textHeight = TextHeight(explain, wrap_.get(), right - left);
     const bool inRow = right - left >= 3 * 150 + 2 * 12;
     const float buttons = inRow ? kButton : 3 * kButton + 2 * 8;
@@ -5197,6 +5256,69 @@ class Painter {
     l.items.push_back(
         CommandItem(Kind::Button, {half + 4, y, x1, y + kButton}, L"Файл exe…", kGlyphFile, UiCommand::AddExe));
     return y + kButton;
+  }
+
+  // A configuration's text (08.12.2026): "Прошлые версии" and "Сохранить копию…" on the left of the keys' row,
+  // "Сохранить" on its right; the text in a card filling the window - an editor's window lies over it
+  // (Layout::codeBox, Impl's Code); under it, what's wrong with the text, or what's going on with it.
+  float ConfigPage(Layout& l, const UiContent& c, const std::string& id, const ConfigState& s, float x0, float x1,
+                   float y, float height) const {
+    const auto found = std::find_if(c.profiles.begin(), c.profiles.end(), [&](const UiProfile& p) { return p.id == id; });
+    if (found == c.profiles.end()) {
+      l.items.push_back(Make(Kind::Muted, {x0, y, x1, y + 24}, L"Её больше нет."));
+      return y + 24;
+    }
+    const int index = static_cast<int>(found - c.profiles.begin());
+    const float titleTop = y - 1;  // the keys of 36 on the row of kButton's line, as the log's
+    y += kButton + kGap;
+
+    const std::wstring saveText = L"Сохранить";
+    const float saveWidth = std::ceil(TextWidth(saveText, body_.get())) + 26 + 32;
+    Item save = CommandItem(Kind::AccentButton, {x1 - saveWidth, titleTop, x1, titleTop + 36}, saveText, kGlyphCheck,
+                            UiCommand::SaveConfigText, index);
+    save.enabled = s.dirty;
+    save.tip = L"Проверить и записать (Ctrl+S)";
+    l.items.push_back(std::move(save));
+    const std::wstring pastText = L"Прошлые версии";
+    const float pastWidth = std::ceil(TextWidth(pastText, body_.get())) + 26 + 32;
+    const bool pastWhole = pastWidth + 8 + 36 + 8 + saveWidth <= x1 - x0;  // else its icon, as the copy's
+    Item past = CommandItem(pastWhole ? Kind::Button : Kind::IconButton,
+                            {x0, titleTop, x0 + (pastWhole ? pastWidth : 36.0f), titleTop + 36}, pastText, kGlyphClock,
+                            UiCommand::PastConfigs, index);
+    // The tips here one line each: over their keys then, not under them on the editor's window, which hides them.
+    past.tip = pastWhole ? L"Каким конфиг был до сохранений и обновлений" : L"Прошлые версии конфига";
+    const float copyLeft = past.rect.right + 8;
+    l.items.push_back(std::move(past));
+    Item copy = CommandItem(Kind::IconButton, {copyLeft, titleTop, copyLeft + 36, titleTop + 36}, L"Сохранить копию…",
+                            kGlyphDownload, UiCommand::ExportConfig, index);
+    copy.tip = L"Сохранить копию в файл";
+    l.items.push_back(std::move(copy));
+
+    // Under the text, one line of what's up with it: what's wrong first, then what was done to it.
+    Kind kind = Kind::Caption;
+    std::wstring status;
+    if (!s.error.empty()) {  // the text's, or why it wasn't written (CodeHeard): till it's typed in again
+      kind = Kind::ErrorText;
+      status = s.error;
+    } else if (!s.note.empty() && s.dirty) {
+      status = s.note + L" · «Сохранить» — оставить её, Ctrl+Z — вернуть свой текст";
+    } else if (s.dirty) {
+      status = L"Правки не сохранены · Ctrl+S — сохранить, Esc — назад";
+    } else if (s.saved) {
+      status = L"Сохранено · прежний текст — в «Прошлых версиях»";
+    } else {
+      status = L"Из конфига берутся серверы (outbounds); маршруты и DNS задаёт Sovereign · Ctrl+S — сохранить";
+    }
+    const float indent = kind == Kind::ErrorText ? 28.0f : 0.0f;
+    const float statusHeight = std::max(
+        20.0f, TextHeight(status, kind == Kind::Caption ? captionWrap_.get() : wrap_.get(), x1 - x0 - 4 - indent));
+    const float bottom = std::max(y + 160, height - kPad - statusHeight - 8);
+    Item card = Make(Kind::Card, {x0, y, x1, bottom});
+    card.verdict = kind == Kind::ErrorText ? 3 : 0;
+    l.items.push_back(std::move(card));
+    l.items.push_back(Make(Kind::CodeBox, {x0, y, x1, bottom}, s.preview));
+    l.codeBox = D2D1_RECT_F{x0 + 8, y + 8, x1 - 8, bottom - 8};
+    return Paragraph(l, kind, status, x0 + 4, x1, bottom + 8);
   }
 
   // The log (logs-concept.html, variant A): the search on top with pause, copy and "⋯" (save, how much the
@@ -6674,6 +6796,9 @@ class Painter {
         break;
       }
       case Kind::LogBox: break;  // DrawLog
+      case Kind::CodeBox:  // live, the editor's window covers it; a snapshot draws the lines it would show
+        k.Text(it.text, code_.get(), {r.left + 8 + 4, r.top + 8 + 1, r.right - 8 - 4, r.bottom - 8}, primary);
+        break;
     }
   }
 
@@ -7516,6 +7641,7 @@ class Painter {
   wil::com_ptr<IDWriteTextFormat> wrap_;
   wil::com_ptr<IDWriteTextFormat> captionWrap_;
   wil::com_ptr<IDWriteTextFormat> mono_;
+  wil::com_ptr<IDWriteTextFormat> code_;
   wil::com_ptr<IDWriteTextFormat> monoWrap_;
   wil::com_ptr<IDWriteTextFormat> trailing_;  // a result on a row's right, cut with "…"
   wil::com_ptr<IDWriteTextFormat> hint_;      // the "?" of a hint
@@ -8290,7 +8416,8 @@ struct MainWindow::Impl {
     content.serverFolds = serverFolds;
     content.question = question;
     const std::optional<D2D1_RECT_F> wasLog = layout.logBox;
-    layout = painter.Build(content, page, openProfile, size.width, size.height, scroll, state);
+    layout = painter.Build(content, page, openProfile, size.width, size.height, scroll, state,
+                           ConfigState{code.dirty, code.saved, code.error, code.note, {}});
     // The card came under the list (a row picked): the rows stay where they were on the screen, not
     // pushed up by it - the bottom no longer followed. It went: at the bottom again, followed again.
     if (wasLog && layout.logBox && std::abs(wasLog->top - layout.logBox->top) < 0.5f) {
@@ -8321,6 +8448,7 @@ struct MainWindow::Impl {
       in.focus = -1;
     }
     KickFlow();  // the scheme's traffic on the routing page in full, or stopped
+    PlaceCode();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
 
@@ -8669,6 +8797,9 @@ struct MainWindow::Impl {
 
   void Go(UiPage p) {
     EndEdit(true);
+    if (page == UiPage::Config && p != UiPage::Config && !LeaveCode(p)) {
+      return;  // asked first: the text isn't saved
+    }
     // A configuration opened from anywhere: the list's tab is the one it is on, so "Назад" lands by it;
     // back from it, the one it is on now (its "Мой сервер" switched there).
     if (p == UiPage::Profile || (p == UiPage::Subscription && page == UiPage::Profile)) {
@@ -8800,6 +8931,10 @@ struct MainWindow::Impl {
         return;
       case ItemAction::Command: break;
     }
+    if (item.command == UiCommand::SaveConfigText) {  // the page's own text: checked here, handed over by SaveCode
+      SaveCode();
+      return;
+    }
     if (item.command == UiCommand::ToggleKillSwitch && lidUp) {  // turned: the lid shuts over it again
       lidUp = false;
       KillTimer(hwnd, kLidTimer);
@@ -8814,6 +8949,9 @@ struct MainWindow::Impl {
     ClientToScreen(hwnd, &anchor);
     args.anchor = anchor;
     const bool addKey = item.kind == Kind::Chip && !item.glyph.empty();  // an add key: the keys roll back after it
+    if (item.command == UiCommand::ExportConfig) {
+      args.text = CodeText();  // what's on the page, saved or not
+    }
     if (item.command == UiCommand::TestDelays && content.canTestDelays) {
       reorderAfterTest = true;  // asked for and started: its end re-sorts the servers (Update)
     }
@@ -9379,6 +9517,436 @@ struct MainWindow::Impl {
     return DefSubclassProc(box, message, wParam, lParam);
   }
 
+  // The Config page's text (08.12.2026): a RichEdit (Msftedit) over the page's card (Layout::codeBox), there
+  // while the page is up and no question is over it. Plain text with its own undo; checked a moment after the
+  // last key (kCodeTimer) and on Ctrl+S, which hands it to the tray (UiCommand::SaveConfigText) - on disk once
+  // the configuration's configSaves grows past what it was then.
+  struct Code {
+    wil::unique_hwnd box;
+    wil::unique_hfont font;
+    std::string profile;     // whose
+    bool dirty = false;      // typed in since it was opened or written
+    bool saved = false;      // written, nothing typed since
+    int saves = -1;          // its configSaves when handed over; -1: nothing handed over
+    std::wstring error;      // what the check says, with the line
+    std::wstring note;       // a past version put in: which
+    std::optional<UiPage> leaveTo;  // "Сохранить" on leaving: where to, once it's written
+    bool loading = false;    // the text being put in, not typed
+    bool shown = false;
+    bool hadFocus = false;   // the window deactivated with the caret in it: back in it on return
+    RECT placed{};
+  };
+  Code code;
+
+  int CodeIndex() const {
+    const auto found = std::find_if(content.profiles.begin(), content.profiles.end(),
+                                    [&](const UiProfile& p) { return p.id == code.profile; });
+    return found == content.profiles.end() ? -1 : static_cast<int>(found - content.profiles.begin());
+  }
+
+  void MakeCode() {
+    if (code.box) {
+      return;
+    }
+    static const HMODULE richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (richEdit == nullptr) {
+      return;
+    }
+    code.box.reset(CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+                                   WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
+                                       ES_NOHIDESEL,
+                                   0, 0, 0, 0, hwnd, nullptr, instance, nullptr));
+    if (!code.box) {
+      return;
+    }
+    HWND box = code.box.get();
+    SendMessageW(box, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0);  // while it's empty, or it's refused
+    SendMessageW(box, EM_EXLIMITTEXT, 0, 8 << 20);  // CheckConfigText says no past 4 MB: in words, not cut off
+    SendMessageW(box, EM_SETTARGETDEVICE, 0, 1);    // a line is a line: no wrapping
+    SendMessageW(box, EM_SETBKGNDCOLOR, 0, ui::kCardColor);
+    SendMessageW(box, EM_SETUNDOLIMIT, 1000, 0);
+    SendMessageW(box, EM_SETEVENTMASK, 0, ENM_CHANGE);
+    SetWindowTheme(box, L"DarkMode_Explorer", nullptr);  // its scroll bars dark, as the menus (main.cpp ForceDark)
+    FontCode();
+    SetWindowSubclass(box, CodeProc, 2, reinterpret_cast<DWORD_PTR>(this));
+  }
+
+  // Consolas at the window's DPI, in the page's ink, a step off the card's edges.
+  void FontCode() {
+    if (!code.box) {
+      return;
+    }
+    HWND box = code.box.get();
+    const UINT dpi = Dpi();
+    code.loading = true;
+    code.font.reset(CreateFontW(-Scale(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas"));
+    SendMessageW(box, WM_SETFONT, reinterpret_cast<WPARAM>(code.font.get()), FALSE);
+    CHARFORMAT2W ink{};
+    ink.cbSize = sizeof ink;
+    ink.dwMask = CFM_COLOR;
+    ink.crTextColor = ui::kPrimaryText;
+    SendMessageW(box, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&ink));
+    SendMessageW(box, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&ink));
+    SendMessageW(box, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(4, dpi), Scale(4, dpi)));
+    code.loading = false;
+  }
+
+  // Its text, lines ending in \n (RichEdit ends a paragraph with \r).
+  std::wstring CodeText() const {
+    if (!code.box) {
+      return {};
+    }
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    const LRESULT count = SendMessageW(code.box.get(), EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0);
+    if (count <= 0) {
+      return {};
+    }
+    std::wstring raw(static_cast<std::size_t>(count) + 1, L'\0');
+    GETTEXTEX get{};
+    get.cb = static_cast<DWORD>(raw.size() * sizeof(wchar_t));
+    get.flags = GT_DEFAULT;
+    get.codepage = 1200;
+    const LRESULT got =
+        SendMessageW(code.box.get(), EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get), reinterpret_cast<LPARAM>(raw.data()));
+    raw.resize(static_cast<std::size_t>(std::clamp<LRESULT>(got, 0, count)));
+    std::wstring text;
+    text.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] != L'\r') {
+        text += raw[i];
+      } else {
+        text += L'\n';
+        if (i + 1 < raw.size() && raw[i + 1] == L'\n') {
+          ++i;
+        }
+      }
+    }
+    return text;
+  }
+
+  // `text` in it: as it opens (no undo back past it, not typed), or as a change (one Ctrl+Z takes it back).
+  void PutCode(std::wstring_view text, bool asChange) {
+    HWND box = code.box.get();
+    std::wstring lines;
+    lines.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+      if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') {
+        continue;
+      }
+      lines += text[i] == L'\n' ? L'\r' : text[i];
+    }
+    code.loading = true;
+    if (asChange) {
+      SendMessageW(box, EM_SETSEL, 0, -1);
+      SendMessageW(box, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(lines.c_str()));
+    } else {
+      SetWindowTextW(box, lines.c_str());
+      SendMessageW(box, EM_EMPTYUNDOBUFFER, 0, 0);
+      SendMessageW(box, EM_SETMODIFY, FALSE, 0);
+    }
+    SendMessageW(box, EM_SETSEL, 0, 0);
+    SendMessageW(box, WM_VSCROLL, SB_TOP, 0);
+    SendMessageW(box, WM_HSCROLL, SB_LEFT, 0);
+    code.loading = false;
+  }
+
+  // MainWindow::EditConfig: the page of `id`'s text; with asChange, `text` replaces what's in it, undoably.
+  void OpenCode(const std::string& id, std::wstring_view text, std::wstring note, bool asChange) {
+    if (code.box && code.profile != id) {
+      DropCode();
+    }
+    if (!code.box || !asChange) {
+      MakeCode();
+      if (!code.box) {
+        return;
+      }
+      code.profile = id;
+      code.dirty = code.saved = false;
+      code.saves = -1;
+      code.error.clear();
+      code.note.clear();
+      code.leaveTo.reset();
+      PutCode(text, false);
+    }
+    if (asChange) {
+      PutCode(text, true);
+      code.note = std::move(note);
+      code.dirty = true;
+      code.saved = false;
+      code.error = CheckWords(CheckConfigText(Utf8Of(text)));
+    }
+    openProfile = id;
+    Go(UiPage::Config);
+    if (code.shown) {
+      SetFocus(code.box.get());
+    }
+  }
+
+  // The page left: the window goes, and its text with it - the config's keys are in it.
+  void DropCode() {
+    KillTimer(hwnd, kCodeTimer);
+    const bool focused = code.box && GetFocus() == code.box.get();
+    if (code.box) {
+      code.loading = true;
+      SetWindowTextW(code.box.get(), L"");
+      SendMessageW(code.box.get(), EM_EMPTYUNDOBUFFER, 0, 0);
+    }
+    code = Code{};
+    if (focused) {
+      SetFocus(hwnd);
+    }
+  }
+
+  // Over the page's card while the page is up and nothing is asked; out of sight otherwise.
+  void PlaceCode() {
+    if (!code.box) {
+      return;
+    }
+    HWND box = code.box.get();
+    const UINT dpi = Dpi();
+    RECT at{};
+    if (page == UiPage::Config && layout.codeBox && !question) {
+      const D2D1_RECT_F r = *layout.codeBox;
+      at = {Scale(r.left, dpi), Scale(std::max(r.top, layout.viewTop), dpi), Scale(r.right, dpi), Scale(r.bottom, dpi)};
+    }
+    if (at.right - at.left < 1 || at.bottom - at.top < 1) {
+      if (code.shown) {
+        if (GetFocus() == box) {
+          SetFocus(hwnd);
+        }
+        ShowWindow(box, SW_HIDE);
+        code.shown = false;
+      }
+      return;
+    }
+    if (!code.shown || !EqualRect(&at, &code.placed)) {
+      SetWindowPos(box, nullptr, at.left, at.top, at.right - at.left, at.bottom - at.top,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      code.placed = at;
+      code.shown = true;
+    }
+  }
+
+  // Typed in: unsaved now; checked once the keys rest.
+  void CodeChanged() {
+    if (code.loading || SendMessageW(code.box.get(), EM_GETMODIFY, 0, 0) == 0) {
+      return;
+    }
+    const bool news = !code.dirty || code.saved;
+    code.dirty = true;
+    code.saved = false;
+    code.leaveTo.reset();
+    SetTimer(hwnd, kCodeTimer, kCodeCheckMs, nullptr);
+    if (news) {
+      Relayout();
+    }
+  }
+
+  void CheckCode() {
+    KillTimer(hwnd, kCodeTimer);
+    if (!code.box) {
+      return;
+    }
+    if (std::wstring error = CheckWords(CheckConfigText(Utf8Of(CodeText()))); error != code.error) {
+      code.error = std::move(error);
+      Relayout();
+    }
+  }
+
+  // Ctrl+S, "Сохранить": checked; a config, handed to the tray to write; not, the caret where it breaks.
+  bool SaveCode() {
+    const int index = CodeIndex();
+    if (!code.box || index < 0) {
+      return false;
+    }
+    HWND box = code.box.get();
+    KillTimer(hwnd, kCodeTimer);
+    code.leaveTo.reset();  // saved from the page: it stays (LeaveCode sets it after)
+    std::wstring text = CodeText();
+    const ConfigTextCheck check = CheckConfigText(Utf8Of(text));
+    if (!check.ok) {
+      code.error = CheckWords(check);
+      if (check.line > 0) {
+        const LRESULT start = SendMessageW(box, EM_LINEINDEX, check.line - 1, 0);
+        if (start >= 0) {
+          const LRESULT length = SendMessageW(box, EM_LINELENGTH, static_cast<WPARAM>(start), 0);
+          const auto column = std::clamp<LRESULT>(static_cast<LRESULT>(check.column) - 1, 0, std::max<LRESULT>(0, length));
+          CHARRANGE caret{static_cast<LONG>(start + column), static_cast<LONG>(start + column)};
+          SendMessageW(box, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+          SendMessageW(box, EM_SCROLLCARET, 0, 0);
+        }
+      }
+      Relayout();
+      if (code.shown) {
+        SetFocus(box);
+      }
+      return false;
+    }
+    code.error.clear();
+    code.saves = content.profiles[static_cast<std::size_t>(index)].configSaves;
+    SendMessageW(box, EM_SETMODIFY, FALSE, 0);  // typed past this: still unsaved when it's written
+    UiArgs args;
+    args.index = index;
+    args.owner = hwnd;
+    args.text = std::move(text);
+    onCommand(UiCommand::SaveConfigText, args);
+    Relayout();
+    return true;
+  }
+
+  // The tray's news: what was handed over is written (or why not). Where "Сохранить" on leaving goes then.
+  std::optional<UiPage> CodeHeard() {
+    const int index = CodeIndex();
+    if (!code.box || code.saves < 0 || index < 0) {
+      return std::nullopt;
+    }
+    const UiProfile& p = content.profiles[static_cast<std::size_t>(index)];
+    if (p.configSaves <= code.saves) {
+      return std::nullopt;
+    }
+    code.saves = -1;
+    const auto leaveTo = std::exchange(code.leaveTo, std::nullopt);
+    if (!p.configError.empty()) {  // shown here only, the page's line: gone with the editor or the next keys
+      code.dirty = true;
+      code.saved = false;
+      code.error = p.configError;
+      SendMessageW(code.box.get(), EM_SETMODIFY, TRUE, 0);
+      return std::nullopt;
+    }
+    const bool typed = SendMessageW(code.box.get(), EM_GETMODIFY, 0, 0) != 0;
+    code.dirty = typed;
+    code.saved = !typed;
+    code.note.clear();
+    return typed ? std::nullopt : leaveTo;
+  }
+
+  // Leaving the page with the text unsaved: asked first; "Отмена" stays.
+  bool LeaveCode(UiPage to) {
+    if (!code.dirty) {
+      DropCode();
+      return true;
+    }
+    UiQuestion q;
+    q.title = L"Правки в конфиге не сохранены";
+    q.text = L"Сохранить их перед тем, как уйти? «Не сохранять» — конфиг останется прежним.";
+    q.yes = L"Сохранить";
+    q.other = L"Не сохранять";
+    q.tone = UiQuestion::Tone::Warning;
+    Ask(
+        std::move(q),
+        [this, to] {
+          if (SaveCode()) {
+            code.leaveTo = to;  // once it's written (CodeHeard): a refusal keeps the text in sight
+          }
+        },
+        [this, to] {
+          DropCode();
+          Go(to);
+        });
+    return false;
+  }
+
+  // A right click in the text: the editing keys, in words.
+  void CodeMenu(LPARAM lParam) {
+    HWND box = code.box.get();
+    POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (at.x == -1 && at.y == -1) {  // the menu key: at the caret
+      GetCaretPos(&at);
+      ClientToScreen(box, &at);
+    }
+    wil::unique_hmenu menu(CreatePopupMenu());
+    if (!menu) {
+      return;
+    }
+    CHARRANGE sel{};
+    SendMessageW(box, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&sel));
+    const auto flags = [](bool can) { return can ? MF_STRING : MF_STRING | MF_GRAYED; };
+    const bool some = sel.cpMax > sel.cpMin;
+    AppendMenuW(menu.get(), flags(SendMessageW(box, EM_CANUNDO, 0, 0) != 0), 1, L"Отменить\tCtrl+Z");
+    AppendMenuW(menu.get(), flags(SendMessageW(box, EM_CANREDO, 0, 0) != 0), 2, L"Вернуть\tCtrl+Y");
+    AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu.get(), flags(some), 3, L"Вырезать\tCtrl+X");
+    AppendMenuW(menu.get(), flags(some), 4, L"Копировать\tCtrl+C");
+    AppendMenuW(menu.get(), flags(SendMessageW(box, EM_CANPASTE, CF_UNICODETEXT, 0) != 0), 5, L"Вставить\tCtrl+V");
+    AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu.get(), MF_STRING, 6, L"Выделить всё\tCtrl+A");
+    const auto command = static_cast<UINT>(
+        TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, nullptr));
+    switch (command) {
+      case 1: SendMessageW(box, EM_UNDO, 0, 0); break;
+      case 2: SendMessageW(box, EM_REDO, 0, 0); break;
+      case 3: SendMessageW(box, WM_CUT, 0, 0); break;
+      case 4: SendMessageW(box, WM_COPY, 0, 0); break;
+      case 5: SendMessageW(box, WM_PASTE, 0, 0); break;
+      case 6: SendMessageW(box, EM_SETSEL, 0, -1); break;
+      default: break;
+    }
+  }
+
+  // Enter: the new line indented as this one, a step more after "{" or "[".
+  void CodeNewLine() {
+    HWND box = code.box.get();
+    CHARRANGE sel{};
+    SendMessageW(box, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&sel));
+    const LRESULT line = SendMessageW(box, EM_EXLINEFROMCHAR, 0, sel.cpMin);
+    const LRESULT start = SendMessageW(box, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
+    std::wstring before;
+    if (start >= 0 && sel.cpMin > start) {
+      before.assign(static_cast<std::size_t>(sel.cpMin - start) + 1, L'\0');
+      TEXTRANGEW range{{static_cast<LONG>(start), sel.cpMin}, before.data()};
+      before.resize(static_cast<std::size_t>(
+          std::max<LRESULT>(0, SendMessageW(box, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range)))));
+    }
+    const std::size_t spaces = std::min(before.find_first_not_of(L' '), before.size());
+    const std::size_t last = before.find_last_not_of(L' ');
+    const bool opens = last != std::wstring::npos && (before[last] == L'{' || before[last] == L'[');
+    const std::wstring next = L"\r" + std::wstring(spaces + (opens ? 2 : 0), L' ');
+    SendMessageW(box, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(next.c_str()));
+  }
+
+  static LRESULT CALLBACK CodeProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
+    auto* self = reinterpret_cast<Impl*>(data);  // NOLINT(performance-no-int-to-ptr) - the subclass's reference data
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    switch (message) {
+      case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+          PostMessageW(self->hwnd, kCodeKeyMessage, VK_ESCAPE, 0);  // the page goes: not from inside its window
+          return 0;
+        }
+        if (ctrl && !alt && wParam == 'S') {
+          self->SaveCode();
+          return 0;
+        }
+        if (wParam == VK_TAB && !ctrl && !alt) {
+          if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+            SendMessageW(box, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"  "));  // two spaces, as the JSON's steps
+          }
+          return 0;
+        }
+        if (wParam == VK_RETURN && !ctrl && !alt) {
+          self->CodeNewLine();
+          return 0;
+        }
+        break;
+      case WM_CHAR:
+        if (wParam == VK_ESCAPE || wParam == VK_TAB || wParam == VK_RETURN || wParam == 0x13) {  // 0x13: Ctrl+S
+          return 0;  // done on its key, no beep and no second time
+        }
+        break;
+      case WM_CONTEXTMENU:
+        self->CodeMenu(lParam);
+        return 0;
+      case WM_NCDESTROY:
+        RemoveWindowSubclass(box, CodeProc, 2);
+        break;
+      default:
+        break;
+    }
+    return DefSubclassProc(box, message, wParam, lParam);
+  }
+
   LRESULT Handle(HWND w, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
       case WM_PAINT: {
@@ -9466,6 +10034,7 @@ struct MainWindow::Impl {
       painter.ForgetIcons();
         SetWindowPos(w, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                      suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        FontCode();
         Relayout();
         return 0;
       }
@@ -9544,6 +10113,10 @@ struct MainWindow::Impl {
           KillTimer(w, kLidTimer);
           lidUp = false;
           Relayout();
+          return 0;
+        }
+        if (wParam == kCodeTimer) {
+          CheckCode();
           return 0;
         }
         if (wParam == kTipTimer) {
@@ -9699,9 +10272,23 @@ struct MainWindow::Impl {
         if (LOWORD(wParam) == WA_INACTIVE) {
           StopPan();
           deactivatedAt = GetTickCount64();
+          code.hadFocus = code.box && GetFocus() == code.box.get();
+        } else if (HIWORD(wParam) == 0 && code.hadFocus && code.shown) {
+          SetFocus(code.box.get());  // back to the window: back in the config's text, where the caret was
+          return 0;
         }
         return DefWindowProcW(w, message, wParam, lParam);
+      case kCodeKeyMessage:
+        if (page == UiPage::Config) {
+          Go(BackOf(page, logFrom));
+        }
+        return 0;
       case WM_COMMAND:
+        if (HIWORD(wParam) == EN_CHANGE && code.box &&
+            reinterpret_cast<HWND>(lParam) == code.box.get()) {  // NOLINT(performance-no-int-to-ptr) - the control's window
+          CodeChanged();
+          return 0;
+        }
         // The log's search box: the rows follow what's typed.
         if (HIWORD(wParam) == EN_CHANGE && edit.box && edit.search &&
             reinterpret_cast<HWND>(lParam) == edit.box.get()) {  // NOLINT(performance-no-int-to-ptr) - the control's window
@@ -9776,6 +10363,10 @@ struct MainWindow::Impl {
     }
     if (ctrl && key >= '1' && key < '1' + kUiPageCount) {
       Go(static_cast<UiPage>(key - '1'));
+      return true;
+    }
+    if (page == UiPage::Config && ctrl && key == 'S') {  // the text not in focus: saved all the same
+      SaveCode();
       return true;
     }
     const bool onLog = page == UiPage::Logs && layout.logBox;
@@ -9943,7 +10534,7 @@ void MainWindow::Toggle() {
   if (IsVisible() && inFront) {
     Hide();
   } else {
-    Show(IsVisible() ? m.page : UiPage::Overview);
+    Show(IsVisible() || m.code.dirty ? m.page : UiPage::Overview);  // unsaved config text: back to it
   }
 }
 
@@ -9975,9 +10566,27 @@ void MainWindow::Update(const UiContent& content) {
   if (m.log.SetWays(WaysOf(content))) {
     m.log.Rebuild(!m.log.follow || m.log.HasSelection());  // a server's name or place changed: the rows say it now
   }
+  if (m.code.box && m.CodeIndex() < 0) {
+    m.DropCode();  // its configuration removed: its text with it ("Её больше нет.")
+  }
+  if (const std::optional<UiPage> leave = m.CodeHeard()) {
+    m.Go(*leave);  // "Сохранить" on leaving, and it's written
+    return;
+  }
   if (IsVisible()) {
     m.Relayout();
   }
+}
+
+void MainWindow::EditConfig(int index, const std::wstring& text, const std::wstring& note, bool asChange) {
+  Impl& m = *impl_;
+  if (index < 0 || static_cast<std::size_t>(index) >= m.content.profiles.size()) {
+    return;
+  }
+  if (!IsVisible()) {
+    Show(m.page);
+  }
+  m.OpenCode(m.content.profiles[static_cast<std::size_t>(index)].id, text, note, asChange);
 }
 
 void MainWindow::EditInPlace(UiCommand anchor, int index, UiCommand onEnter, const std::wstring& initial,
@@ -10055,8 +10664,31 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   float scroll = 0;
   const float scale = 96.0f / dpi;
   const std::string profile = content.profiles.empty() ? std::string() : content.profiles.front().id;
+  // The Config page: `logs` are its text, drawn where the editor's window would be; "dirty", "saved"
+  // and "note:<which>" are the editor's states (a note is a past version put in: unsaved).
+  ConfigState config;
+  constexpr std::wstring_view kNotePrefix = L"note:";
+  if (page == UiPage::Config) {
+    for (const std::wstring& line : logs) {
+      config.preview += config.preview.empty() ? line : L"\n" + line;
+    }
+    config.error = CheckWords(CheckConfigText(Utf8Of(config.preview)));
+    const auto shown = std::find_if(content.profiles.begin(), content.profiles.end(),
+                                    [&](const UiProfile& p) { return p.id == profile; });
+    if (config.error.empty() && shown != content.profiles.end()) {  // a write refused, as CodeHeard puts it
+      config.error = shown->configError;
+    }
+    config.dirty = tipFor == L"dirty" || tipFor.starts_with(kNotePrefix);
+    config.saved = tipFor == L"saved";
+    if (tipFor.starts_with(kNotePrefix)) {
+      config.note = tipFor.substr(kNotePrefix.size());
+    }
+    if (config.dirty || config.saved) {
+      tipFor = {};
+    }
+  }
   const Layout layout = painter.Build(content, page, profile, static_cast<float>(width) * scale,
-                                      static_cast<float>(height) * scale, scroll, state);
+                                      static_cast<float>(height) * scale, scroll, state, config);
   if (layout.logBox) {  // at the newest, as the window follows them
     log.scroll = std::max(0.0f, log.Height() - (layout.logBox->bottom - layout.logBox->top));
   }

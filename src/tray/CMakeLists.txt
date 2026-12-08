@@ -6,7 +6,7 @@ enable_language(RC)
 # protocol_choice_test, log_lines_test, delays_test, update_test,
 # config_sync_test, exit_ip_test, log_level_test, share_links_test,
 # import_formats_test, qr_codes_test, profiles_test, effective_config_test,
-# log_events_test).
+# log_events_test, config_text_test).
 add_library(sovereign_tray_lib STATIC
   tray_model.cpp
   tray_model.h
@@ -20,6 +20,8 @@ add_library(sovereign_tray_lib STATIC
   log_lines.h
   log_events.cpp
   log_events.h
+  config_text.cpp
+  config_text.h
   cache_file.cpp
   cache_file.h
   effective_config.cpp
@@ -86,7 +88,7 @@ add_library(sovereign_tray_ui STATIC
   ui_style.h
 )
 target_include_directories(sovereign_tray_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(sovereign_tray_ui PUBLIC sovereign_tray_lib sovereign_common user32 gdi32 comctl32 ole32 shell32 shlwapi d2d1 dxguid dwrite dwmapi shcore windowscodecs)
+target_link_libraries(sovereign_tray_ui PUBLIC sovereign_tray_lib sovereign_common user32 gdi32 comctl32 ole32 shell32 shlwapi d2d1 dxguid dwrite dwmapi shcore windowscodecs uxtheme)
 
 # Pictures to read QR codes from: the clipboard, image files (WIC), the screen -
 # linked by the tray and by tests/unit's capture test.

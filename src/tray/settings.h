@@ -207,6 +207,11 @@ void ClearOriginal(const std::filesystem::path& dir);  // likewise: no subscript
 // `dir`\history\, dropping the oldest beyond kHistoryKeep.
 inline constexpr std::size_t kHistoryKeep = 20;
 void SaveHistory(const std::filesystem::path& dir, const std::string& text);
+// `dir`\history\'s files, newest first.
+[[nodiscard]] std::vector<std::filesystem::path> ListHistory(const std::filesystem::path& dir);
+// One of them opened - read once, not kept opened like config.json; nullopt
+// if it's gone or never opens here. Throws SealedLocked like LoadConfig.
+[[nodiscard]] std::optional<std::string> LoadPast(const std::filesystem::path& path);
 // A configuration's config.json (`dir`, ProfileDir) into DataDir()\history\ as
 // it is on disk - sealed or not, opened or not: one the service can't open
 // just now isn't lost with its folder. Nothing if there is none.

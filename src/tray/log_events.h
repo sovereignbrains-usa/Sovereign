@@ -47,4 +47,12 @@ struct LogEvent {
 // a folded one "19:22:40  ERROR  ×766 outbound/...".
 LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways);
 
+// The line as the log's card shows it under "Подробнее": the time, the level
+// and the message as the core wrote it, without the "[3712645 1ms]" of the
+// connection before it and the service's "×766" (the card counts itself).
+std::wstring ReadableLine(std::wstring_view line);
+
+// The line's time to the second, "19:22:40"; empty: none.
+std::wstring LineClock(std::wstring_view line);
+
 }  // namespace sovereign::tray

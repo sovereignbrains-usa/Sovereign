@@ -672,4 +672,31 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
   return event;
 }
 
+std::wstring ReadableLine(std::wstring_view line) {
+  std::wstring head;
+  std::wstring_view message = line;
+  if (line.size() >= 17 && line[2] == L':' && line[8] == L' ' && line[9] == L' ') {
+    head = std::wstring(line.substr(0, 17));
+    message = line.substr(17);
+  }
+  message = Trim(message);
+  if (Starts(message, L"×") && message.size() > 2 && message[1] >= L'0' && message[1] <= L'9') {
+    std::size_t end = 1;
+    while (end < message.size() && message[end] >= L'0' && message[end] <= L'9') {
+      ++end;
+    }
+    if (end < message.size() && message[end] == L' ') {
+      message = Trim(message.substr(end + 1));
+    }
+  }
+  return head + std::wstring(StripContext(message));
+}
+
+std::wstring LineClock(std::wstring_view line) {
+  if (line.size() >= 8 && line[2] == L':' && line[5] == L':' && line[0] != L'-') {
+    return std::wstring(line.substr(0, 8));
+  }
+  return {};
+}
+
 }  // namespace sovereign::tray

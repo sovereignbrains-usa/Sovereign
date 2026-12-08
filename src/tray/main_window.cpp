@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -124,6 +125,10 @@ constexpr UINT kLogMenuSelectAll = 3;
 constexpr UINT kLogMenuSave = 4;
 constexpr UINT kLogMenuClear = 5;
 constexpr UINT kLogMenuLevel = 6;  // the "⋯" key's: how much the core writes (UiCommand::ChooseLogLevel)
+constexpr UINT kLogMenuOnly = 7;   // "Только такие" / "Все записи"
+constexpr UINT kLogMenuServer = 8;  // "Показать сервер"
+constexpr UINT kLogMenuSaveAll = 9;  // the whole log, while what's shown is narrowed
+constexpr UINT kLogMenuWay = 20;   // + a bucket (kBucketDirect...): the site that way, a rule for it
 
 // A right-click menu's items, on anything but the log (ItemMenu).
 constexpr UINT kMenuOpen = 101;
@@ -307,6 +312,8 @@ enum class ItemAction : std::uint8_t {
   LogOnly,     // the selected row's lines one by one, nothing else; or back to all
   RouteLog,    // the routing board's "ещё N": the log of the sites that went that way (index: bucket)
   LogServer,   // the servers' page, for the selected row's server
+  LogRaw,      // the card's "Подробнее": the core's line shown or hidden (the window's own)
+  LogSite,     // the card's "Направить…": the selected site's way, a rule for it
   ToggleMore,  // the configurations' relay fold, folded or not (the window's own)
   ToggleAdd,   // the configurations' "+": the add keys rolled out or put away (the window's own)
   ProfileTab,  // the configurations' tab (index: 0 subscriptions, 1 own servers; the window's own)
@@ -484,6 +491,14 @@ bool InLogFilter(const LogEvent& event, int filter) {
   }
 }
 
+// The site a row is about, to send another way (its title: log_events.h LogEvent::route); null: none.
+const std::wstring* SiteOf(const LogEvent& event) {
+  return event.topic == LogTopic::Site && event.route != LogRoute::None && !event.title.empty() &&
+                 event.title.find(L' ') == std::wstring::npos
+             ? &event.title
+             : nullptr;
+}
+
 // `what` in `text`, as a person reads it: case aside ("YouTube", "youtube").
 bool HasText(std::wstring_view text, std::wstring_view what) {
   if (what.empty()) {
@@ -543,6 +558,11 @@ struct LogView {
   bool follow = true;   // stays at the bottom as lines come
   int anchor = -1;      // -1: no selection
   int caret = -1;
+  // The line the card shows: the caret row's newest when it was picked, kept while the row is - its kind's
+  // later lines don't swap it under the reader (Pin). -1: none yet.
+  int pinned = -1;
+  int pinnedRow = -1;
+  std::vector<std::wstring> order;  // the rows' kinds as last built, top down (kinds together only)
   bool barHot = false;  // the pointer on the scrollbar, or dragging it: drawn wider
   std::optional<D2D1_POINT_2F> pan;  // the middle button's scrolling: where it was pressed
 
@@ -572,7 +592,56 @@ struct LogView {
     for (int& line : shown) {
       line -= static_cast<int>(n);  // a row's line gone: below 0, its row found again by its kind
     }
+    pinned = pinned >= static_cast<int>(n) ? pinned - static_cast<int>(n) : -1;
   }
+
+  // The line the card shows for the caret's row: the one it showed while the row is the same and
+  // that line still of it; else the row's newest.
+  int Pin() {
+    if (!HasSelection()) {
+      pinned = pinnedRow = -1;
+      return -1;
+    }
+    const int newest = shown[static_cast<std::size_t>(caret)];
+    const bool same = pinnedRow == caret && pinned >= 0 && static_cast<std::size_t>(pinned) < events.size() &&
+                      (only.empty() ? events[static_cast<std::size_t>(pinned)].key == Event(caret).key : pinned == newest);
+    if (!same) {
+      pinned = newest;
+      pinnedRow = caret;
+    }
+    return pinned;
+  }
+
+  // The lines of the selected rows (`selectedOnly`) or of all shown, oldest first: a row of kinds
+  // together brings all of its kind's that the filter and the search let through.
+  std::vector<int> LinesOf(bool selectedOnly) const {
+    std::vector<int> out;
+    if (!only.empty()) {
+      for (int r = 0; r < Count(); ++r) {
+        if (!selectedOnly || Selected(r)) {
+          out.push_back(shown[static_cast<std::size_t>(r)]);
+        }
+      }
+      return out;
+    }
+    std::unordered_set<std::wstring_view> keys;
+    for (int r = 0; r < Count(); ++r) {
+      if (!selectedOnly || Selected(r)) {
+        keys.insert(Event(r).key);
+      }
+    }
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const LogEvent& event = events[i];
+      if (!event.hidden && keys.contains(event.key) && (route == LogRoute::None || event.route == route) &&
+          InLogFilter(event, filter) && Matches(i)) {
+        out.push_back(static_cast<int>(i));
+      }
+    }
+    return out;
+  }
+
+  // Filtered, found or one kind alone: what's shown is not all there is.
+  bool Narrowed() const { return filter != 0 || !search.empty() || !only.empty() || route != LogRoute::None; }
 
   void Clear() {
     lines.clear();
@@ -600,8 +669,10 @@ struct LogView {
   }
 
   // The rows again, from the newest line back: a kind seen already adds to its row. The
-  // selection stays on its kinds where they are still shown.
-  void Rebuild() {
+  // selection stays on its kinds where they are still shown. `keepOrder` (new lines while the
+  // reader is up the list or on a row): the kinds that were rows stay where they were, only
+  // counting up; new kinds come under them - nothing moves under the reader.
+  void Rebuild(bool keepOrder = false) {
     // A selected row's newest line and its kind (none: -1, empty).
     const auto lineOf = [this](int row) { return row >= 0 && row < Count() ? shown[static_cast<std::size_t>(row)] : -1; };
     const auto keyOf = [this](int line) {
@@ -649,6 +720,35 @@ struct LogView {
     }
     std::reverse(shown.begin(), shown.end());
     std::reverse(repeats.begin(), repeats.end());
+    if (merge && keepOrder && !order.empty()) {
+      std::unordered_map<std::wstring_view, std::size_t> was;
+      for (std::size_t r = 0; r < order.size(); ++r) {
+        was.try_emplace(order[r], r);
+      }
+      std::vector<std::size_t> rank(shown.size());
+      for (std::size_t r = 0; r < shown.size(); ++r) {
+        const auto at = was.find(events[static_cast<std::size_t>(shown[r])].key);
+        rank[r] = at != was.end() ? at->second : order.size() + r;  // new kinds: under, in their own order
+      }
+      std::vector<std::size_t> by(shown.size());
+      std::iota(by.begin(), by.end(), std::size_t{0});
+      std::stable_sort(by.begin(), by.end(), [&](std::size_t a, std::size_t b) { return rank[a] < rank[b]; });
+      std::vector<int> rowsLines(shown.size());
+      std::vector<int> times(shown.size());
+      for (std::size_t r = 0; r < by.size(); ++r) {
+        rowsLines[r] = shown[by[r]];
+        times[r] = repeats[by[r]];
+      }
+      shown = std::move(rowsLines);
+      repeats = std::move(times);
+    }
+    order.clear();
+    if (merge) {
+      order.reserve(shown.size());
+      for (const int line : shown) {
+        order.push_back(events[static_cast<std::size_t>(line)].key);
+      }
+    }
     // The selection: on the same lines where they are rows still (one by one), else on the same kinds.
     const auto rowOf = [this](int line, const std::wstring& key) {
       int byKey = -1;
@@ -697,7 +797,11 @@ struct LogState {
   std::wstring onlyTitle;  // that kind
   std::wstring route;      // the sites of one way only (LogView::route): which, in words; empty: all
   bool selected = false;   // a row is: its card under the list
-  std::wstring detail;     // the selected row's line as the core wrote it
+  std::wstring title;      // the card's: what happened, in Russian
+  std::wstring about;      // under it: with what, how many times since when; or what was just done with it
+  std::wstring detail;     // its line under "Подробнее" (ReadableLine)
+  bool rawOpen = false;    // "Подробнее" unfolded
+  bool site = false;       // a site's row: "Направить…"
   bool server = false;     // it's about one of the servers' ways: "Показать сервер"
   UiPage back = UiPage::Overview;  // where the log's "Назад" leads: the routing board's "ещё N" opened it from there
 };
@@ -1136,6 +1240,7 @@ class Painter {
     wrap_ = MakeFormat(Text(), 14, DWRITE_FONT_WEIGHT_NORMAL, true);
     captionWrap_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
     mono_ = MakeFormat(L"Consolas", 12.5f);
+    monoWrap_ = MakeFormat(L"Consolas", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
     trailing_ = MakeFormat(Text(), 12.5f);
     trailing_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     pill_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -5096,7 +5201,9 @@ class Painter {
     Item copy = Make(Kind::IconButton, {right - 36, titleTop, right, titleTop + 36}, L"Копировать всё", kGlyphCopy);
     copy.action = ItemAction::CopyLogs;
     copy.index = 1;
-    copy.tip = L"Скопировать журнал как есть - для поддержки";
+    copy.tip = s.only || s.filter > 0 || !s.search.empty() || !s.route.empty()
+                   ? L"Скопировать показанное, как есть, с датой"
+                   : L"Скопировать журнал, как есть, с датой: для поддержки";
     l.items.push_back(std::move(copy));
     right -= 40;
     const bool waiting = s.paused && s.held > 0;
@@ -5159,22 +5266,36 @@ class Painter {
     }
     y += 30 + 10;
 
-    // Fills the window: the rows scroll inside, the page doesn't.
+    // Fills the window: the rows scroll inside, the page doesn't. The card's height is the same for
+    // every row (its line's length doesn't move the list), taller only with "Подробнее" open.
     constexpr float kActions = 30;
-    const float lineHeight =
-        s.selected ? std::min(std::max(36.0f, height * 0.16f), TextHeight(s.detail, captionWrap_.get(), x1 - x0 - 28))
-                   : 0.0f;
-    const float detailHeight = s.selected ? 12 + lineHeight + 10 + kActions + 12 : 0.0f;
+    constexpr float kRaw = 64;  // three lines of the core's words on their plate
+    const float detailHeight = s.selected ? 12 + 22 + 2 + 20 + (s.rawOpen ? 8 + kRaw : 0.0f) + 10 + kActions + 12 : 0.0f;
     const float bottom = std::max(y + 120, height - kPad - (detailHeight > 0 ? detailHeight + 8 : 0.0f));
     l.items.push_back(Make(Kind::Card, {x0, y, x1, bottom}));
     l.items.push_back(Make(Kind::LogBox, {x0, y, x1, bottom}));
     l.logBox = D2D1_RECT_F{x0 + 1, y + 8, x1 - 1, bottom - 8};
     if (detailHeight > 0) {
-      // The selected row: its line as the core wrote it, and what can be done with it.
+      // The selected row: what happened in words, with what and how often; the core's line itself
+      // under "Подробнее"; what can be done with it.
       const float top = bottom + 8;
       l.items.push_back(Make(Kind::Card, {x0, top, x1, top + detailHeight}));
-      l.items.push_back(Make(Kind::Caption, {x0 + 14, top + 12, x1 - 14, top + 12 + lineHeight}, s.detail));
-      const float keys = top + 12 + lineHeight + 10;
+      l.items.push_back(Make(Kind::Text, {x0 + 14, top + 12, x1 - 14, top + 34}, s.title));
+      const std::wstring fold = s.rawOpen ? L"Скрыть" : L"Подробнее";
+      const float foldWidth = std::ceil(TextWidthNumbers(fold, trailing_.get())) + 2;
+      const float aboutTop = top + 12 + 22 + 2;
+      Item raw = Make(Kind::Link, {x1 - 14 - foldWidth, aboutTop - 1, x1 - 14, aboutTop + 21}, fold);
+      raw.action = ItemAction::LogRaw;
+      raw.tip = s.rawOpen ? L"Спрятать строку журнала" : L"Строка, как её записало ядро";
+      l.items.push_back(std::move(raw));
+      l.items.push_back(Make(Kind::Muted, {x0 + 14, aboutTop, x1 - 14 - foldWidth - 12, aboutTop + 20}, s.about));
+      float keys = aboutTop + 20 + 10;
+      if (s.rawOpen) {
+        Item line = Make(Kind::FlowLog, {x0 + 14, aboutTop + 28, x1 - 14, aboutTop + 28 + kRaw}, s.detail);
+        line.sub = 1;  // wrapped
+        l.items.push_back(std::move(line));
+        keys += 8 + kRaw;
+      }
       float left = x0 + 14;
       // A glyph: a key of it alone (its words in the tip); words: as wide as they are, none past the card.
       const auto action = [&](std::wstring text, const wchar_t* glyph, ItemAction what, std::wstring tip) {
@@ -5186,9 +5307,12 @@ class Painter {
         l.items.push_back(std::move(key));
         left += w + 8;
       };
-      action(L"Скопировать", kGlyphCopy, ItemAction::CopyLogs, L"Скопировать выбранное как есть");
+      action(L"Скопировать", kGlyphCopy, ItemAction::CopyLogs, L"Скопировать выбранное: все его строки, как есть (Ctrl+C)");
       action(s.only ? std::wstring(L"Все записи") : std::wstring(L"Только такие"), nullptr, ItemAction::LogOnly,
-             s.only ? L"Снова все записи" : L"Только такие записи, каждая отдельно - когда и с чем");
+             s.only ? L"Снова все записи" : L"Только такие записи, каждая отдельно: когда и с чем");
+      if (s.site) {
+        action(L"Направить…", nullptr, ItemAction::LogSite, L"Этот сайт напрямую, через VPN или в блок: правило на «Маршрутах»");
+      }
       if (s.server) {
         action(L"Показать сервер", nullptr, ItemAction::LogServer, L"Открыть страницу серверов");
       }
@@ -6288,9 +6412,10 @@ class Painter {
         }
         break;
       }
-      case Kind::FlowLog:
+      case Kind::FlowLog:  // sub 1: wrapped (the log card's line)
         k.Round(r, 6, Rgb(0, 0, 0, 0.28f));
-        k.Text(it.text, mono_.get(), {r.left + 10, r.top + 8, r.right - 10, r.bottom - 8}, secondary);
+        k.Text(it.text, it.sub == 1 ? monoWrap_.get() : mono_.get(), {r.left + 10, r.top + 8, r.right - 10, r.bottom - 8},
+               secondary);
         break;
       case Kind::Hint: {
         const D2D1_POINT_2F center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
@@ -7375,6 +7500,7 @@ class Painter {
   wil::com_ptr<IDWriteTextFormat> wrap_;
   wil::com_ptr<IDWriteTextFormat> captionWrap_;
   wil::com_ptr<IDWriteTextFormat> mono_;
+  wil::com_ptr<IDWriteTextFormat> monoWrap_;
   wil::com_ptr<IDWriteTextFormat> trailing_;  // a result on a row's right, cut with "…"
   wil::com_ptr<IDWriteTextFormat> hint_;      // the "?" of a hint
   wil::com_ptr<IDWriteTextFormat> pill_;      // a new version's number on its pill in the title bar
@@ -7517,6 +7643,9 @@ struct MainWindow::Impl {
   Layout layout;
   Interaction in;
   LogView log;
+  bool logRawOpen = false;     // the log card's "Подробнее", open or not (stays so from row to row)
+  std::wstring logNote;        // what was just done with the card's site ("теперь напрямую"), while its line is pinned
+  int logNoteLine = -1;
   bool selecting = false;      // dragging a selection over the log
   bool settingsMore = false;   // the configurations' relay fold open (UiContent::settingsMore)
   bool addOpen = false;        // the configurations' add keys rolled out (UiContent::addOpen)
@@ -7880,13 +8009,17 @@ struct MainWindow::Impl {
 
   bool InLog(POINT px) const { return layout.logBox && Contains(*layout.logBox, ToDip(px.x), ToDip(px.y)); }
 
-  // The log line under a point, clamped to the lines there are; -1 if none.
-  int LogLineAt(POINT px) const {
+  // The log row under a point, clamped to the rows there are (a drag past the list's ends); unclamped
+  // (a click), -1 under the last one too. -1 if none.
+  int LogLineAt(POINT px, bool clamp = true) const {
     if (!layout.logBox || log.shown.empty()) {
       return -1;
     }
     const float y = ToDip(px.y) - layout.logBox->top + log.scroll;
     const auto line = static_cast<int>(std::floor(y / kLogRow));
+    if (!clamp && (line < 0 || line >= log.Count())) {
+      return -1;
+    }
     return std::clamp(line, 0, log.Count() - 1);
   }
 
@@ -8093,10 +8226,45 @@ struct MainWindow::Impl {
     if (page == UiPage::Routing) {
       NoteRouteNow();
     }
-    if (log.HasSelection()) {
+    if (const int line = log.Pin(); line >= 0) {
+      const auto at = static_cast<std::size_t>(line);
+      const LogEvent& event = log.events[at];
       state.selected = true;
-      state.detail = log.Line(log.caret);
+      state.detail = ReadableLine(log.lines[at]);
+      state.title = event.title.empty() ? state.detail : event.title;
+      state.rawOpen = logRawOpen;
+      state.site = SiteOf(event) != nullptr;
       state.server = log.AboutWay(log.caret);
+      if (logNoteLine != line) {
+        logNote.clear();
+      }
+      if (!logNote.empty()) {
+        state.about = logNote;
+      } else {
+        // With what; for a row of kinds together, how many times since when and which one this is.
+        state.about = event.detail;
+        const int times = log.only.empty() ? log.Repeats(log.caret) : event.count;
+        const std::wstring clock = LineClock(log.lines[at]);
+        std::wstring when;
+        if (times > 1 && log.only.empty()) {
+          std::wstring since;
+          for (std::size_t i = 0; i < log.events.size(); ++i) {
+            if (!log.events[i].hidden && log.events[i].key == event.key) {
+              since = LineClock(log.lines[i]);
+              break;
+            }
+          }
+          when = since.empty() || since == clock ? std::format(L"×{}", times)
+                                                 : std::format(L"×{} с {} · запись {}", times, since, clock);
+        } else if (times > 1) {
+          when = std::format(L"×{} подряд в {}", times, clock);
+        } else {
+          when = clock;
+        }
+        if (!when.empty()) {
+          state.about = state.about.empty() ? when : state.about + L" · " + when;
+        }
+      }
     }
     content.settingsMore = settingsMore;
     content.addOpen = addOpen;
@@ -8105,7 +8273,21 @@ struct MainWindow::Impl {
     content.serverOrder = serverOrder;
     content.serverFolds = serverFolds;
     content.question = question;
+    const std::optional<D2D1_RECT_F> wasLog = layout.logBox;
     layout = painter.Build(content, page, openProfile, size.width, size.height, scroll, state);
+    // The card came under the list (a row picked): the rows stay where they were on the screen, not
+    // pushed up by it - the bottom no longer followed. It went: at the bottom again, followed again.
+    if (wasLog && layout.logBox && std::abs(wasLog->top - layout.logBox->top) < 0.5f) {
+      const float before = wasLog->bottom - wasLog->top;
+      const float now = layout.logBox->bottom - layout.logBox->top;
+      const float max = std::max(0.0f, log.Height() - now);
+      if (now < before - 0.5f && log.follow && log.HasSelection()) {
+        log.scroll = std::min(log.scroll, max);
+        log.follow = log.scroll >= max - 1;
+      } else if (now > before + 0.5f && !log.follow && log.scroll >= max - 1) {
+        log.follow = true;
+      }
+    }
     ClampLog();
     // The same spot may hold another item now (the content refreshes every
     // second under a resting pointer): it is pointed at anew, its tip timed
@@ -8551,23 +8733,19 @@ struct MainWindow::Impl {
         logFrom = page == UiPage::Routing ? UiPage::Routing : UiPage::Overview;
         Go(UiPage::Logs);
         return;
-      case ItemAction::LogOnly:
-        if (!log.only.empty() || item.index == 1) {  // (index 1: the header's way back, with a way's sites too)
-          log.only.clear();
-          log.onlyTitle.clear();
-          log.route = LogRoute::None;
-          log.follow = true;
-        } else if (log.HasSelection()) {
-          const LogEvent& event = log.Event(log.caret);
-          log.only = event.key;
-          log.onlyTitle = event.title;
-          log.follow = true;
-        }
-        log.Rebuild();
-        ClampLog();
+      case ItemAction::LogOnly: ToggleLogOnly(item.index == 1); return;
+      case ItemAction::LogServer: Go(UiPage::Servers); return;
+      case ItemAction::LogRaw:
+        logRawOpen = !logRawOpen;
         Relayout();
         return;
-      case ItemAction::LogServer: Go(UiPage::Servers); return;
+      case ItemAction::LogSite: {
+        const float scale = static_cast<float>(Dpi()) / 96.0f;
+        POINT at{static_cast<LONG>(item.rect.left * scale), static_cast<LONG>(item.rect.bottom * scale)};
+        ClientToScreen(hwnd, &at);
+        RouteLogSite(at);
+        return;
+      }
       case ItemAction::PauseLogs:
         log.paused = !log.paused;
         if (!log.paused) {
@@ -8631,15 +8809,48 @@ struct MainWindow::Impl {
     }
   }
 
-  // As the core wrote them (CRLF): the selected rows' lines, or every line the window keeps.
-  std::wstring LogText(bool selectedOnly) const {
+  // As the core wrote them (CRLF), oldest first. Selected: all the lines of the selected rows (a row
+  // of kinds together is all of its kind's, LogView::LinesOf). Else what's shown - every line while
+  // nothing narrows it, or `everything` - under a line with the date the lines' times are of and
+  // what was shown (the lines have the time only).
+  std::wstring LogText(bool selectedOnly, bool everything = false) const {
     std::wstring text;
     if (selectedOnly) {
-      for (int i = 0; i < log.Count(); ++i) {
-        if (log.Selected(i)) {
-          text += log.Line(i);
-          text += L"\r\n";
-        }
+      for (const int line : log.LinesOf(true)) {
+        text += log.lines[static_cast<std::size_t>(line)];
+        text += L"\r\n";
+      }
+      return text;
+    }
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    text = std::format(L"Журнал Sovereign, {:02}.{:02}.{:04} {:02}:{:02}", now.wDay, now.wMonth, now.wYear, now.wHour,
+                       now.wMinute);
+    const bool narrowed = !everything && log.Narrowed();
+    if (narrowed) {
+      std::wstring what;
+      const auto add = [&what](const std::wstring& part) { what += what.empty() ? part : L", " + part; };
+      if (!log.only.empty()) {
+        add(L"только «" + log.onlyTitle + L"»");
+      } else if (log.filter > 0) {
+        add(kLogFilterNames[log.filter]);
+      }
+      if (log.route != LogRoute::None) {
+        add(log.route == LogRoute::Direct  ? L"сайты напрямую"
+            : log.route == LogRoute::Proxy ? L"сайты через VPN"
+            : log.route == LogRoute::Block ? L"заблокированные сайты"
+                                           : L"сайты через WARP");
+      }
+      if (!log.search.empty()) {
+        add(L"с «" + log.search + L"»");
+      }
+      text += L" · показано: " + what;
+    }
+    text += L"\r\n\r\n";
+    if (narrowed) {
+      for (const int line : log.LinesOf(false)) {
+        text += log.lines[static_cast<std::size_t>(line)];
+        text += L"\r\n";
       }
       return text;
     }
@@ -8648,6 +8859,25 @@ struct MainWindow::Impl {
       text += L"\r\n";
     }
     return text;
+  }
+
+  // "Только такие": the picked row's kind, its lines one by one; again (or `back`, the header's way
+  // back - with a way's sites too): all the rows.
+  void ToggleLogOnly(bool back) {
+    if (!log.only.empty() || back) {
+      log.only.clear();
+      log.onlyTitle.clear();
+      log.route = LogRoute::None;
+      log.follow = true;
+    } else if (log.HasSelection()) {
+      const LogEvent& event = log.Event(log.caret);
+      log.only = event.key;
+      log.onlyTitle = event.title;
+      log.follow = true;
+    }
+    log.Rebuild();
+    ClampLog();
+    Relayout();
   }
 
   // The window's copy only: the service keeps its own, the next lines come.
@@ -8663,6 +8893,16 @@ struct MainWindow::Impl {
     Relayout();
   }
 
+  // "Сохранить в файл…" - what's shown, said so while it's not all - and then the whole log too.
+  void AppendSaveItems(HMENU menu, UINT flags) const {
+    if (log.Narrowed()) {
+      AppendMenuW(menu, flags, kLogMenuSave, L"Сохранить показанное…");
+      AppendMenuW(menu, flags, kLogMenuSaveAll, L"Сохранить весь журнал…");
+    } else {
+      AppendMenuW(menu, flags, kLogMenuSave, L"Сохранить в файл…");
+    }
+  }
+
   // The "⋯" key's menu, under it: save, how much the core writes, clear.
   void LogMoreMenu(D2D1_RECT_F key) {
     wil::unique_hmenu menu(CreatePopupMenu());
@@ -8674,14 +8914,16 @@ struct MainWindow::Impl {
     ClientToScreen(hwnd, &at);
     const std::wstring level =
         L"Подробность записи: " + (content.logLevel.empty() ? std::wstring(L"авто") : content.logLevel) + L"…";
-    AppendMenuW(menu.get(), log.lines.empty() ? MF_STRING | MF_GRAYED : MF_STRING, kLogMenuSave, L"Сохранить в файл…");
+    const UINT some = log.lines.empty() ? MF_STRING | MF_GRAYED : MF_STRING;
+    AppendSaveItems(menu.get(), some);
     AppendMenuW(menu.get(), MF_STRING, kLogMenuLevel, level.c_str());
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), log.lines.empty() ? MF_STRING | MF_GRAYED : MF_STRING, kLogMenuClear, L"Очистить");
+    AppendMenuW(menu.get(), some, kLogMenuClear, L"Очистить");
     const auto command = static_cast<UINT>(
         TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, nullptr));
     switch (command) {
       case kLogMenuSave: SaveLogs(); break;
+      case kLogMenuSaveAll: SaveLogs(true); break;
       case kLogMenuLevel: {
         UiArgs args;
         args.owner = hwnd;
@@ -8705,8 +8947,8 @@ struct MainWindow::Impl {
     }
   }
 
-  // The shown lines into a text file the user picks (UTF-8, CRLF).
-  void SaveLogs() {
+  // What's shown (or `everything`) into a text file the user picks (UTF-8, CRLF): LogText's.
+  void SaveLogs(bool everything = false) {
     std::wstring path;
     try {
       const auto dialog = wil::CoCreateInstance<IFileSaveDialog>(CLSID_FileSaveDialog);
@@ -8732,7 +8974,7 @@ struct MainWindow::Impl {
       LOG_CAUGHT_EXCEPTION_MSG("the save dialog failed");
       return;
     }
-    const std::wstring text = LogText(false);
+    const std::wstring text = LogText(false, everything);
     std::string utf8;
     if (!text.empty()) {
       const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr,
@@ -8753,12 +8995,68 @@ struct MainWindow::Impl {
     }
   }
 
+  // The selected row's site, sent each of the ways but the one it went (WARP's while it's on) - as
+  // the routing board's "+" would; the way it went is ticked and does nothing.
+  void AppendSiteWays(HMENU menu) const {
+    const LogEvent* event = log.HasSelection() ? &log.Event(log.caret) : nullptr;
+    const std::wstring* site = event != nullptr ? SiteOf(*event) : nullptr;
+    if (site == nullptr) {
+      return;
+    }
+    const auto way = [&](int bucket, LogRoute route, const wchar_t* text) {
+      AppendMenuW(menu, event->route == route ? MF_STRING | MF_CHECKED | MF_GRAYED : MF_STRING,
+                  kLogMenuWay + static_cast<UINT>(bucket), text);
+    };
+    way(kBucketDirect, LogRoute::Direct, L"Открывать напрямую");
+    way(kBucketProxy, LogRoute::Proxy, L"Открывать через VPN");
+    if (content.routing.warp) {
+      way(kBucketWarp, LogRoute::Warp, L"Открывать через WARP");
+    }
+    way(kBucketBlock, LogRoute::Block, L"Блокировать");
+  }
+
+  // A menu's pick of AppendSiteWays: the rule added, the card says so while it shows that line.
+  bool RouteSiteFrom(UINT command) {
+    if (command < kLogMenuWay || command > kLogMenuWay + kBucketWarp || !log.HasSelection()) {
+      return false;
+    }
+    const std::wstring* site = SiteOf(log.Event(log.caret));
+    if (site == nullptr) {
+      return true;
+    }
+    const int bucket = static_cast<int>(command - kLogMenuWay);
+    static constexpr std::array<const wchar_t*, 4> kNow = {L"напрямую", L"через VPN", L"в блоке", L"через WARP"};
+    const std::wstring name = *site;  // (the command may rebuild the log)
+    logNote = std::format(L"Правило добавлено: {} теперь {} (на «Маршрутах»)", name,
+                          kNow.at(static_cast<std::size_t>(bucket)));
+    logNoteLine = log.Pin();
+    UiArgs args;
+    args.index = bucket;
+    args.text = name;
+    args.owner = hwnd;
+    onCommand(UiCommand::BoardSiteText, args);
+    Relayout();
+    return true;
+  }
+
+  // The card's "Направить…": the ways, under the key.
+  void RouteLogSite(POINT at) {
+    wil::unique_hmenu menu(CreatePopupMenu());
+    if (!menu) {
+      return;
+    }
+    AppendSiteWays(menu.get());
+    const auto command = static_cast<UINT>(
+        TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, nullptr));
+    RouteSiteFrom(command);
+  }
+
   // Right-click on the log: what can be done with its lines. A click on a
   // line outside the selection selects it first.
   void LogMenu(POINT screen) {
     POINT client = screen;
     ScreenToClient(hwnd, &client);
-    if (const int line = LogLineAt(client); line >= 0 && InLog(client) && !log.Selected(line)) {
+    if (const int line = LogLineAt(client, false); line >= 0 && InLog(client) && !log.Selected(line)) {
       log.anchor = log.caret = line;
       Relayout();
     }
@@ -8767,21 +9065,41 @@ struct MainWindow::Impl {
       return;
     }
     const UINT any = log.Count() > 0 ? MF_STRING : MF_STRING | MF_GRAYED;
+    const bool one = log.HasSelection() && log.anchor == log.caret;
+    // What the picked row is about first: its site another way, its kind alone, its server.
+    if (one) {
+      const int before = GetMenuItemCount(menu.get());
+      AppendSiteWays(menu.get());
+      AppendMenuW(menu.get(), MF_STRING, kLogMenuOnly, log.only.empty() ? L"Только такие" : L"Все записи");
+      if (log.AboutWay(log.caret)) {
+        AppendMenuW(menu.get(), MF_STRING, kLogMenuServer, L"Показать сервер");
+      }
+      if (GetMenuItemCount(menu.get()) > before) {
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+      }
+    }
     AppendMenuW(menu.get(), log.HasSelection() ? MF_STRING : MF_STRING | MF_GRAYED, kLogMenuCopy,
                 L"Копировать\tCtrl+C");
-    AppendMenuW(menu.get(), any, kLogMenuCopyAll, L"Копировать всё");
+    AppendMenuW(menu.get(), any, kLogMenuCopyAll, log.Narrowed() ? L"Копировать показанное" : L"Копировать всё");
     AppendMenuW(menu.get(), any, kLogMenuSelectAll, L"Выделить всё\tCtrl+A");
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), any, kLogMenuSave, L"Сохранить в файл…");
+    AppendSaveItems(menu.get(), any);
+    AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu.get(), log.lines.empty() ? MF_STRING | MF_GRAYED : MF_STRING, kLogMenuClear, L"Очистить");
     const auto command = static_cast<UINT>(TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                                           screen.x, screen.y, 0, hwnd, nullptr));
+    if (RouteSiteFrom(command)) {
+      return;
+    }
     switch (command) {
       case kLogMenuCopy: CopyToClipboard(hwnd, LogText(true)); break;
       case kLogMenuCopyAll: CopyToClipboard(hwnd, LogText(false)); break;
       case kLogMenuSelectAll: SelectAllLogs(); break;
       case kLogMenuSave: SaveLogs(); break;
+      case kLogMenuSaveAll: SaveLogs(true); break;
       case kLogMenuClear: ClearLogs(); break;
+      case kLogMenuOnly: ToggleLogOnly(false); break;
+      case kLogMenuServer: Go(UiPage::Servers); break;
       default: break;
     }
   }
@@ -8806,19 +9124,28 @@ struct MainWindow::Impl {
     for (const std::wstring& line : lines) {
       log.Push(line);
     }
-    // Rows above what the user looks at: as many fewer, the view kept on the same ones.
+    // The row on top of what the user looks at - its kind (kinds together) or its line (one by
+    // one): found again after, the view kept on it whatever came or went above.
     const auto first = static_cast<int>(std::max(0.0f, std::floor(log.scroll / kLogRow)));
+    const bool kinds = log.only.empty();
     int firstLine = first < log.Count() ? log.shown[static_cast<std::size_t>(first)] : -1;
+    const std::wstring firstKey = kinds && first < log.Count() ? log.Event(first).key : std::wstring();
     if (log.lines.size() > kLogKeep) {
       const std::size_t cut = log.lines.size() - kLogKeep;
       log.Cut(cut);  // the oldest go
       firstLine -= static_cast<int>(cut);
     }
-    log.Rebuild();
-    if (!log.follow && firstLine >= 0) {
-      const auto at = std::find(log.shown.begin(), log.shown.end(), firstLine);
-      if (at != log.shown.end()) {  // still its row's newest: the same row on top
-        log.scroll = std::max(0.0f, log.scroll + static_cast<float>(static_cast<int>(at - log.shown.begin()) - first) * kLogRow);
+    // Read up the list or on a row: the rows keep their places, only counting up (LogView::Rebuild).
+    log.Rebuild(!log.follow || log.HasSelection());
+    if (!log.follow && (firstLine >= 0 || !firstKey.empty())) {
+      int row = -1;
+      for (int r = 0; r < log.Count() && row < 0; ++r) {
+        if (kinds ? log.Event(r).key == firstKey : log.shown[static_cast<std::size_t>(r)] == firstLine) {
+          row = r;
+        }
+      }
+      if (row >= 0) {
+        log.scroll = std::max(0.0f, log.scroll + static_cast<float>(row - first) * kLogRow);
       }
     }
     ClampLog();
@@ -9245,7 +9572,8 @@ struct MainWindow::Impl {
           return 0;
         }
         if (InLog(at)) {
-          const int line = LogLineAt(at);
+          // Under the last row: nothing picked, the card goes.
+          const int line = LogLineAt(at, false);
           if ((wParam & MK_SHIFT) != 0 && log.HasSelection() && line >= 0) {
             log.caret = line;
           } else {
@@ -9448,6 +9776,42 @@ struct MainWindow::Impl {
       Relayout();
       return true;
     }
+    // Ctrl+F, F3: into the search, as a click on it.
+    if (onLog && ((ctrl && key == 'F') || key == VK_F3)) {
+      const auto find = std::find_if(layout.items.begin(), layout.items.end(),
+                                     [](const Item& it) { return it.action == ItemAction::FindLog; });
+      if (find != layout.items.end()) {
+        const Item item = *find;
+        Activate(item);
+      }
+      return true;
+    }
+    // F8 (Shift: back): the next row that went wrong - a warning or an error - picked and in view.
+    if (onLog && key == VK_F8) {
+      const int n = log.Count();
+      const int from = log.HasSelection() ? log.caret : (shift ? n : -1);
+      for (int step = 1; step <= n; ++step) {
+        const int row = ((from + (shift ? -step : step)) % n + n) % n;
+        if (const LogTone tone = log.Event(row).tone; tone == LogTone::Warn || tone == LogTone::Bad) {
+          log.anchor = log.caret = row;
+          Relayout();
+          ShowLogRow(row);
+          return true;
+        }
+      }
+      return true;  // none: nothing moves
+    }
+    // ↑↓ on a picked row: the next one picked (Shift: the selection grows); with none, a row's scroll.
+    if (onLog && (key == VK_UP || key == VK_DOWN) && log.HasSelection()) {
+      const int row = std::clamp(log.caret + (key == VK_UP ? -1 : 1), 0, log.Count() - 1);
+      log.caret = row;
+      if (!shift) {
+        log.anchor = row;
+      }
+      Relayout();
+      ShowLogRow(row);
+      return true;
+    }
     if (key == VK_ESCAPE) {
       // Back (BackOf); from the overview, away.
       if (page != UiPage::Overview) {
@@ -9593,7 +9957,7 @@ void MainWindow::Update(const UiContent& content) {
   m.content = content;
   m.NoteFolds();
   if (m.log.SetWays(WaysOf(content))) {
-    m.log.Rebuild();  // a server's name or place came or changed: the rows say it now
+    m.log.Rebuild(!m.log.follow || m.log.HasSelection());  // a server's name or place changed: the rows say it now
   }
   if (IsVisible()) {
     m.Relayout();
@@ -9658,12 +10022,16 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   log.Rebuild();
   LogState state;
   state.counts = log.counts;
-  // Shows what a selected row looks like: a server's trouble, its line in full under the list.
+  // Shows what a selected row looks like: a server's trouble, its card under the list (as Relayout's).
   for (int i = log.Count(); i-- > 0;) {
-    if (log.Event(i).topic == LogTopic::Server) {
+    if (const LogEvent& event = log.Event(i); event.topic == LogTopic::Server) {
       log.anchor = log.caret = i;
       state.selected = true;
-      state.detail = log.Line(i);
+      state.detail = ReadableLine(log.Line(i));
+      state.title = event.title.empty() ? state.detail : event.title;
+      const std::wstring clock = LineClock(log.Line(i));
+      state.about = event.detail.empty() ? clock : clock.empty() ? event.detail : event.detail + L" · " + clock;
+      state.site = SiteOf(event) != nullptr;
       state.server = log.AboutWay(i);
       break;
     }

@@ -205,6 +205,23 @@ void TestWhatItCannotRead() {
   CHECK(EventOf(L"", {}).title.empty());
 }
 
+// The card's "Подробнее" and its time: the line as the core wrote it, less what the card says itself.
+void TestTheLineUnderTheCard() {
+  CHECK(ReadableLine(L"19:22:40  ERROR  ×766 [3712645 1ms] outbound/anytls[AnyTLS-ECH]: i/o timeout") ==
+        L"19:22:40  ERROR  outbound/anytls[AnyTLS-ECH]: i/o timeout");
+  CHECK(ReadableLine(L"19:22:40  INFO   [3712645 12ms] dns: exchanged youtube.com") ==
+        L"19:22:40  INFO   dns: exchanged youtube.com");
+  CHECK(ReadableLine(L"19:22:40  WARN   ×2 router: something") == L"19:22:40  WARN   router: something");
+  // Not a count, not a context: as it is.
+  CHECK(ReadableLine(L"19:22:40  INFO   ×-ray [not an id] says") == L"19:22:40  INFO   ×-ray [not an id] says");
+  CHECK(ReadableLine(L"a line of no format") == L"a line of no format");
+  CHECK(ReadableLine(L"").empty());
+  CHECK(LineClock(L"19:22:40  ERROR  x") == L"19:22:40");
+  CHECK(LineClock(L"--:--:--  WARN   x").empty());
+  CHECK(LineClock(L"19:22").empty());
+  CHECK(LineClock(L"").empty());
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape)
@@ -221,6 +238,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     TestTagsAndNames();
     TestSmartAndAuto();
     TestWhatItCannotRead();
+    TestTheLineUnderTheCard();
   } catch (const std::exception& e) {
     std::cerr << "exception: " << e.what() << "\n";
     return 1;

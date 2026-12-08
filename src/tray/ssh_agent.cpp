@@ -79,9 +79,10 @@ StoredKey MakeIn(const wchar_t* storage, const std::wstring& name) {
   // Signing only, never out of the storage: what a new key is anyway, said so (a storage that
   // doesn't take one of these keeps its own default, which is the same).
   DWORD usage = NCRYPT_ALLOW_SIGNING_FLAG;
-  NCryptSetProperty(key, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&usage), sizeof usage, 0);
+  (void)NCryptSetProperty(key, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&usage), sizeof usage, 0);
   DWORD exportPolicy = 0;
-  NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&exportPolicy), sizeof exportPolicy, 0);
+  (void)NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&exportPolicy),
+                          sizeof exportPolicy, 0);
   if (NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
     return {};
   }

@@ -9905,6 +9905,33 @@ struct MainWindow::Impl {
     SendMessageW(box, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(next.c_str()));
   }
 
+  // The square where the two scroll bars meet: DarkMode_Explorer darkens the bars but leaves it a lighter grey.
+  // Painted as their track, after the frame is.
+  static void DarkCodeCorner(HWND box) {
+    SCROLLBARINFO across{};
+    across.cbSize = sizeof across;
+    SCROLLBARINFO down{};
+    down.cbSize = sizeof down;
+    if (!GetScrollBarInfo(box, OBJID_HSCROLL, &across) || !GetScrollBarInfo(box, OBJID_VSCROLL, &down) ||
+        (across.rgstate[0] & STATE_SYSTEM_INVISIBLE) != 0 || (down.rgstate[0] & STATE_SYSTEM_INVISIBLE) != 0) {
+      return;
+    }
+    RECT frame{};
+    GetWindowRect(box, &frame);
+    RECT corner{down.rcScrollBar.left - frame.left, across.rcScrollBar.top - frame.top,
+                down.rcScrollBar.right - frame.left, across.rcScrollBar.bottom - frame.top};
+    if (IsRectEmpty(&corner) != FALSE) {
+      return;
+    }
+    HDC dc = GetWindowDC(box);
+    if (dc == nullptr) {
+      return;
+    }
+    static const HBRUSH track = CreateSolidBrush(RGB(23, 23, 23));  // the dark theme's scroll bar track
+    FillRect(dc, &corner, track);
+    ReleaseDC(box, dc);
+  }
+
   static LRESULT CALLBACK CodeProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
     auto* self = reinterpret_cast<Impl*>(data);  // NOLINT(performance-no-int-to-ptr) - the subclass's reference data
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -9938,6 +9965,11 @@ struct MainWindow::Impl {
       case WM_CONTEXTMENU:
         self->CodeMenu(lParam);
         return 0;
+      case WM_NCPAINT: {
+        const LRESULT result = DefSubclassProc(box, message, wParam, lParam);
+        DarkCodeCorner(box);
+        return result;
+      }
       case WM_NCDESTROY:
         RemoveWindowSubclass(box, CodeProc, 2);
         break;

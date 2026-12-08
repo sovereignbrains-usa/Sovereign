@@ -22,3 +22,6 @@ add_test(NAME ui-tip COMMAND ui-snapshot --tip-test)
 # A fold opening under the window that shows it: a frame between the folded and
 # the open one, then the frames stop (a desktop, as above).
 add_test(NAME ui-fold COMMAND ui-snapshot --fold-test)
+# A configuration's "Конфиг" page: its text in the editor, Ctrl+S on broken JSON
+# keeps it and shows where, on a config hands it over (a desktop, as above).
+add_test(NAME ui-config COMMAND ui-snapshot --config-test)

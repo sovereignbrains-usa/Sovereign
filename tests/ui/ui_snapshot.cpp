@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <richedit.h>
 
 #include <wil/resource.h>
 #include <wil/result.h>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <exception>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -1049,6 +1051,162 @@ std::optional<COLORREF> ShownPixel(HWND hwnd, POINT p) {
   return GetPixel(memory.get(), p.x, p.y);
 }
 
+// The window's client area as its last frame put it there (ShownPixel's way: DWM's copy, a child window's
+// drawing in it), as a 32-bit BMP at `path`.
+bool SaveShown(HWND hwnd, const std::wstring& path) {
+  RECT client{};
+  GetClientRect(hwnd, &client);
+  const wil::unique_hdc_window screen = wil::GetDC(hwnd);
+  const wil::unique_hdc memory(CreateCompatibleDC(screen.get()));
+  const wil::unique_hbitmap bitmap(CreateCompatibleBitmap(screen.get(), client.right, client.bottom));
+  if (!memory || !bitmap || client.right <= 0 || client.bottom <= 0) {
+    return false;
+  }
+  {
+    const auto selected = wil::SelectObject(memory.get(), bitmap.get());
+    if (PrintWindow(hwnd, memory.get(), PW_CLIENTONLY | PW_RENDERFULLCONTENT) == FALSE) {
+      return false;
+    }
+  }  // GetDIBits: the bitmap no longer selected
+  BITMAPINFOHEADER info{};
+  info.biSize = sizeof info;
+  info.biWidth = client.right;
+  info.biHeight = client.bottom;
+  info.biPlanes = 1;
+  info.biBitCount = 32;
+  info.biCompression = BI_RGB;
+  std::vector<char> pixels(static_cast<std::size_t>(client.right) * static_cast<std::size_t>(client.bottom) * 4);
+  if (GetDIBits(memory.get(), bitmap.get(), 0, static_cast<UINT>(client.bottom), pixels.data(),
+                reinterpret_cast<BITMAPINFO*>(&info), DIB_RGB_COLORS) == 0) {
+    return false;
+  }
+  BITMAPFILEHEADER file{};
+  file.bfType = 0x4D42;  // "BM"
+  file.bfOffBits = sizeof file + sizeof info;
+  file.bfSize = static_cast<DWORD>(file.bfOffBits + pixels.size());
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(&file), sizeof file);
+  out.write(reinterpret_cast<const char*>(&info), sizeof info);
+  out.write(pixels.data(), static_cast<std::streamsize>(pixels.size()));
+  return out.good();
+}
+
+// --config-test: a configuration's "Конфиг" page in the real window (MainWindow::EditConfig): its text in the
+// RichEdit over the card; Ctrl+S on broken JSON hands nothing over and puts the caret on the line that breaks,
+// on a config hands the text over. With a folder after it, the window's frames there as BMPs - the editor as it
+// looks (the snapshots draw a stand-in for the RichEdit). Needs a desktop.
+int ConfigTest(HINSTANCE instance, const wchar_t* shots) {
+  if (!OnDesktop("config editor")) {
+    return 0;
+  }
+  sovereign::tray::UiCommand command{};
+  sovereign::tray::UiArgs got;
+  int commands = 0;
+  sovereign::tray::MainWindow window(instance, [&](sovereign::tray::UiCommand c, const sovereign::tray::UiArgs& a) {
+    command = c;
+    got = a;
+    ++commands;
+  });
+  window.Update(SampleContent());
+  // Long and wide enough for both scroll bars.
+  std::wstring config = L"{\n  \"log\": {\"level\": \"info\"},\n  \"outbounds\": [\n";
+  for (int i = 1; i <= 40; ++i) {
+    config += std::format(L"    {{\"type\": \"vless\", \"tag\": \"Сервер {0}\", \"server\": \"203.0.113.{0}\", "
+                          L"\"server_port\": 443, \"uuid\": \"00000000-0000-4000-8000-{0:012}\", "
+                          L"\"flow\": \"xtls-rprx-vision\"}},\n",
+                          i);
+  }
+  config += L"    {\"type\": \"direct\", \"tag\": \"direct\"}\n  ]\n}";
+  window.EditConfig(0, config, {}, /*asChange=*/false);
+  Pump();
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("config editor: no window of this test's own\n", stderr);
+    return 1;
+  }
+  if (shots != nullptr) {  // under the rest: looked at as frames, not on the screen
+    SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Pump();
+  }
+  int failures = 0;
+  const auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "config editor: %s\n", what);
+      ++failures;
+    }
+  };
+  const HWND box = FindWindowExW(hwnd, nullptr, MSFTEDIT_CLASS, nullptr);
+  check(box != nullptr && IsWindowVisible(box) != FALSE, "no editor over the page");
+  if (box == nullptr) {
+    window.Hide();
+    return 1;
+  }
+  std::wstring shown(static_cast<std::size_t>(GetWindowTextLengthW(box)) + 1, L'\0');
+  shown.resize(static_cast<std::size_t>(GetWindowTextW(box, shown.data(), static_cast<int>(shown.size()))));
+  std::erase(shown, L'\r');
+  while (!shown.empty() && shown.back() == L'\n') {
+    shown.pop_back();
+  }
+  check(shown == config, "the editor doesn't hold the config's text");
+  std::printf("config editor: focus in the text: %s\n", GetFocus() == box ? "yes" : "no");
+  const auto save = [&](std::wstring_view text) {
+    std::wstring lines(text);
+    std::ranges::replace(lines, L'\n', L'\r');
+    SendMessageW(box, EM_SETSEL, 0, -1);
+    SendMessageW(box, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(lines.c_str()));
+    Pump();
+    // Ctrl as this thread's keyboard says it (CodeProc asks GetKeyState): no key goes to the desktop.
+    std::array<BYTE, 256> keys{};
+    GetKeyboardState(keys.data());
+    keys[VK_CONTROL] |= 0x80;
+    SetKeyboardState(keys.data());
+    SendMessageW(box, WM_KEYDOWN, 'S', 0);
+    keys[VK_CONTROL] &= 0x7F;
+    SetKeyboardState(keys.data());
+    Pump();
+  };
+  if (shots != nullptr) {
+    check(SaveShown(hwnd, std::wstring(shots) + L"\\config-live-open.bmp"), "no frame");
+  }
+  // Where the two scroll bars meet: dark as their track, not the theme's lighter square.
+  SCROLLBARINFO across{};
+  across.cbSize = sizeof across;
+  SCROLLBARINFO down{};
+  down.cbSize = sizeof down;
+  if (GetScrollBarInfo(box, OBJID_HSCROLL, &across) != FALSE && GetScrollBarInfo(box, OBJID_VSCROLL, &down) != FALSE &&
+      (across.rgstate[0] & STATE_SYSTEM_INVISIBLE) == 0 && (down.rgstate[0] & STATE_SYSTEM_INVISIBLE) == 0) {
+    POINT middle{(down.rcScrollBar.left + down.rcScrollBar.right) / 2,
+                 (across.rcScrollBar.top + across.rcScrollBar.bottom) / 2};
+    ScreenToClient(hwnd, &middle);
+    const std::optional<COLORREF> corner = ShownPixel(hwnd, middle);
+    check(corner && GetRValue(*corner) < 40 && GetGValue(*corner) < 40 && GetBValue(*corner) < 40,
+          "a light square between the scroll bars");
+  } else {
+    check(false, "not both scroll bars on a long and wide config");
+  }
+  // A comma before "}" on the third line.
+  save(L"{\n  \"outbounds\": [\n    {\"type\": \"direct\",}\n  ]\n}");
+  check(commands == 0, "broken JSON handed over");
+  CHARRANGE caret{};
+  SendMessageW(box, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+  check(SendMessageW(box, EM_EXLINEFROMCHAR, 0, caret.cpMin) == 2, "the caret not on the line that breaks");
+  if (shots != nullptr) {
+    check(SaveShown(hwnd, std::wstring(shots) + L"\\config-live-error.bmp"), "no frame");
+  }
+  const std::wstring fixed = L"{\n  \"outbounds\": [\n    {\"type\": \"direct\", \"tag\": \"direct\"}\n  ]\n}";
+  save(fixed);
+  check(commands == 1 && command == sovereign::tray::UiCommand::SaveConfigText && got.index == 0,
+        "a config not handed over");
+  std::wstring handed = got.text;
+  while (!handed.empty() && handed.back() == L'\n') {
+    handed.pop_back();
+  }
+  check(handed == fixed, "not the text typed handed over");
+  window.Hide();
+  std::printf("config editor: %d failed\n", failures);
+  return failures == 0 ? 0 : 1;
+}
+
 // --edit-test: typing a configuration's name in place, in the real window,
 // driven by keys as a user would - Tab to the first configuration, Enter
 // opens it, Tab to its title, Enter starts the edit box over it; Enter keeps
@@ -1634,7 +1792,8 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--edit-test" ? EditTest(GetModuleHandleW(nullptr))
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
-: arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
+             : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
+             : arg == L"--config-test" ? ConfigTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--layout-test" ? LayoutTest(argc > 2 ? argv[2] : L"ui-layout")
                                      : Snapshots(arg);
   } catch (const wil::ResultException& e) {

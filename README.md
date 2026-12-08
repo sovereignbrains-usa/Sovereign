@@ -7,7 +7,7 @@
 [![sing-box](https://img.shields.io/badge/sing--box-1.14.8-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.8)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-> **Experimental, still being finished.** Sovereign is under active development; the releases are not recommended for anyone else to download yet. Expect rough edges and changes without notice.
+> **Early version.** The client works and is in daily use, but the interface still changes from version to version. If something breaks, [open an issue](https://github.com/sovereignbrains-usa/Sovereign/issues/new/choose). The installer isn't Authenticode-signed yet, so Windows SmartScreen may warn; how the client verifies updates: [SECURITY.md](SECURITY.md#how-a-release-is-trusted).
 
 > **New address.** Since 10.11.2026 the project lives here, with its whole history; the releases up to 0.5.130 stayed at [sovereignbrains/Sovereign](https://github.com/sovereignbrains/Sovereign/releases). A 0.5.x install looks for updates there and finds the bridge release 0.6.1, which then updates from here, as long as that release stays.
 
@@ -21,7 +21,7 @@ Third-party sing-box clients have a reputation for being thin, sloppy wrappers. 
 
 ## Status
 
-The client works and is in daily use, released as an experimental build (0.6.54, 05.12.2026; what changed: [CHANGELOG](CHANGELOG.md)). The hybrid core and the conformance harness are done; now the work is the layers for the three kinds of users. Plan, gates and how each phase was accepted: [docs/roadmap.md](docs/roadmap.md).
+The client works and ships as early 0.x versions (the latest is on the Release badge above; what changed: [CHANGELOG](CHANGELOG.md)). The hybrid core and the conformance harness are done; now the work is the layers for the three kinds of users. Plan, gates and how each phase was accepted: [docs/roadmap.md](docs/roadmap.md).
 
 | Phase | What | State |
 |---|---|---|

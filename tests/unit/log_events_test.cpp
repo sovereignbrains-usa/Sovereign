@@ -110,6 +110,25 @@ void TestWhatSaysNothingOfItsOwn() {
   CHECK(Of(L"19:22:40  INFO   [8 0ms] router: failed to search process: process not found for 172.19.0.1:53412").hidden);
   CHECK(Of(L"19:22:40  INFO   [7 0ms] inbound/tun[tun-in]: inbound connection to 1.1.1.1:443").hidden);
   CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/dns[dns-out]: outbound packet connection to 172.19.0.2:53").hidden);
+  // A failed query's "respond" (routing.cpp AnswerTyposAtOnce), twice: why it failed is the line before.
+  CHECK(Of(L"16:33:00  ERROR  [2069487292 2ms] dns: exchange failed for www.msftconnecttest.com. IN A: respond action "
+           L"requires an evaluated response from a preceding evaluate action")
+            .hidden);
+  CHECK(Of(L"16:33:00  ERROR  [2069487292 3ms] router: process DNS packet: respond action requires an evaluated "
+           L"response from a preceding evaluate action")
+            .hidden);
+  // A network's change after its row, a way no rule uses, a rejected connection's end, a target-less one.
+  CHECK(Of(L"16:33:04  INFO   network: updated network environment: gateway 192.168.1.1, gateway_mac 00:00:5e:00:53:01")
+            .hidden);
+  CHECK(Of(L"16:36:57  DEBUG  reference: outbound/hysteria2[Hysteria2] is unreferenced, closing idle connections").hidden);
+  CHECK(Of(L"16:33:15  DEBUG  [3904667577 1ms] router: connection closed: rejected").hidden);
+  CHECK(Of(L"16:33:04  INFO   outbound/direct[direct]: outbound packet connection").hidden);
+  const LogEvent uot = Of(L"16:33:04  INFO   outbound/anytls[AnyTLS-ECH]: outbound UoT packet connection to "
+                          L"stun.l.google.com:19302");
+  CHECK(!uot.hidden && uot.topic == LogTopic::Site && uot.title == L"stun.l.google.com" && uot.way == L"AnyTLS-ECH");
+  CHECK(!Of(L"16:33:00  ERROR  [2069487292 2ms] dns: exchange failed for www.msftconnecttest.com. IN A: dial tcp "
+            L"203.0.113.7:443: no route to internet")
+             .hidden);
 }
 
 void TestPlainEvents() {

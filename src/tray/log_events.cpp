@@ -557,6 +557,13 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     event.route = LogRoute::Block;
     return event;
   }
+  // A query that failed under AnswerTyposAtOnce (routing.cpp): its "respond" has no answer to give and says so
+  // twice ("dns: exchange failed for X: respond action requires an evaluated response ...", "router: process DNS
+  // packet: ..."). Why it failed - no network, no answer in time - is the line before.
+  if (Has(message, L"requires an evaluated response")) {
+    event.hidden = true;
+    return event;
+  }
   if (Has(message, L"missing default interface")) {
     event.tone = LogTone::Warn;
     event.title = L"Нет сети";
@@ -579,6 +586,14 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     event.tone = LogTone::Neutral;
     event.title = Concat({L"Сеть: ", name});
     event.key = Concat({L"network|", name});
+    return event;
+  }
+  // What follows a network's change ("updated network environment: gateway ..., gateway_mac ..."), and a way
+  // no rule uses any more closing its idle connections ("reference: outbound/... is unreferenced"): nothing
+  // of their own - the network's row says the change.
+  if (!trouble && ((who.kind == L"network" && Starts(rest, L"updated network environment")) ||
+                   (who.kind == L"reference" && Has(rest, L" is unreferenced")))) {
+    event.hidden = true;
     return event;
   }
   if (who.kind == L"inbound" && !trouble) {
@@ -620,7 +635,8 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     if (Has(rest, L"match[") || Has(rest, L"found process") || Has(rest, L"found package") ||
         Has(rest, L"exchanged ") || Has(rest, L"cached ") || Has(rest, L"lookup succeed") ||
         Has(rest, L"strategy") || Has(rest, L"sniffed") || Has(rest, L"exchange ") || Has(rest, L"resolved") ||
-        Has(rest, L"lookup domain") || Has(rest, L"failed to search process")) {
+        Has(rest, L"lookup domain") || Has(rest, L"failed to search process") ||
+        Starts(rest, L"connection closed")) {
       event.hidden = true;
       return event;
     }
@@ -637,7 +653,15 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     return event;
   }
   if ((who.kind == L"outbound" || who.kind == L"endpoint") && !trouble) {
-    for (const std::wstring_view said : {L"outbound connection to ", L"outbound packet connection to "}) {
+    // A connection with no target named (direct's "outbound packet connection" - the target comes per packet):
+    // the adapter's and the sites' lines say it.
+    if (rest == L"outbound packet connection") {
+      event.hidden = true;
+      return event;
+    }
+    // "outbound UoT packet connection to": AnyTLS carrying UDP over its TCP stream - a site all the same.
+    for (const std::wstring_view said :
+         {L"outbound connection to ", L"outbound packet connection to ", L"outbound UoT packet connection to "}) {
       if (Starts(rest, said)) {
         const WayName name = NameOf(who.type, who.tag, ways);
         if (who.type == L"dns" || who.tag == L"dns-out") {

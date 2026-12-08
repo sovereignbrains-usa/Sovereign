@@ -6805,7 +6805,7 @@ class Painter {
   // A tip over everything, as AIControls has it (24.10.2026, he: "аккуратненько,
   // как в айконтролс"): a dark box hugging its words, a nose pointing at the
   // middle of what it's about - over it, under it where the window ends
-  // above (the title bar's keys), inside the window. A "?"'s paragraphs wrap
+  // above, beside a title bar key, inside the window. A "?"'s paragraphs wrap
   // and get more room round them.
   void DrawTip(const Canvas& k, const Item& it, D2D1_SIZE_F size) const {
     const std::wstring_view text = TipText(it);
@@ -6835,24 +6835,64 @@ class Painter {
       at.right = std::min(at.right, at.left + TextWidth(it.text, heading_.get()));
     }
     const float middle = (at.left + at.right) / 2;
-    const float left = std::clamp(middle - w / 2, kEdge, std::max(kEdge, size.width - kEdge - w));
+    float left = std::clamp(middle - w / 2, kEdge, std::max(kEdge, size.width - kEdge - w));
     const float above = at.top - kTipGap - kNose - kEdge;
     const float under = size.height - kEdge - (at.bottom + kTipGap + kNose);
     const bool below = h > above && (h <= under || under > above);
-    const float top = below ? std::min(at.bottom + kTipGap + kNose, std::max(kEdge, size.height - kEdge - h))
-                            : std::max(kEdge, at.top - kTipGap - kNose - h);
+    float top = below ? std::min(at.bottom + kTipGap + kNose, std::max(kEdge, size.height - kEdge - h))
+                      : std::max(kEdge, at.top - kTipGap - kNose - h);
+    // A title bar key's line beside it, towards the window's middle, where it fits: under it, it would
+    // lie over the page's first row (08.12.2026: "Назад (Esc)" over the Config page's "Прошлые версии").
+    enum class Side : std::uint8_t { None, Right, Left };
+    Side side = Side::None;
+    if (it.chrome && below && !wrapped) {
+      const float middleY = (at.top + at.bottom) / 2;
+      const float rightOf = at.right + kTipGap + kNose;
+      const float leftOf = at.left - kTipGap - kNose - w;
+      if (middle < size.width / 2 && rightOf + w <= size.width - kEdge) {
+        side = Side::Right;
+        left = rightOf;
+      } else if (middle >= size.width / 2 && leftOf >= kEdge) {
+        side = Side::Left;
+        left = leftOf;
+      }
+      if (side != Side::None) {
+        top = std::max(kEdge, std::round(middleY - h / 2));
+      }
+    }
 
     const D2D1_COLOR_F fill = FromColorRef(ui::kRaisedColor);
+    if (side != Side::None) {  // the strip up to the key as bare as the bar: no title's letter peeking out by the nose
+      const D2D1_RECT_F strip = side == Side::Right ? D2D1_RECT_F{at.right + 1, top, left + kTipRound, top + h}
+                                                    : D2D1_RECT_F{left + w - kTipRound, top, at.left - 1, top + h};
+      k.t->FillRectangle(strip, k.Color(FromColorRef(ui::kWindowColor)));
+    }
     k.Round({left, top, left + w, top + h}, kTipRound, fill);
-    const float noseX = std::clamp(middle, left + kTipRound + kNose, left + w - kTipRound - kNose);
-    const float baseY = below ? top + 0.5f : top + h - 0.5f;  // a hair into the box: no seam
-    const float pointY = below ? top - kNose : top + h + kNose;
+    // The nose: its base a hair into the box (no seam), its point at the item.
+    D2D1_POINT_2F nose1{};
+    D2D1_POINT_2F point{};
+    D2D1_POINT_2F nose2{};
+    if (side != Side::None) {
+      const float noseY = std::clamp((at.top + at.bottom) / 2, top + kNose, top + h - kNose);
+      const float baseX = side == Side::Right ? left + 0.5f : left + w - 0.5f;
+      const float pointX = side == Side::Right ? left - kNose : left + w + kNose;
+      nose1 = {baseX, noseY - kNose};
+      point = {pointX, noseY};
+      nose2 = {baseX, noseY + kNose};
+    } else {
+      const float noseX = std::clamp(middle, left + kTipRound + kNose, left + w - kTipRound - kNose);
+      const float baseY = below ? top + 0.5f : top + h - 0.5f;
+      const float pointY = below ? top - kNose : top + h + kNose;
+      nose1 = {noseX - kNose, baseY};
+      point = {noseX, pointY};
+      nose2 = {noseX + kNose, baseY};
+    }
     wil::com_ptr<ID2D1PathGeometry> nose;
     wil::com_ptr<ID2D1GeometrySink> sink;
     if (SUCCEEDED(d2d_->CreatePathGeometry(nose.put())) && SUCCEEDED(nose->Open(sink.put()))) {
-      sink->BeginFigure({noseX - kNose, baseY}, D2D1_FIGURE_BEGIN_FILLED);
-      sink->AddLine({noseX, pointY});
-      sink->AddLine({noseX + kNose, baseY});
+      sink->BeginFigure(nose1, D2D1_FIGURE_BEGIN_FILLED);
+      sink->AddLine(point);
+      sink->AddLine(nose2);
       sink->EndFigure(D2D1_FIGURE_END_CLOSED);
       if (SUCCEEDED(sink->Close())) {
         k.t->FillGeometry(nose.get(), k.Color(fill));

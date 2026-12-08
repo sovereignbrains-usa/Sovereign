@@ -587,6 +587,9 @@ int Snapshots(const std::wstring& dir) {
                                               dir + L"\\config-360-tip.png", L"Прошлые версии конфига");
     sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96,
                                               dir + L"\\config-tip-save.png", L"Проверить и записать");
+    // The back key's tip beside it, not over the editor's keys under the title bar.
+    sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, config, 400, 620, 96,
+                                              dir + L"\\config-tip-back.png", L"Назад (Esc)");
     std::vector<std::wstring> broken = config;
     broken[6] = L"      \"server_port\": 443";  // the comma gone
     sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Config, broken, 400, 620, 96, dir + L"\\config-error.png",

@@ -1157,7 +1157,7 @@ int ConfigTest(HINSTANCE instance, const wchar_t* shots) {
     Pump();
     // Ctrl as this thread's keyboard says it (CodeProc asks GetKeyState): no key goes to the desktop.
     std::array<BYTE, 256> keys{};
-    GetKeyboardState(keys.data());
+    check(GetKeyboardState(keys.data()) != FALSE, "no keyboard state");
     keys[VK_CONTROL] |= 0x80;
     SetKeyboardState(keys.data());
     SendMessageW(box, WM_KEYDOWN, 'S', 0);

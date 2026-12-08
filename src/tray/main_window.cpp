@@ -545,6 +545,7 @@ struct LogView {
   std::vector<LogWay> ways;     // what the events name the servers' ways by
   std::vector<int> shown;       // a row's newest line, oldest row first
   std::vector<int> repeats;     // how many times a row happened: its lines, each with its count (folded repeats)
+  std::vector<char> kinfolk;    // a row of a numbered site's kind with more than one of them: titled by the kind (LogEvent::kin)
   static constexpr int kMaxRepeats = 1'000'000'000;
   int filter = 0;               // kLogFilterNames
   std::wstring only;            // a kind's key: its lines one by one, nothing else; empty: all
@@ -570,6 +571,11 @@ struct LogView {
   const std::wstring& Line(int i) const { return lines[static_cast<std::size_t>(shown[static_cast<std::size_t>(i)])]; }
   const LogEvent& Event(int i) const { return events[static_cast<std::size_t>(shown[static_cast<std::size_t>(i)])]; }
   int Repeats(int i) const { return repeats[static_cast<std::size_t>(i)]; }
+  // What the row says: its newest line's title, or the kind of the numbered sites it holds.
+  const std::wstring& Title(int i) const {
+    const LogEvent& event = Event(i);
+    return kinfolk[static_cast<std::size_t>(i)] != 0 ? event.kin : event.title;
+  }
   bool HasSelection() const { return anchor >= 0 && caret >= 0 && caret < Count(); }
   bool Selected(int i) const { return HasSelection() && i >= std::min(anchor, caret) && i <= std::max(anchor, caret); }
   float Height() const { return static_cast<float>(shown.size()) * kLogRow; }
@@ -686,6 +692,7 @@ struct LogView {
     const std::wstring caretKey = keyOf(caretLine);
     shown.clear();
     repeats.clear();
+    kinfolk.clear();
     counts.fill(0);
     std::array<std::unordered_set<std::wstring_view>, kLogFilters> kinds;
     std::unordered_map<std::wstring_view, std::size_t> rows;
@@ -712,14 +719,19 @@ struct LogView {
       if (merge) {
         if (const auto [at, fresh] = rows.try_emplace(event.key, shown.size()); !fresh) {
           repeats[at->second] = std::min(repeats[at->second], kMaxRepeats - event.count) + event.count;
+          if (!event.kin.empty() && events[static_cast<std::size_t>(shown[at->second])].title != event.title) {
+            kinfolk[at->second] = 1;
+          }
           continue;
         }
       }
       shown.push_back(static_cast<int>(i));
       repeats.push_back(event.count);
+      kinfolk.push_back(0);
     }
     std::reverse(shown.begin(), shown.end());
     std::reverse(repeats.begin(), repeats.end());
+    std::reverse(kinfolk.begin(), kinfolk.end());
     if (merge && keepOrder && !order.empty()) {
       std::unordered_map<std::wstring_view, std::size_t> was;
       for (std::size_t r = 0; r < order.size(); ++r) {
@@ -735,12 +747,15 @@ struct LogView {
       std::stable_sort(by.begin(), by.end(), [&](std::size_t a, std::size_t b) { return rank[a] < rank[b]; });
       std::vector<int> rowsLines(shown.size());
       std::vector<int> times(shown.size());
+      std::vector<char> kin(shown.size());
       for (std::size_t r = 0; r < by.size(); ++r) {
         rowsLines[r] = shown[by[r]];
         times[r] = repeats[by[r]];
+        kin[r] = kinfolk[by[r]];
       }
       shown = std::move(rowsLines);
       repeats = std::move(times);
+      kinfolk = std::move(kin);
     }
     order.clear();
     if (merge) {
@@ -6862,7 +6877,8 @@ class Painter {
         k.Text(count, chip_.get(), badge, secondary);
         end = badge.left - 8;
       }
-      k.Text(event.title.empty() ? std::wstring_view(log.Line(i)) : std::wstring_view(event.title), body_.get(),
+      const std::wstring& title = log.Title(i);
+      k.Text(title.empty() ? std::wstring_view(log.Line(i)) : std::wstring_view(title), body_.get(),
              {left, mid - 10, end, mid + 10}, primary);
       if (two) {
         k.Text(event.detail, caption_.get(), {left, top + 25, textEnd, top + 41}, secondary);
@@ -8872,7 +8888,7 @@ struct MainWindow::Impl {
     } else if (log.HasSelection()) {
       const LogEvent& event = log.Event(log.caret);
       log.only = event.key;
-      log.onlyTitle = event.title;
+      log.onlyTitle = log.Title(log.caret);
       log.follow = true;
     }
     log.Rebuild();

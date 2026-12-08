@@ -143,6 +143,33 @@ std::wstring HostOf(std::wstring_view text) {
   return std::wstring(text);
 }
 
+// A host numbered among its kind ("cache12-iad1.steamcontent.com",
+// "rr3---sn-4g5e6nzl.googlevideo.com"): its first label with each run of
+// digits as "*" ("cache*-iad*.steamcontent.com") - the kin together, one row.
+// Empty: not numbered, an address, or a name of two labels (a site of its own).
+std::wstring KinOf(std::wstring_view host) {
+  const std::size_t dot = host.find(L'.');
+  const std::size_t last = host.rfind(L'.');
+  if (dot == kNone || dot == 0 || dot == last || host.find(L':') != kNone ||
+      host.find_first_not_of(L"0123456789", last + 1) == kNone) {  // "1.2.3.4": no top level of digits
+    return {};
+  }
+  std::wstring kin;
+  bool numbered = false;
+  for (std::size_t i = 0; i < dot; ++i) {
+    if (host[i] < L'0' || host[i] > L'9') {
+      kin += host[i];
+    } else if (i == 0 || host[i - 1] < L'0' || host[i - 1] > L'9') {
+      kin += L'*';
+      numbered = true;
+    }
+  }
+  if (!numbered) {
+    return {};
+  }
+  kin += host.substr(dot);
+  return kin;
+}
 // The host a line is about: the site it went to, else (dialled) the address dialled.
 std::wstring TargetOf(std::wstring_view text, bool dialled) {
   for (const std::wstring_view said :
@@ -587,12 +614,13 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
     }
   }
   if (!trouble && (who.kind == L"router" || who.kind == L"dns")) {
-    // Which rule a name or connection met, what DNS answered, whose it is:
-    // the connection's other lines, nothing of their own.
+    // Which rule a name or connection met, what DNS answered, whose it is (or
+    // that no program owns it - the adapter's own address, a blocked name's
+    // answer): the connection's other lines, nothing of their own.
     if (Has(rest, L"match[") || Has(rest, L"found process") || Has(rest, L"found package") ||
         Has(rest, L"exchanged ") || Has(rest, L"cached ") || Has(rest, L"lookup succeed") ||
         Has(rest, L"strategy") || Has(rest, L"sniffed") || Has(rest, L"exchange ") || Has(rest, L"resolved") ||
-        Has(rest, L"lookup domain")) {
+        Has(rest, L"lookup domain") || Has(rest, L"failed to search process")) {
       event.hidden = true;
       return event;
     }
@@ -639,7 +667,8 @@ LogEvent EventOf(std::wstring_view line, const std::vector<LogWay>& ways) {
           event.detail = Via(who.type, who.tag, ways);
           event.route = warp ? LogRoute::Warp : LogRoute::Proxy;
         }
-        event.key = Concat({L"site|", host, L"|", who.tag});
+        event.kin = KinOf(host);
+        event.key = Concat({L"site|", event.kin.empty() ? host : event.kin, L"|", who.tag});
         return event;
       }
     }

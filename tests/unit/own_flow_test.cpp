@@ -119,7 +119,7 @@ void TestLookFacts() {
   const std::vector<OwnFact> facts = LookFacts(ParseLook(kFresh), login, blocked);
   CHECK(!blocked);
   CHECK(!facts.empty() && facts[0].mark == OwnMark::Ok && facts[0].title == "Вошёл как root");
-  CHECK(!facts.empty() && facts[0].detail.find("по ключу id_ed25519") != std::string::npos);
+  CHECK(!facts.empty() && facts[0].detail.find("твоим ключом id_ed25519 из папки .ssh") != std::string::npos);
   CHECK(std::none_of(facts.begin(), facts.end(), [](const OwnFact& f) { return f.mark == OwnMark::Fail; }));
 
   const auto blocks = [&login](std::string_view look) {

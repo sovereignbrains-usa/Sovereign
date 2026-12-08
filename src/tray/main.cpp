@@ -6885,7 +6885,7 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       Ask(owner,
           {.title = L"Удалить «" + Widen(profile.name) + L"»?",
            .text = std::wstring(profile.url.empty() ? L"" : L"Подписка больше не будет обновляться. ") +
-                   L"Её config.json останется в папке history на всякий случай.",
+                   L"Её конфиг останется в истории на всякий случай.",
            .yes = L"Удалить",
            .tone = sovereign::tray::UiQuestion::Tone::Danger,
            .glyph = L"\xE74D"},  // Delete
@@ -6910,8 +6910,7 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::RevertConfig:
       Ask(owner,
           {.title = L"Вернуть конфиг к подписке?",
-           .text = L"Он станет таким, каким пришёл. Твои правки не пропадут: нынешний config.json сохранится в "
-                   L"папке history.",
+           .text = L"Он станет таким, каким пришёл. Твои правки не пропадут: нынешний сохранится в истории.",
            .yes = L"Вернуть",
            .glyph = L"\xE7A7"},  // Undo
           [id = profile.id] { RequestChoice(id, ConfigChoice::Revert); });

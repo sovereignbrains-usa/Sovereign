@@ -736,10 +736,12 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
     return facts;
   }
 
-  // How it got in.
-  std::string how = login.byPassword ? std::string("по паролю")
-                    : login.keyUsed.empty() ? std::string("по ключу из ssh-agent")
-                                            : "по ключу " + login.keyUsed;
+  // How it got in, plainly: whose key, from where - a key of the user's own let in without a word.
+  std::string how = login.byPassword                ? std::string("по паролю")
+                    : login.keyUsed.empty()           ? std::string("ключом из ssh-agent, пароль не понадобился")
+                    : login.keyUsed == "Sovereign"    ? std::string("ключом Sovereign, пароль не понадобился")
+                                                      : "твоим ключом " + login.keyUsed +
+                                " из папки .ssh: ssh берёт его сам, пароль не понадобился";
   how += " · ключ сервера совпал";
   if (look.uid != 0) {
     add(OwnMark::Fail, "Вошёл не под root", "packetlab ставится только под root: войди как root");
@@ -1480,7 +1482,7 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
   switch (flow.stage) {
     case OwnStage::Idle:
       ui.strip = 0;
-      ui.rows.push_back(Row(OwnMark::Info, login, PortText(server) + " · вход по ssh-ключу; не подойдёт — пароль один раз"));
+      ui.rows.push_back(Row(OwnMark::Info, login, PortText(server) + " · войду твоим ключом из папки .ssh или ключом Sovereign; не подойдёт — пароль один раз"));
       if (installed) {
         ui.rows.push_back(Row(OwnMark::Ok, "VPN на сервер уже ставили",
                               "войди — посмотреть, что там сейчас, и поменять протоколы или поставить заново"));

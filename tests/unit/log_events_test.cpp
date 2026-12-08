@@ -80,11 +80,34 @@ void TestADirectSite() {
   CHECK(Of(L"19:20:01  INFO   sing-box started (0.31s)").route == LogRoute::None);
 }
 
+// Steam's numbered caches, one row: the same kind in the key, each its own title.
+void TestNumberedSitesTogether() {
+  const LogEvent one =
+      Of(L"19:22:40  INFO   [7 0ms] outbound/direct[direct]: outbound connection to cache12-iad1.steamcontent.com:443");
+  const LogEvent two =
+      Of(L"19:22:41  INFO   [8 0ms] outbound/direct[direct]: outbound connection to cache3-iad1.steamcontent.com:443");
+  CHECK(one.title == L"cache12-iad1.steamcontent.com");
+  CHECK(one.kin == L"cache*-iad*.steamcontent.com");
+  CHECK(one.key == two.key);
+  const LogEvent elsewhere =
+      Of(L"19:22:41  INFO   [8 0ms] outbound/direct[direct]: outbound connection to cache3-fra1.steamcontent.com:443");
+  CHECK(elsewhere.key != one.key);
+  // Through another way: another row.
+  CHECK(Of(L"19:22:41  INFO   [9 0ms] outbound/anytls[AnyTLS-ECH]: outbound connection to cache3-iad1.steamcontent.com:443")
+            .key != one.key);
+  // Not numbered, a site of two labels, an address: each its own.
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/direct[direct]: outbound connection to store.steampowered.com:443")
+            .kin.empty());
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/direct[direct]: outbound connection to example1.com:443").kin.empty());
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/direct[direct]: outbound connection to 203.0.113.7:443").kin.empty());
+  CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/direct[direct]: outbound connection to [2001:db8::1]:443").kin.empty());
+}
 void TestWhatSaysNothingOfItsOwn() {
   CHECK(Of(L"19:22:40  INFO   [3712645 1ms] dns: match[9] rule_set=[sov-ads sov-ads-adguard] => "
            L"predefined(rcode=NOERROR)")
             .hidden);
   CHECK(Of(L"19:22:40  INFO   [7 0ms] router: match[4] rule_set=sov-ads => reject").hidden);
+  CHECK(Of(L"19:22:40  INFO   [8 0ms] router: failed to search process: process not found for 172.19.0.1:53412").hidden);
   CHECK(Of(L"19:22:40  INFO   [7 0ms] inbound/tun[tun-in]: inbound connection to 1.1.1.1:443").hidden);
   CHECK(Of(L"19:22:40  INFO   [7 0ms] outbound/dns[dns-out]: outbound packet connection to 172.19.0.2:53").hidden);
 }
@@ -230,6 +253,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     TestIpv6ThatIsNotThere();
     TestTheWayNamedInside();
     TestADirectSite();
+  TestNumberedSitesTogether();
     TestWhatSaysNothingOfItsOwn();
     TestPlainEvents();
     TestRepeatsFolded();

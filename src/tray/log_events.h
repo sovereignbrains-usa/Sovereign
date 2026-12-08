@@ -37,6 +37,7 @@ struct LogEvent {
   std::wstring title;   // "AnyTLS + ECH: не ответил вовремя"
   std::wstring detail;  // under it: "198.51.100.210 · Германия · к youtube.com"; may be empty
   std::wstring key;     // the same key, the same thing again: one row with a count
+  std::wstring kin;     // a numbered site's kind ("cache*-iad*.steamcontent.com"), in the key: the row's title once it has more than one; empty: none
   std::wstring way;     // the way's tag it is about; empty: none
   LogRoute route = LogRoute::None;  // a site opened or cut: which way it went (title: the site)
   bool hidden = false;  // nothing of its own to say (a connection's other lines): only in the lines as they are

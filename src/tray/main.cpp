@@ -73,6 +73,7 @@
 #include "own_flow.h"
 #include "ssh_probe.h"
 #include "ssh_run.h"
+#include "ssh_wire.h"
 #include "protocol_choice.h"
 #include "icons.h"
 #include "other_vpn.h"
@@ -6337,11 +6338,12 @@ void FinishPendingReport(const View& view) {
 
 std::int64_t UnixNow() { return static_cast<std::int64_t>(std::time(nullptr)); }
 
-// A key ssh offered, as the page names it: the client's own is "Sovereign".
+// A key ssh offered, as the page names it: the client's own is "Sovereign" - the agent's key (its
+// comment) or the old file's.
 std::string KeyName(std::string_view path, bool list) {
   const std::size_t slash = path.find_last_of("/\\");
   std::string name(slash == std::string_view::npos ? path : path.substr(slash + 1));
-  if (name == "sovereign_ed25519") {
+  if (name == "sovereign_ed25519" || name == sovereign::tray::kOwnKeyComment) {
     return list ? "ключ Sovereign" : "Sovereign";
   }
   return name;
@@ -6380,6 +6382,30 @@ sovereign::tray::SshAuth OwnAuth(std::string_view hostLine, bool verbose) {
           .hostKeyAlgorithms = sovereign::tray::HostKeyAlgorithms(hostLine),
           .password = false,
           .verbose = verbose};
+}
+
+// The old key file (up to 0.6.61, unencrypted) is what got in.
+bool OldKeyGotIn(std::string_view accepted) {
+  const std::size_t slash = accepted.find_last_of("/\\");
+  return (slash == std::string_view::npos ? accepted : accepted.substr(slash + 1)) == "sovereign_ed25519";
+}
+
+// The key in the key storage put on the server the old file got into, and the file deleted once it's
+// there. Another server the old file got into asks for the password once, the next time.
+void ReplaceOldKey(const sovereign::tray::OwnServer& server, std::string_view hostLine, std::ofstream& log) {
+  namespace st = sovereign::tray;
+  const std::string script = st::AddKeyScript(st::OwnPublicKey());
+  if (script.empty()) {
+    log << "old key: the new one couldn't be made\n";
+    return;
+  }
+  const st::SshResult result = st::RunSsh(server, OwnAuth(hostLine, false), "sh -s", 60, script);
+  const std::string put = st::ParseLook(result.output).authorizedKey;
+  log << "old key: the new one " << (put.empty() ? std::string("not put") : put) << "\n";
+  log.flush();
+  if (put == "added" || put == "had") {
+    st::DropOldKey();
+  }
 }
 
 enum class OwnEnter : std::uint8_t {
@@ -6448,7 +6474,7 @@ void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::t
     script = st::KeyThenLookScript(publicKey);
     if (script.empty()) {
       SecureZeroMemory(password.data(), password.size());
-      fail("Не вышло сделать ключ Sovereign: ssh-keygen из OpenSSH Windows не сработал");
+      fail("Не вышло сделать ключ Sovereign в хранилище ключей Windows: повтори, а если снова — напиши через «Сообщить»");
       return;
     }
     auth.identities.clear();
@@ -6473,6 +6499,10 @@ void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::t
   }
   const st::ServerLook look = st::ParseLook(result.output);
   if (said.authenticated && look.read) {
+    if (how != OwnEnter::Password && OldKeyGotIn(said.accepted)) {
+      say("Меняю старый ключ Sovereign на новый…");
+      ReplaceOldKey(server, hostLine, log);
+    }
     EditFlow(id, run, [&](st::OwnFlow& flow) {
       flow.keysTried = tried;
       flow.byPassword = how == OwnEnter::Password || said.byPassword;

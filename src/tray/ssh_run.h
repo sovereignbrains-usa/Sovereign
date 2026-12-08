@@ -15,7 +15,8 @@
 //
 // The password, the one time it goes, goes through SSH_ASKPASS: ssh starts this very exe with the
 // prompt, and the exe (AnswerAskpass, first thing in wWinMain) prints the password it found in its
-// environment - put there for that one ssh and nothing else, never on a disk.
+// environment - put there for that one ssh and nothing else, never on a disk. With keys, ssh gets the
+// client's own through an agent of the tray's (ssh_agent.h), made for that ssh and gone with it.
 
 namespace sovereign::tray {
 
@@ -36,9 +37,11 @@ using EnvChange = std::pair<std::wstring, std::wstring>;
 std::wstring OpenSshTool(std::wstring_view name);
 
 // Runs `exe` with `args` (UTF-8), no window. `input` goes to its stdin, which is then closed (none:
-// stdin on NUL); `onLine` gets each line of its stdout as it comes, on a thread of RunProcess's own.
+// stdin on NUL); `onLine` gets each line of its stdout as it comes, on a thread of RunProcess's own;
+// `started` its process id once it runs.
 SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& args, int timeoutSeconds,
-                     std::string_view input = {}, const SshLine& onLine = {}, const std::vector<EnvChange>& env = {});
+                     std::string_view input = {}, const SshLine& onLine = {}, const std::vector<EnvChange>& env = {},
+                     const std::function<void(unsigned long)>& started = {});
 
 // ssh to `server` running `remote` there. `password` set (auth.password then): answered through SSH_ASKPASS.
 SshResult RunSsh(const OwnServer& server, const SshAuth& auth, std::string_view remote, int timeoutSeconds,
@@ -47,15 +50,19 @@ SshResult RunSsh(const OwnServer& server, const SshAuth& auth, std::string_view 
 // The words for a result that isn't an answer: "" when it is one (exit 0).
 std::string SshProblem(const SshResult& result);
 
-// The client's own: %LOCALAPPDATA%\Sovereign\ssh\id_ed25519 and known_hosts (UTF-8 paths).
-std::string OwnKeyPath();
+// The client's own: %LOCALAPPDATA%\Sovereign\ssh\known_hosts (a UTF-8 path).
 std::string KnownHostsPath();
 
-// The keys ssh tries, in order: ~\.ssh\id_ed25519, id_ecdsa, id_rsa that are there, then the client's own if it is.
+// The key files ssh tries, in order: ~\.ssh\id_ed25519, id_ecdsa, id_rsa that are there, then the
+// client's old one (sovereign_ed25519, up to 0.6.61) while it is. The client's key comes by the agent.
 std::vector<std::string> SshIdentities();
 
-// The client's key's public line ("ssh-ed25519 AAAA... sovereign"), made first if there's none; "" when it can't be.
+// The client's key's public line ("ecdsa-sha2-nistp256 AAAA... sovereign"), the key made first in
+// Windows' key storage if there's none (ssh_agent.h); "" when it can't be.
 std::string OwnPublicKey();
+
+// The old key file and its .pub deleted: once the new key is on the server that took the old one.
+void DropOldKey();
 
 // The server's host key as a known_hosts line, from meeting it with ssh (HostKeyArguments); "" none:
 // not up, or no SSH there.

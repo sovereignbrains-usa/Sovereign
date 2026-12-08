@@ -449,6 +449,18 @@ void TestScripts() {
   CHECK(KeyThenLookScript("ssh-ed25519  sovereign").empty());
   CHECK(KeyThenLookScript("").empty());
 
+  // The key in Windows' key storage (since 0.6.62), and the script that adds it alone.
+  const std::string ecdsa =
+      "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBERERERERERERERERERERERERERERER"
+      "ERERERERERERERERERERERERERERERERERERERERERERERERERERERE= sovereign";
+  CHECK(KeyThenLookScript(ecdsa).starts_with("#!/bin/sh\nKEY='" + ecdsa + "'"));
+  const std::string add = AddKeyScript(ecdsa + "\n");
+  CHECK(add.starts_with("#!/bin/sh\nKEY='" + ecdsa + "'\n") && add.find('\r') == std::string::npos);
+  CHECK(add.find("@@key added") != std::string::npos && add.find("@@look") == std::string::npos);
+  CHECK(AddKeyScript("ecdsa-sha2-nistp256 AAAA' ; reboot ; ' sovereign").empty());
+  CHECK(AddKeyScript("ecdsa-sha2-nistp384 AAAA sovereign").empty() && AddKeyScript("").empty());
+  CHECK(ParseLook("@@key had\n").authorizedKey == "had" && ParseLook("@@key added\n").authorizedKey == "added");
+
   CHECK(ServerNames(R"({"outbounds":[{"tag":"Hysteria2"},{"tag":"REALITY"},{"type":"direct"}]})") ==
         "Hysteria2, REALITY");
   CHECK(ServerNames("not json").empty() && ServerNames(R"({"outbounds":{}})").empty());

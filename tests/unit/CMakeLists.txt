@@ -205,6 +205,13 @@ target_link_libraries(unit-own-flow PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-own-flow)
 add_test(NAME unit-own-flow COMMAND unit-own-flow)
 
+# The client's ssh key in Windows' key storage and the agent ssh gets it through: signatures
+# checked with the public half, and by OpenSSH's own ssh-add and ssh-keygen where they are.
+add_executable(unit-ssh-agent ssh_agent_test.cpp check.h)
+target_link_libraries(unit-ssh-agent PRIVATE sovereign_tray_net)
+sovereign_copy_asan_runtime(unit-ssh-agent)
+add_test(NAME unit-ssh-agent COMMAND unit-ssh-agent)
+
 # The tray's files in a temporary %LOCALAPPDATA%: the move into profiles.
 add_executable(unit-settings settings_test.cpp check.h)
 target_link_libraries(unit-settings PRIVATE sovereign_tray_settings)

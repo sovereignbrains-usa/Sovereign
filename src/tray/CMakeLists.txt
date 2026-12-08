@@ -67,6 +67,8 @@ add_library(sovereign_tray_lib STATIC
   x25519.h
   ssh_probe.cpp
   ssh_probe.h
+  ssh_wire.cpp
+  ssh_wire.h
   own_flow.cpp
   own_flow.h
   autostart_command.cpp
@@ -120,9 +122,11 @@ add_library(sovereign_tray_net STATIC
   other_vpn_win.cpp
   ssh_run.cpp
   ssh_run.h
+  ssh_agent.cpp
+  ssh_agent.h
 )
 target_include_directories(sovereign_tray_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(sovereign_tray_net PUBLIC sovereign_tray_lib sovereign_tray_settings sovereign_common winhttp iphlpapi ws2_32 dnsapi shell32)
+target_link_libraries(sovereign_tray_net PUBLIC sovereign_tray_lib sovereign_tray_settings sovereign_common winhttp iphlpapi ws2_32 dnsapi shell32 ncrypt bcrypt advapi32)
 
 add_executable(sovereign-tray WIN32
   main.cpp

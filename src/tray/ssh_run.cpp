@@ -13,7 +13,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -22,6 +24,8 @@
 
 #include "own_flow.h"
 #include "settings.h"
+#include "ssh_agent.h"
+#include "ssh_wire.h"
 
 namespace sovereign::tray {
 
@@ -170,7 +174,8 @@ std::wstring OpenSshTool(std::wstring_view name) {
 }
 
 SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& args, int timeoutSeconds,
-                     std::string_view input, const SshLine& onLine, const std::vector<EnvChange>& env) {
+                     std::string_view input, const SshLine& onLine, const std::vector<EnvChange>& env,
+                     const std::function<void(unsigned long)>& started) {
   SshResult result;
   SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
   wil::unique_handle outRead;
@@ -233,6 +238,9 @@ SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& ar
     return result;
   }
   result.started = true;
+  if (started) {
+    started(process.dwProcessId);
+  }
   outWrite.reset();  // ours closed: the reads end when the child's do
   errWrite.reset();
   in.reset();
@@ -278,7 +286,17 @@ SshResult RunSsh(const OwnServer& server, const SshAuth& auth, std::string_view 
            {L"DISPLAY", L""},
            {kAskpassVariable, WidenUtf8(password)}};
   }
-  SshResult result = RunProcess(OpenSshTool(L"ssh.exe"), args, timeoutSeconds, input, onLine, env);
+  // With keys: the client's own through an agent of its own (ssh_agent.h), for this ssh alone.
+  std::optional<SshAgent> agent;
+  std::function<void(unsigned long)> started;
+  if (!auth.password) {
+    agent.emplace();
+    if (!agent->Pipe().empty()) {
+      env.emplace_back(L"SSH_AUTH_SOCK", agent->Pipe());
+      started = [&agent](unsigned long processId) { agent->Admit(processId); };
+    }
+  }
+  SshResult result = RunProcess(OpenSshTool(L"ssh.exe"), args, timeoutSeconds, input, onLine, env, started);
   for (EnvChange& change : env) {
     SecureZeroMemory(change.second.data(), change.second.size() * sizeof(wchar_t));
   }
@@ -295,11 +313,9 @@ std::string SshProblem(const SshResult& result) {
   return SshFailure(WithoutDebug(result.error), result.exitCode, result.timedOut);
 }
 
-// Its own name, not id_ed25519: ssh -v names keys by their file (own_flow.h ParseAuthLog), and the
-// user's ~\.ssh\id_ed25519 would read the same.
-constexpr wchar_t kOwnKeyName[] = L"sovereign_ed25519";
-
-std::string OwnKeyPath() { return Utf8((SshFolder() / kOwnKeyName).wstring()); }
+// The key the client kept as a file up to 0.6.61 (unencrypted): offered while it's there, replaced
+// by the one in the key storage the first time a server takes it (own_flow.h AddKeyScript).
+constexpr wchar_t kOldKeyName[] = L"sovereign_ed25519";
 
 std::string KnownHostsPath() { return Utf8((SshFolder() / L"known_hosts").wstring()); }
 
@@ -314,36 +330,20 @@ std::vector<std::string> SshIdentities() {
       }
     }
   }
-  const std::filesystem::path own = SshFolder() / kOwnKeyName;
-  if (std::filesystem::is_regular_file(own, error)) {
-    keys.push_back(Utf8(own.wstring()));
+  const std::filesystem::path old = SshFolder() / kOldKeyName;
+  if (std::filesystem::is_regular_file(old, error)) {
+    keys.push_back(Utf8(old.wstring()));
   }
   return keys;
 }
 
-std::string OwnPublicKey() {
-  const std::filesystem::path key = SshFolder() / kOwnKeyName;
+std::string OwnPublicKey() { return AuthorizedKeyLine(OwnKeyBlob({}, true)); }
+
+void DropOldKey() {
+  const std::filesystem::path old = SshFolder() / kOldKeyName;
   std::error_code error;
-  if (!std::filesystem::is_regular_file(key, error)) {
-    const SshResult made = RunProcess(OpenSshTool(L"ssh-keygen.exe"),
-                                      {"-q", "-t", "ed25519", "-N", "", "-C", "sovereign", "-f", Utf8(key.wstring())}, 30);
-    if (made.exitCode != 0 || !std::filesystem::is_regular_file(key, error)) {
-      return {};
-    }
-  }
-  std::string text = ReadText(std::filesystem::path(key).concat(L".pub"));
-  if (text.empty()) {  // the public half lost: it comes out of the private one
-    text = RunProcess(OpenSshTool(L"ssh-keygen.exe"), {"-y", "-f", Utf8(key.wstring())}, 30).output;
-  }
-  // "ssh-ed25519 AAAA..." whatever its comment: the comment is the client's.
-  std::istringstream words(text);
-  std::string type;
-  std::string blob;
-  words >> type >> blob;
-  if (type != "ssh-ed25519" || blob.empty()) {
-    return {};
-  }
-  return type + " " + blob + " sovereign";
+  std::filesystem::remove(old, error);
+  std::filesystem::remove(std::filesystem::path(old).concat(L".pub"), error);
 }
 
 std::string HostKeyScan(const OwnServer& server, int timeoutSeconds) {

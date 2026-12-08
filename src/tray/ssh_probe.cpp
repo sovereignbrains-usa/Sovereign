@@ -46,7 +46,8 @@ std::vector<std::string> SshArguments(const OwnServer& server, const SshAuth& au
                              "PreferredAuthentications=password,keyboard-interactive", "-o",
                              "NumberOfPasswordPrompts=1"});
   } else {
-    args.insert(args.end(), {"-o", "BatchMode=yes"});
+    // The agent is the one in ssh's environment (the client's, ssh_agent.h), whatever ~\.ssh\config names.
+    args.insert(args.end(), {"-o", "BatchMode=yes", "-o", "IdentityAgent=SSH_AUTH_SOCK"});
   }
   if (auth.knownHosts.empty()) {
     args.insert(args.end(), {"-o", "StrictHostKeyChecking=accept-new"});

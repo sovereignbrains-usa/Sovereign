@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "check.h"
 #include "ssh_probe.h"
+#include "ssh_wire.h"
 
 namespace {
 
@@ -32,6 +34,7 @@ void TestArguments() {
   const auto dashes = std::find(args.begin(), args.end(), "--");
   CHECK(dashes != args.end() && dashes + 1 != args.end() && *(dashes + 1) == "203.0.113.7");
   CHECK(Has(args, "BatchMode=yes"));
+  CHECK(Has(args, "IdentityAgent=SSH_AUTH_SOCK"));  // the client's agent, whatever ~\.ssh\config says
   CHECK(!Has(args, "-i") && !Has(args, "-v"));
   CHECK(Has(args, "StrictHostKeyChecking=accept-new"));
 
@@ -60,6 +63,7 @@ void TestArguments() {
   const auto asked = SshArguments(Server(), password, "true");
   CHECK(Has(asked, "BatchMode=no") && !Has(asked, "BatchMode=yes"));
   CHECK(Has(asked, "PubkeyAuthentication=no") && Has(asked, "NumberOfPasswordPrompts=1"));
+  CHECK(!Has(asked, "IdentityAgent=SSH_AUTH_SOCK"));
 
   OwnServer bad = Server();
   bad.host = "-oProxyCommand=calc";
@@ -105,6 +109,77 @@ void TestFailure() {
   CHECK(SshFailure("something new\nmore", 7, false) == "ssh завершился с кодом 7: something new");
 }
 
+std::string Bytes(std::initializer_list<int> values) {
+  std::string out;
+  for (const int v : values) {
+    out.push_back(static_cast<char>(v));
+  }
+  return out;
+}
+
+// RFC 4251 section 5's mpints, the key and signature blobs of RFC 5656, the authorized_keys line.
+void TestWire() {
+  CHECK(SshString("ab") == Bytes({0, 0, 0, 2, 'a', 'b'}));
+  CHECK(SshString("") == Bytes({0, 0, 0, 0}));
+  CHECK(SshMpint("") == Bytes({0, 0, 0, 0}));
+  CHECK(SshMpint(Bytes({0, 0})) == Bytes({0, 0, 0, 0}));
+  CHECK(SshMpint(Bytes({0x09, 0xa3, 0x78, 0xf9, 0xb2, 0xe3, 0x32, 0xa7})) ==
+        Bytes({0, 0, 0, 8, 0x09, 0xa3, 0x78, 0xf9, 0xb2, 0xe3, 0x32, 0xa7}));
+  CHECK(SshMpint(Bytes({0x80})) == Bytes({0, 0, 0, 2, 0, 0x80}));
+  CHECK(SshMpint(Bytes({0, 0, 0x7f, 1})) == Bytes({0, 0, 0, 2, 0x7f, 1}));
+  CHECK(SshMpint(Bytes({0, 0xff})) == Bytes({0, 0, 0, 2, 0, 0xff}));
+
+  std::string point(65, '\x11');
+  point[0] = '\x04';
+  const std::string blob = EcdsaKeyBlob(point);
+  CHECK(blob == SshString("ecdsa-sha2-nistp256") + SshString("nistp256") + SshString(point));
+  CHECK(EcdsaKeyBlob(point.substr(1)).empty());
+  std::string compressed = point;
+  compressed[0] = '\x02';
+  CHECK(EcdsaKeyBlob(compressed).empty());
+
+  const std::string line = AuthorizedKeyLine(blob);
+  CHECK(line == "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBERERERERERERERERERERERERERERER"
+                "ERERERERERERERERERERERERERERERERERERERERERERERERERERERE= sovereign");
+  CHECK(AuthorizedKeyLine("").empty() && AuthorizedKeyLine(blob + "x").empty() &&
+        AuthorizedKeyLine(blob.substr(0, blob.size() - 1)).empty());
+  CHECK(AuthorizedKeyLine(SshString("ssh-ed25519") + SshString(std::string(32, 'k'))).empty());
+
+  // r with its high bit set gets a zero before it, s with leading zeros loses them.
+  std::string rs(64, '\0');
+  rs[0] = '\x80';
+  rs[31] = '\x01';
+  rs[63] = '\x05';
+  const std::string signature = EcdsaSignatureBlob(rs);
+  std::string r = rs.substr(0, 32);
+  CHECK(signature == SshString("ecdsa-sha2-nistp256") + SshString(SshString(Bytes({0}) + r) + SshString(Bytes({5}))));
+  CHECK(EcdsaSignatureBlob(rs.substr(1)).empty());
+}
+
+void TestAgentMessages() {
+  const std::string request = Bytes({13}) + SshString("key") + SshString("data") + Bytes({0, 0, 0, 2});
+  const auto parsed = ParseSignRequest(request);
+  CHECK(parsed && parsed->blob == "key" && parsed->data == "data" && parsed->flags == 2);
+  CHECK(!ParseSignRequest(request + "x") && !ParseSignRequest(request.substr(0, request.size() - 1)));
+  CHECK(!ParseSignRequest(Bytes({11})) && !ParseSignRequest(""));
+  CHECK(!ParseSignRequest(Bytes({13, 0, 0, 0, 9}) + "key"));  // a length past the end
+
+  const std::vector<AgentIdentity> two = {{"blob one", "first"}, {"blob two", ""}};
+  const std::string answer = IdentitiesAnswer(two);
+  CHECK(answer.front() == 12);
+  const auto back = ParseIdentitiesAnswer(answer);
+  CHECK(back && back->size() == 2 && (*back)[0].blob == "blob one" && (*back)[0].comment == "first" &&
+        (*back)[1].blob == "blob two" && (*back)[1].comment.empty());
+  const auto none = ParseIdentitiesAnswer(IdentitiesAnswer({}));
+  CHECK(none && none->empty());
+  CHECK(!ParseIdentitiesAnswer(answer + "x") && !ParseIdentitiesAnswer(answer.substr(0, answer.size() - 1)));
+  CHECK(!ParseIdentitiesAnswer(Bytes({12, 0x7f, 0xff, 0xff, 0xff})));  // a count no message holds
+  CHECK(!ParseIdentitiesAnswer(AgentFailureMessage()));
+
+  CHECK(SignResponse("sig") == Bytes({14}) + SshString("sig"));
+  CHECK(AgentFailureMessage() == Bytes({5}));
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -112,6 +187,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestArguments();
     TestCommandLine();
     TestFailure();
+    TestWire();
+    TestAgentMessages();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

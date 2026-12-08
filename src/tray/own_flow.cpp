@@ -596,12 +596,35 @@ std::string_view LookScript() {
   return script;
 }
 
-std::string KeyThenLookScript(std::string_view publicKey) {
+namespace {
+
+// The client's key's line as it goes into the script between quotes: "<type> <base64> sovereign"
+// and nothing else, so nothing in it can end the quotes. "": it isn't one.
+std::string_view KeyLine(std::string_view publicKey) {
   const std::string_view key = TrimRight(publicKey);
-  constexpr std::string_view kHead = "ssh-ed25519 ";
   constexpr std::string_view kTail = " sovereign";
-  if (!key.starts_with(kHead) || !key.ends_with(kTail) || key.size() <= kHead.size() + kTail.size() ||
-      !Base64(key.substr(kHead.size(), key.size() - kHead.size() - kTail.size()))) {
+  for (const std::string_view head : {std::string_view("ecdsa-sha2-nistp256 "), std::string_view("ssh-ed25519 ")}) {
+    if (key.starts_with(head) && key.ends_with(kTail) && key.size() > head.size() + kTail.size() &&
+        Base64(key.substr(head.size(), key.size() - head.size() - kTail.size()))) {
+      return key;
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+std::string AddKeyScript(std::string_view publicKey) {
+  const std::string_view key = KeyLine(publicKey);
+  if (key.empty()) {
+    return {};
+  }
+  return "#!/bin/sh\nKEY='" + std::string(key) + "'" + WithoutCr(kAddKey);
+}
+
+std::string KeyThenLookScript(std::string_view publicKey) {
+  const std::string_view key = KeyLine(publicKey);
+  if (key.empty()) {
     return {};
   }
   const std::string_view look = LookScript();

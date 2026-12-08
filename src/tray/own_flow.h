@@ -114,7 +114,7 @@ struct OwnFlow {
   std::string fingerprint;     // "ED25519 SHA256:..."
   bool hostChanged = false;    // Trust: it isn't the key it was
   std::vector<std::string> keysTried;  // what ssh offered: "id_ed25519", "ключ Sovereign"
-  std::string keyUsed;     // the file that got in; empty: by password or the agent
+  std::string keyUsed;     // the key that got in: a file's name, "Sovereign" (the client's), empty by password
   bool byPassword = false;
   bool passwordAllowed = true;  // the server offered "password"
   // The look.
@@ -155,8 +155,12 @@ std::string_view PacketlabRef();
 std::string_view LookScript();
 
 // The look after the password: the client's key added to root's authorized_keys first.
-// Empty when `publicKey` isn't one line "ssh-ed25519 <base64> sovereign".
+// Empty when `publicKey` isn't one line "ecdsa-sha2-nistp256 <base64> sovereign" (or "ssh-ed25519 ...").
 std::string KeyThenLookScript(std::string_view publicKey);
+
+// The client's key added to authorized_keys and nothing else ("@@key added/had/failed", ParseLook):
+// the key in the key storage put where the old key file got in, so that file can go. Empty as above.
+std::string AddKeyScript(std::string_view publicKey);
 
 ServerLook ParseLook(std::string_view output);
 

@@ -30,6 +30,10 @@ std::string OwnKeyBlob(const KeyPlace& place, bool make);
 // The key taken out of the storage (tests; the uninstall). False: it wasn't there.
 bool DeleteOwnKey(const KeyPlace& place);
 
+// The tray started with this deletes the key and quits (installer/sovereign.iss: an uninstall that
+// takes the settings too - the key isn't a file in them, the folder going doesn't take it).
+inline constexpr wchar_t kForgetKeyArg[] = L"--forget-ssh-key";
+
 class SshAgent {
  public:
   explicit SshAgent(KeyPlace place = {});

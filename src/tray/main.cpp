@@ -71,6 +71,7 @@
 #include "exit_ip.h"
 #include "fetch.h"
 #include "own_flow.h"
+#include "ssh_agent.h"
 #include "ssh_probe.h"
 #include "ssh_run.h"
 #include "ssh_wire.h"
@@ -8698,6 +8699,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   // Started by ssh.exe as its SSH_ASKPASS (ssh_run.h): the password said and out, before anything else.
   if (const int code = sovereign::tray::AnswerAskpass(); code >= 0) {
     return code;
+  }
+  // Run by the uninstaller (ssh_agent.h kForgetKeyArg): the key out of the storage, and out - a tray
+  // running or not, the mutex isn't this one's business.
+  if (HasArg(GetCommandLineW(), sovereign::tray::kForgetKeyArg)) {
+    return sovereign::tray::DeleteOwnKey({}) ? 0 : 1;
   }
   // Sharp at any scaling: the window sizes itself for its monitor's DPI.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

@@ -185,15 +185,23 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
   // Asked before anything goes, not after: the answer is all that's waited for.
   if CurUninstallStep = usUninstall then
+  begin
     // Silent: no question - and no MsgBox evaluated for it.
     if UninstallSilent then
       KeepSettings := False
     else
       KeepSettings := (MsgBox('Удалить также подписки, конфигурации и настройки Sovereign?' + #13#10#13#10 +
                       'Нет — оставить их на случай переустановки.', mbConfirmation, MB_YESNO) = IDNO);
+    // The "Свой сервер" ssh key is in Windows' key storage (the TPM), not a file in the settings:
+    // taken out by the tray while it's still here. Kept with the settings - the servers know it.
+    if not KeepSettings then
+      Exec(ExpandConstant('{app}\sovereign-tray.exe'), '--forget-ssh-key', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
   if CurUninstallStep = usPostUninstall then
     DeleteLeftovers();
 end;

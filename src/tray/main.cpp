@@ -388,6 +388,7 @@ struct View {
   std::wstring noticeText;
   bool noticeIsError = false;
   std::optional<UiPage> noticePage;  // what a click on the balloon opens
+  std::string noticeProfile;         // the configuration it's about: its page opened, if the window is
   AppsMode appsMode = AppsMode::Exclude;
   std::vector<std::string> apps;
   std::vector<std::string> appPaths;   // per app, "" if not known
@@ -1878,12 +1879,15 @@ class Worker {
     }
   }
 
-  void Notify(std::wstring title, std::wstring text, bool isError, std::optional<UiPage> page = std::nullopt) {
+  // `profile`: the configuration it's about - with the window open, its page opened instead of the balloon.
+  void Notify(std::wstring title, std::wstring text, bool isError, std::optional<UiPage> page = std::nullopt,
+              std::string profile = {}) {
     ++noticeId_;
     noticeTitle_ = std::move(title);
     noticeText_ = std::move(text);
     noticeIsError_ = isError;
     noticePage_ = page;
+    noticeProfile_ = std::move(profile);
   }
 
   // A tray from before subscription.json: its config.json is the
@@ -2237,6 +2241,8 @@ class Worker {
   // A server of the user's own, typed in: a configuration with no config yet
   // and off (it has no servers), its page opened - there «Войти» gets in, looks
   // and asks what goes on it (own_flow.h). The same address again: that one, opened.
+  // Before 0.6.63 only a balloon said so, the window stayed on the main screen, where an own
+  // server with nothing on it isn't listed (09.12.2026: "написало что добавился, а его нету").
   void AddOwn(const std::string& typed) {
     auto own = sovereign::tray::ParseOwnAddress(typed);
     if (!own) {
@@ -2244,8 +2250,9 @@ class Worker {
     }
     for (const Profile& existing : settings_.profiles) {
       if (existing.own && existing.own->host == own->host) {
-        Notify(L"Sovereign: этот сервер уже есть", L"«" + Widen(existing.name) + L"» — там «Войти».", false,
-               UiPage::Subscription);
+        Notify(L"Sovereign: этот сервер уже есть",
+               L"«" + Widen(existing.name) + L"» — в «Подписки и серверы» → «Мои серверы», там «Войти».", false,
+               UiPage::Subscription, existing.id);
         return;
       }
     }
@@ -2254,11 +2261,13 @@ class Worker {
     profile.name = sovereign::tray::UniqueProfileName(settings_.profiles, "Свой сервер " + own->host);
     profile.enabled = false;
     profile.own = std::move(own);
+    std::string id = profile.id;
     settings_.profiles.push_back(std::move(profile));
     Save();
     Notify(L"Sovereign: свой сервер добавлен",
-           L"Нажми «Войти»: клиент зайдёт по ssh, покажет, что на сервере, и спросит, что ставить.", false,
-           UiPage::Subscription);
+           L"Он в «Подписки и серверы» → «Мои серверы». Нажми там «Войти»: клиент зайдёт по ssh, покажет, что на "
+           L"сервере, и спросит, что ставить.",
+           false, UiPage::Subscription, std::move(id));
   }
 
   // A change to one configuration from the window. A running box picks up
@@ -3725,6 +3734,7 @@ class Worker {
       v.noticeText = noticeText_;
       v.noticeIsError = noticeIsError_;
       v.noticePage = noticePage_;
+      v.noticeProfile = noticeProfile_;
       v.appsMode = settings_.appsMode;
       v.apps = settings_.apps;
       v.programPaths = settings_.appPaths;
@@ -3862,6 +3872,7 @@ class Worker {
   std::wstring noticeText_;
   bool noticeIsError_ = false;
   std::optional<UiPage> noticePage_;
+  std::string noticeProfile_;
   std::optional<TrayModel::Clock::time_point> lastPathLookup_;
   std::optional<std::string> combined_;  // the configurations that are on, together, with the routing
   std::map<std::string, sovereign::tray::ServerTitle> serverTitles_;  // ServerTitles of combined_
@@ -4030,6 +4041,9 @@ class TrayIcon {
     }
     Shell_NotifyIconW(NIM_MODIFY, &data_);
   }
+
+  // A notice the window shows itself (its page opened): no balloon for it.
+  void Skip(unsigned noticeId) { shownNotice_ = noticeId; }
 
   // A balloon from the UI thread itself (e.g. nothing usable on the clipboard).
   void Balloon(const std::wstring& title, const std::wstring& text, DWORD flags = NIIF_WARNING) {
@@ -4730,6 +4744,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
   bool lanClosed = false;
   std::vector<std::string> lanAllowed;
   sovereign::tray::ExitIp vpn;
+  std::vector<std::string> serverExits;
   bool selective = false;
   bool on = false;
   // The speed test runs beside the others, not after them: the checks a connect
@@ -4743,6 +4758,11 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
     on = shared.view.wantOn;
     if (on) {
       vpn = shared.view.exitIp;  // the core's, through the server in use (UpdateExitIp)
+      for (const sovereign::tray::ExitIp& location : shared.view.locations) {
+        if (!location.ip.empty()) {
+          serverExits.push_back(location.ip);
+        }
+      }
     }
     // Only chosen things through the VPN: the checks' own requests go directly.
     selective = shared.view.routing.finalDirect || shared.view.appsMode == AppsMode::Include;
@@ -4759,7 +4779,8 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
   std::optional<std::jthread>& run = speed ? g_speed : g_checks;
   run.reset();  // the last run's thread, finished
   run.emplace([which = std::move(which), host = std::move(host), quiet, speed, routing, lanClosed,
-                    lanAllowed = std::move(lanAllowed), vpn = std::move(vpn), selective, on](const std::stop_token& stop) {
+                    lanAllowed = std::move(lanAllowed), vpn = std::move(vpn), serverExits = std::move(serverExits),
+                    selective, on](const std::stop_token& stop) {
     const auto post = [] {
       auto& s = State();
       HWND window = nullptr;
@@ -4798,6 +4819,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
                                                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
                                                  }
                                                },
+                                               .serverExits = serverExits,
                                                .selective = selective,
                                                .on = on};
     sovereign::tray::RunChecks(stop, which, input,
@@ -5788,7 +5810,10 @@ UiContent ContentFrom(const View& v) {
     } else if (!shown.subscription) {
       detail.insert(0, L"свой конфиг · ");
     }
-    if (!profile.enabled) {
+    if (!shown.ownHost.empty() && profile.servers.empty()) {
+      // Its own server, not set up: "выключена · 0 серверов" read as broken; it's a step not taken yet.
+      detail = shown.ownHost + L" · VPN ещё не поставлен";
+    } else if (!profile.enabled) {
       detail.insert(0, L"выключена · ");
     } else if (shown.waiting) {
       detail += L" · новая версия ждёт";
@@ -7955,7 +7980,11 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     case UiCommand::AddOwnServerText: {
-      const std::string typed = Narrow(args.text);
+      std::string typed = Narrow(args.text);
+      // The offered "root@" with a whole address pasted after it ("root@admin@1.2.3.4"): the pasted one.
+      if (typed.starts_with("root@") && typed.find('@', 5) != std::string::npos) {
+        typed.erase(0, 5);
+      }
       if (!sovereign::tray::ParseOwnAddress(typed)) {
         // Left as it was offered, or emptied: changed their mind, nothing to say.
         const bool untouched = typed.find_first_not_of(" \t") == std::string::npos || typed == "root@";
@@ -8583,10 +8612,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case kViewChangedMessage: {
       const View view = CurrentView();
+      const bool fresh = view.noticeId != 0 && view.noticeId != g_lastNotice;
+      // A notice about one configuration (an own server just added) with the window up: its page instead.
+      const bool openIt =
+          fresh && !view.noticeProfile.empty() && g_mainWindow != nullptr && g_mainWindow->IsVisible();
       if (g_trayIcon != nullptr) {
-        if (view.noticeId != 0 && view.noticeId != g_lastNotice) {
+        if (fresh) {
           g_lastNotice = view.noticeId;
           g_balloonPage = view.noticePage;  // this balloon is the worker's
+        }
+        if (openIt) {
+          g_trayIcon->Skip(view.noticeId);
         }
         g_trayIcon->Update(view);
       }
@@ -8594,6 +8630,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         g_lastTraffic = std::chrono::steady_clock::now();  // a download: no update unasked for now
       }
       UpdateWindows();
+      if (openIt) {
+        g_mainWindow->ShowProfile(view.noticeProfile);  // after Update: the window has it now
+      }
       UpdateLogs();
       FinishPendingReport(view);
       return 0;

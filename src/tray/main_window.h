@@ -40,6 +40,8 @@ class MainWindow {
 
   // Shows the window on `page` and brings it to the front.
   void Show(UiPage page);
+  // The same with the page of the configuration `id` (UiProfile::id).
+  void ShowProfile(const std::string& id);
   void Hide();
   // The tray icon's click: hides the window if it's in front, else shows it
   // (on the overview, unless it was open behind others).

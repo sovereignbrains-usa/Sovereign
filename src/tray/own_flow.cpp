@@ -760,11 +760,16 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
   }
 
   // How it got in, plainly: whose key, from where - a key of the user's own let in without a word.
-  std::string how = login.byPassword                ? std::string("по паролю")
-                    : login.keyUsed.empty()           ? std::string("ключом из ssh-agent, пароль не понадобился")
-                    : login.keyUsed == "Sovereign"    ? std::string("ключом Sovereign, пароль не понадобился")
-                                                      : "твоим ключом " + login.keyUsed +
-                                " из папки .ssh: ssh берёт его сам, пароль не понадобился";
+  // "Ключом Sovereign" alone said nothing (08.12.2026: "вошел каким не знаю зашло просто и все"): where it is.
+  std::string how =
+      login.byPassword && look.authorizedKey == "added"
+          ? std::string("по паролю; ключ Sovereign теперь на сервере — дальше вход им, без пароля")
+      : login.byPassword             ? std::string("по паролю")
+      : login.keyUsed.empty()        ? std::string("ключом из ssh-agent, пароль не понадобился")
+      : login.keyUsed == "Sovereign"
+          ? std::string("ключом Sovereign из хранилища ключей Windows этого ПК, пароль не понадобился")
+          : "твоим ключом " + login.keyUsed +
+                                           " из папки .ssh: ssh берёт его сам, пароль не понадобился";
   how += " · ключ сервера совпал";
   if (look.uid != 0) {
     add(OwnMark::Fail, "Вошёл не под root", "packetlab ставится только под root: войди как root");

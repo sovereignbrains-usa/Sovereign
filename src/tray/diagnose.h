@@ -50,6 +50,12 @@ struct DiagnoseInput {
   // old server's, and a site seeing the new one read as a leak (29.10.2026).
   // May wait for the lookup to finish; empty answer: nothing newer is known.
   std::function<std::pair<std::string, std::string>()> vpnNow;
+  // What sites see through each server of the list, where known (box_exitip
+  // through each): a site seeing one of them is the traffic going through
+  // another of the user's servers - the core's address a moment old - not
+  // round the VPN (09.12.2026: a configuration turned on, the banner said
+  // the traffic went round the VPN while it went through it).
+  std::vector<std::string> serverExits;
   bool selective = false;
   // The connection wanted on. Off, nothing goes through the core - Route says so, not "no
   // connection seen" as if a rule had cut the site (20.11.2026, the routing page's audit).

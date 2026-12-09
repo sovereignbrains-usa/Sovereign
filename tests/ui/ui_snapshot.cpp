@@ -381,6 +381,12 @@ int Snapshots(const std::wstring& dir) {
       owned.profiles.front().own = OwnFlowAt(stage);
       sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
                                                 dir + L"\\own-" + name + L".png");
+      if (stage == OwnStage::Password) {  // typed in: the plate over the keys, its lock and "Пароль root"
+        sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
+                                                  dir + L"\\own-password-typing.png", L"secret:");
+        sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 360, 1100, 96,
+                                                  dir + L"\\own-password-typing-narrow.png", L"secret:");
+      }
       if (stage == OwnStage::Choose || stage == OwnStage::Installing || stage == OwnStage::Done ||
           stage == OwnStage::Failed) {
         sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 360, 1100, 96,

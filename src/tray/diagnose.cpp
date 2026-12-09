@@ -324,6 +324,7 @@ ExposureFacts CollectExposure() {
 
 struct Run {
   const DiagnoseInput& input;
+  std::stop_token stop;
   std::string exitIp;   // what foreign sites see
   std::string exitLoc;
   std::string directIp;  // what Russian ones see
@@ -356,9 +357,36 @@ struct Run {
     return body ? ParseTrace(*body) : std::nullopt;
   }
 
+  // A site seeing this with everything through the VPN: the traffic round
+  // it. Not when it's the VPN's address or country, another server of the
+  // user's (Run::Exit), or an IPv6 address while the computer has none of
+  // its own - the server's then: nothing leaves but through the tunnel.
+  bool Around(const Trace& trace) const {
+    if (vpnIp.empty() || trace.ip == vpnIp || (!trace.loc.empty() && !vpnCountry.empty() && trace.loc == vpnCountry)) {
+      return false;
+    }
+    if (std::find(input.serverExits.begin(), input.serverExits.end(), trace.ip) != input.serverExits.end()) {
+      return false;
+    }
+    return trace.ip.find(':') == std::string::npos || !NativeIpv6Prefixes().empty();
+  }
+
   CheckResult Exit() {
     CheckResult r;
-    const auto trace = FetchTrace(L"https://www.cloudflare.com/cdn-cgi/trace");
+    auto trace = FetchTrace(L"https://www.cloudflare.com/cdn-cgi/trace");
+    if (trace && !input.selective && Around(*trace)) {
+      // A moment after a connect, a change of server or the box restarting
+      // (09.12.2026: a configuration turned on) the core's address and the
+      // site's answer may be of different moments: both asked again after a
+      // pause before it's called a leak.
+      for (int i = 0; i < 6 && !stop.stop_requested(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
+      RefreshVpn();
+      if (auto again = FetchTrace(L"https://www.cloudflare.com/cdn-cgi/trace")) {
+        trace = std::move(again);
+      }
+    }
     if (!trace) {
       r.status = Status::Fail;
       r.summary = "нет ответа";
@@ -386,14 +414,21 @@ struct Run {
     }
     r.summary = seen;
     // Everything through the VPN: a site sees its exit - another address is the traffic going round it.
-    if (!vpnIp.empty() && trace->ip != vpnIp && (trace->loc.empty() || vpnCountry.empty() || trace->loc != vpnCountry)) {
+    if (Around(*trace)) {
       r.status = Status::Fail;
-      r.detail = std::format("Сайты видят не адрес VPN ({}), а этот — трафик идёт мимо VPN.", vpnIp);
+      r.detail = std::format("Сайты видят {}, а не адрес VPN ({}) — трафик идёт мимо VPN.", seen,
+                             vpnCountry.empty() ? vpnIp : std::format("{} · {}", vpnIp, vpnCountry));
       r.fix = CheckFix::KillSwitch;
       return r;
     }
     r.status = Status::Ok;
-    r.detail = "Этот адрес видят зарубежные сайты.";
+    const bool another = !vpnIp.empty() && trace->ip != vpnIp &&
+                         std::find(input.serverExits.begin(), input.serverExits.end(), trace->ip) != input.serverExits.end();
+    const bool server6 = !vpnIp.empty() && trace->ip != vpnIp && trace->ip.find(':') != std::string::npos &&
+                         (trace->loc.empty() || trace->loc != vpnCountry);
+    r.detail = another   ? "Сайты видят адрес другого твоего сервера — трафик идёт через VPN."
+               : server6 ? "Сайты видят IPv6-адрес сервера: своего IPv6 у компьютера нет, мимо VPN выйти нечем."
+                         : "Этот адрес видят зарубежные сайты.";
     return r;
   }
 
@@ -861,7 +896,7 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
     }
     return;
   }
-  Run run{.input = input, .exitIp = {}, .exitLoc = {}, .directIp = {}, .vpnIp = input.vpnIp,
+  Run run{.input = input, .stop = stop, .exitIp = {}, .exitLoc = {}, .directIp = {}, .vpnIp = input.vpnIp,
           .vpnCountry = input.vpnCountry, .live = {}};
   for (const CheckId id : which) {
     if (stop.stop_requested()) {

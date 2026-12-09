@@ -197,6 +197,7 @@ constexpr const wchar_t* kGlyphPause = L"\xE769";
 constexpr const wchar_t* kGlyphPlay = L"\xE768";
 constexpr const wchar_t* kGlyphMore = L"\xE712";    // "⋯": what else can be done here
 constexpr const wchar_t* kGlyphSearch = L"\xE721";
+constexpr const wchar_t* kGlyphLock = L"\xE72E";  // a password typed in (Interaction::editSecret)
 constexpr const wchar_t* kGlyphQrCode = L"\xED14";
 constexpr const wchar_t* kGlyphDelete = L"\xE74D";
 constexpr const wchar_t* kGlyphRename = L"\xE8AC";
@@ -873,6 +874,9 @@ struct Interaction {
   // one over the page's head (the log's) is drawn with the head, not under the scrolled part's clip.
   bool editFind = false;
   bool editScrolls = true;
+  // The own server's root password typed in: the plate is the keys' whole row, a lock and kSecretLabel on it
+  // before the box (SecretPlate).
+  bool editSecret = false;
   std::optional<VitrineFrame> vitrine;  // the switch mid-motion (vitrine.h); none: at rest in its state's pose
   float flow = 0;  // the routing scheme's traffic: seconds on a clock, its dots' place along their lines (DrawRoute)
 };
@@ -880,6 +884,21 @@ struct Interaction {
 bool Contains(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 
 D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float by) { return {r.left - by, r.top - by, r.right + by, r.bottom + by}; }
+
+// The own server's password: typed on a plate over the whole row its key is in ("Отмена" too), from the row's
+// first key to its own right edge, behind a lock and these words. Over the key alone it was a bare white-ringed
+// box beside "Отмена", with nothing saying what it was for (09.12.2026: "можно проворонить окно ввода пароля").
+constexpr const wchar_t* kSecretLabel = L"Пароль root";
+D2D1_RECT_F SecretPlate(const std::vector<Item>& items, const Item& key) {
+  D2D1_RECT_F plate = key.rect;
+  for (const Item& it : items) {
+    const bool aKey = it.kind == Kind::Button || it.kind == Kind::AccentButton;
+    if (aKey && std::abs(it.rect.top - key.rect.top) < 0.5f && it.rect.left < plate.left) {
+      plate.left = it.rect.left;
+    }
+  }
+  return plate;
+}
 
 // What a key shows of itself: the head's "+" is a 28 px zone to hit but a 22 px plate to see (hover, focus ring).
 D2D1_RECT_F Plate(const Item& it) {
@@ -1639,6 +1658,13 @@ class Painter {
       if (in.editFind) {
         const float cy = (in.edit->top + in.edit->bottom) / 2;
         k.Text(kGlyphSearch, glyph_.get(), {in.edit->left + 6, cy - 10, in.edit->left + 30, cy + 10},
+               FromColorRef(ui::kSecondaryText));
+      }
+      if (in.editSecret) {
+        const float cy = (in.edit->top + in.edit->bottom) / 2;
+        k.Text(kGlyphLock, glyph_.get(), {in.edit->left + 12, cy - 10, in.edit->left + 36, cy + 10},
+               FromColorRef(ui::kSecondaryText));
+        k.Text(kSecretLabel, body_.get(), {in.edit->left + 40, cy - 10, in.edit->right - 8, cy + 10},
                FromColorRef(ui::kSecondaryText));
       }
     };
@@ -4484,10 +4510,18 @@ class Painter {
     const bool ownable = p.subscription || !p.ownHost.empty() || !p.servers.empty();
     const float cardHeight = 64.0f * static_cast<float>(1 + (p.subscription ? 1 : 0) + (ownable ? 1 : 0));
     l.items.push_back(Make(Kind::Card, {x0, y, x1, y + cardHeight}));
-    Item on = CommandItem(Kind::Switch, {x0 + 4, y + 4, x1 - 4, y + 60}, L"Включена", nullptr, UiCommand::ToggleProfile,
-                          index);
-    on.detail = p.enabled ? L"её серверы — в общем списке" : L"не участвует в подключении";
+    // Whether VPN takes its servers, said so: "Включена" / "не участвует в подключении" read as a mark on the
+    // configuration, not a switch for what it's for (09.12.2026: "че за включена ... это конфигурация так
+    // обозначена типо"). An own server with nothing on it yet has nothing to take: it comes on by itself
+    // with the install (main.cpp), the switch greyed till then.
+    const bool bare = !p.ownHost.empty() && p.servers.empty() && !p.enabled;
+    Item on = CommandItem(Kind::Switch, {x0 + 4, y + 4, x1 - 4, y + 60}, L"Использовать в VPN", nullptr,
+                          UiCommand::ToggleProfile, index);
+    on.detail = bare ? L"включится сам после установки"
+                : p.enabled ? L"VPN выбирает и из этих серверов"
+                            : L"VPN эти серверы не берёт";
     on.checked = p.enabled;
+    on.enabled = !bare;
     l.items.push_back(std::move(on));
     float switchTop = y + 64;
     if (p.subscription) {
@@ -8618,6 +8652,16 @@ struct MainWindow::Impl {
         const bool onScheme = anchor == UiCommand::BoardAdd || anchor == UiCommand::ChipMenu;
         if (it.kind == Kind::Find) {
           EditInWell(it, onEnter, index, initial);
+        } else if (anchor == UiCommand::OwnPassword) {  // the box after the plate's lock and kSecretLabel
+          const D2D1_RECT_F plate = SecretPlate(layout.items, it);
+          const float label = plate.left + 40 + painter.BodyWidth(kSecretLabel) + 8;
+          BeginEdit({label, plate.top, plate.right - 6, plate.bottom}, onEnter, index, initial, digitsOnly);
+          if (edit.box) {
+            in.edit = plate;
+            in.editSecret = true;
+            in.editScrolls = it.scrolls;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
         } else if (onScheme) {  // the box sits 4 inside a plate of its own (Interaction::edit)
           BeginEdit({rect.left + 4, rect.top, rect.right - 4, rect.bottom}, onEnter, index, initial, digitsOnly);
           if (edit.box) {
@@ -9429,6 +9473,7 @@ struct MainWindow::Impl {
     EndEdit(false);
     in.edit.reset();
     in.editFind = false;
+    in.editSecret = false;
     in.editScrolls = true;
     const UINT dpi = Dpi();
     const int fontHeight = Scale(17, dpi);
@@ -9459,7 +9504,14 @@ struct MainWindow::Impl {
     // them silently before 0.4.85).
     const bool name = onEnter == UiCommand::RenameProfile || onEnter == UiCommand::ChipRuleName;
     SendMessageW(edit.box.get(), EM_LIMITTEXT, digitsOnly || name ? 64 : 300, 0);
-    SendMessageW(edit.box.get(), EM_SETSEL, 0, -1);
+    // The own server's "root@" is a start to type on, not a value to type over: the caret after it. Selected,
+    // a pasted address took it away (09.12.2026: "приходится вручную двигать курсор правее").
+    if (onEnter == UiCommand::AddOwnServerText) {
+      const auto end = static_cast<LPARAM>(initial.size());
+      SendMessageW(edit.box.get(), EM_SETSEL, static_cast<WPARAM>(end), end);
+    } else {
+      SendMessageW(edit.box.get(), EM_SETSEL, 0, -1);
+    }
     SetWindowSubclass(edit.box.get(), EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetFocus(edit.box.get());
   }
@@ -9481,6 +9533,7 @@ struct MainWindow::Impl {
     edit.box.reset();  // its WM_KILLFOCUS finds no box: nothing twice
     in.edit.reset();
     in.editFind = false;
+    in.editSecret = false;
     in.editScrolls = true;
     InvalidateRect(hwnd, nullptr, FALSE);
     SetFocus(hwnd);
@@ -10207,6 +10260,12 @@ struct MainWindow::Impl {
           StopPan();  // a press ends it, and does nothing else
           return 0;
         }
+        if (edit.box && in.edit && Contains(*in.edit, ToDip(at.x), ToDip(at.y))) {
+          // On a box's plate beside it (the password's lock and words, a well's magnifier): the box's. It took
+          // the box away and pressed what the plate lies over - for the password, "Отмена".
+          SetFocus(edit.box.get());
+          return 0;
+        }
         SetFocus(w);
         SetCapture(w);
         in.focusVisible = false;
@@ -10596,6 +10655,11 @@ void MainWindow::Show(UiPage page) {
   m.KickFlow();
 }
 
+void MainWindow::ShowProfile(const std::string& id) {
+  impl_->openProfile = id;
+  Show(UiPage::Profile);
+}
+
 void MainWindow::Hide() { ShowWindow(impl_->hwnd, SW_HIDE); }
 
 void MainWindow::Toggle() {
@@ -10768,7 +10832,17 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   constexpr std::wstring_view kEditPrefix = L"edit:";
   constexpr std::wstring_view kFindPrefix = L"find:";
   constexpr std::wstring_view kVitrinePrefix = L"vitrine:";
-  if (tipFor.starts_with(kVitrinePrefix)) {
+  constexpr std::wstring_view kSecretPrefix = L"secret:";
+  if (tipFor.starts_with(kSecretPrefix)) {
+    // The own server's password typed in (EditOver): its plate over the keys' row; the box itself is a window.
+    const auto it = std::find_if(layout.items.begin(), layout.items.end(), [](const Item& item) {
+      return item.action == ItemAction::Command && item.command == UiCommand::OwnPassword;
+    });
+    THROW_HR_IF(E_INVALIDARG, it == layout.items.end());
+    in.edit = SecretPlate(layout.items, *it);
+    in.editSecret = true;
+    in.editScrolls = it->scrolls;
+  } else if (tipFor.starts_with(kVitrinePrefix)) {
     in.vitrine = VitrineScript(tipFor.substr(kVitrinePrefix.size()));
   } else if (tipFor.starts_with(kEditPrefix)) {
     // A way's line typed over (the box itself is a window: only its plate shows here).

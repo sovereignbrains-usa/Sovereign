@@ -5395,10 +5395,16 @@ class Painter {
         about = L"Прокси только для Telegram: открой ссылку на телефоне или наведи камеру — Telegram предложит подключить. "
                 L"Остальной трафик идёт мимо.";
         break;
-      default:
-        about = L"Один протокол — " + link.label +
-                L", без обновлений: для клиентов без подписок. Поменяешь протоколы на сервере — ключ придётся отдать заново.";
+      default: {
+        // The sing-box app takes no keys at all, only its own import of a subscription
+        // (11.12: neither a key nor its code went in on the phone): say so, and where to go.
+        const bool singBox = std::ranges::any_of(s.links, [](const UiShareLink& one) { return one.kind == 1; });
+        about = L"Один протокол — " + link.label + L", без обновлений: для v2rayNG, Hiddify, Happ, Streisand. " +
+                (singBox ? L"Приложение sing-box ключи не принимает — ему код «sing-box». "
+                         : L"Приложение sing-box ключи не принимает, а ему нужна подписка — у сервера нет для неё адреса. ") +
+                L"Поменяешь протоколы на сервере — ключ придётся отдать заново.";
         break;
+      }
     }
     top = Paragraph(l, Kind::Caption, about, x0 + 20, x1 - 20, top) + 16;
     l.items[cardAt].rect.bottom = top;

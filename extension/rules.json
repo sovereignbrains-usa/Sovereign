@@ -1,0 +1,30 @@
+[
+  {
+    "id": 1,
+    "priority": 2,
+    "action": { "type": "allow" },
+    "condition": {
+      "urlFilter": "pp=eAFgAQ",
+      "requestDomains": ["youtube.com"],
+      "resourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "transform": {
+          "queryTransform": {
+            "addOrReplaceParams": [{ "key": "pp", "value": "eAFgAQ" }]
+          }
+        }
+      }
+    },
+    "condition": {
+      "urlFilter": "|https://www.youtube.com/watch?",
+      "resourceTypes": ["main_frame"]
+    }
+  }
+]

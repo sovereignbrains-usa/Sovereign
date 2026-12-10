@@ -81,3 +81,6 @@ Testing/
 /gocore/sovereign-gocore.h
 
 tools/relay/*.json
+
+# Edge/Chrome write the compiled declarativeNetRequest rules into an unpacked extension's folder
+extension/_metadata/

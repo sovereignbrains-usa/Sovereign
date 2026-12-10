@@ -13,18 +13,27 @@
 //  - Response.prototype.json of /youtubei/ requests.
 // Ads stitched into the video itself on the server (SSAI) are not fields and
 // stay; yt-page.js winds those it can see through.
+//
+// Taking the fields out alone hides the ad but not its time: the server holds
+// the video's bytes back for about the ad's length all the same (15.11.2026:
+// a 20 s ad, start at ~19 s; 10.12.2026, US exit: 7-16 s of a black player).
+// So the video is asked for with the player params "eAFgAQ" (what uBlock
+// Origin's quick fixes send too): with them the server sends a response with
+// no ad fields at all and the bytes at once - start in about 1-2 s. A click
+// inside the site asks through /youtubei/v1/get_watch (or /player): the body
+// is edited on its way through JSON.stringify. Opening a /watch page is the
+// page's own HTML with the response inline: rules.json adds pp=eAFgAQ to its
+// address before it leaves the browser, and the server reads them from there.
+// A video that won't play with them is asked for once more without.
 (() => {
   'use strict';
 
   // Fields of a player response that schedule ads.
-  //
-  // What this doesn't win (measured 15.11.2026, Edge 157, a 20 s ad): the
-  // server holds the video itself back for about the ad's length all the same
-  // - no bytes, the player "buffering". Without the ad fields it starts at
-  // ~19 s, with them kept and the ad wound through at ~15 s, watched at ~24 s;
-  // keeping adBreakHeartbeatParams or playerAds changes nothing. So the gain
-  // is no ad seen or heard, not the time.
   const AD_FIELDS = ['adPlacements', 'adSlots', 'playerAds'];
+
+  // The player params that ask for the video without ads; rules.json has the
+  // same value for a page's address.
+  const NO_ADS = 'eAFgAQ';
 
   // Renderers that are an ad: an item that is (or wraps as its content) one
   // of these is dropped from its list.
@@ -106,6 +115,83 @@
     }
   };
 
+  // Video ids that didn't play with NO_ADS: asked for without from then on.
+  const plain = new Set();
+  let asked = '';  // the last id a request asked for with NO_ADS
+
+  // A request body on its way out. A WEB client's get_watch carries the
+  // player's request as playerRequest; /player's own body is the one with
+  // attestationRequest. Embeds (WEB_EMBEDDED_PLAYER), Music and the mobile
+  // site are other clients and stay as they are.
+  function askNoAds(body) {
+    if (!isObject(body) || !isObject(body.context)) return;
+    const client = body.context.client;
+    if (!isObject(client) || client.clientName !== 'WEB') return;
+    const req = isObject(body.playerRequest) ? body.playerRequest
+      : hasOwn.call(body, 'attestationRequest') ? body : null;
+    if (!req) return;
+    const id = typeof req.videoId === 'string' ? req.videoId : '';
+    if (plain.has(id)) return;
+    req.params = NO_ADS;
+    asked = id;
+  }
+
+  // Is this id the page's own, opened with NO_ADS in its address (rules.json).
+  function pageAsked(id) {
+    try {
+      const q = new URLSearchParams(location.search);
+      return q.get('v') === id && q.get('pp') === NO_ADS;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Once the player is up, it asks for the video again - the request goes
+  // out without NO_ADS now, the id being in `plain`.
+  function askAgain(id) {
+    let tries = 0;
+    const timer = setInterval(() => {
+      const p = document.getElementById('movie_player');
+      if (p && typeof p.loadVideoById === 'function') {
+        clearInterval(timer);
+        try {
+          p.loadVideoById(id);
+        } catch (_) {
+          // the player's own error stays on screen
+        }
+      } else if (++tries > 80) {
+        clearInterval(timer);
+      }
+    }, 250);
+  }
+
+  // A player response that came back (alone, as get_watch's playerResponse,
+  // or in get_watch's list). A video that won't play and was asked for with
+  // NO_ADS is asked for once more without: if YouTube ever stops playing
+  // what's asked for so, the video plays all the same, with its ads cut out.
+  const BAD = new Set(['UNPLAYABLE', 'ERROR']);
+  function checkPlayable(v) {
+    for (const item of Array.isArray(v) ? v : [v]) {
+      if (!isObject(item)) continue;
+      const pr = isObject(item.playerResponse) ? item.playerResponse : item;
+      const status = isObject(pr.playabilityStatus) ? pr.playabilityStatus.status : '';
+      if (!BAD.has(status)) continue;
+      const id = (isObject(pr.videoDetails) && pr.videoDetails.videoId) || asked;
+      if (!id || plain.has(id) || (id !== asked && !pageAsked(id))) continue;
+      plain.add(id);
+      askAgain(id);
+    }
+  }
+
+  const look = (v) => {
+    try {
+      checkPlayable(v);
+    } catch (_) {
+      // a response not shaped as expected: nothing to do
+    }
+    safeClean(v);
+  };
+
   // The inline globals: the setter cleans before anyone reads them. A `var`
   // declaration of a name that already is a property of window doesn't
   // redefine it - the assignment goes through the setter.
@@ -119,7 +205,7 @@
           return value;
         },
         set(v) {
-          safeClean(v);
+          look(v);
           value = v;
         },
       });
@@ -130,11 +216,31 @@
 
   // A Proxy keeps the native function's identity for what YouTube checks
   // (typeof, name, length; toString says native code).
+  JSON.stringify = new Proxy(JSON.stringify, {
+    apply(target, self, args) {
+      try {
+        askNoAds(args[0]);
+      } catch (_) {
+        // the body goes out as it was
+      }
+      return Reflect.apply(target, self, args);
+    },
+  });
+
   JSON.parse = new Proxy(JSON.parse, {
     apply(target, self, args) {
       const out = Reflect.apply(target, self, args);
       const text = args[0];
-      if (isObject(out) && typeof text === 'string' && MARK.test(text)) safeClean(out);
+      if (isObject(out) && typeof text === 'string') {
+        if (text.includes('"playabilityStatus"')) {
+          try {
+            checkPlayable(out);
+          } catch (_) {
+            // as in look()
+          }
+        }
+        if (MARK.test(text)) safeClean(out);
+      }
       return out;
     },
   });
@@ -150,7 +256,7 @@
       }
       if (!url.includes('/youtubei/')) return pending;
       return pending.then((v) => {
-        safeClean(v);
+        look(v);
         return v;
       });
     },

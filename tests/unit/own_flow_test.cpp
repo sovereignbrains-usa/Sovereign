@@ -120,6 +120,15 @@ void TestLookFacts() {
   CHECK(!blocked);
   CHECK(!facts.empty() && facts[0].mark == OwnMark::Ok && facts[0].title == "Вошёл как root");
   CHECK(!facts.empty() && facts[0].detail.find("твоим ключом id_ed25519 из папки .ssh") != std::string::npos);
+  {
+    OwnFlow agent;  // a key of the user's agent, named by its comment: not a file in .ssh
+    agent.keyUsed = "me@pc";
+    agent.keyFromAgent = true;
+    bool b = true;
+    const std::vector<OwnFact> said = LookFacts(ParseLook(kFresh), agent, b);
+    CHECK(!said.empty() && said[0].detail.find("твоим ключом me@pc из ssh-agent") != std::string::npos);
+    CHECK(!said.empty() && said[0].detail.find(".ssh") == std::string::npos);
+  }
   CHECK(std::none_of(facts.begin(), facts.end(), [](const OwnFact& f) { return f.mark == OwnMark::Fail; }));
 
   const auto blocks = [&login](std::string_view look) {
@@ -365,8 +374,15 @@ void TestAuthLog() {
       "debug1: Server accepts key: C:\\Users\\A B/.ssh/id_ed25519 ED25519 SHA256:bbb\r\n"
       "Authenticated to 203.0.113.7 ([203.0.113.7]:22) using \"publickey\".\r\n");
   CHECK(keyed.offered == (std::vector<std::string>{"id_rsa", "id_ed25519"}));
-  CHECK(keyed.accepted == "C:\\Users\\A B/.ssh/id_ed25519");
+  CHECK(keyed.accepted == "C:\\Users\\A B/.ssh/id_ed25519" && !keyed.acceptedAgent);
   CHECK(keyed.authenticated && !keyed.byPassword && keyed.passwordAllowed && !keyed.denied);
+
+  const AuthLog agent = ParseAuthLog(
+      "debug1: Offering public key: me@pc ED25519 SHA256:ddd agent\r\n"
+      "debug1: Server accepts key: me@pc ED25519 SHA256:ddd agent\r\n"
+      "Authenticated to 203.0.113.7 ([203.0.113.7]:22) using \"publickey\".\r\n");
+  CHECK(agent.accepted == "me@pc" && agent.acceptedAgent && agent.authenticated);
+  CHECK(ParseAuthLog("debug1: Server accepts key: C:\\k/id_ed25519 ED25519 SHA256:eee explicit agent\n").acceptedAgent);
 
   const AuthLog denied = ParseAuthLog(
       "debug1: Authentications that can continue: publickey\n"

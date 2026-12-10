@@ -768,8 +768,10 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
       : login.keyUsed.empty()        ? std::string("ключом из ssh-agent, пароль не понадобился")
       : login.keyUsed == "Sovereign"
           ? std::string("ключом Sovereign из хранилища ключей Windows этого ПК, пароль не понадобился")
-          : "твоим ключом " + login.keyUsed +
-                                           " из папки .ssh: ssh берёт его сам, пароль не понадобился";
+      // A key of ssh-agent's (KeePassXC, 1Password, ssh-add) is named by its comment, not a file in .ssh.
+      : login.keyFromAgent
+          ? "твоим ключом " + login.keyUsed + " из ssh-agent, пароль не понадобился"
+          : "твоим ключом " + login.keyUsed + " из папки .ssh: ssh берёт его сам, пароль не понадобился";
   how += " · ключ сервера совпал";
   if (look.uid != 0) {
     add(OwnMark::Fail, "Вошёл не под root", "packetlab ставится только под root: войди как root");
@@ -1351,7 +1353,10 @@ AuthLog ParseAuthLog(std::string_view error) {
         log.offered.push_back(std::move(name));
       }
     } else if (const std::size_t at2 = line.find(kAccepts); at2 != std::string_view::npos) {
-      log.accepted = std::string(keyPath(line.substr(at2 + kAccepts.size())));
+      // "... SHA256:... agent" (or "explicit agent"): the key was the agent's, whatever its comment says.
+      const std::string_view rest = line.substr(at2 + kAccepts.size());
+      log.accepted = std::string(keyPath(rest));
+      log.acceptedAgent = rest.ends_with(" agent");
     } else if (const std::size_t at3 = line.find(kCan); at3 != std::string_view::npos) {
       const std::string_view methods = line.substr(at3 + kCan.size());
       log.passwordAllowed = log.passwordAllowed || Contains(methods, "password") || Contains(methods, "keyboard-interactive");

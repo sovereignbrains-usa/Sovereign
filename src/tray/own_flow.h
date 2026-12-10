@@ -115,6 +115,7 @@ struct OwnFlow {
   bool hostChanged = false;    // Trust: it isn't the key it was
   std::vector<std::string> keysTried;  // what ssh offered: "id_ed25519", "ключ Sovereign"
   std::string keyUsed;     // the key that got in: a file's name, "Sovereign" (the client's), empty by password
+  bool keyFromAgent = false;  // keyUsed came from an ssh-agent (the user's, through the client's), not a file
   bool byPassword = false;
   bool passwordAllowed = true;  // the server offered "password"
   // The look.
@@ -211,6 +212,7 @@ std::string StripAnsi(std::string_view line);
 struct AuthLog {
   std::vector<std::string> offered;  // as said: a file's name, an agent key's comment
   std::string accepted;              // the path of the one that got in
+  bool acceptedAgent = false;        // it came from an agent: ssh -v ends its line with "agent"
   bool authenticated = false;
   bool byPassword = false;
   bool passwordAllowed = false;      // "Authentications that can continue" had password or keyboard-interactive

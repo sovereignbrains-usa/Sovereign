@@ -1047,7 +1047,10 @@ class Worker {
       const auto stats = PollStats();
       if (configsLocked_ && stats) {
         // The service answers again: the sealed configs open now - what it
-        // should run is them, not nothing.
+        // should run is them, not nothing. (WARP's keys too, not 5 s later.)
+        if (sovereign::tray::UnlockSettings(settings_)) {
+          Save();
+        }
         config = EffectiveConfig();
         expected = ExpectedConfigHash(config);
         model_.SetExpectedConfig(expected);
@@ -1217,6 +1220,13 @@ class Worker {
     std::vector<std::string> notes;
     std::vector<std::string> rulesFrom;
     configsLocked_ = false;
+    if (settings_.routing.warp && sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
+      // WARP's keys are sealed too: without them its sites would go another
+      // way - what ran stays until the service answers, as for a config.
+      configsLocked_ = true;
+      combineError_ = std::string(kSealedWait);
+      return combined_;
+    }
     for (const Profile& profile : settings_.profiles) {
       if (!profile.enabled) {
         continue;
@@ -1438,7 +1448,19 @@ class Worker {
     using sovereign::tray::ServiceRoute;
     RoutingSettings& r = settings_.routing;
     // Something sent through WARP: WARP on - a device registered first, if there's none.
+    // The device there is, sealed, and the service not answering to open it:
+    // not a second device at Cloudflare for it.
+    const auto warpLocked = [&] {
+      if (r.warpAccount || !sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
+        return false;
+      }
+      Notify(L"Sovereign: WARP не включился", Widen(std::string(kSealedWait)), true, UiPage::Routing);
+      return true;
+    };
     const auto warpOn = [&] {
+      if (warpLocked()) {
+        return false;
+      }
       if (!r.warpAccount) {
         auto account = RegisterWarp();
         if (!account) {
@@ -1478,6 +1500,9 @@ class Worker {
         break;
       case RoutingChange::What::Ipv4Only: r.ipv4Only = change.on; break;
       case RoutingChange::What::Warp:
+        if (change.on && warpLocked()) {
+          break;
+        }
         if (change.on && !r.warpAccount) {
           // The first time: a device of its own at Cloudflare.
           auto account = RegisterWarp();
@@ -6533,6 +6558,7 @@ void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::t
       flow.keysTried = tried;
       flow.byPassword = how == OwnEnter::Password || said.byPassword;
       flow.keyUsed = flow.byPassword ? std::string() : KeyName(said.accepted, false);
+      flow.keyFromAgent = !flow.byPassword && said.acceptedAgent;
       flow.passwordAllowed = said.passwordAllowed || flow.passwordAllowed;
       flow.look = look;
       flow.facts = st::LookFacts(look, flow, flow.blocked);

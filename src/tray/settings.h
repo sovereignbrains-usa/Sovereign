@@ -49,7 +49,8 @@ namespace sovereign::tray {
 // into profiles\p1\ once.
 //
 // Sealed at rest: the configuration files, their history and, in tray.json,
-// a subscription's address and the relay's key. Not with this user's DPAPI -
+// a subscription's address, the relay's key and the WARP device (its private
+// key and Cloudflare's token for it). Not with this user's DPAPI -
 // anything running as the user (a stealer) opens that as easily as the tray
 // does - but by the service (src/service/seal.h): it seals as SYSTEM, bound to
 // the user, and answers only the installed tray. A file on disk:
@@ -152,13 +153,15 @@ struct TraySettings {
   // connection, or switched on in the settings.
   bool sharedRelay = false;
   // Sealed fields the service didn't open at load (it wasn't answering), as
-  // stored, by LockedUrlKey(id) or kLockedRelayKey; their own field is empty
-  // meanwhile. SaveSettings writes them back as they were; UnlockSettings
-  // opens them.
+  // stored, by LockedUrlKey(id), kLockedRelayKey or kLockedWarpAccount; their
+  // own field is empty meanwhile. SaveSettings writes them back as they were;
+  // UnlockSettings opens them.
   std::vector<std::pair<std::string, std::string>> locked;
 };
 
 inline constexpr std::string_view kLockedRelayKey = "relay:key";
+// routing.warpAccount: its private key and token, sealed whole.
+inline constexpr std::string_view kLockedWarpAccount = "warp:account";
 [[nodiscard]] std::string LockedUrlKey(std::string_view profileId);
 [[nodiscard]] bool IsLocked(const TraySettings& settings, std::string_view key);
 void DropLocked(TraySettings& settings, std::string_view key);

@@ -26,6 +26,7 @@
 #include "check.h"
 #include "sealing.h"
 #include "settings.h"
+#include "warp.h"
 
 namespace {
 
@@ -284,7 +285,7 @@ bool AnywhereInClear(const fs::path& data, const std::string& secret) {
 }
 
 // Sealing (settings.h): a tray from before it is sealed in place - files,
-// history, links, the relay key - and reads back the same; with the service
+// history, links, the relay key, the WARP device - and reads back the same; with the service
 // away the sealed waits (locked, kept verbatim through a save) and opens once
 // it answers; a write meanwhile stays in the clear until then; what never
 // opens is counted; too big for the pipe stays as it is.
@@ -294,8 +295,17 @@ void TestSealed(const fs::path& data) {
   const std::string url = "https://sub.example.com/s?token=sub-secret";
   const std::string key = "abcdefghijkmnpqrstuvwxyz23456789abcdefgh";
   const std::string relay = "https://fetch.example.workers.dev/";
+  WarpAccount warp;
+  warp.privateKey = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+  warp.peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+  warp.address4 = "172.16.0.2";
+  warp.token = "warp-token-secret";
+  const auto sameWarp = [&](const TraySettings& s) {
+    return s.routing.warpAccount && s.routing.warpAccount->privateKey == warp.privateKey &&
+           s.routing.warpAccount->token == warp.token;
+  };
 
-  // Before sealing: the link in the clear, the key under the user's DPAPI.
+  // Before sealing: the link and the WARP device in the clear, the key under the user's DPAPI.
   SetSealer({});
   Write(data / "tray.json", R"({"wantOn":false,"profiles":[{"id":"s1","name":"S","url":")" + url +
                                 R"(","enabled":true}]})");
@@ -303,8 +313,11 @@ void TestSealed(const fs::path& data) {
     TraySettings s = LoadSettings();
     s.relayUrl = relay;
     s.relayKey = key;
+    s.routing.warp = true;
+    s.routing.warpAccount = warp;
     SaveSettings(s);
   }
+  CHECK(nlohmann::json::parse(Read(data / "tray.json"))["routing"]["warpAccount"].is_object());
   const fs::path dir = ProfileDir("s1");
   SaveConfig(dir, "CONFIG-SECRET");
   SaveOriginal(dir, "ORIGINAL-SECRET");
@@ -317,25 +330,30 @@ void TestSealed(const fs::path& data) {
     const TraySettings s = LoadSettings();
     CHECK(s.profiles.size() == 1 && s.profiles.front().url == url);
     CHECK(s.relayUrl == relay && s.relayKey == key);  // the old key still opens
+    CHECK(sameWarp(s));
     CHECK(PlainLeft());
     CHECK(SealLeftovers());
     SaveSettings(s);
     CHECK(!PlainLeft());
   }
   for (const std::string& secret :
-       {url, key, std::string("CONFIG-SECRET"), std::string("ORIGINAL-SECRET"), std::string("HISTORY-SECRET"),
-        std::string("REMOVED-SECRET")}) {
+       {url, key, warp.privateKey, warp.token, std::string("CONFIG-SECRET"), std::string("ORIGINAL-SECRET"),
+        std::string("HISTORY-SECRET"), std::string("REMOVED-SECRET")}) {
     CHECK(!AnywhereInClear(data, secret));
   }
   CHECK(Read(dir / "config.json").starts_with("sovereign-sealed/1\n"));
   const auto tray = nlohmann::json::parse(Read(data / "tray.json"));
   const std::string sealedUrl = tray["profiles"][0]["url"].get<std::string>();
   const std::string sealedKey = tray["relay"]["key"].get<std::string>();
-  CHECK(sealedUrl.starts_with("sealed:") && sealedKey.starts_with("sealed:"));
+  const std::string sealedWarp = tray["routing"]["warpAccount"].get<std::string>();
+  CHECK(sealedUrl.starts_with("sealed:") && sealedKey.starts_with("sealed:") && sealedWarp.starts_with("sealed:"));
   {
-    const TraySettings s = LoadSettings();
+    TraySettings s = LoadSettings();
     CHECK(s.profiles.size() == 1 && s.profiles.front().url == url);
     CHECK(s.relayKey == key && s.locked.empty());
+    CHECK(sameWarp(s) && s.routing.warp);
+    SaveSettings(s);  // the same text: tray.json doesn't change with every save
+    CHECK(nlohmann::json::parse(Read(data / "tray.json"))["routing"]["warpAccount"] == sealedWarp);
   }
   CHECK(LoadConfig(dir) == std::optional<std::string>("CONFIG-SECRET"));
   CHECK(LoadOriginal(dir) == std::optional<std::string>("ORIGINAL-SECRET"));
@@ -348,19 +366,23 @@ void TestSealed(const fs::path& data) {
   g_service = Service::Away;
   TraySettings away = LoadSettings();
   CHECK(away.profiles.size() == 1 && away.profiles.front().url.empty());
-  CHECK(IsLocked(away, LockedUrlKey("s1")) && IsLocked(away, kLockedRelayKey));
+  CHECK(IsLocked(away, LockedUrlKey("s1")) && IsLocked(away, kLockedRelayKey) &&
+        IsLocked(away, kLockedWarpAccount));
   CHECK(away.relayUrl == relay && away.relayKey.empty());
+  CHECK(!away.routing.warpAccount && away.routing.warp);
   CHECK(LoadConfigLocked(dir));
   SaveSettings(away);
   {
     const auto kept = nlohmann::json::parse(Read(data / "tray.json"));
     CHECK(kept["profiles"][0]["url"] == sealedUrl);
     CHECK(kept["relay"]["key"] == sealedKey);
+    CHECK(kept["routing"]["warpAccount"] == sealedWarp);
   }
   CHECK(!UnlockSettings(away));
   g_service = Service::Up;
   CHECK(UnlockSettings(away));
   CHECK(away.profiles.front().url == url && away.relayKey == key && away.locked.empty());
+  CHECK(sameWarp(away));
   CHECK(LoadConfig(dir) == std::optional<std::string>("CONFIG-SECRET"));
   DropLocked(away, kLockedRelayKey);  // none: nothing happens
 
@@ -385,7 +407,7 @@ void TestSealed(const fs::path& data) {
   {
     const TraySettings s = LoadSettings();
     CHECK(s.profiles.size() == 1 && s.profiles.front().url.empty());
-    CHECK(s.locked.empty() && s.relayKey.empty());
+    CHECK(s.locked.empty() && s.relayKey.empty() && !s.routing.warpAccount);
   }
   CHECK(!LoadConfigLocked(dir));
   CHECK(LoadConfig(dir) == std::nullopt);

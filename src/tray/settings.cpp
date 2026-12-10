@@ -6,6 +6,7 @@
 #include "relay.h"
 #include "sealing.h"
 #include "share_links.h"
+#include "warp.h"
 
 #include <windows.h>
 #include <dpapi.h>
@@ -520,6 +521,18 @@ TraySettings LoadSettings() {
   AdoptRootConfig(settings, profiles == json.end() ? json : nlohmann::json());
   if (const auto v = json.find("routing"); v != json.end()) {
     settings.routing = RoutingFromJson(*v);
+    // The WARP device: sealed whole (a string), or an object from before sealing.
+    if (const auto warp = v->find("warpAccount"); warp != v->end() && warp->is_string()) {
+      if (const std::string stored = warp->get<std::string>(); stored.starts_with(kSealedField)) {
+        if (auto opened = OpenField(stored)) {
+          settings.routing.warpAccount = WarpFromJson(nlohmann::json::parse(*opened, nullptr, false));
+        } else if (opened.error() == SealError::Unavailable) {
+          settings.locked.emplace_back(std::string(kLockedWarpAccount), stored);  // UnlockSettings
+        }
+      }
+    } else if (settings.routing.warpAccount) {
+      MarkPlain();  // from before sealing: the next save seals it
+    }
   } else {
     // Routing is the client's now: its defaults, and the rules the
     // configurations had (a subscription's "these sites directly").
@@ -567,6 +580,15 @@ void SaveSettings(const TraySettings& settings) {
   }
   json["protocol"] = settings.protocol;
   json["routing"] = RoutingToJson(settings.routing);
+  if (settings.routing.warpAccount) {
+    if (auto sealed = SealField(json["routing"]["warpAccount"].dump())) {
+      json["routing"]["warpAccount"] = std::move(*sealed);
+    } else {
+      MarkPlain();
+    }
+  } else if (const std::string* locked = LockedValue(settings, kLockedWarpAccount)) {
+    json["routing"]["warpAccount"] = *locked;  // as it was: the service will open it
+  }
   json["appsMode"] = std::string(AppsModeName(settings.appsMode));
   json["apps"] = settings.apps;
   json["appPaths"] = nlohmann::json::object();
@@ -824,6 +846,10 @@ bool UnlockSettings(TraySettings& settings) {
     if (opened && it->first == kLockedRelayKey) {
       if (settings.relayKey.empty() && IsRelayUrl(settings.relayUrl) && IsRelayKey(*opened)) {
         settings.relayKey = std::move(*opened);
+      }
+    } else if (opened && it->first == kLockedWarpAccount) {
+      if (!settings.routing.warpAccount) {
+        settings.routing.warpAccount = WarpFromJson(nlohmann::json::parse(*opened, nullptr, false));
       }
     } else if (opened && it->first.starts_with(kLockedUrlPrefix)) {
       Profile* profile = FindProfile(settings.profiles, std::string_view(it->first).substr(kLockedUrlPrefix.size()));

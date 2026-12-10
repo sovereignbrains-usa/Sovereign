@@ -1,11 +1,15 @@
 #include "qr_codes.h"
 
+#include <ZXing/BitMatrix.h>
+#include <ZXing/CharacterSet.h>
+#include <ZXing/MultiFormatWriter.h>
 #include <ZXing/ReadBarcode.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <string>
 #include <utility>
 
 namespace sovereign::tray {
@@ -125,6 +129,41 @@ std::vector<std::string> ReadQrCodes(const BgraImage& image) {
     texts.clear();
   }
   return texts;
+}
+
+QrMatrix MakeQrCode(std::string_view text) {
+  QrMatrix out;
+  if (text.empty()) {
+    return out;
+  }
+  try {
+    // Newer ZXing marks MultiFormatWriter deprecated (CreateBarcode), an older one (the build
+    // job's cache) has no CreateBarcode: the warning is silenced, not obeyed - as in the test.
+#pragma warning(push)
+#pragma warning(disable : 4996)
+    // Width and height 0 and no margin: a module a cell, the quiet zone left to the drawing.
+    const ZXing::BitMatrix code = ZXing::MultiFormatWriter(ZXing::BarcodeFormat::QRCode)
+                                      .setEncoding(ZXing::CharacterSet::UTF8)
+                                      .setMargin(0)
+                                      .encode(std::string(text), 0, 0);
+#pragma warning(pop)
+    // A version's side is 21 + 4 * (version - 1) modules: anything else isn't a bare code.
+    if (code.width() != code.height() || code.width() < 21 || (code.width() - 21) % 4 != 0) {
+      return out;
+    }
+    out.size = code.width();
+    out.dark.resize(static_cast<std::size_t>(out.size) * static_cast<std::size_t>(out.size));
+    for (int y = 0; y < out.size; ++y) {
+      for (int x = 0; x < out.size; ++x) {
+        out.dark[static_cast<std::size_t>(y) * static_cast<std::size_t>(out.size) + static_cast<std::size_t>(x)] =
+            code.get(x, y) ? 1 : 0;
+      }
+    }
+  } catch (const std::exception&) {
+    // Too long for the largest version: no code, the page says so.
+    return {};
+  }
+  return out;
 }
 
 }  // namespace sovereign::tray

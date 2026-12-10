@@ -685,6 +685,34 @@ bool AnyInstalling() {
   });
 }
 
+// "Поделиться" (UiPage::Share), a configuration's own server's links: read over ssh as the page
+// opens, kept in memory only - never in a log or a file, they are all keys (10.12.2026: sharing
+// one's own server took the JSON editor, "надо куар сделать и ссылку").
+struct OwnShare {
+  bool busy = false;
+  bool read = false;
+  std::string error;
+  std::vector<sovereign::tray::ServerLink> links;
+  std::uint64_t run = 0;
+};
+
+struct OwnShares {
+  std::mutex mutex;
+  std::map<std::string, OwnShare> shares;
+  std::uint64_t runs = 0;
+};
+
+OwnShares& Shares() {
+  static OwnShares shares;
+  return shares;
+}
+
+OwnShare ShareOf(const std::string& id) {
+  const std::scoped_lock lock(Shares().mutex);
+  const auto it = Shares().shares.find(id);
+  return it == Shares().shares.end() ? OwnShare{} : it->second;
+}
+
 // "" on success, otherwise why not - from the service's error response or ours.
 std::string ServiceCall(const nlohmann::json& request, const char* successCmd) {
   const auto response = sovereign::tray::RequestService(request.dump());
@@ -5774,6 +5802,17 @@ UiContent ContentFrom(const View& v) {
       shown.own = sovereign::tray::ScreenOf(FlowOf(profile.id), *profile.own, !profile.url.empty(),
                                             !profile.own->protocols.empty(), v.display == Display::On,
                                             static_cast<std::int64_t>(std::time(nullptr)));
+      const OwnShare share = ShareOf(profile.id);
+      shown.share.busy = share.busy;
+      shown.share.read = share.read;
+      shown.share.error = Widen(share.error);
+      for (const sovereign::tray::ServerLink& link : share.links) {
+        shown.share.links.push_back({.label = Widen(link.label),
+                                     .name = Widen(link.name),
+                                     .where = Widen(link.where),
+                                     .link = link.link,
+                                     .kind = static_cast<int>(link.kind)});
+      }
     }
     shown.failed = !profile.error.empty();
     shown.host = sovereign::tray::UrlHost(Widen(profile.url));
@@ -6661,6 +6700,80 @@ void OwnStopThread(const std::string& id, std::uint64_t run, const sovereign::tr
   }
 }
 
+// The Share page's links on a thread of their own: `packetlab sub` (the subscription - with a
+// domain only) and `packetlab link uri` (a line a protocol). Its answer only into the page: keys.
+void OwnShareThread(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server,
+                    const std::string& hostLine) {
+  namespace st = sovereign::tray;
+  constexpr std::string_view kRemote =
+      "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\"; "
+      "command -v packetlab >/dev/null 2>&1 || exit 3; "
+      "packetlab sub </dev/null 2>/dev/null; packetlab link uri </dev/null 2>/dev/null; exit 0";
+  st::SshResult result = st::RunSsh(server, OwnAuth(hostLine, false), kRemote, 60);
+  std::vector<st::ServerLink> links = st::ServerLinks(result.output);
+  SecureZeroMemory(result.output.data(), result.output.size());
+  std::string error;
+  if (links.empty()) {
+    if (result.started && !result.timedOut && result.exitCode == 3) {
+      error = "На сервере нет packetlab: поставь VPN через «Свой сервер»";
+    } else if (const std::string problem = st::SshProblem(result); !problem.empty()) {
+      error = problem;
+      if (result.error.find("Host key verification failed") != std::string::npos ||
+          result.error.find("Permission denied") != std::string::npos) {
+        error += ". Войди на сервер в «Свой сервер» и открой «Поделиться» снова";
+      }
+    } else {
+      error = "packetlab не дал ни одной ссылки: на сервере не стоит ни один протокол";
+    }
+  }
+  {
+    const std::scoped_lock lock(Shares().mutex);
+    OwnShare& share = Shares().shares[id];
+    if (share.run != run) {
+      return;  // asked again meanwhile: that one's answer counts
+    }
+    share.busy = false;
+    share.read = true;
+    share.error = std::move(error);
+    share.links = std::move(links);
+  }
+  PostOwnChanged();
+}
+
+// The links read again, unless they're being read.
+void StartOwnShare(const View::ProfileView& profile) {
+  if (!profile.own) {
+    return;
+  }
+  std::uint64_t run = 0;
+  {
+    const std::scoped_lock lock(Shares().mutex);
+    OwnShare& share = Shares().shares[profile.id];
+    if (share.busy) {
+      return;
+    }
+    share.busy = true;
+    share.error.clear();
+    run = share.run = ++Shares().runs;
+  }
+  PostOwnChanged();
+  std::thread([id = profile.id, run, own = *profile.own, hostLine = FlowOf(profile.id).hostLine] {
+    try {
+      OwnShareThread(id, run, own, hostLine);
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("own server: share thread failed");
+      {
+        const std::scoped_lock lock(Shares().mutex);
+        if (OwnShare& share = Shares().shares[id]; share.run == run) {
+          share.busy = false;
+          share.error = "Ссылки не прочитались: повтори";
+        }
+      }
+      PostOwnChanged();
+    }
+  }).detach();
+}
+
 // The install, from the choice (or again, after it failed): the steps planned, the thread off.
 // `without`: a protocol to leave out this time (the "Без …" of a failed one).
 void StartOwnInstall(const View::ProfileView& profile, std::string_view without) {
@@ -6702,7 +6815,6 @@ void StartOwnInstall(const View::ProfileView& profile, std::string_view without)
     flow.changes.clear();
     flow.why.clear();
     flow.failedKey.clear();
-    flow.tgLink.clear();
     flow.message.clear();
     hostLine = flow.hostLine;
     run = flow.run;
@@ -6863,13 +6975,34 @@ void OnOwnCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& 
     case UiCommand::OwnCancel:
       StartFlow(id, [](st::OwnFlow&) {});
       break;
-    case UiCommand::OwnCopyTg:
-      if (const st::OwnFlow now = FlowOf(id); !now.tgLink.empty() && CopyText(owner, Widen(now.tgLink)) &&
-                                              g_trayIcon != nullptr) {
-        g_trayIcon->Balloon(L"Sovereign: ссылка Telegram скопирована",
-                            L"В ней секрет прокси — отдавай только своим.", NIIF_INFO);
-      }
+    case UiCommand::OwnShare:
+      StartOwnShare(profile);
       break;
+    case UiCommand::OwnShareCopy: {
+      // One link, or (sub -1) every VPN one a line each - what an app's "из буфера" takes in one go.
+      const OwnShare share = ShareOf(id);
+      std::string text;
+      bool telegram = false;
+      if (args.sub >= 0 && static_cast<std::size_t>(args.sub) < share.links.size()) {
+        const st::ServerLink& link = share.links[static_cast<std::size_t>(args.sub)];
+        text = link.link;
+        telegram = link.kind == st::ServerLink::Kind::Telegram;
+      } else if (args.sub == -1) {
+        for (const st::ServerLink& link : share.links) {
+          if (link.kind == st::ServerLink::Kind::Vpn) {
+            text += link.link + "\n";
+          }
+        }
+      }
+      if (!text.empty() && CopyText(owner, Widen(text)) && g_trayIcon != nullptr) {
+        g_trayIcon->Balloon(args.sub == -1 ? L"Sovereign: ссылки скопированы" : L"Sovereign: ссылка скопирована",
+                            telegram ? L"В ней секрет прокси — отдавай только своим."
+                                     : L"В ней ключ от твоего сервера — отдавай только своим.",
+                            NIIF_INFO);
+      }
+      SecureZeroMemory(text.data(), text.size());
+      break;
+    }
     default:
       break;
   }
@@ -7043,7 +7176,8 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::OwnRetry:
     case UiCommand::OwnDone:
     case UiCommand::OwnCancel:
-    case UiCommand::OwnCopyTg:
+    case UiCommand::OwnShare:
+    case UiCommand::OwnShareCopy:
       OnOwnCommand(owner, command, args, profile);
       break;
     case UiCommand::ToggleOwnServer:
@@ -8099,7 +8233,8 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::OwnRetry:
     case UiCommand::OwnDone:
     case UiCommand::OwnCancel:
-    case UiCommand::OwnCopyTg:
+    case UiCommand::OwnShare:
+    case UiCommand::OwnShareCopy:
     case UiCommand::CopyProfileLink:
     case UiCommand::RemoveProfile:
     case UiCommand::ToggleServer:

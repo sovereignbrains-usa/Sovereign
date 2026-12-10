@@ -13,8 +13,10 @@
 #include <objbase.h>
 #include <richedit.h>
 
+#include <wil/com.h>
 #include <wil/resource.h>
 #include <wil/result.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <array>
@@ -35,6 +37,7 @@
 #include "icons.h"
 #include "main_window.h"
 #include "own_flow.h"
+#include "qr_codes.h"
 #include "routing.h"
 #include "ui_content.h"
 
@@ -165,6 +168,58 @@ sovereign::tray::UiProfile OwnServerSample() {
                  UiServer{L"REALITY · Мой VPS", L"VLESS · REALITY", true},
                  UiServer{L"AnyTLS · Мой VPS", L"AnyTLS · REALITY", true}};
   return own;
+}
+
+// The own server's links on its "Поделиться" page, as share_links.h ServerLinks makes them from packetlab's
+// output: a documentation address, made-up keys - nothing in them opens anything.
+sovereign::tray::UiShare ShareSample() {
+  using sovereign::tray::UiShareLink;
+  sovereign::tray::UiShare share;
+  share.read = true;
+  const std::string sub = "https://203.0.113.7:2096/sub/sample-not-a-real-token";
+  share.links = {
+      UiShareLink{L"Подписка", {}, L"203.0.113.7:2096", sub, 0},
+      UiShareLink{L"sing-box", L"Мой VPS", L"203.0.113.7:2096",
+                  "sing-box://import-remote-profile?url=https%3A%2F%2F203.0.113.7%3A2096%2Fsub%2Fsample#Мой VPS", 1},
+      UiShareLink{L"Hysteria2", L"packetlab-hy2", L"203.0.113.7:443",
+                  "hysteria2://sample@203.0.113.7:443?sni=www.example.com&obfs=salamander&obfs-password=sample"
+                  "#packetlab-hy2",
+                  2},
+      UiShareLink{L"VLESS + REALITY", L"packetlab-reality", L"203.0.113.7:8443",
+                  "vless://00000000-0000-4000-8000-000000000000@203.0.113.7:8443?security=reality&sni=www.example.com"
+                  "&fp=chrome&pbk=SAMPLESAMPLESAMPLESAMPLESAMPLESAMPLESAMPLE00&sid=00&type=tcp&flow=xtls-rprx-vision"
+                  "#packetlab-reality",
+                  2},
+      UiShareLink{L"AnyTLS", L"packetlab-anytls", L"203.0.113.7:9443",
+                  "anytls://sample@203.0.113.7:9443?sni=www.example.com#packetlab-anytls", 2},
+      UiShareLink{L"Telegram", {}, L"203.0.113.7:8888",
+                  "tg://proxy?server=203.0.113.7&port=8888&secret=ee0000000000000000000000000000000077772e6578616d706c652e636f6d",
+                  3}};
+  return share;
+}
+
+// The QR codes a snapshot shows, read back from its picture as a phone's camera would: the drawing's own
+// check - the quiet zone round the code, its modules whole pixels, at any scale.
+std::vector<std::string> CodesIn(const std::wstring& png) {
+  wil::com_ptr<IWICImagingFactory> wic;
+  THROW_IF_FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.put())));
+  wil::com_ptr<IWICBitmapDecoder> decoder;
+  THROW_IF_FAILED(wic->CreateDecoderFromFilename(png.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                 decoder.put()));
+  wil::com_ptr<IWICBitmapFrameDecode> frame;
+  THROW_IF_FAILED(decoder->GetFrame(0, frame.put()));
+  wil::com_ptr<IWICFormatConverter> bgra;
+  THROW_IF_FAILED(wic->CreateFormatConverter(bgra.put()));
+  THROW_IF_FAILED(bgra->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                   WICBitmapPaletteTypeCustom));
+  UINT width = 0;
+  UINT height = 0;
+  THROW_IF_FAILED(bgra->GetSize(&width, &height));
+  std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
+  THROW_IF_FAILED(bgra->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()));
+  return sovereign::tray::ReadQrCodes(
+      {.pixels = pixels.data(), .width = static_cast<int>(width), .height = static_cast<int>(height),
+       .stride = static_cast<int>(width * 4)});
 }
 
 UiContent SampleContent() {
@@ -365,6 +420,48 @@ int Snapshots(const std::wstring& dir) {
     owned.profileTab = 0;
     sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Subscription, logs, 400, 620, 96,
                                               dir + L"\\subscription-none.png");
+  });
+  // "Поделиться": the code under its cover, out from under it (the subscription, a VLESS key, the narrow
+  // window), then while the links are read and when ssh failed.
+  bool unreadable = false;
+  variant([&](UiContent& shared) {
+    shared.profiles.insert(shared.profiles.begin(), OwnServerSample());
+    shared.profiles.front().share = ShareSample();
+    // Each shown code read back from its picture: the link it is of, and only it - none under the cover.
+    const auto reads = [&](const std::wstring& png, int link) {
+      const std::vector<std::string> codes = CodesIn(png);
+      const bool right = link < 0 ? codes.empty()
+                                  : codes == std::vector<std::string>{
+                                                 shared.profiles.front().share.links[static_cast<std::size_t>(link)].link};
+      if (!right) {
+        std::fwprintf(stderr, L"ui-snapshot: %ls: %zu QR codes read, not link %d's\n", png.c_str(), codes.size(), link);
+        unreadable = true;
+      }
+    };
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 400, 1100, 96, dir + L"\\share.png");
+    reads(dir + L"\\share.png", -1);
+    shared.shareShown = true;
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 400, 1100, 96, dir + L"\\share-shown.png");
+    reads(dir + L"\\share-shown.png", 0);
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 600, 1650, 144,
+                                              dir + L"\\share-shown-150.png");
+    reads(dir + L"\\share-shown-150.png", 0);
+    shared.sharePick = 3;
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 360, 1100, 96,
+                                              dir + L"\\share-vless-narrow.png");
+    reads(dir + L"\\share-vless-narrow.png", 3);
+    shared.sharePick = 5;  // Telegram's, the longest
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 500, 1375, 120,
+                                              dir + L"\\share-telegram-125.png");
+    reads(dir + L"\\share-telegram-125.png", 5);
+    shared.profiles.front().share = {.busy = true, .read = false, .error = {}, .links = {}};
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 400, 620, 96, dir + L"\\share-reading.png");
+    shared.profiles.front().share = {
+        .busy = false,
+        .read = true,
+        .error = L"Не удалось зайти на сервер: ssh ответил «Permission denied (publickey)».",
+        .links = {}};
+    sovereign::tray::RenderMainWindowSnapshot(shared, UiPage::Share, logs, 400, 620, 96, dir + L"\\share-failed.png");
   });  // "Свой сервер" stage by stage (docs/design/self-hosted-concept.html), then the narrow window's
   // choice, install, failure and end, where the keys go one under another.
   variant([&](UiContent& owned) {
@@ -967,7 +1064,7 @@ int Snapshots(const std::wstring& dir) {
       }
     }
   }
-  return 0;
+  return unreadable ? 1 : 0;
 }
 
 int Window(HINSTANCE instance, bool servers) {
@@ -1611,7 +1708,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(21, content);
+  std::vector<UiContent> variants(24, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -1694,6 +1791,18 @@ int LayoutTest(const std::wstring& dir) {
   UiContent& owned = variants[9];
   owned.profiles.insert(owned.profiles.begin(), OwnServerSample());
   owned.profileTab = 1;
+  // Its "Поделиться": the links, the code shown; while they're read.
+  UiContent& shared = variants[21];
+  shared.profiles.insert(shared.profiles.begin(), OwnServerSample());
+  shared.profiles.front().share = ShareSample();
+  shared.shareShown = true;
+  UiContent& shareReading = variants[22];
+  shareReading.profiles.insert(shareReading.profiles.begin(), OwnServerSample());
+  shareReading.profiles.front().share.busy = true;
+  UiContent& shareFailed = variants[23];
+  shareFailed.profiles.insert(shareFailed.profiles.begin(), OwnServerSample());
+  shareFailed.profiles.front().share = ShareSample();
+  shareFailed.profiles.front().share.error = L"Ссылку на подписку сервер не дал: packetlab sub ответил с ошибкой.";
   UiContent& ownedSubscription = variants[10];
   ownedSubscription.profiles.front().ownHost = L"packetlab.tech";
   ownedSubscription.profiles.front().own = OwnFlowAt(sovereign::tray::OwnStage::Look, true);
@@ -1727,7 +1836,10 @@ int LayoutTest(const std::wstring& dir) {
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 30> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 33> pages = {{{UiPage::Overview, L"overview", &content},
+                                      {UiPage::Share, L"share", &shared},
+                                      {UiPage::Share, L"share-reading", &shareReading},
+                                      {UiPage::Share, L"share-failed", &shareFailed},
                                       {UiPage::Overview, L"overview-troubled", &troubled},
                                       {UiPage::Logs, L"logs-troubled", &troubled},
                                       {UiPage::Servers, L"servers", &content},
@@ -1772,6 +1884,14 @@ int LayoutTest(const std::wstring& dir) {
       std::ofstream(dir + L"\\" + name + L"-" + std::to_wstring(static_cast<int>(width)) + L".txt",
                     std::ios::binary)
           << utf8;
+      // A link is a key to the server: drawn as a code, never an item's words (which this very dump writes out).
+      for (const wchar_t* secret : {L"not-a-real-token", L"SAMPLESAMPLE", L"obfs-password", L"secret=ee"}) {
+        if (text.find(secret) != std::wstring::npos) {
+          std::fwprintf(stderr, L"%ls @%d: a link's secret in the layout's words (%ls)\n", name,
+                        static_cast<int>(width), secret);
+          ++failures;
+        }
+      }
       for (std::size_t at = 0; at < text.size();) {
         const std::size_t end = std::min(text.find(L'\n', at), text.size());
         const std::wstring_view line(text.data() + at, end - at);

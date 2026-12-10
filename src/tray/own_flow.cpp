@@ -507,13 +507,6 @@ PY
   if [ "$2" != 0 ]; then
     ss -H -ltnp "sport = :443" | grep -q '"haproxy"' || fail "haproxy не слушает 443/TCP: REALITY и AnyTLS не дойдут"
   fi
-  case ",$MODS," in
-    *,telemt,*)
-      l="$(packetlab link uri </dev/null 2>/dev/null | grep -m1 '^tg://')"
-      [ -z "$l" ] || say tg "$l"
-      ;;
-  esac
-
   go config
   say config
   cat "$work/client.json"
@@ -1150,9 +1143,8 @@ std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_vi
   } else if (word == "stopped") {
     reader.stopped = true;
   } else if (word == "tg") {
-    if (rest.starts_with("tg://")) {
-      flow.tgLink = std::string(rest.substr(0, 2000));
-    }
+    // Up to 0.6.64 the install said the tg:// link; the Share page reads the server's links now
+    // (10.12.2026). Still never into the log: it holds the secret.
     return "(a tg:// link: not kept here, it holds the secret)";
   } else if (word == "config") {
     reader.inConfig = true;
@@ -1605,7 +1597,6 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
       for (const std::string& change : flow.changes) {
         ui.changes.push_back(change.starts_with("! ") ? Row(OwnMark::Warn, change.substr(2)) : Row(OwnMark::Info, change));
       }
-      ui.tg = !flow.tgLink.empty();
       LogOf(flow, now, ui);
       break;
     }

@@ -280,11 +280,11 @@ void TestInstallLines() {
   CHECK(ReadInstallLine(reader, flow, R"({"outbounds":[{"tag":"REALITY","password":"secret-key"}]})", 1017).empty());
   CHECK(ReadInstallLine(reader, flow, "@@sov end", 1018) == "@@sov end");
   CHECK(!reader.inConfig && reader.configEnded && reader.config.find("secret-key") != std::string::npos);
+  // An older script's tg link: never into the log or the tail (the Share page reads links now).
   const std::string tgSays = ReadInstallLine(reader, flow, "@@sov tg tg://proxy?server=203.0.113.7&secret=ee11", 1019);
-  CHECK(flow.tgLink == "tg://proxy?server=203.0.113.7&secret=ee11" && tgSays.find("ee11") == std::string::npos);
-  ReadInstallLine(reader, flow, "@@sov tg http://not-a-tg-link", 1020);
-  CHECK(flow.tgLink == "tg://proxy?server=203.0.113.7&secret=ee11");
+  CHECK(tgSays.find("ee11") == std::string::npos);
   for (const std::string& line : flow.tail) {
+    CHECK(line.find("ee11") == std::string::npos);
     CHECK(line.find("secret") == std::string::npos);
   }
   CHECK(ServerNames(reader.config) == "REALITY");
@@ -294,7 +294,7 @@ void TestInstallLines() {
   FinishInstall(flow, 1192);
   CHECK(flow.stage == OwnStage::Done && flow.endedAt == 1192);
   const UiOwnFlow done = ScreenOf(flow, Server(), false, true, false, 1200);
-  CHECK(done.strip == 4 && !done.stripFailed && done.tg && !done.vpnOn);
+  CHECK(done.strip == 4 && !done.stripFailed && !done.vpnOn);
   CHECK(done.banner.find(L"за 3:12") != std::wstring::npos);
   CHECK(!done.rows.empty() && !done.changes.empty());
   CHECK(!AnyRowHas(done.rows, L"secret") && !AnyRowHas(done.changes, L"secret") &&

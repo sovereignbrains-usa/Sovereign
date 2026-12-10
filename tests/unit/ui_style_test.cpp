@@ -142,6 +142,22 @@ void TestDelayDimDigits() {
   CHECK(DelayDimDigits(failed) == 0);
 }
 
+// The detailed latency's spread only from kJitterShownFrom: "154 ±1 мс" was noise (10.12.2026).
+void TestDelayLabelSpread() {
+  UiDelay d;
+  d.state = UiDelay::State::Ok;
+  d.ms = 154;
+  d.jitter = 1;
+  CHECK(DelayLabel(d, true) == L"154 мс");
+  d.jitter = kJitterShownFrom - 1;
+  CHECK(DelayLabel(d, true) == L"154 мс");
+  d.jitter = kJitterShownFrom;
+  CHECK(DelayLabel(d, true) == L"154 ±5 мс");
+  d.jitter = 11;
+  CHECK(DelayLabel(d, true) == L"154 ±11 мс");
+  CHECK(DelayLabel(d, false) == L"155 мс");  // the plain one rounded to 5, no spread
+}
+
 void TestTypeScale() {
   using namespace ui;
   const float scale[] = {kTMicro, kTCaption, kTBody, kTHeading, kTLead, kTTitle};
@@ -239,6 +255,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestTypeScale();
     TestWindowBorder();
     TestDelayDimDigits();
+    TestDelayLabelSpread();
     TestTokensCss();
     TestNoHueLiterals();
   } catch (const std::exception& e) {

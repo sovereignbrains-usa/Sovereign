@@ -134,7 +134,6 @@ struct OwnFlow {
   std::vector<std::string> changes;  // what changed on the server
   std::string why;
   std::string failedKey;
-  std::string tgLink;
 };
 
 inline constexpr int kLookTimeoutSeconds = 120;      // apt-get update on a slow mirror

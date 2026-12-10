@@ -47,6 +47,7 @@
 #include "icons.h"
 #include "log_events.h"
 #include "own_flow.h"
+#include "qr_codes.h"
 #include "resource.h"
 #include "ui_style.h"
 #include "vitrine.h"
@@ -81,6 +82,9 @@ constexpr float kHint = 18;        // a "?" that shows a tip when pointed at
 constexpr float kRouteButton = 100;  // the route's "Проверить", a word, not an arrow
 constexpr float kStackLine = 18;     // what a row grows by when its value stands under its title (2026-11-03: words wrap, they aren't cut with "…")
 constexpr float kServerRow = 60;   // a server on a configuration's page: its name, protocol and switch
+constexpr float kLinkRow = 52;     // a link on the Share page: its label, where it leads under it
+constexpr float kLinkText = 46;    // ...its words from the row's left: the radio mark before them
+constexpr float kQrSide = 264;     // the Share page's code at most: a phone across a desk reads it
 constexpr float kButton = 34;
 constexpr float kGap = 8;          // between cards (the law's 8)
 constexpr float kSettingsGap = 8;   // between the settings' cards
@@ -289,6 +293,10 @@ enum class Kind : std::uint8_t {
   FlowLog,       // the server's last lines, monospaced on a dark plate
   CodeBox,       // the Config page's text: a window of its own lies over it (Layout::codeBox); a snapshot,
                  // having none, draws the lines it would show (text)
+  LinkRow,       // a link of the own server on the Share page: a radio mark (`checked`: its code is the one
+                 // shown), its label, where it leads under it
+  QrCode,        // that link's QR code on a white plate (index: the configuration, sub: its link - the link
+                 // itself, a secret, never in an item); not `checked`: under a cover that a click lifts
 };
 
 // A server's latency at its head's (Choice) right edge, as wide as its figure (PlaceHead).
@@ -330,7 +338,9 @@ enum class ItemAction : std::uint8_t {
   Hide,        // our title bar's cross: the window away to the tray
   Hint,
   Answer,      // a question's button (index: 1 yes, 0 no); while one is open, the only ones that take a click
-  LiftLid      // the kill switch's lid: lifted for 5 s, the next click turns the switch (the window's own)
+  LiftLid,     // the kill switch's lid: lifted for 5 s, the next click turns the switch (the window's own)
+  SharePick,   // the Share page's link whose code is shown (index: the link; the window's own)
+  ShareReveal  // the Share page's code: its cover lifted, or put back (the window's own)
 };
 
 struct Item {
@@ -1090,7 +1100,8 @@ bool AnyWaiting(const UiContent& c) {
 UiPage BackOf(UiPage page, UiPage logFrom = UiPage::Overview) {
   switch (page) {
     case UiPage::Profile: return UiPage::Subscription;
-    case UiPage::Config: return UiPage::Profile;  // the configuration it's the text of
+    case UiPage::Config:  // the configuration it's the text of
+    case UiPage::Share: return UiPage::Profile;  // ...whose server it hands on
     case UiPage::Logs: return logFrom;  // the board's "ещё N" opened it: back to the board, not round by the overview
     default: return UiPage::Overview;  // the routing and the log too: the title bar's keys open them
   }
@@ -1367,6 +1378,7 @@ class Painter {
       case UiPage::Profile: y = ProfilePage(l, c, profile, x0, x1, y, nameWhole); break;
       case UiPage::Routing: y = Routing(l, c, x0, x1, y); break;
       case UiPage::Config: y = ConfigPage(l, c, profile, config, x0, x1, y, height); break;
+      case UiPage::Share: y = SharePage(l, c, profile, x0, x1, y); break;
     }
     l.contentHeight = y + kPad - l.viewTop;  // from under our title bar, as the viewport
 
@@ -1721,6 +1733,7 @@ class Painter {
       case Kind::Way:
       case Kind::Instrument:
       case Kind::FlowRow: return at(left, 4) && at(right, 4);
+      case Kind::LinkRow: return at(left, 4) && right >= 4 - 0.5f;  // cut short by its copy key
       case Kind::FlowLog: return at(left, 8) && at(right, 8);  // a plate
       case Kind::Link:  // in a way's speed cell, on the row's inner edge
       case Kind::ServerColumns: return right >= 16 - 0.5f;  // over a way's figures: their right edges
@@ -1744,16 +1757,17 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 51> kNames = {
+    static constexpr std::array<const wchar_t*, 53> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
         L"Check",    L"Segment",  L"Chip",     L"App",      L"Log",      L"Hint",   L"Value",   L"Meter",  L"Tag",
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
-        L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code"};
+        L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code",
+        L"LinkRow",  L"QrCode"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
-    static_assert(kNames.size() == static_cast<std::size_t>(Kind::CodeBox) + 1);
+    static_assert(kNames.size() == static_cast<std::size_t>(Kind::QrCode) + 1);
     std::wstring out;
     for (std::size_t i = 0; i < l.items.size(); ++i) {
       const Item& it = l.items[i];
@@ -1801,6 +1815,10 @@ class Painter {
         }
         case Kind::Link: room = w; need = TextWidthNumbers(it.text, trailing_.get()); break;
         case Kind::ProfileRow: room = w - 14 - 28; need = TextWidth(it.text, body_.get()); break;
+        case Kind::LinkRow:
+          room = w - kLinkText - 8;
+          need = std::max(TextWidth(it.text, body_.get()), TextWidth(it.detail, caption_.get()));
+          break;
         case Kind::ServerCard: room = w - 16 - 34; need = TextWidth(it.text, heading_.get()); break;
         case Kind::ValueRow:
           room = w - 16 - 30 - it.indent;
@@ -2243,7 +2261,7 @@ class Painter {
                 L"ровно идут UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его "
                 L"запускает «замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у "
                 L"сервера — медиана нескольких запросов через уже открытое соединение, округлённая до 5 мс; с "
-                L"«Подробно» — точная, с разбросом (±).\n\n"
+                L"«Подробно» — точная, с разбросом (±), когда он от 5 мс.\n\n"
                 L"Ключи в заголовке: «Проверить задержку» — замерить все заново; «Подробно» — показать всё: адрес, "
                 L"хостинг и провайдера сервера, все значки сайтов, «Игры» и «Скорость», разброс задержки (±) — "
                 L"цифры, в которых замер не уверен, бледнее, — и внизу «Без VPN»: твою линию напрямую, для "
@@ -2282,6 +2300,17 @@ class Painter {
             std::find_if(c.profiles.begin(), c.profiles.end(), [&](const UiProfile& p) { return p.id == profile; });
         return {found == c.profiles.end() ? std::wstring(L"Конфиг") : L"Конфиг · " + found->name, {}};
       }
+      case UiPage::Share:
+        // 10.12.2026, his: "не могу поделиться подпиской своего сервера только костылями через джейсон редактор ...
+        // надо куар сделать и ссылку".
+        return {L"Поделиться",
+                L"Ссылки с твоего сервера — их отдаёт packetlab, клиент читает их по ssh, когда открыта эта "
+                L"страница, и нигде не сохраняет.\n\n«Подписка» — все протоколы сервера одной ссылкой: приложение "
+                L"само подтянет, если на сервере что-то поменяется. «sing-box» — она же для приложения sing-box: "
+                L"камера телефона откроет его и добавит профиль. Ключ протокола — один способ, без обновлений: для "
+                L"клиентов без подписок. «Telegram» — прокси только для Telegram.\n\nУ кого ссылка, тот ходит через "
+                L"твой сервер: отдавай только своим. QR-код спрятан, пока не нажмёшь, — чтобы не попал на "
+                L"скриншот или стрим."};
       case UiPage::Settings:
         return {L"Настройки",
                 L"Крестик закрывает клиент совсем, чёрточка прячет окно в трей. Подключение остаётся и после "
@@ -4925,8 +4954,15 @@ class Painter {
       case OwnStage::Idle:
         rows(f.rows);
         paragraph(f.message, Kind::Caption);
-        keys({{Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
-               L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
+        if (p.servers.empty()) {
+          keys({{Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
+                 L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
+        } else {  // VPN on it already: its links and QR codes for others' devices
+          keys({{Kind::Button, L"Поделиться", UiCommand::OwnShare, true,
+                 L"Ссылки и QR-коды сервера: подписка и ключи протоколов для других устройств"},
+                {Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
+                 L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
+        }
         break;
       case OwnStage::Entering:
         rows(f.rows);
@@ -5019,10 +5055,9 @@ class Painter {
           rows(f.changes);
         }
         std::vector<FlowKey> done = {{Kind::Button, L"Журнал", UiCommand::OwnLog, true, L"install.log в папке конфигурации"}};
-        if (f.tg) {
-          done.push_back({Kind::Button, L"Ссылка tg://", UiCommand::OwnCopyTg, true,
-                          L"Скопировать ссылку Telegram MTProxy с этого сервера"});
-        }
+        // Its links (the tg:// one too, which had a key of its own here till 10.12.2026) on a page of their own.
+        done.push_back({Kind::Button, L"Поделиться", UiCommand::OwnShare, true,
+                        L"Ссылки и QR-коды сервера: подписка и ключи протоколов для других устройств"});
         done.push_back(f.vpnOn ? FlowKey{Kind::AccentButton, L"Готово", UiCommand::OwnDone, true, {}}
                                : FlowKey{Kind::AccentButton, L"Включить VPN", UiCommand::Toggle, true,
                                          L"Его серверы уже в общем списке"});
@@ -5290,6 +5325,136 @@ class Painter {
     l.items.push_back(
         CommandItem(Kind::Button, {half + 4, y, x1, y + kButton}, L"Файл exe…", kGlyphFile, UiCommand::AddExe));
     return y + kButton;
+  }
+
+  // "Поделиться" (10.12.2026: "не могу поделиться подпиской своего сервера ... надо куар сделать и ссылку"):
+  // the own server's links read from it over ssh (main.cpp OwnShareThread) - the one picked as a QR code
+  // in a card on top, under a cover till clicked (a screenshot, a stream), its copy and show keys under the
+  // card; then all of them, a radio row each with its own copy key. No link is ever an item's text or
+  // detail: tests/ui dumps those into files - the code is drawn from the profile's links by index.
+  float SharePage(Layout& l, const UiContent& c, const std::string& id, float x0, float x1, float y) const {
+    const auto found = std::find_if(c.profiles.begin(), c.profiles.end(), [&](const UiProfile& p) { return p.id == id; });
+    if (found == c.profiles.end()) {
+      l.items.push_back(Make(Kind::Muted, {x0, y, x1, y + 24}, L"Её больше нет."));
+      return y + 24;
+    }
+    const UiProfile& p = *found;
+    const UiShare& s = p.share;
+    const int index = static_cast<int>(found - c.profiles.begin());
+    const float mid = (x0 + x1) / 2;
+    const auto again = [&](float left, float right, float top) {
+      Item read = CommandItem(Kind::Button, {left, top, right, top + kButton}, s.busy ? L"Читаю…" : L"Прочитать заново",
+                              kGlyphRefresh, UiCommand::OwnShare, index);
+      read.enabled = !s.busy;
+      read.tip = L"Зайти на сервер по ssh и взять ссылки ещё раз";
+      l.items.push_back(std::move(read));
+    };
+    if (s.links.empty()) {
+      if (!s.error.empty() && !s.busy) {
+        y = Paragraph(l, Kind::ErrorText, s.error, x0, x1, y) + kGap;
+        again(x0, x1, y);
+        return y + kButton;
+      }
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + 56}));
+      Item wait = Make(Kind::Muted, {x0 + 20, y, x1 - 20, y + 56}, L"Беру ссылки с сервера по ssh…");
+      wait.lamp = 1;
+      l.items.push_back(std::move(wait));
+      return y + 56;
+    }
+    const int n = static_cast<int>(s.links.size());
+    const int pick = std::clamp(c.sharePick, 0, n - 1);
+    const UiShareLink& link = s.links[static_cast<std::size_t>(pick)];
+    const auto whereOf = [](const UiShareLink& one) {
+      return one.name.empty() || one.name == one.label ? one.where : one.where + L" · " + one.name;
+    };
+
+    // The picked one's card: its name, where it leads, the code, what it is for.
+    const std::size_t cardAt = l.items.size();
+    l.items.push_back(Make(Kind::Card, {x0, y, x1, y}));
+    l.items.push_back(Make(Kind::Heading, {x0 + 20, y + 12, x1 - 20, y + 40}, link.label));
+    float top = Paragraph(l, Kind::Caption, whereOf(link), x0 + 20, x1 - 20, y + 40) + 12;
+    const float side = std::min(kQrSide, x1 - x0 - 40);
+    Item code = Make(Kind::QrCode, {std::round(mid - side / 2), top, std::round(mid - side / 2) + side, top + side});
+    code.action = ItemAction::ShareReveal;
+    code.index = index;
+    code.sub = pick;
+    code.checked = c.shareShown;
+    code.tip = c.shareShown ? L"Щёлкни, чтобы спрятать код" : L"Щёлкни, чтобы показать код";
+    l.items.push_back(std::move(code));
+    top += side + 12;
+    std::wstring about;
+    switch (link.kind) {
+      case 0:
+        about = L"Все протоколы сервера одной ссылкой; приложение само подтянет изменения. Hiddify, Karing, Sovereign: "
+                L"«добавить подписку» — вставь ссылку или отсканируй код.";
+        break;
+      case 1:
+        about = L"Та же подписка для приложения sing-box: наведи камеру телефона — оно откроется и добавит профиль.";
+        break;
+      case 3:
+        about = L"Прокси только для Telegram: открой ссылку на телефоне или наведи камеру — Telegram предложит подключить. "
+                L"Остальной трафик идёт мимо.";
+        break;
+      default:
+        about = L"Один протокол — " + link.label +
+                L", без обновлений: для клиентов без подписок. Поменяешь протоколы на сервере — ключ придётся отдать заново.";
+        break;
+    }
+    top = Paragraph(l, Kind::Caption, about, x0 + 20, x1 - 20, top) + 16;
+    l.items[cardAt].rect.bottom = top;
+    y = top + 8;
+
+    Item copy = CommandItem(Kind::Button, {x0, y, mid - 4, y + kButton}, L"Скопировать", kGlyphCopy,
+                            UiCommand::OwnShareCopy, index);
+    copy.sub = pick;
+    copy.tip = L"Ссылку — в буфер обмена";
+    l.items.push_back(std::move(copy));
+    Item reveal = Make(Kind::Button, {mid + 4, y, x1, y + kButton}, c.shareShown ? L"Спрятать код" : L"Показать код");
+    reveal.action = ItemAction::ShareReveal;
+    l.items.push_back(std::move(reveal));
+    y += kButton + kGap + 4;
+
+    // All of them: which one the code is of, and a copy key each.
+    y = Heading(l, std::format(L"Все ссылки: {}", n), x0, x1, y);
+    const float h = static_cast<float>(n) * kLinkRow;
+    l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
+    for (int i = 0; i < n; ++i) {
+      const UiShareLink& one = s.links[static_cast<std::size_t>(i)];
+      const float rowTop = y + static_cast<float>(i) * kLinkRow;
+      if (i > 0) {
+        l.items.push_back(Make(Kind::Divider, {x0 + 20, rowTop, x1 - 20, rowTop + 1}));
+      }
+      Item row = Make(Kind::LinkRow, {x0 + 4, rowTop + 2, x1 - 12 - kButton - 4, rowTop + kLinkRow - 2}, one.label);
+      row.detail = whereOf(one);
+      row.action = ItemAction::SharePick;
+      row.index = i;
+      row.checked = i == pick;
+      l.items.push_back(std::move(row));
+      const float bt = rowTop + (kLinkRow - kButton) / 2;
+      Item rowCopy = CommandItem(Kind::IconButton, {x1 - 12 - kButton, bt, x1 - 12, bt + kButton}, L"Скопировать ссылку",
+                                 kGlyphCopy, UiCommand::OwnShareCopy, index);
+      rowCopy.sub = i;
+      l.items.push_back(std::move(rowCopy));
+    }
+    y += h + kGap;
+    if (!s.error.empty()) {
+      y = Paragraph(l, Kind::ErrorText, s.error, x0, x1, y) + kGap;
+    }
+    const auto keys = std::count_if(s.links.begin(), s.links.end(), [](const UiShareLink& one) { return one.kind == 2; });
+    if (keys > 1) {
+      Item all = CommandItem(Kind::Button, {x0, y, mid - 4, y + kButton}, L"Все ключи", kGlyphCopy,
+                             UiCommand::OwnShareCopy, index);
+      all.sub = -1;
+      all.tip = L"Ключи всех протоколов в буфер обмена, по строке на ключ";
+      l.items.push_back(std::move(all));
+      again(mid + 4, x1, y);
+    } else {
+      again(x0, x1, y);
+    }
+    y += kButton + kGap;
+    return Paragraph(l, Kind::Caption,
+                     L"Ссылка — это ключ от сервера: у кого она есть, тот ходит через него. Отдавай только своим.", x0 + 4,
+                     x1, y);
   }
 
   // A configuration's text (08.12.2026): "Прошлые версии" and "Сохранить копию…" on the left of the keys' row,
@@ -6588,6 +6753,23 @@ class Painter {
         }
         break;
       }
+      case Kind::LinkRow: {  // a radio mark as a server's (Choice): lit, the link whose code is shown
+        if (hoverAlpha > 0) {
+          k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
+        }
+        const D2D1_POINT_2F dot{r.left + 25, (r.top + r.bottom) / 2};
+        if (it.checked) {
+          k.t->FillEllipse(D2D1::Ellipse(dot, 9, 9), k.Color(lit));
+          k.t->FillEllipse(D2D1::Ellipse(dot, 4, 4), k.Color(FromColorRef(ui::kLitInk)));
+        } else {
+          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(hovered ? primary : secondary), kIconStroke);
+        }
+        const float mid = (r.top + r.bottom) / 2;
+        k.Text(it.text, body_.get(), {r.left + kLinkText, mid - 19, r.right - 8, mid + 1}, primary);
+        k.Text(it.detail, caption_.get(), {r.left + kLinkText, mid + 1, r.right - 8, mid + 19}, secondary);
+        break;
+      }
+      case Kind::QrCode: DrawQrCode(k, it, c, hovered, pressed); break;
       case Kind::FlowLog:  // sub 1: wrapped (the log card's line)
         k.Round(r, 6, Rgb(0, 0, 0, 0.28f));
         k.Text(it.text, it.sub == 1 ? monoWrap_.get() : mono_.get(), {r.left + 10, r.top + 8, r.right - 10, r.bottom - 8},
@@ -7688,6 +7870,91 @@ class Painter {
     }
   }  // The switch is the relic under glass (vitrine.h): in the frame the window
   // animates it through, or - a still picture, a snapshot - the state's own
+  // The Share page's code (Kind::QrCode). Shown: black on a white plate, each module whole device pixels
+  // (aliased, its corner on a pixel's) - a camera reads crisp squares, not ones smudged by antialiasing -
+  // a run of dark modules one rectangle (no hairline seams between them), and at least the quiet zone of 4
+  // modules round it. Covered: a dashed well with the code's mark and what a click does.
+  void DrawQrCode(const Canvas& k, const Item& it, const UiContent& c, bool hovered, bool pressed) const {
+    const D2D1_RECT_F r = it.rect;
+    const UiShareLink* link = nullptr;
+    if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.profiles.size()) {
+      const std::vector<UiShareLink>& links = c.profiles[static_cast<std::size_t>(it.index)].share.links;
+      if (it.sub >= 0 && static_cast<std::size_t>(it.sub) < links.size()) {
+        link = &links[static_cast<std::size_t>(it.sub)];
+      }
+    }
+    const float cx = (r.left + r.right) / 2;
+    const float cy = (r.top + r.bottom) / 2;
+    if (!it.checked || link == nullptr) {
+      k.Round(r, kRadius, Rgb(0, 0, 0, 0.22f));
+      if (hovered || pressed) {
+        k.Round(r, kRadius, Rgb(255, 255, 255, pressed ? 0.03f : 0.06f));
+      }
+      k.t->DrawRoundedRectangle(D2D1::RoundedRect(Inflate(r, -0.5f), kRadius - 0.5f, kRadius - 0.5f),
+                                k.Color(hovered ? Rgb(255, 255, 255, 0.36f) : Rgb(255, 255, 255, 0.16f)), 1,
+                                dashed_.get());
+      // The code's mark: its three finder squares, a dot in each, and a scatter of modules.
+      const D2D1_COLOR_F ink = hovered ? FromColorRef(ui::kPrimaryText) : FromColorRef(ui::kSecondaryText);
+      const float left = std::floor(cx - 16) + 0.5f;
+      const float top = std::floor(cy - 46) + 0.5f;
+      for (const auto [dx, dy] : {std::pair{0.0f, 0.0f}, std::pair{20.0f, 0.0f}, std::pair{0.0f, 20.0f}}) {
+        k.t->DrawRectangle({left + dx, top + dy, left + dx + 12, top + dy + 12}, k.Color(ink), kIconStroke);
+        k.t->FillRectangle({left + dx + 4, top + dy + 4, left + dx + 8, top + dy + 8}, k.Color(ink));
+      }
+      for (const auto [dx, dy] : {std::pair{20.0f, 20.0f}, std::pair{26.0f, 24.0f}, std::pair{22.0f, 28.0f},
+                                  std::pair{28.0f, 30.0f}}) {
+        k.t->FillRectangle({left + dx - 0.5f, top + dy - 0.5f, left + dx + 2.5f, top + dy + 2.5f}, k.Color(ink));
+      }
+      k.Text(L"Показать QR-код", center_.get(), {r.left + 12, cy - 4, r.right - 12, cy + 18},
+             FromColorRef(ui::kPrimaryText));
+      k.Text(L"не для скриншотов и стримов", chip_.get(), {r.left + 12, cy + 20, r.right - 12, cy + 38},
+             FromColorRef(ui::kSecondaryText));
+      return;
+    }
+    if (qrText_ != link->link) {
+      SecureZeroMemory(qrText_.data(), qrText_.size());
+      qrText_ = link->link;
+      qr_ = MakeQrCode(qrText_);
+    }
+    k.Round(r, kRadius, Rgb(255, 255, 255));
+    if (qr_.size == 0) {
+      k.Text(L"Ссылка не помещается в QR-код — скопируй её", center_.get(), {r.left + 16, cy - 11, r.right - 16, cy + 11},
+             Rgb(0, 0, 0));
+      return;
+    }
+    float dpi = 96;
+    float dpiY = 96;
+    k.t->GetDpi(&dpi, &dpiY);
+    const float scale = dpi / 96.0f;
+    const auto total = static_cast<float>(qr_.size + 8);
+    const float platePixels = (r.right - r.left) * scale;
+    const float modulePixels = std::floor(platePixels / total);
+    const float module = (modulePixels >= 1 ? modulePixels : platePixels / total) / scale;
+    const float side = module * static_cast<float>(qr_.size);
+    const float x0 = std::round((cx - side / 2) * scale) / scale;
+    const float y0 = std::round((cy - side / 2) * scale) / scale;
+    const D2D1_ANTIALIAS_MODE was = k.t->GetAntialiasMode();
+    k.t->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1Brush* black = k.Color(Rgb(0, 0, 0));
+    for (int y = 0; y < qr_.size; ++y) {
+      for (int x = 0; x < qr_.size;) {
+        if (!qr_.At(x, y)) {
+          ++x;
+          continue;
+        }
+        int end = x + 1;
+        while (end < qr_.size && qr_.At(end, y)) {
+          ++end;
+        }
+        k.t->FillRectangle({x0 + static_cast<float>(x) * module, y0 + static_cast<float>(y) * module,
+                            x0 + static_cast<float>(end) * module, y0 + static_cast<float>(y + 1) * module},
+                           black);
+        x = end;
+      }
+    }
+    k.t->SetAntialiasMode(was);
+  }
+
   // at rest. Its button is the hood; the scene round it is placed from it.
   void DrawPower(const Canvas& k, const Item& it, const UiContent& c, bool hovered, bool pressed) const {
     if (!vitrine_) {
@@ -7735,6 +8002,9 @@ class Painter {
   mutable wil::com_ptr<ID2D1Bitmap> flags_;  // Flags'
   mutable bool flagsLoaded_ = false;
   mutable std::unique_ptr<VitrineArt> vitrine_;  // DrawPower's; ForgetIcons too
+  // DrawQrCode's: the link its code is of - a secret, wiped when another takes its place - and the code.
+  mutable std::string qrText_;
+  mutable QrMatrix qr_;
 };
 
 int Scale(float dip, UINT dpi) { return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96.0f)); }
@@ -7871,6 +8141,8 @@ struct MainWindow::Impl {
   bool settingsMore = false;   // the configurations' relay fold open (UiContent::settingsMore)
   bool addOpen = false;        // the configurations' add keys rolled out (UiContent::addOpen)
   int profileTab = 0;          // the configurations' tab (UiContent::profileTab)
+  int sharePick = 0;           // the Share page's link its code is of (UiContent::sharePick)
+  bool shareShown = false;     // ...and the code out from under its cover; both forgotten leaving the page
   bool lidUp = false;          // the kill switch's lid lifted, for kLidUpMs (UiContent::lidUp)
   // The servers' order on their page (UiContent::serverOrder): kept through
   // a latency test - every figure "…" there, the list would fall back to the
@@ -8490,6 +8762,8 @@ struct MainWindow::Impl {
     content.settingsMore = settingsMore;
     content.addOpen = addOpen;
     content.profileTab = profileTab;
+    content.sharePick = sharePick;
+    content.shareShown = shareShown;
     content.lidUp = lidUp;
     content.serverOrder = serverOrder;
     content.serverFolds = serverFolds;
@@ -8902,6 +9176,10 @@ struct MainWindow::Impl {
       if (page == UiPage::Logs) {
         logFrom = UiPage::Overview;  // left; the next way in is the board's "ещё N" only if it says so
       }
+      if (page == UiPage::Share || p == UiPage::Share) {  // the code under its cover again, the first link
+        sharePick = 0;
+        shareShown = false;
+      }
       page = p;
       scroll = 0;
       in.focus = -1;
@@ -9018,8 +9296,18 @@ struct MainWindow::Impl {
         SetTimer(hwnd, kLidTimer, kLidUpMs, nullptr);
         Relayout();
         return;
+      case ItemAction::SharePick:
+        sharePick = item.index;
+        Relayout();
+        return;
+      case ItemAction::ShareReveal:
+        shareShown = !shareShown;
+        Relayout();
+        return;
       case ItemAction::Command: break;
     }
+    // "Поделиться" on a configuration's page: its links read (main.cpp), the page they'll be on opened.
+    const bool toShare = item.command == UiCommand::OwnShare && page != UiPage::Share;
     if (item.command == UiCommand::SaveConfigText) {  // the page's own text: checked here, handed over by SaveCode
       SaveCode();
       return;
@@ -9045,6 +9333,10 @@ struct MainWindow::Impl {
       reorderAfterTest = true;  // asked for and started: its end re-sorts the servers (Update)
     }
     onCommand(item.command, args);  // (it may lay the page out anew: `item` is not used past it)
+    if (toShare) {
+      Go(UiPage::Share);
+      return;
+    }
     if (addKey && addOpen) {
       addOpen = false;
       NoteFolds();

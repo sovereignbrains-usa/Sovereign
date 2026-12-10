@@ -12,6 +12,7 @@
 #include <exception>
 #include <format>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -1453,6 +1454,160 @@ LinksConfig ConfigFromSubscription(std::string_view body) {
     return BuildConfig(items);
   }
   return {};
+}
+
+namespace {
+
+// For a query value: what isn't unreserved (RFC 3986) as %XX.
+std::string PercentEncode(std::string_view text) {
+  constexpr std::string_view kHex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(text.size() * 3);
+  for (const char c : text) {
+    if (IsAlnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out.push_back(c);
+    } else {
+      const auto byte = static_cast<unsigned char>(c);
+      out.push_back('%');
+      out.push_back(kHex[byte >> 4]);
+      out.push_back(kHex[byte & 15]);
+    }
+  }
+  return out;
+}
+
+// "host:port", an IPv6 address in brackets; the host alone without a port.
+std::string HostPort(std::string_view host, std::string_view port) {
+  std::string out = host.find(':') != std::string_view::npos ? std::format("[{}]", host) : std::string(host);
+  if (!port.empty()) {
+    out += ':';
+    out += port;
+  }
+  return out;
+}
+
+// A protocol as the own server's page names it (own_flow.cpp's modules: "VLESS + REALITY").
+std::string ProtocolLabel(const Uri& uri) {
+  const std::string& scheme = uri.scheme;
+  const bool reality = LowerCopy(uri.Get("security")) == "reality";
+  if (scheme == "hysteria2" || scheme == "hy2") {
+    return "Hysteria2";
+  }
+  if (scheme == "vless") {
+    return reality ? "VLESS + REALITY" : "VLESS";
+  }
+  if (scheme == "anytls") {
+    return reality ? "AnyTLS + REALITY" : "AnyTLS";
+  }
+  if (scheme == "tuic") {
+    return "TUIC";
+  }
+  if (scheme.starts_with("naive+")) {
+    return "NaiveProxy";
+  }
+  if (scheme == "mierus" || scheme == "mieru") {
+    return "Mieru";
+  }
+  if (scheme == "ss") {
+    return "Shadowsocks";
+  }
+  if (scheme == "trojan") {
+    return "Trojan";
+  }
+  if (scheme == "vmess") {
+    return "VMess";
+  }
+  if (scheme == "hysteria") {
+    return "Hysteria";
+  }
+  return scheme;
+}
+
+// Where a tg:// link leads: proxy?server=&port=, or webproxy?server=domain/path - the host only.
+std::string TelegramWhere(const Uri& uri) {
+  std::string server = uri.Get("server");
+  if (const std::size_t slash = server.find('/'); slash != std::string::npos) {
+    server.resize(slash);  // the web proxy's path is as secret as the key
+  }
+  return HostPort(server, uri.Get("port"));
+}
+
+}  // namespace
+
+std::vector<ServerLink> ServerLinks(std::string_view output) {
+  std::vector<ServerLink> subscriptions;
+  std::vector<ServerLink> vpn;
+  std::vector<ServerLink> telegram;
+  std::vector<std::string> seen;
+  while (!output.empty()) {
+    const std::size_t end = output.find('\n');
+    const std::string_view line = Trim(output.substr(0, end));
+    output = end == std::string_view::npos ? std::string_view() : output.substr(end + 1);
+    // A link alone on its line, no spaces in it: packetlab's warnings have them.
+    if (line.empty() || line.size() > 8192 || line.find("://") == std::string_view::npos ||
+        std::any_of(line.begin(), line.end(), [](char c) { return IsSpace(c) || static_cast<unsigned char>(c) < 0x20; })) {
+      continue;
+    }
+    const std::optional<Uri> uri = SplitUri(line);
+    if (!uri || std::find(seen.begin(), seen.end(), line) != seen.end()) {
+      continue;
+    }
+    const bool valid = std::all_of(uri->scheme.begin(), uri->scheme.end(),
+                                   [](char c) { return IsAlnum(c) || c == '+' || c == '-' || c == '.'; });
+    if (!valid || uri->scheme.empty()) {
+      continue;
+    }
+    seen.emplace_back(line);
+    ServerLink link;
+    link.link = std::string(line);
+    if (uri->scheme == "https" || uri->scheme == "http") {
+      if (uri->host.empty()) {
+        continue;  // packetlab without a domain: "https:///sub/<token>", nothing serves it
+      }
+      link.kind = ServerLink::Kind::Subscription;
+      link.label = "Подписка";
+      link.where = HostPort(uri->host, uri->port);
+      ServerLink singBox;
+      singBox.kind = ServerLink::Kind::SingBox;
+      singBox.label = "sing-box";
+      singBox.where = link.where;
+      // The format packetlab's own "QR для приложения sing-box" has (docs/clients/general.md sing-box).
+      singBox.link = std::format("sing-box://import-remote-profile?url={}#{}", PercentEncode(link.link),
+                                 PercentEncode(uri->host));
+      subscriptions.push_back(std::move(link));
+      subscriptions.push_back(std::move(singBox));
+      continue;
+    }
+    if (uri->scheme == "tg") {
+      link.kind = ServerLink::Kind::Telegram;
+      link.label = uri->host == "webproxy" ? "Telegram, веб-прокси" : "Telegram";
+      link.where = TelegramWhere(*uri);
+      telegram.push_back(std::move(link));
+      continue;
+    }
+    if (uri->host.empty()) {
+      continue;
+    }
+    link.label = ProtocolLabel(*uri);
+    link.name = uri->name;
+    // Mieru puts the port in the query.
+    link.where = HostPort(uri->host, uri->port.empty() ? uri->Get("port") : uri->port);
+    vpn.push_back(std::move(link));
+  }
+  std::vector<ServerLink> out = std::move(subscriptions);
+  out.insert(out.end(), std::make_move_iterator(vpn.begin()), std::make_move_iterator(vpn.end()));
+  out.insert(out.end(), std::make_move_iterator(telegram.begin()), std::make_move_iterator(telegram.end()));
+  // A second of one label numbered: "VLESS + REALITY 2".
+  std::vector<std::string> labels;
+  labels.reserve(out.size());
+  for (ServerLink& link : out) {
+    const auto same = std::count(labels.begin(), labels.end(), link.label);
+    labels.push_back(link.label);
+    if (same > 0) {
+      link.label += std::format(" {}", same + 1);
+    }
+  }
+  return out;
 }
 
 }  // namespace sovereign::tray

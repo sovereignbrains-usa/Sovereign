@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,5 +80,25 @@ LinksConfig BuildConfig(const ImportItems& items);
 // made from the servers it lists otherwise (keys, Clash, Xray...). No
 // config when it holds neither.
 LinksConfig ConfigFromSubscription(std::string_view body);
+
+// A link of the user's own server to hand on ("Поделиться"): what packetlab
+// says for `packetlab sub` (https://domain/sub/token) and `packetlab link uri`
+// (one per protocol, tg:// for Telegram). `label` and `where` hold no secret -
+// the page shows them; `link` is the secret, shown only as asked.
+struct ServerLink {
+  enum class Kind : std::uint8_t { Subscription, SingBox, Vpn, Telegram };
+  Kind kind = Kind::Vpn;
+  std::string label;  // "Подписка", "sing-box", "REALITY", "Hysteria2", "Telegram"; a second of one: "VLESS 2"
+  std::string name;   // the name after '#', decoded; empty: none
+  std::string where;  // "vpn.example.com:443", "vpn.example.com" - the host, never a path or a key
+  std::string link;
+};
+
+// The links in `output`, a line each: the subscription first and beside it its
+// sing-box://import-remote-profile one (the sing-box app's own camera opens
+// that, a bare https:// it doesn't), then the VPN's in the order given, then
+// Telegram's. Each once; a line that isn't a link (a warning), a subscription
+// without a domain ("https:///sub/...", packetlab without one) left out.
+std::vector<ServerLink> ServerLinks(std::string_view output);
 
 }  // namespace sovereign::tray

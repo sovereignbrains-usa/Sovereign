@@ -7,10 +7,12 @@
 #include <ZXing/MultiFormatWriter.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "check.h"
@@ -157,6 +159,36 @@ void TestTerminal() {
   CHECK(sovereign::tray::RecognizeImport(link).urls == std::vector<std::string>({std::string(kSub)}));
 }
 
+// The code the window draws for the own server's link (MakeQrCode): bare modules, dark the
+// finder patterns' corners, read back once drawn with its quiet zone - each of the link kinds
+// the server gives, and one too long for any version.
+void TestMake() {
+  const std::string hy2 =
+      "hysteria2://0123456789abcdefABCDEF0123456789@vpn.example.com:443/?sni=vpn.example.com&obfs=salamander"
+      "&obfs-password=AbCdEfGhIjKlMnOpQrStUv#\xD0\xA1\xD0\xA8\xD0\x90 Hysteria2";
+  for (const std::string_view text : {kVless, kSub, std::string_view(hy2)}) {
+    const sovereign::tray::QrMatrix code = sovereign::tray::MakeQrCode(text);
+    CHECK(code.size >= 21 && (code.size - 21) % 4 == 0);
+    CHECK(code.dark.size() == static_cast<std::size_t>(code.size) * static_cast<std::size_t>(code.size));
+    // The top-left finder: a dark ring, a light ring, a dark core.
+    CHECK(code.At(0, 0) && !code.At(1, 1) && code.At(2, 2) && code.At(6, 6) && !code.At(7, 7));
+    CHECK(code.At(code.size - 1, 0) && code.At(0, code.size - 1));
+    CHECK(!code.At(-1, 0) && !code.At(0, code.size));  // outside: light
+    Canvas canvas(900, 900, 0);
+    const int scale = 4;
+    const int quiet = 4;
+    for (int y = 0; y < (code.size + 2 * quiet) * scale; ++y) {
+      for (int x = 0; x < (code.size + 2 * quiet) * scale; ++x) {
+        canvas.Set(50 + x, 50 + y, code.At(x / scale - quiet, y / scale - quiet) ? 10 : 250);
+      }
+    }
+    CHECK(ReadQrCodes(canvas.Image()) == std::vector<std::string>({std::string(text)}));
+  }
+  CHECK(sovereign::tray::MakeQrCode("").size == 0);
+  const sovereign::tray::QrMatrix tooLong = sovereign::tray::MakeQrCode(std::string(8000, 'x'));
+  CHECK(tooLong.size == 0 && tooLong.dark.empty());
+}
+
 void TestNothing() {
   Canvas canvas(640, 480, 0);
   CHECK(ReadQrCodes(canvas.Image()).empty());
@@ -172,6 +204,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestSeveral();
     TestInverted();
     TestTerminal();
+    TestMake();
     TestNothing();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

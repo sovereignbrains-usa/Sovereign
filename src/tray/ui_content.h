@@ -148,7 +148,6 @@ struct UiOwnFlow {
   bool canNext = false;      // Look: on to the choice
   bool canInstall = false;   // Choose: something to do
   bool stopAsked = false;
-  bool tg = false;           // Done: a tg:// link to copy
   bool vpnOn = false;
   bool subscription = false;  // a subscription from one's own server: only the look
   bool installed = false;     // the VPN went on it before
@@ -163,6 +162,23 @@ struct UiOwnFlow {
   std::wstring without;       // Failed: the protocol "Без …" leaves out; empty: none
 };
 
+// A link of the own server to hand on (share_links.h ServerLink): its QR code and its text.
+struct UiShareLink {
+  std::wstring label;  // "Подписка", "VLESS", "Telegram"
+  std::wstring name;   // the name after '#'; empty: none
+  std::wstring where;  // "hysteria2 · vpn.example.com:443" - no secret in it
+  std::string link;    // the link itself: a secret, drawn only as a QR code when asked
+  int kind = 2;        // share_links.h ServerLink::Kind: 0 the subscription, 1 sing-box's, 2 a VPN key, 3 Telegram
+};
+
+// "Поделиться" (UiPage::Share): the own server's links, read from it over ssh.
+struct UiShare {
+  bool busy = false;   // being read
+  bool read = false;   // read once since the tray started
+  std::wstring error;  // why they weren't
+  std::vector<UiShareLink> links;
+};
+
 // A configuration (profiles.h): its line in the list and its page.
 struct UiProfile {
   std::string id;          // which one a page shows, across updates
@@ -172,6 +188,7 @@ struct UiProfile {
   bool subscription = false;
   std::wstring ownHost;    // set: a server of the user's own, at this host (profiles.h OwnServer)
   UiOwnFlow own;           // its flow, when ownHost is set
+  UiShare share;           // its links to hand on, when ownHost is set
   bool failed = false;     // its last refresh failed
   std::wstring host;       // the subscription server's name only - the URL's path is a secret
   std::wstring updated;    // "30.09 14:20" / "ещё не загружена"
@@ -448,6 +465,8 @@ struct UiContent {
   bool routingMore = false;             // the settings' fine settings (QUIC, IPv4, DNS) unfolded
   bool settingsMore = false;            // the configurations' relay fold open (the window's own)
   int profileTab = 0;                   // the configurations' tab: 0 subscriptions, 1 own servers (the window's own)
+  int sharePick = 0;                    // UiPage::Share: the link its QR code is of (the window's own)
+  bool shareShown = false;              // ...and the code shown, not under its cover (the window's own)
   bool addOpen = false;                 // the configurations' add keys rolled out of the "+" (the window's own)
   // The names the box's connections went to in the last minutes, newest first, each with its
   // bucket (kBucketDirect, kBucketProxy, kBucketWarp): off the box's tracker, one per name and way.
@@ -486,8 +505,9 @@ struct UiContent {
 // The window's pages: the overview, and the ones it opens (back with Esc).
 // Profile: one configuration's page, opened from the list on Subscription.
 // Routing: where traffic goes and DNS - the per-app list too. Config: a
-// configuration's config.json, edited (MainWindow::EditConfig).
-enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config };
+// configuration's config.json, edited (MainWindow::EditConfig). Share: the
+// own server's links as QR codes, from its Profile page.
+enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config, Share };
 inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to Settings
 
 enum class UiCommand : std::uint8_t {
@@ -581,7 +601,8 @@ enum class UiCommand : std::uint8_t {
   OwnRetry,         // again: the install, or the getting in
   OwnDone,          // back to the start
   OwnCancel,        // the flow dropped
-  OwnCopyTg,        // the tg:// link on the clipboard
+  OwnShare,         // the server's links read again over ssh (the Share page opens with it)
+  OwnShareCopy,     // sub: the link's index on the clipboard; -1: every VPN link, a line each
   ToggleOwnServer,    // index: a configuration of the user's own: mark it as their server (host from its servers) or not
   PaidDateText,       // index: a configuration; text: the date, "15.11" or "15.11.2026"
   EditRelayUrl,       // starts typing the relay's address over its row
@@ -635,8 +656,12 @@ inline constexpr std::array kHysteriaSpeeds = {0, 50, 100, 200, 300, 500, 1000};
 // caption or a tip wraps.
 inline constexpr wchar_t kNbsp = L' ';
 
-// "48 ±3 мс" (`detailed`) or "50 мс" - rounded to 5 ms: two measurements of
-// one server a moment apart differ by more than that (09.10.2026, four
+// The spread a detailed latency shows from (10.12.2026, "154 ±1 мс": "±1 пинг как будто можно
+// убрать шум") - a smaller one is below what two measurements a moment apart differ by.
+inline constexpr int kJitterShownFrom = 5;
+
+// "48 ±7 мс" (`detailed`, the spread from kJitterShownFrom) or "50 мс" - rounded to 5 ms: two
+// measurements of one server a moment apart differ by more than that (09.10.2026, four
 // protocols to one server read 48 to 62 ms) - "нет ответа", "…" or nothing.
 inline std::wstring DelayLabel(const UiDelay& delay, bool detailed) {
   switch (delay.state) {
@@ -646,7 +671,7 @@ inline std::wstring DelayLabel(const UiDelay& delay, bool detailed) {
       if (!detailed) {
         return std::format(L"{} мс", delay.ms < 5 ? delay.ms : (delay.ms + 2) / 5 * 5);
       }
-      return delay.jitter > 0 ? std::format(L"{} ±{} мс", delay.ms, delay.jitter)
+      return delay.jitter >= kJitterShownFrom ? std::format(L"{} ±{} мс", delay.ms, delay.jitter)
                               : std::format(L"{} мс", delay.ms);
     case UiDelay::State::Failed: return L"нет ответа";
   }

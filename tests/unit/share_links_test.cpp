@@ -241,6 +241,53 @@ void TestBuildConfig() {
   CHECK(!BuildConfigFromLinks({}).config);
 }
 
+// The own server's links for "Поделиться": `packetlab sub` then `packetlab link uri`, as the
+// server prints them (packetlab's modules' formats), with a warning and a repeat among them.
+void TestServerLinks() {
+  using Kind = sovereign::tray::ServerLink::Kind;
+  const std::string output =
+      "https://vpn.example.com/sub/0123456789abcdef\n"
+      "hysteria2://pa%2Bss@vpn.example.com:9445?sni=vpn.example.com&obfs=salamander&obfs-password=ob#vpn-hy2\n"
+      "tg://proxy?server=vpn.example.com&port=443&secret=ee00112233445566778899aabbccddeeff\r\n"
+      "! внимание: что-то не так\n"
+      "vless://11111111-2222-3333-4444-555555555555@vpn.example.com:443?security=reality&sni=www.microsoft.com"
+      "&fp=chrome&pbk=AbCd&sid=6b&flow=xtls-rprx-vision&type=tcp#vpn-%D1%80%D0%B5%D0%B0%D0%BB%D0%B8%D1%82%D0%B8\n"
+      "anytls://secretpass@vpn.example.com:443?security=reality&sni=www.apple.com&fp=chrome&pbk=AbCd&sid=6b#vpn-anytls\n"
+      "mierus://user:pw@vpn.example.com?multiplexing=MULTIPLEXING_HIGH&port=2999&profile=p&protocol=TCP#vpn-mieru\n"
+      "tg://webproxy?server=vpn.example.com%2Fsecretpath&secret=cN0AESIzRFVmd4iZqrvM3e7_\n"
+      "vless://22222222-2222-3333-4444-555555555555@[2001:db8::1]:443?security=reality&pbk=x#second\n"
+      "hysteria2://pa%2Bss@vpn.example.com:9445?sni=vpn.example.com&obfs=salamander&obfs-password=ob#vpn-hy2\n";
+  const auto links = sovereign::tray::ServerLinks(output);
+  CHECK(links.size() == 9);
+  if (links.size() != 9) {
+    return;
+  }
+  CHECK(links[0].kind == Kind::Subscription && links[0].label == "Подписка" && links[0].where == "vpn.example.com");
+  CHECK(links[0].link == "https://vpn.example.com/sub/0123456789abcdef");
+  CHECK(links[1].kind == Kind::SingBox && links[1].where == "vpn.example.com" &&
+        links[1].link ==
+            "sing-box://import-remote-profile?url=https%3A%2F%2Fvpn.example.com%2Fsub%2F0123456789abcdef#vpn.example.com");
+  CHECK(links[2].kind == Kind::Vpn && links[2].label == "Hysteria2" && links[2].name == "vpn-hy2" &&
+        links[2].where == "vpn.example.com:9445");
+  CHECK(links[3].label == "VLESS + REALITY" && links[3].name == "vpn-реалити" && links[3].where == "vpn.example.com:443");
+  CHECK(links[4].label == "AnyTLS + REALITY" && links[4].where == "vpn.example.com:443");
+  CHECK(links[5].label == "Mieru" && links[5].where == "vpn.example.com:2999");
+  CHECK(links[6].label == "VLESS + REALITY 2" && links[6].where == "[2001:db8::1]:443");
+  CHECK(links[7].kind == Kind::Telegram && links[7].label == "Telegram" && links[7].where == "vpn.example.com:443");
+  CHECK(links[7].link.ends_with("eeff"));  // as it came, the line's \r off
+  CHECK(links[8].label == "Telegram, веб-прокси" && links[8].where == "vpn.example.com");
+  // What the page shows holds no secret: no key, password, token or the web proxy's path.
+  for (const auto& link : links) {
+    for (const std::string_view secret : {"0123456789abcdef", "pa%2Bss", "pa+ss", "11111111", "secretpass", "secretpath", "ee00", "pw@"}) {
+      CHECK(link.label.find(secret) == std::string::npos && link.where.find(secret) == std::string::npos);
+    }
+  }
+  // packetlab without a domain prints "https:///sub/<token>": nothing serves it.
+  CHECK(sovereign::tray::ServerLinks("https:///sub/0123\n").empty());
+  CHECK(sovereign::tray::ServerLinks("").empty());
+  CHECK(sovereign::tray::ServerLinks("packetlab: команда не найдена\n").empty());
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -255,6 +302,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestRecognize();
     TestBuildConfig();
     TestDescribeImport();
+    TestServerLinks();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

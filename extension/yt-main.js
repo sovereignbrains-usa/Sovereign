@@ -57,15 +57,23 @@
 
   // A cheap look at the raw text before walking a parsed object: most of what
   // the page parses is small and has none of these.
-  const MARK = /"(?:adPlacements|adSlots|playerAds|adSlotRenderer|displayAdRenderer|promoted\w*Renderer|searchPyvRenderer|bannerPromoRenderer|statementBannerRenderer|brandVideo\w*Renderer|inFeedAdLayoutRenderer|adsEngagementPanelContentRenderer|\w*CompanionAdRenderer|companionAdRenderer)"/;
+  const MARK = /"(?:adPlacements|adSlots|playerAds|isAd|adSlotRenderer|displayAdRenderer|promoted\w*Renderer|searchPyvRenderer|bannerPromoRenderer|statementBannerRenderer|brandVideo\w*Renderer|inFeedAdLayoutRenderer|adsEngagementPanelContentRenderer|\w*CompanionAdRenderer|companionAdRenderer)"/;
 
   const hasOwn = Object.prototype.hasOwnProperty;
   const isObject = (v) => v !== null && typeof v === 'object';
 
+  // A Shorts entry that is an ad: an item of reel_watch_sequence's `entries`
+  // (and of the first Shorts page's) whose reelWatchEndpoint says isAd.
+  function isShortsAd(item) {
+    const end = isObject(item.command) && item.command.reelWatchEndpoint;
+    return isObject(end) && isObject(end.adClientParams) && end.adClientParams.isAd === true;
+  }
+
   // Is this list item an ad: an ad renderer itself, or a one-key wrapper
   // (richItemRenderer, richSectionRenderer, engagementPanelSectionListRenderer)
-  // whose content is one - two wrappers deep at most.
+  // whose content is one - two wrappers deep at most; or an ad among Shorts.
   function isAd(item) {
+    if (isObject(item) && isShortsAd(item)) return true;
     let v = item;
     for (let depth = 0; depth < 3; depth++) {
       if (!isObject(v) || Array.isArray(v)) return false;
@@ -120,14 +128,15 @@
   let asked = '';  // the last id a request asked for with NO_ADS
 
   // A request body on its way out. A WEB client's get_watch carries the
-  // player's request as playerRequest; /player's own body is the one with
-  // attestationRequest. Embeds (WEB_EMBEDDED_PLAYER), Music and the mobile
-  // site are other clients and stay as they are.
+  // player's request as playerRequest beside watchNextRequest; /player's own
+  // body is the one with attestationRequest. Shorts (reel_item_watch, and a
+  // /player without attestationRequest), embeds (WEB_EMBEDDED_PLAYER), Music
+  // and the mobile site stay as they are.
   function askNoAds(body) {
     if (!isObject(body) || !isObject(body.context)) return;
     const client = body.context.client;
     if (!isObject(client) || client.clientName !== 'WEB') return;
-    const req = isObject(body.playerRequest) ? body.playerRequest
+    const req = isObject(body.playerRequest) && isObject(body.watchNextRequest) ? body.playerRequest
       : hasOwn.call(body, 'attestationRequest') ? body : null;
     if (!req) return;
     const id = typeof req.videoId === 'string' ? req.videoId : '';

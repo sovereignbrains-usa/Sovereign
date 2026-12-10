@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Sovereign помощник",
   "short_name": "Sovereign",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "YouTube без рекламы и без её ожидания: видео просится у сервера сразу без рекламы, остатки вырезаются до плеера. TikTok: баннер cookie сам отвечает «отклонить».",
   "icons": {
     "16": "icons/16.png",

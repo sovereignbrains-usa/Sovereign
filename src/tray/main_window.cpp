@@ -5468,9 +5468,14 @@ class Painter {
         keys += 8 + kRaw;
       }
       float left = x0 + 14;
-      // A glyph: a key of it alone (its words in the tip); words: as wide as they are, none past the card.
+      // A glyph: a key of it alone (its words in the tip); words: as wide as they are. One that doesn't
+      // fit whole isn't there at all - not «Показа…» (a site's card at 400 px, 10.12.2026): the row's
+      // menu (a right click) has every one of them.
       const auto action = [&](std::wstring text, const wchar_t* glyph, ItemAction what, std::wstring tip) {
-        const float w = glyph != nullptr ? 36.0f : std::min(TextWidth(text, button_.get()) + 28, x1 - 14 - left);
+        const float w = glyph != nullptr ? 36.0f : TextWidth(text, button_.get()) + 28;
+        if (left + w > x1 - 14) {
+          return;
+        }
         Item key = Make(glyph != nullptr ? Kind::IconButton : Kind::Button, {left, keys, left + w, keys + kActions},
                         std::move(text), glyph);
         key.action = what;
@@ -10783,9 +10788,15 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   log.Rebuild();
   LogState state;
   state.counts = log.counts;
-  // Shows what a selected row looks like: a server's trouble, its card under the list (as Relayout's).
+  // Shows what a selected row looks like: a server's trouble, its card under the list (as Relayout's);
+  // "select:site", a site's.
+  const bool siteCard = tipFor == L"select:site";
+  if (siteCard) {
+    tipFor = {};
+  }
   for (int i = log.Count(); i-- > 0;) {
-    if (const LogEvent& event = log.Event(i); event.topic == LogTopic::Server) {
+    if (const LogEvent& event = log.Event(i);
+        siteCard ? SiteOf(event) != nullptr : event.topic == LogTopic::Server) {
       log.anchor = log.caret = i;
       state.selected = true;
       state.detail = ReadableLine(log.Line(i));

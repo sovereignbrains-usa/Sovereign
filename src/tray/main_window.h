@@ -91,7 +91,9 @@ class MainWindow {
 // `tipFor`, if any: the tip shown is the first item's whose tip starts so;
 // "edit:" and a way's words: that line typed over; "vitrine:" and a script
 // ("off@0,starting!@1,on@4;4.3" - states at seconds, "!" a click on the
-// glass, then the moment drawn): the connect case mid-motion. On the Config
+// glass, then the moment drawn): the connect case mid-motion. The log page
+// has a server's trouble selected, its card under the list; "select:site"
+// a site's instead. On the Config
 // page `logs` are the config's lines (the first configuration's), and
 // "dirty", "saved" or "note:<which>" its editor's state.
 // Throws on failure, and if no tip starts so.

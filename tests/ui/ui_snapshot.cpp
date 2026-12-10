@@ -342,6 +342,9 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(content, static_cast<UiPage>(p), logs, 400, 620, 96, path);
   }
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Overview, logs, 600, 930, 144, dir + L"\\overview-150.png");
+  // The log's card for a site, not a server's trouble: «Направить…» on it.
+  sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Logs, logs, 400, 620, 96, dir + L"\\logs-site.png",
+                                            L"select:site");
   // Maximized on a laptop: the navigation kept to the page's width, the switch grown with the window.
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Overview, logs, 1280, 800, 96, dir + L"\\overview-wide.png");
   // Each variant below drawn from a copy of its own, in a function of its own:

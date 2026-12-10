@@ -89,6 +89,7 @@
 #include "settings.h"
 #include "share_links.h"
 #include "sha256.h"
+#include "sni_scan.h"
 #include "subscription.h"
 #include "problem_report.h"
 #include "support_report.h"
@@ -6642,12 +6643,72 @@ void OwnEnterThread(const std::string& id, std::uint64_t run, const sovereign::t
   fail(problem.empty() ? std::string("ssh не вошёл, а почему — не сказал: смотри журнал") : problem);
 }
 
-// The install on a thread of its own: the script over ssh, its lines into the flow as they come,
-// install.log; the client's config through the worker's queue (it writes config.json).
+// The step "sni" of the flow, the client's own (null: the plan has none).
+sovereign::tray::OwnStep* SniStep(sovereign::tray::OwnFlow& flow) {
+  const auto it = std::find_if(flow.steps.begin(), flow.steps.end(),
+                               [](const sovereign::tray::OwnStep& step) { return step.key == "sni"; });
+  return it == flow.steps.end() ? nullptr : &*it;
+}
+
+// REALITY's sites next to the server (sni_scan.h), before the script: the step says how it goes,
+// the stop button stops it. False: stopped - the install doesn't begin.
+bool OwnSniScan(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server, std::size_t want,
+                std::ofstream& log, std::string& line) {
+  namespace st = sovereign::tray;
+  EditFlow(id, run, [](st::OwnFlow& flow) {
+    if (st::OwnStep* step = SniStep(flow)) {
+      step->mark = st::OwnMark::Running;
+      step->started = UnixNow();
+    }
+  });
+  const st::SniScan scan = st::ScanNeighbours(server.host, want, [&](const st::SniProgress& progress) {
+    bool go = true;
+    const bool ours = EditFlow(id, run, [&](st::OwnFlow& flow) {
+      go = !flow.stopAsked;
+      if (st::OwnStep* step = SniStep(flow)) {
+        step->detail = st::ProgressText(progress);
+      }
+    });
+    return ours && go;
+  });
+  for (const std::string& said : scan.log) {
+    log << said << "\n";
+  }
+  const std::int64_t now = UnixNow();
+  bool stopped = scan.stopped;
+  const bool ours = EditFlow(id, run, [&](st::OwnFlow& flow) {
+    stopped = stopped || flow.stopAsked;  // asked after its last word: no stop file for the script then
+    st::OwnStep* step = SniStep(flow);
+    if (step != nullptr) {
+      step->mark = stopped ? st::OwnMark::Info : scan.domains.empty() ? st::OwnMark::Warn : st::OwnMark::Ok;
+      step->detail = stopped ? std::string("остановлено") : st::ScanSummary(scan);
+      step->ended = now;
+    }
+    if (stopped) {
+      st::InstallReader reader;
+      reader.stopped = true;
+      st::FailInstall(flow, reader, {}, now);
+    }
+  });
+  log << (stopped ? "  остановлено\n" : "");
+  log.flush();
+  if (!ours || stopped) {
+    return false;
+  }
+  line = st::WithSni(line, scan.domains, scan.net);
+  return true;
+}
+
+// The install on a thread of its own: the sites for REALITY found first (`sniWant` of them), then the
+// script over ssh, its lines into the flow as they come, install.log; the client's config through the
+// worker's queue (it writes config.json).
 void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign::tray::OwnServer& server,
-                      const std::string& line, const std::string& hostLine) {
+                      std::string line, const std::string& hostLine, std::size_t sniWant) {
   namespace st = sovereign::tray;
   std::ofstream log = OpenOwnLog(id, server, "установка", false);
+  if (sniWant > 0 && !OwnSniScan(id, run, server, sniWant, log, line)) {
+    return;
+  }
   log << line << "\n";
   st::InstallReader reader;
   const st::SshResult result =
@@ -6784,6 +6845,7 @@ void StartOwnInstall(const View::ProfileView& profile, std::string_view without)
   const st::OwnServer server = *profile.own;
   std::string line;
   std::string hostLine;
+  std::size_t sniWant = 0;
   std::uint64_t run = 0;
   EditFlow(profile.id, 0, [&](st::OwnFlow& flow) {
     const bool again = flow.stage == st::OwnStage::Failed && !flow.entering;
@@ -6817,13 +6879,14 @@ void StartOwnInstall(const View::ProfileView& profile, std::string_view without)
     flow.failedKey.clear();
     flow.message.clear();
     hostLine = flow.hostLine;
+    sniWant = st::NeedsSni(flow.choices, flow.look);
     run = flow.run;
   });
   if (run != 0 && !line.empty()) {
     // Init-captures: a const copy would be a const member, copied (not moved) into the thread.
-    std::thread([id = profile.id, run, own = server, line, hostLine] {
+    std::thread([id = profile.id, run, own = server, line, hostLine, sniWant] {
       try {
-        OwnInstallThread(id, run, own, line, hostLine);
+        OwnInstallThread(id, run, own, line, hostLine, sniWant);
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("own server: install thread failed");
       }
@@ -6945,8 +7008,11 @@ void OnOwnCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& 
       EditFlow(id, 0, [&](st::OwnFlow& flow) {
         if (flow.stage == st::OwnStage::Installing && !flow.stopAsked) {
           flow.stopAsked = true;
-          run = flow.run;
-          hostLine = flow.hostLine;
+          // While the sites for REALITY are looked for the script hasn't begun: the scan stops itself.
+          if (const st::OwnStep* sni = SniStep(flow); sni == nullptr || sni->mark != st::OwnMark::Running) {
+            run = flow.run;
+            hostLine = flow.hostLine;
+          }
         }
       });
       if (run != 0) {

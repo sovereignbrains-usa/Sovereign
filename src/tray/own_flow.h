@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -53,7 +54,7 @@ struct OwnChoice {
 };
 
 struct OwnStep {
-  std::string key;  // "check", "fetch", "base", a module, "drop:<module>", "verify", "config"
+  std::string key;  // "sni" (the client's), "check", "fetch", "base", a module, "drop:<module>", "verify", "config"
   std::string name;
   std::string detail;  // a skipped one's reason
   OwnMark mark = OwnMark::Wait;
@@ -173,13 +174,22 @@ std::vector<OwnChoice> PlanChoices(const ServerLook& look);
 // A line about the plan: what goes away, about how long.
 std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& look);
 
-// The steps the install script will say, in order.
+// How many REALITY protocols the install will put (not ones up already): each wants a site to look
+// like, found next to the server first (sni_scan.h) - the client's own step "sni", before the script.
+std::size_t NeedsSni(const std::vector<OwnChoice>& choices, const ServerLook& look);
+
+// The steps the install script will say, in order ("sni" first, the client's, when NeedsSni).
 std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const ServerLook& look);
 
 // The install script (version 3) and the line ssh runs it with. Empty when the host won't do.
 std::string_view InstallScriptV3();
 std::string InstallLine(const OwnServer& server, const std::vector<OwnChoice>& choices);
 inline constexpr int kOwnScriptVersion = 3;
+
+// The install line with REALITY's sites for the script (SOV_SNI=a,b, best first; only usable names)
+// and the network they must lead into from the server (SOV_SNI_NET=ip/22, left out unless it is one):
+// it takes the first one no other protocol has that answers the server. None: the line as it is.
+std::string WithSni(std::string_view line, const std::vector<std::string>& domains, std::string_view net);
 
 // The script's output, line by line, into the flow. The client's config (keys) and the tg link stay
 // in `reader`, never in the flow's lines or the log.

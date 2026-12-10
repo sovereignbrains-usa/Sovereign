@@ -205,6 +205,11 @@ target_link_libraries(unit-own-flow PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-own-flow)
 add_test(NAME unit-own-flow COMMAND unit-own-flow)
 
+add_executable(unit-sni-scan sni_scan_test.cpp check.h)
+target_link_libraries(unit-sni-scan PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-sni-scan)
+add_test(NAME unit-sni-scan COMMAND unit-sni-scan)
+
 # The client's ssh key in Windows' key storage and the agent ssh gets it through: signatures
 # checked with the public half, and by OpenSSH's own ssh-add and ssh-keygen where they are.
 add_executable(unit-ssh-agent ssh_agent_test.cpp check.h)
@@ -270,3 +275,8 @@ sovereign_copy_asan_runtime(diagnose-probe)
 add_executable(relay-probe relay_probe.cpp)
 target_link_libraries(relay-probe PRIVATE sovereign_tray_net)
 sovereign_copy_asan_runtime(relay-probe)
+
+# REALITY's site next to a server through the tray's own scan (realitlscanner.exe beside it): by hand.
+add_executable(sni-probe sni_probe.cpp)
+target_link_libraries(sni-probe PRIVATE sovereign_tray_net sovereign_tray_lib)
+sovereign_copy_asan_runtime(sni-probe)

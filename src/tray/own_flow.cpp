@@ -8,6 +8,7 @@
 #include <format>
 #include <utility>
 
+#include "sni_scan.h"
 #include "ssh_probe.h"
 
 namespace sovereign::tray {
@@ -349,6 +350,8 @@ REF=62f9410fc1f36bbb3d7cb4eca95605b812c66eaa
 ADDR="${ADDR:?}"
 MODS="${SOV_MODS:-}"
 DROP="${SOV_DROP:-}"
+SNI="${SOV_SNI:-}"
+SNI_NET="${SOV_SNI_NET:-}"
 RAW="https://raw.githubusercontent.com/sovereignbrains-usa/packetlab/$REF"
 STOP=/run/sovereign-install.stop
 key=check
@@ -388,6 +391,66 @@ status() {
   printf '%s\n' "$v"
 }
 
+# Does the name lead, from this server, into its network (SOV_SNI_NET: the address the client
+# dials, /22) and only there, not to the server itself? REALITY dials its site from here, and the
+# client's own resolver may have been its VPN's (fake addresses) or another country's.
+near() {
+  [ -n "$SNI_NET" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$1" "$SNI_NET" <<'PY'
+import ipaddress, socket, sys
+name, net = sys.argv[1:3]
+own = ipaddress.ip_interface(net)
+try:
+    ips = {a[4][0] for a in socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)}
+except OSError:
+    sys.exit(1)
+far = [ip for ip in ips if ipaddress.ip_address(ip) not in own.network or ipaddress.ip_address(ip) == own.ip]
+print(name + ": " + ", ".join(sorted(ips)), file=sys.stderr)
+sys.exit(1 if not ips or far else 0)
+PY
+}
+
+# REALITY's site: the first of the client's picks (SOV_SNI: sites next to this server on its network,
+# best first) no other protocol on 443 has already, that leads into this server's network from here
+# and answers this server with TLS 1.3 and a certificate good for its name. None: packetlab's own
+# default stays.
+target() {
+  for d in $(printf '%s' "$SNI" | tr ',' ' '); do
+    if grep -qF "req.ssl_sni -i $d " /etc/haproxy/haproxy.cfg 2>/dev/null; then
+      echo "$d: another protocol on 443 has it" >&2
+      continue
+    fi
+    if ! near "$d"; then
+      echo "$d: not in $SNI_NET from here" >&2
+      continue
+    fi
+    if command -v openssl >/dev/null 2>&1 &&
+      ! timeout 8 openssl s_client -connect "$d:443" -servername "$d" -tls1_3 -verify_return_error \
+        -verify_hostname "$d" </dev/null >/dev/null 2>&1; then
+      echo "$d: no TLS 1.3 with a good certificate from here" >&2
+      continue
+    fi
+    printf '%s\n' "$d"
+    return 0
+  done
+  return 1
+}
+
+# A key into packetlab's meta.json, as its own pl_meta_set writes it.
+meta() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+path = "/etc/packetlab/meta.json"
+key, value = sys.argv[1:3]
+with open(path, encoding="utf-8") as f:
+    d = json.load(f)
+d[key] = value
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False)
+PY
+}
+
 main() {
   rm -f "$STOP"
   go check
@@ -400,6 +463,7 @@ main() {
   command -v systemctl >/dev/null 2>&1 || fail "Нет systemd"
   command -v ss >/dev/null 2>&1 || fail "Нет ss (пакет iproute2)"
   case "$MODS,$DROP" in *[!a-z0-9,-]*) fail "Список протоколов не разобрать" ;; esac
+  case "$SNI$SNI_NET" in *[!a-z0-9./,-]*) fail "Список сайтов для REALITY не разобрать" ;; esac
   [ -n "$MODS" ] || fail "Не выбран ни один протокол"
   t="$(ss -H -ltnp 'sport = :443' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx haproxy | head -n1)"
   [ -z "$t" ] || fail "Порт 443/TCP занят программой $t: на нём будет haproxy packetlab — освободи порт"
@@ -463,11 +527,25 @@ main() {
     fi
     [ "$(field "$s" 3)" = 1 ] ||
       fail "$(field "$s" 5) на этом сервере не поставить: нужен домен или занят порт $(field "$s" 4)"
+    t=
+    case "$m" in
+      reality | anytls-reality)
+        if [ -n "$SNI" ]; then
+          if t="$(target)"; then
+            meta "${m}_target" "$t" || fail "Сайт для $(field "$s" 5) не записать в /etc/packetlab/meta.json"
+            echo "$m: looks like $t"
+          else
+            t=
+            echo "$m: none of $SNI will do, packetlab's own site"
+          fi
+        fi
+        ;;
+    esac
     packetlab install "$m" </dev/null || stop
     s="$(state "$m")"
     st="$(status "$s")"
     case "$st" in
-      up) say ok "$m" ;;
+      up) if [ -n "$t" ]; then say ok "$m" "выглядит как $t"; else say ok "$m"; fi ;;
       blocked) say warn "$m" "стоит, но firewall закрывает его порт $(field "$s" 4)" ;;
       *) fail "$(field "$s" 5) поставлен, но не работает (состояние ${st:-неизвестно})" ;;
     esac
@@ -1014,6 +1092,32 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
   return Join(parts, " ");
 }
 
+std::size_t NeedsSni(const std::vector<OwnChoice>& choices, const ServerLook& look) {
+  return static_cast<std::size_t>(std::count_if(choices.begin(), choices.end(), [&look](const OwnChoice& choice) {
+    const ServerLook::Module* module = ModuleOf(look, choice.key);
+    return (choice.key == "reality" || choice.key == "anytls-reality") && !choice.server && choice.on && choice.can &&
+           (module == nullptr || module->status != "up");
+  }));
+}
+
+std::string WithSni(std::string_view line, const std::vector<std::string>& domains, std::string_view net) {
+  std::vector<std::string> usable;
+  for (const std::string& domain : domains) {
+    if (UsableName(domain) && std::find(usable.begin(), usable.end(), domain) == usable.end()) {
+      usable.push_back(domain);
+    }
+  }
+  if (line.empty() || usable.empty()) {
+    return std::string(line);
+  }
+  std::string out = "SOV_SNI=" + Join(usable, ",") + " ";
+  const std::size_t slash = net.find('/');
+  if (slash != std::string_view::npos && ParseIpv4(net.substr(0, slash)) && net.substr(slash) == "/22") {
+    out += "SOV_SNI_NET=" + std::string(net) + " ";
+  }
+  return out + std::string(line);
+}
+
 std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const ServerLook& look) {
   std::vector<OwnStep> steps;
   const auto add = [&steps](std::string key, std::string name) {
@@ -1022,6 +1126,9 @@ std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const Serv
     step.name = std::move(name);
     steps.push_back(std::move(step));
   };
+  if (NeedsSni(choices, look)) {
+    add("sni", "Ищу сайт-соседа для REALITY");
+  }
   add("check", "Проверяю сервер");
   if (!KeepMode(look)) {
     add("fetch", "Скачиваю packetlab " + std::string(kRef.substr(0, 7)));
@@ -1219,7 +1326,8 @@ void FinishInstall(OwnFlow& flow, std::int64_t now) {
       }
     } else if (FindModule(step.key) != nullptr) {
       if (step.mark == OwnMark::Ok) {
-        flow.changes.push_back("поставлен " + step.name);
+        // "поставлен VLESS + REALITY, выглядит как shop.example.com".
+        flow.changes.push_back("поставлен " + step.name + (step.detail.empty() ? "" : ", " + step.detail));
       } else if (step.mark == OwnMark::Warn) {
         flow.changes.push_back("! " + step.name + ": " + step.detail);
       }
@@ -1589,9 +1697,11 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
       ui.banner = WidenUtf8(std::format("VPN на сервере работает · за {}", Clock(flow.endedAt - flow.startedAt)));
       for (const OwnStep& step : flow.steps) {
         if (const ModuleInfo* info = FindModule(step.key)) {
+          // A warned one's detail is among the changes already.
           ui.rows.push_back(Row(step.mark == OwnMark::Info ? OwnMark::Ok : step.mark, step.name,
-                                step.mark == OwnMark::Info ? std::string(info->ports) + " · " + step.detail
-                                                           : std::string(info->ports)));
+                                step.mark != OwnMark::Warn && !step.detail.empty()
+                                    ? std::string(info->ports) + " · " + step.detail
+                                    : std::string(info->ports)));
         }
       }
       for (const std::string& change : flow.changes) {

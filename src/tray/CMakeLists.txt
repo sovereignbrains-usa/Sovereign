@@ -6,7 +6,7 @@ enable_language(RC)
 # protocol_choice_test, log_lines_test, delays_test, update_test,
 # config_sync_test, exit_ip_test, log_level_test, share_links_test,
 # import_formats_test, qr_codes_test, profiles_test, effective_config_test,
-# log_events_test, config_text_test).
+# log_events_test, config_text_test, sni_scan_test).
 add_library(sovereign_tray_lib STATIC
   tray_model.cpp
   tray_model.h
@@ -71,6 +71,8 @@ add_library(sovereign_tray_lib STATIC
   ssh_wire.h
   own_flow.cpp
   own_flow.h
+  sni_scan.cpp
+  sni_scan.h
   autostart_command.cpp
   autostart_command.h
 )
@@ -124,6 +126,7 @@ add_library(sovereign_tray_net STATIC
   ssh_run.h
   ssh_agent.cpp
   ssh_agent.h
+  sni_scan_win.cpp
 )
 target_include_directories(sovereign_tray_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(sovereign_tray_net PUBLIC sovereign_tray_lib sovereign_tray_settings sovereign_common winhttp iphlpapi ws2_32 dnsapi shell32 ncrypt bcrypt advapi32)

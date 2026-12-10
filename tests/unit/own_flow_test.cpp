@@ -166,10 +166,24 @@ void TestPlan() {
   CHECK(!telemt.on && telemt.can);  // asked for, not by default
   CHECK(std::count_if(choices.begin(), choices.end(), [](const OwnChoice& c) { return c.server; }) == 3);
 
-  CHECK(Keys(PlanSteps(choices, fresh)) == (std::vector<std::string>{"check", "fetch", "base", "reality", "hy2",
+  CHECK(Keys(PlanSteps(choices, fresh)) == (std::vector<std::string>{"sni", "check", "fetch", "base", "reality", "hy2",
                                                                       "anytls-reality", "verify", "config"}));
+  CHECK(NeedsSni(choices, fresh) == 2);  // VLESS and AnyTLS over REALITY, both new
   CHECK(InstallLine(Server(), choices) ==
         "ADDR=203.0.113.7 SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 sh -s");
+  // The sites the client found go in front of the line, only names that are names.
+  CHECK(WithSni(InstallLine(Server(), choices), {"shop.example.com", "www.cafe.example"}, "203.0.113.7/22") ==
+        "SOV_SNI=shop.example.com,www.cafe.example SOV_SNI_NET=203.0.113.7/22 ADDR=203.0.113.7 "
+        "SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 sh -s");
+  CHECK(WithSni("sh -s", {"a.example", "bad name", "a.example", "x;reboot", "B.example", "b.example"}, "") ==
+        "SOV_SNI=a.example,b.example sh -s");
+  // A network that isn't an address and /22: left out, the sites still go.
+  for (const std::string_view net : {"203.0.113.7/24", "203.0.113/22", "203.0.113.7/22;reboot", "/22", "x"}) {
+    CHECK(WithSni("sh -s", {"a.example"}, net) == "SOV_SNI=a.example sh -s");
+  }
+  CHECK(WithSni("sh -s", {}, "203.0.113.7/22") == "sh -s");
+  CHECK(WithSni("sh -s", {"$(reboot)"}, "203.0.113.7/22") == "sh -s");
+  CHECK(WithSni("", {"a.example"}, "203.0.113.7/22").empty());
   const std::string note = PlanNote(choices, fresh);
   CHECK(note.find("Займёт") != std::string::npos);
 
@@ -192,7 +206,7 @@ void TestPlan() {
   Choice(light, "tune").on = false;
   CHECK(InstallLine(Server(), light).find("SOV_UPGRADE=0 SOV_UFW=keep SOV_TUNE=0") != std::string::npos);
   const std::vector<OwnStep> lightSteps = PlanSteps(light, fresh);
-  CHECK(lightSteps.size() > 2 && lightSteps[2].name == "sing-box, haproxy, firewall");
+  CHECK(lightSteps.size() > 3 && lightSteps[3].name == "sing-box, haproxy, firewall");
 
   // A port held by someone else: that protocol can't go; one held by an inbound the installer drops can.
   const ServerLook held = ParseLook(
@@ -217,6 +231,14 @@ void TestPlan() {
   CHECK(InstallLine(Server(), again).find("SOV_MODS=reality SOV_DROP=hy2 ") != std::string::npos);
   const std::vector<std::string> againSteps = Keys(PlanSteps(again, installed));
   CHECK(std::find(againSteps.begin(), againSteps.end(), "drop:hy2") != againSteps.end());
+  // REALITY already up, AnyTLS off: no site to look for, no "sni" step.
+  CHECK(NeedsSni(again, installed) == 0 && againSteps.front() != "sni");
+  Choice(again, "anytls-reality").on = true;  // off there, turned on: installed anew, a site wanted
+  CHECK(NeedsSni(again, installed) == 1 && Keys(PlanSteps(again, installed)).front() == "sni");
+  std::vector<OwnChoice> noReality = choices;
+  Choice(noReality, "reality").on = false;
+  Choice(noReality, "anytls-reality").on = false;
+  CHECK(NeedsSni(noReality, fresh) == 0 && Keys(PlanSteps(noReality, fresh)).front() == "check");
   CHECK(PlanNote(again, installed).find("Hysteria2 будет убран") != std::string::npos);
 
   // packetlab with a domain: its installer isn't run, the system not touched.
@@ -289,9 +311,14 @@ void TestInstallLines() {
   }
   CHECK(ServerNames(reader.config) == "REALITY");
 
+  ReadInstallLine(reader, flow, "@@sov step anytls-reality", 1020);
+  ReadInstallLine(reader, flow, "@@sov ok anytls-reality выглядит как shop.example.com", 1020);
+  CHECK(Step(flow, "anytls-reality").detail == "выглядит как shop.example.com");
   ReadInstallLine(reader, flow, "@@sov done", 1021);
   CHECK(reader.done && Step(flow, "mystery").mark == OwnMark::Ok);
   FinishInstall(flow, 1192);
+  CHECK(std::find(flow.changes.begin(), flow.changes.end(), "поставлен AnyTLS + REALITY, выглядит как shop.example.com") !=
+        flow.changes.end());
   CHECK(flow.stage == OwnStage::Done && flow.endedAt == 1192);
   const UiOwnFlow done = ScreenOf(flow, Server(), false, true, false, 1200);
   CHECK(done.strip == 4 && !done.stripFailed && !done.vpnOn);
@@ -541,15 +568,23 @@ void TestScreens() {
   CHECK(!ScreenOf(flow, server, false, false, true, 0).canInstall);  // MTProxy alone: nothing for the client
 
   flow = Planned();
+  // The client's own step first: the neighbour site found before ssh.
+  CHECK(!flow.steps.empty() && flow.steps[0].key == "sni");
+  flow.steps[0].mark = OwnMark::Ok;
+  flow.steps[0].started = 1001;
+  flow.steps[0].ended = 1009;
+  flow.steps[0].detail = "из 25 сайтов с TLS 1.3 и h2 в 203.0.113.0/24: shop.example.com";
   InstallReader reader;
   ReadInstallLine(reader, flow, "@@sov step check", 1010);
   ReadInstallLine(reader, flow, "the server says", 1020);
+  CHECK(flow.steps[0].mark == OwnMark::Ok);  // a server step doesn't touch it
   flow.stopAsked = true;
   ui = ScreenOf(flow, server, false, false, true, 1050);
   CHECK(ui.strip == 3 && ui.stopAsked && ui.rows.size() == flow.steps.size());
-  CHECK(!ui.rows.empty() && ui.rows[0].mark == static_cast<int>(OwnMark::Running) &&
-        ui.rows[0].detail == L"the server says" &&
-        ui.rows[0].value == L"0:40");
+  CHECK(ui.rows.size() > 1 && ui.rows[0].mark == static_cast<int>(OwnMark::Ok) &&
+        ui.rows[0].detail.find(L"shop.example.com") != std::wstring::npos);
+  CHECK(ui.rows[1].mark == static_cast<int>(OwnMark::Running) && ui.rows[1].detail == L"the server says" &&
+        ui.rows[1].value == L"0:40");
   CHECK(ui.logHead == L"Журнал сервера · 1 строка, последняя 30 с назад" && ui.log == L"the server says");
 
   flow = {};

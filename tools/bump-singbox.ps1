@@ -9,7 +9,7 @@
 #                                          the official windows-amd64 zip, its
 #                                          sha256 checked against the digest GitHub
 #                                          reports for the asset
-#   README.md, README.ru.md, bench/*.ps1   the version they name
+#   README.md, README.en.md, bench/*.ps1   the version they name
 #
 # Not here, on purpose: re-recording the golden ClientHellos (they are recorded
 # from the reference with conformance-harness, after the old ones were checked
@@ -87,7 +87,7 @@ Update-File $versionFile { param($t) $t -replace '^v\d+\.\d+\.\d+', $tag -replac
 Update-File (Join-Path $root 'tools/conformance/reference-release.sha256') {
   param($t) $t -replace '^[0-9a-f]{64}  sing-box-[\d.]+-windows-amd64\.zip', "$digest  $zipName"
 }
-foreach ($readme in 'README.md', 'README.ru.md') {
+foreach ($readme in 'README.md', 'README.en.md') {
   Update-File (Join-Path $root $readme) {
     # The clone line and the badge (its text and its link).
     param($t) $t.Replace("--branch $oldTag ", "--branch $tag ").Replace("sing--box-$old-", "sing--box-$Version-").Replace("releases/tag/$oldTag)", "releases/tag/$tag)")

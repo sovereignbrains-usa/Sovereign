@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sovereignbrains-usa/Sovereign/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sovereignbrains-usa/Sovereign)](https://github.com/sovereignbrains-usa/Sovereign/releases/latest)
-[![sing-box](https://img.shields.io/badge/sing--box-1.14.8-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.8)
+[![sing-box](https://img.shields.io/badge/sing--box-1.14.9-blue)](https://github.com/SagerNet/sing-box/releases/tag/v1.14.9)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Early version.** The client works and is in daily use, but the interface still changes from version to version. If something breaks, [open an issue](https://github.com/sovereignbrains-usa/Sovereign/issues/new/choose). The installer isn't Authenticode-signed yet, so Windows SmartScreen may warn; how the client verifies updates: [SECURITY.md](SECURITY.md#how-a-release-is-trusted).
@@ -162,7 +162,7 @@ Needs Windows 10/11 x64, and:
 - Visual Studio 2022 Build Tools (C++ workload; the Clang tools component for clang-tidy), CMake ≥ 3.28, Ninja;
 - vcpkg at `C:\vcpkg`;
 - Go (see `gocore/go.mod`) and a MinGW-w64 `gcc` on `PATH` — cgo needs it for the DLL;
-- the pinned sources: `git clone --depth 1 --branch v1.14.8 https://github.com/SagerNet/sing-box vendor/sing-box` (tag from `tools/codegen/sing-box.version`), and `vendor/wintun/amd64/wintun.dll` from the zip pinned in `tools/codegen/wintun.version`.
+- the pinned sources: `git clone --depth 1 --branch v1.14.9 https://github.com/SagerNet/sing-box vendor/sing-box` (tag from `tools/codegen/sing-box.version`), and `vendor/wintun/amd64/wintun.dll` from the zip pinned in `tools/codegen/wintun.version`.
 
 From a Developer Command Prompt:
 

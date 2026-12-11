@@ -1,6 +1,7 @@
 // REALITY's site found next to the server (sni_scan.h): the hellos as they come over the wire, the
 // ranges, the names, the addresses a name is asked at, and the pick.
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
@@ -22,9 +23,9 @@ constexpr std::uint16_t kP256 = 0x0017;
 constexpr std::uint16_t kTls12 = 0x0303;
 
 // RFC 8446's HelloRetryRequest random.
-const Bytes kRetryRandom = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
-                            0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
-                            0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+constexpr std::array<std::uint8_t, 32> kRetryRandom = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                                       0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                                       0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
 
 void Put(Bytes& out, std::uint32_t value, int bytes) {
   for (int i = bytes - 1; i >= 0; --i) {
@@ -136,7 +137,8 @@ void TestServerHello() {
   // A HelloRetryRequest: its key_share is a group alone.
   Bytes retry = Extension(0x002b, Numbers({kTls13}));
   Append(retry, Extension(0x0033, Numbers({kP256})));
-  const ServerHello hrr = ReadServerHello(Record(Message(2, ServerHelloBody(kRetryRandom, retry))));
+  const Bytes retryRandom(kRetryRandom.begin(), kRetryRandom.end());
+  const ServerHello hrr = ReadServerHello(Record(Message(2, ServerHelloBody(retryRandom, retry))));
   CHECK(hrr.state == ServerHello::State::Ok && hrr.retry && hrr.group == kP256);
 
   // An alert, also before it's all here; not TLS at all; another message first.

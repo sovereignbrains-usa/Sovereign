@@ -317,11 +317,13 @@ bool SendAll(SOCKET socket, std::span<const std::uint8_t> data, Clock::time_poin
 // Some more of what the site sends, after what's in `in`.
 bool ReceiveMore(SOCKET socket, std::vector<std::uint8_t>& in, Clock::time_point deadline,
                  const std::atomic<bool>& stop) {
-  std::array<char, 16384> chunk{};
+  constexpr std::size_t kChunk = 16384;
   for (;;) {
-    const int got = recv(socket, chunk.data(), static_cast<int>(chunk.size()), 0);
+    const std::size_t had = in.size();
+    in.resize(had + kChunk);
+    const int got = recv(socket, reinterpret_cast<char*>(in.data() + had), static_cast<int>(kChunk), 0);
+    in.resize(had + static_cast<std::size_t>(std::max(got, 0)));
     if (got > 0) {
-      in.insert(in.end(), chunk.begin(), chunk.begin() + got);
       return in.size() <= kMostHandshakeBytes;
     }
     if (got == 0 || WSAGetLastError() != WSAEWOULDBLOCK || !WaitFor(socket, POLLRDNORM, deadline, stop)) {

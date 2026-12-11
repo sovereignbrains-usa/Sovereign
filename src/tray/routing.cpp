@@ -314,6 +314,53 @@ bool IsIpv6(std::string_view s) {
   return side(s.substr(0, gap), false) && side(s.substr(gap + 2), true) && groups < 8;
 }
 
+bool IsTrue(const Json& object, const char* key) {
+  if (!object.is_object()) {
+    return false;
+  }
+  const auto it = object.find(key);
+  return it != object.end() && it->is_boolean() && it->get<bool>();
+}
+
+// The name an outbound's transport asks the server for: WebSocket's Host header, HTTP Upgrade's
+// and HTTP's host; "" with none, or with an address there. A port after the name is cut.
+std::string TransportHost(const Json& outbound) {
+  const auto it = outbound.find("transport");
+  if (it == outbound.end() || !it->is_object()) {
+    return {};
+  }
+  const Json& transport = *it;
+  const std::string type = Str(transport, "type");
+  std::vector<std::string> hosts;
+  if (type == "ws") {
+    if (const auto headers = transport.find("headers"); headers != transport.end() && headers->is_object()) {
+      for (const auto& [name, value] : headers->items()) {
+        if (name.size() == 4 && std::equal(name.begin(), name.end(), "host", [](char a, char b) {
+              return std::tolower(static_cast<unsigned char>(a)) == b;
+            })) {
+          hosts = Strings(value);
+          break;
+        }
+      }
+    }
+  } else if (type == "httpupgrade" || type == "http") {
+    if (const auto host = transport.find("host"); host != transport.end()) {
+      hosts = Strings(*host);
+    }
+  }
+  if (hosts.empty()) {
+    return {};
+  }
+  std::string host = hosts.front();
+  if (const std::size_t colon = host.rfind(':'); colon != std::string::npos && host.find(':') == colon) {
+    host.resize(colon);
+  }
+  if (host.empty() || IsIpv4(host) || IsIpv6(host) || host.front() == '[') {
+    return {};
+  }
+  return host;
+}
+
 // A rule's token as an address: the ip_cidr value sing-box takes ("1.2.3.4/32", "2001:db8::/32") -
 // one alone gets its /32 or /128, "1.2.3.4:443" and "[2001:db8::1]:443" lose the port (a rule has
 // none); "" when it looks like one but isn't ("999.1.1.1", "10.0.0.0/33", "1::2::3"): sing-box
@@ -1716,6 +1763,26 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
   for (Json& o : outbounds) {
     if (o.is_object() && Str(o, "type") == "naive" && !o.contains("udp_over_tcp")) {
       o["udp_over_tcp"] = Json{{"enabled", true}};
+    }
+  }
+  // TLS to an address with no server_name: the core sends no SNI, gets the server's default
+  // certificate and checks it against the address - "cannot validate certificate for <ip> because
+  // it doesn't contain any IP SANs", "certificate signed by unknown authority" (11.12.2026: his
+  // subscription's "Whitelist … IP" ways; the server has Let's Encrypt's for a name). v2rayN and
+  // v2rayNG ask for the transport's Host then; so does this. The certificate is still checked,
+  // against that name; one that checks nothing (insecure) and REALITY stay as they are.
+  for (Json& o : outbounds) {
+    if (!o.is_object() || !o.contains("tls") || !o["tls"].is_object()) {
+      continue;
+    }
+    Json& tls = o["tls"];
+    const std::string server = Str(o, "server");
+    if (!IsTrue(tls, "enabled") || IsTrue(tls, "insecure") || !Str(tls, "server_name").empty() ||
+        (tls.contains("reality") && IsTrue(tls["reality"], "enabled")) || (!IsIpv4(server) && !IsIpv6(server))) {
+      continue;
+    }
+    if (std::string host = TransportHost(o); !host.empty()) {
+      tls["server_name"] = std::move(host);
     }
   }
   // Hysteria 2 at the line's speed (RoutingSettings::hysteriaMbps): Brutal.

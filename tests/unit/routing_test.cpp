@@ -959,6 +959,46 @@ void TestNaiveInsecure() {
     }
   }
   CHECK(found);
+  // TLS to an address with no server_name asks for the transport's Host (his "Whitelist … IP"
+  // ways, 11.12.2026); a name given, a domain server, "insecure", REALITY and no Host stay as
+  // they are.
+  {
+    json mixed = json::parse(naive);
+    const auto add = [&](const char* text) { mixed["outbounds"].push_back(json::parse(text)); };
+    add(R"({"type":"vless","tag":"ws-ip","server":"192.0.2.11","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true},"transport":{"type":"ws","path":"/","headers":{"Host":"cdn.example.com"}}})");
+    add(R"({"type":"vless","tag":"ws-ip-port","server":"2001:db8::11","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true,"server_name":""},"transport":{"type":"ws","path":"/","headers":{"host":["cdn.example.com:8443"]}}})");
+    add(R"({"type":"trojan","tag":"upgrade-ip","server":"192.0.2.12","server_port":443,"password":"p",)"
+        R"("tls":{"enabled":true},"transport":{"type":"httpupgrade","host":"up.example.com","path":"/"}})");
+    add(R"({"type":"vless","tag":"named","server":"192.0.2.13","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true,"server_name":"own.example.com"},"transport":{"type":"ws","headers":{"Host":"cdn.example.com"}}})");
+    add(R"({"type":"vless","tag":"domain","server":"srv.example.com","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true},"transport":{"type":"ws","headers":{"Host":"cdn.example.com"}}})");
+    add(R"({"type":"vless","tag":"insecure","server":"192.0.2.14","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true,"insecure":true},"transport":{"type":"ws","headers":{"Host":"cdn.example.com"}}})");
+    add(R"({"type":"vless","tag":"host-ip","server":"192.0.2.15","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true},"transport":{"type":"ws","headers":{"Host":"192.0.2.15"}}})");
+    add(R"({"type":"vless","tag":"bare","server":"192.0.2.16","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",)"
+        R"("tls":{"enabled":true}})");
+    const auto mixedCombined = CombineConfigs({{"ключи", mixed.dump(), {}}}, OwnFrame(s));
+    const std::string mixedText = ApplyRouting(mixedCombined.config.value_or("{}"), s, Files());
+    Checked().emplace_back("tls-host-sni", mixedText);
+    std::map<std::string, std::string> names;
+    for (const json& o : json::parse(mixedText)["outbounds"]) {
+      if (o.contains("tls") && o["tls"].is_object()) {
+        names[o.value("tag", "")] = o["tls"].value("server_name", "-");
+      }
+    }
+    CHECK(names["ws-ip"] == "cdn.example.com");
+    CHECK(names["ws-ip-port"] == "cdn.example.com");
+    CHECK(names["upgrade-ip"] == "up.example.com");
+    CHECK(names["named"] == "own.example.com");
+    CHECK(names["domain"] == "-");
+    CHECK(names["insecure"] == "-");
+    CHECK(names["host-ip"] == "-");
+    CHECK(names["bare"] == "-");
+  }
   // What the configuration itself says of UDP over TCP is kept.
   json off = json::parse(naive);
   off["outbounds"].push_back(json::parse(

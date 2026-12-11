@@ -727,8 +727,8 @@ inline bool AnyDelayAnswered(const UiContent& c) {
 
 // Why a server gave no answer, short: the core's error is a Go one -
 // `Head "https://www.gstatic.com/generate_204": context deadline exceeded` -
-// the sort of text nobody reads. One not known is "ошибка ядра" - the core's own words go to the
-// way's tip in the detailed mode (04.12.2026: a cut Go error under a way read as a crash).
+// the sort of text nobody reads under a way. One not known is "ошибка ядра" - the core's own words
+// go to the way's tip, after "Ядро:" (04.12.2026: a cut Go error under a way read as a crash).
 // A reset or an EOF is "обрывается", not "отклонил": it may be the server, a wrong key or the
 // provider's filter - the page can't tell which.
 inline std::wstring ShortDelayError(const std::wstring& error) {

@@ -4413,6 +4413,13 @@ class Painter {
     if (noUdp) {
       way.tip += L". Он не возит UDP: игры и звонки через него не пойдут";
     }
+    // A failing way's short note ("не прошёл TLS") can't tell whose fault it is; the core's own
+    // words can, and the log has none of them (11.12.2026: he hovered for them and found only
+    // "Закрепить этот способ").
+    if (delay.state == UiDelay::State::Failed && !delay.error.empty()) {
+      way.tip += L"\n\nЯдро: ";
+      way.tip += delay.error;
+    }
     l.items.push_back(std::move(way));
     if (c.delaysDetailed && CanMeasure(c, delay)) {
       const D2D1_RECT_F cell = WayCells(right, line, line + kWayLine, true)[2];

@@ -966,6 +966,10 @@ int Snapshots(const std::wstring& dir) {
     groups.serverFolds = {{L"sub\n#dead", true}};
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
                                               dir + L"\\servers-groups-dead.png");
+    // A failing way's tip ends with the core's own words: the note under it can't say whose fault.
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-groups-dead-tip.png",
+                                              L"Закрепить этот способ (Авто выключится)\n\nЯдро: remote error");
     groups.serverFolds = {{L"config:sub", false}};
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 620, 96,
                                               dir + L"\\servers-groups-folded.png");

@@ -386,6 +386,86 @@ void HisBox(UiContent& box) {
                      .udpJitter = 2};
 }
 
+// His list after adding a subscription (11.12.2026, his screenshot): his own server's four ways and
+// a subscription's nine servers of a way each, three of its ways not connecting and so not placed -
+// each configuration on its card under its name, the lone ways' servers without a chevron, the
+// failing ones a row.
+void HisSubscription(UiContent& c) {
+  using State = sovereign::tray::UiDelay::State;
+  using sovereign::tray::UiLocation;
+  sovereign::tray::UiProfile own;
+  own.id = "own";
+  own.name = L"Мой сервер";
+  own.ownHost = L"203.0.113.7";
+  sovereign::tray::UiProfile sub;
+  sub.id = "sub";
+  sub.name = L"vpn.example.net";
+  sub.subscription = true;
+  c.profiles = {own, sub};
+  c.protocols = {L"auto", L"hy2", L"tuic", L"anytls", L"reality"};
+  c.protocolTitles = {L"", L"Hysteria 2", L"TUIC", L"AnyTLS", L"VLESS + REALITY"};
+  c.protocolNotes.assign(c.protocols.size(), L"");
+  c.protocolSources = {L"", L"own", L"own", L"own", L"own"};
+  const UiLocation us{.country = L"US", .isp = L"Example Hosting", .ip = L"203.0.113.7", .countryName = L"США",
+                      .city = L"New York", .cityName = L"Нью-Йорк", .hoster = {}};
+  c.locations = {{}, us, us, us, us};
+  c.delays = {{},
+              {.state = State::Ok, .ms = 120, .jitter = 3, .samples = 7, .connect = 265, .udpMs = 118, .udpJitter = 3},
+              {.state = State::Ok, .ms = 125, .jitter = 4, .samples = 7, .connect = 290, .udpMs = 122, .udpJitter = 4},
+              {.state = State::Ok, .ms = 130, .jitter = 4, .samples = 7, .connect = 340, .udpMs = 131, .udpJitter = 6,
+               .udpInTcp = true},
+              {.state = State::Ok, .ms = 130, .jitter = 5, .samples = 7, .connect = 410, .udpMs = 133, .udpJitter = 8,
+               .udpInTcp = true}};
+  struct Placed {
+    const wchar_t* country;
+    const wchar_t* countryName;
+    const wchar_t* cityName;
+    const wchar_t* ip;
+    const wchar_t* title;
+    int connect;
+  };
+  static constexpr std::array<Placed, 9> kPlaced{{
+      {L"FI", L"Финляндия", L"Хельсинки", L"198.51.100.11", L"VLESS + REALITY", 120},
+      {L"EE", L"Эстония", L"Таллин", L"198.51.100.12", L"VLESS + REALITY", 150},
+      {L"DE", L"Германия", L"Франкфурт-на-Майне", L"198.51.100.13", L"VLESS + REALITY", 180},
+      {L"PL", L"Польша", L"Варшава", L"198.51.100.14", L"Trojan", 210},
+      {L"US", L"США", L"Нью-Йорк", L"198.51.100.15", L"VLESS + REALITY", 330},
+      {L"CH", L"Швейцария", L"Цюрих", L"198.51.100.16", L"VLESS + REALITY", 240},
+      {L"NL", L"Нидерланды", L"Амстердам", L"198.51.100.17", L"VLESS + WebSocket + TLS", 200},
+      {L"DE", L"Германия", L"Нюрнберг", L"198.51.100.18", L"VLESS + REALITY", 260},
+      {L"US", L"США", L"Лос-Анджелес", L"198.51.100.19", L"VLESS + REALITY", 420},
+  }};
+  for (std::size_t k = 0; k < kPlaced.size(); ++k) {
+    const Placed& at = kPlaced.at(k);
+    c.protocols.push_back(std::format(L"sub-{}", k));
+    c.protocolTitles.emplace_back(at.title);
+    c.protocolNotes.push_back(std::format(L"{} #{}", at.countryName, k + 1));
+    c.protocolSources.emplace_back(L"sub");
+    c.locations.push_back({.country = at.country, .isp = L"Example Cloud", .ip = at.ip, .countryName = at.countryName,
+                           .city = {}, .cityName = at.cityName, .hoster = {}});
+    c.delays.push_back({.state = State::Ok, .ms = at.connect / 3, .jitter = 3, .samples = 7, .connect = at.connect});
+  }
+  // The three that don't connect: their exits never seen, so not placed.
+  for (const auto& [title, error] : {std::pair{L"VLESS + Vision + REALITY", L"dial tcp 198.51.100.20:443: i/o timeout"},
+                                     std::pair{L"VLESS + WebSocket + TLS", L"tls: handshake failure"},
+                                     std::pair{L"VLESS + WebSocket + TLS", L"remote error: tls: bad certificate"}}) {
+    c.protocols.push_back(std::format(L"sub-dead-{}", c.protocols.size()));
+    c.protocolTitles.emplace_back(title);
+    c.protocolNotes.push_back(std::format(L"Обход #{}", c.protocols.size()));
+    c.protocolSources.emplace_back(L"sub");
+    c.locations.emplace_back();
+    c.delays.push_back({.state = State::Failed, .error = error});
+  }
+  c.protocol = 0;
+  c.autoOption = 0;
+  c.autoServer = L"sub-0";
+  c.autoIsBest = true;
+  c.serverOrder.clear();
+  c.serverFolds.clear();
+  c.sites.assign(c.protocols.size(), {});
+  c.delaysDetailed = false;
+}
+
 int Snapshots(const std::wstring& dir) {
   const UiContent content = SampleContent();
   const std::vector<std::wstring> logs = SampleLogs();
@@ -870,6 +950,29 @@ int Snapshots(const std::wstring& dir) {
     fast.delays[1].measuredKbps = 120'000;
     sovereign::tray::RenderMainWindowSnapshot(fast, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-running.png", L"Идёт другой замер");
+  });
+  // His own server and a subscription (HisSubscription): a card each under its name; the
+  // configuration's head's tip; the failing ways' row open; the subscription folded; "Подробно".
+  variant([&](UiContent& groups) {
+    HisSubscription(groups);
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-groups.png");
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 360, 1000, 96,
+                                              dir + L"\\servers-groups-360.png");
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-groups-tip.png", L"Свернуть\nПравый клик — открыть конфигурацию, обновить");
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-groups-lone-tip.png", L"Сейчас трафик идёт через этот сервер, его выбрало");
+    groups.serverFolds = {{L"sub\n#dead", true}};
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-groups-dead.png");
+    groups.serverFolds = {{L"config:sub", false}};
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 620, 96,
+                                              dir + L"\\servers-groups-folded.png");
+    groups.serverFolds.clear();
+    groups.delaysDetailed = true;
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1500, 96,
+                                              dir + L"\\servers-groups-detailed.png");
   });
   // The window's own questions (MainWindow::Ask): the cross's over the
   // overview; a configuration's removal, narrow, its long name wrapped; a note.
@@ -1708,7 +1811,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(24, content);
+  std::vector<UiContent> variants(27, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -1831,12 +1934,21 @@ int LayoutTest(const std::wstring& dir) {
   UiContent& boxCompact = variants[20];
   HisBox(boxCompact);
   boxCompact.delaysDetailed = false;
+  // His own server and a subscription: a card each under its name; the failing ways open; "Подробно".
+  UiContent& groups = variants[24];
+  HisSubscription(groups);
+  UiContent& groupsDead = variants[25];
+  HisSubscription(groupsDead);
+  groupsDead.serverFolds = {{L"sub\n#dead", true}};
+  UiContent& groupsDetailed = variants[26];
+  HisSubscription(groupsDetailed);
+  groupsDetailed.delaysDetailed = true;
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 33> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 36> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Share, L"share", &shared},
                                       {UiPage::Share, L"share-reading", &shareReading},
                                       {UiPage::Share, L"share-failed", &shareFailed},
@@ -1868,7 +1980,10 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Servers, L"servers-box", &box},
                                       {UiPage::Servers, L"servers-box-pinned", &boxPinned},
                                       {UiPage::Servers, L"servers-box-off", &boxOff},
-                                      {UiPage::Servers, L"servers-box-compact", &boxCompact}}};
+                                      {UiPage::Servers, L"servers-box-compact", &boxCompact},
+                                      {UiPage::Servers, L"servers-groups", &groups},
+                                      {UiPage::Servers, L"servers-groups-dead", &groupsDead},
+                                      {UiPage::Servers, L"servers-groups-detailed", &groupsDetailed}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

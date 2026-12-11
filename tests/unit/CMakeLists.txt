@@ -276,7 +276,7 @@ add_executable(relay-probe relay_probe.cpp)
 target_link_libraries(relay-probe PRIVATE sovereign_tray_net)
 sovereign_copy_asan_runtime(relay-probe)
 
-# REALITY's site next to a server through the tray's own scan (realitlscanner.exe beside it): by hand.
+# REALITY's site next to a server through the tray's own scan (Schannel), or one site (--one): by hand.
 add_executable(sni-probe sni_probe.cpp)
 target_link_libraries(sni-probe PRIVATE sovereign_tray_net sovereign_tray_lib)
 sovereign_copy_asan_runtime(sni-probe)

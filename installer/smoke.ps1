@@ -38,9 +38,11 @@ function Run-Setup([string]$file, [string]$arguments) {
 
 function Check-Installed([string]$when) {
   Write-Host "== installed ($when)"
-  foreach ($file in 'sovereign-core.exe', 'sovereign-gocore.dll', 'wintun.dll', 'libcronet.dll', 'sovereign-tray.exe', 'realitlscanner.exe', 'unins000.exe') {
+  foreach ($file in 'sovereign-core.exe', 'sovereign-gocore.dll', 'wintun.dll', 'libcronet.dll', 'sovereign-tray.exe', 'unins000.exe') {
     Expect (Test-Path (Join-Path $app $file)) "$file in Program Files"
   }
+  # 0.6.66 shipped XTLS's RealiTLScanner beside the tray; the tray scans by itself since 0.6.67.
+  Expect (-not (Test-Path (Join-Path $app 'realitlscanner.exe'))) 'no realitlscanner.exe in Program Files'
   $service = Get-Service SovereignCore -ErrorAction SilentlyContinue
   Expect ($null -ne $service) 'the service is registered'
   if ($service) {

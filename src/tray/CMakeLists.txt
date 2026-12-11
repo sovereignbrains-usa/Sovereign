@@ -129,7 +129,7 @@ add_library(sovereign_tray_net STATIC
   sni_scan_win.cpp
 )
 target_include_directories(sovereign_tray_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(sovereign_tray_net PUBLIC sovereign_tray_lib sovereign_tray_settings sovereign_common winhttp iphlpapi ws2_32 dnsapi shell32 ncrypt bcrypt advapi32)
+target_link_libraries(sovereign_tray_net PUBLIC sovereign_tray_lib sovereign_tray_settings sovereign_common winhttp iphlpapi ws2_32 dnsapi shell32 ncrypt bcrypt advapi32 secur32 crypt32)
 
 add_executable(sovereign-tray WIN32
   main.cpp

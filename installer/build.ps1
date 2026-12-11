@@ -8,8 +8,7 @@
   over installer/sovereign.iss, and a sha256sum-style checksum next to the
   installer - the tray's updater checks the download against it.
   Needs what the CI's build job needs (vendor/sing-box, vendor/wintun, MinGW
-  gcc, vcpkg) plus Inno Setup 6 (installed with Chocolatey if missing);
-  fetches the pinned RealiTLScanner into vendor/realitlscanner itself.
+  gcc, vcpkg) plus Inno Setup 6 (installed with Chocolatey if missing).
 
 .EXAMPLE
   pwsh installer/build.ps1 -Version 0.2.0 -OutDir out
@@ -46,17 +45,6 @@ try {
   }
   # The flags in the tray's resources are flag-icons' (MIT): its notice ships too.
   Copy-Item 'assets/flags/LICENSE' (Join-Path $stage 'LICENSE-flag-icons.txt')
-
-  # XTLS's RealiTLScanner, run by the tray to find REALITY's site next to a server (sni_scan.h):
-  # the pinned release, as it is (MPL-2.0: its licence and where its source is ship beside it).
-  & (Join-Path $root 'tools/ci/fetch-realitlscanner.ps1') -Dest (Join-Path $root 'vendor/realitlscanner')
-  Copy-Item 'vendor/realitlscanner/realitlscanner.exe' $stage
-  $scannerTag = (Get-Content 'tools/codegen/realitlscanner.version')[0].Trim()
-  $notice = "realitlscanner.exe is RealiTLScanner $scannerTag by XTLS, unmodified: RealiTLScanner-windows-64.exe`n" +
-            "of https://github.com/XTLS/RealiTLScanner/releases/tag/$scannerTag - its source is at`n" +
-            "https://github.com/XTLS/RealiTLScanner/tree/$scannerTag. It is covered by the Mozilla Public`n" +
-            "License 2.0, below.`n`n" + [System.IO.File]::ReadAllText((Join-Path $root 'installer/notices/RealiTLScanner-LICENSE.txt'))
-  [System.IO.File]::WriteAllText((Join-Path $stage 'LICENSE-RealiTLScanner.txt'), $notice)
 
   # A path either way: where it's in PATH, or where its installer puts it. Not fetched here: a
   # release build that installed the package manager's latest Inno Setup would trust whoever can

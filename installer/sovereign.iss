@@ -91,6 +91,11 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM sovereign-tray.exe /F"; Flags: 
 Filename: "{app}\sovereign-core.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Sovereign /f"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAutostart"
 
+[InstallDelete]
+; 0.6.66 shipped XTLS's RealiTLScanner beside the tray; the tray scans by itself since 0.6.67.
+Type: files; Name: "{app}\realitlscanner.exe"
+Type: files; Name: "{app}\LICENSE-RealiTLScanner.txt"
+
 [UninstallDelete]
 ; Whatever else turned up in the program's folder.
 Type: filesandordirs; Name: "{app}"

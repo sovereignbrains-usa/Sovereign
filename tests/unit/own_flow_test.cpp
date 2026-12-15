@@ -620,6 +620,87 @@ void TestScripts() {
   CHECK(look.find("sbcustom=mieru") != std::string_view::npos);
 }
 
+// The install on the server by itself, ssh following it: the lines, the counting, the way back.
+void TestFollow() {
+  const std::string_view input = InstallInput();
+  const std::string_view script = InstallScriptV3();
+  CHECK(input.find('\r') == std::string_view::npos);
+  CHECK(input.find(script) != std::string_view::npos);
+  // The script goes between the heredoc's two marks, which are nowhere in it.
+  CHECK(script.find("SOVEREIGN_INSTALL_END") == std::string_view::npos);
+  CHECK(input.find("cat <<'SOVEREIGN_INSTALL_END'\n" + std::string(script) + "SOVEREIGN_INSTALL_END\n") !=
+        std::string_view::npos);
+  CHECK(input.find("systemd-run --quiet --unit=sovereign-install --collect -p KillMode=process") !=
+        std::string_view::npos);
+  CHECK(input.find("export -p | grep -E '^export (ADDR|SOV_[A-Z_]+)='") != std::string_view::npos);
+  CHECK(input.ends_with(FollowInput()));
+  const std::string_view follow = FollowInput();
+  CHECK(follow.find("echo \"@@sov run $RUN\"") != std::string_view::npos);
+  CHECK(follow.find("echo \"@@sov lost\"") != std::string_view::npos);
+  CHECK(follow.find("tail -n \"+$((n + 1))\"") != std::string_view::npos);
+
+  CHECK(RunLine("ADDR=1.2.3.4 SOV_MODS=hy2 sh -s", "0a1b2c3d4e5f6a7b") ==
+        "SOV_RUN=0a1b2c3d4e5f6a7b ADDR=1.2.3.4 SOV_MODS=hy2 sh -s");
+  CHECK(RunLine("ADDR=1.2.3.4 sh -s", "").empty() && RunLine("ADDR=1.2.3.4 sh -s", "AB").empty());
+  CHECK(RunLine("ADDR=1.2.3.4 sh -s", "a;reboot").empty() && RunLine("", "ab").empty());
+  CHECK(RunLine("x", std::string(33, 'a')).empty() && !RunLine("x", std::string(32, 'a')).empty());
+  CHECK(FollowLine("ab12", 37) == "SOV_RUN=ab12 SOV_FROM=37 sh -s");
+  CHECK(FollowLine("ab12", -3) == "SOV_RUN=ab12 SOV_FROM=0 sh -s" && FollowLine("a b", 1).empty());
+
+  // The first ssh: the launch's own lines (not counted), then the run's.
+  InstallFollow f;
+  f.run = "ab12";
+  CHECK(ReadFollowLine(f, "an install begun before is still going: waiting for its end"));
+  CHECK(f.had == 0 && !f.reached && !f.ever);
+  CHECK(!ReadFollowLine(f, "@@sov run ab12\r"));
+  CHECK(f.reached && f.ever && f.had == 0);
+  CHECK(ReadFollowLine(f, "@@sov step check") && ReadFollowLine(f, "packetlab on the server: again"));
+  CHECK(ReadFollowLine(f, "@@sov run ab12"));  // inside the run: its own, whatever it says
+  CHECK(f.had == 3);
+  // Cut, and back: the same name, on from there.
+  f.reached = false;
+  CHECK(!ReadFollowLine(f, "@@sov run ab12") && f.reached && f.had == 3);
+  CHECK(ReadFollowLine(f, "@@sov step core") && f.had == 4);
+  // Another run's name or none: not reached; "lost".
+  InstallFollow other;
+  other.run = "cd34";
+  CHECK(ReadFollowLine(other, "@@sov run ab12") && !other.reached);
+  CHECK(!ReadFollowLine(other, "@@sov lost") && other.lost && !other.ever);
+
+  // The launch couldn't: its check fails as the script's would.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    InstallFollow launch;
+    launch.run = "ab12";
+    for (const std::string_view line : {"@@sov step check", "@@sov why Нет systemd", "@@sov fail check"}) {
+      CHECK(ReadFollowLine(launch, line));
+      ReadInstallLine(reader, flow, line, 1100);
+    }
+    FailInstall(flow, reader, {}, 1101);
+    CHECK(!launch.ever && flow.message.starts_with("Нет systemd. На сервере ничего не менялось"));
+  }
+  // The client's words while cut: under the running step, then taken back.
+  {
+    OwnFlow flow = Planned();
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step core", 1100);
+    const int lines = flow.lines;
+    NoteCut(flow, 0, 1101);
+    CHECK(flow.lines == lines && flow.tail.back().find("подключаюсь снова") != std::string::npos);
+    NoteCut(flow, 2, 1106);
+    CHECK(flow.tail.back().find("2-я попытка") != std::string::npos);
+    NoteBack(flow, 1110);
+    CHECK(flow.tail.back().find("снова на связи") != std::string::npos);
+    const UiOwnFlow ui = ScreenOf(flow, Server(), false, false, true, 1111);
+    CHECK(AnyRowHas(ui.rows, L"снова на связи"));
+    for (int i = 0; i < 6; ++i) {
+      NoteCut(flow, i, 1112);
+    }
+    CHECK(flow.tail.size() == 4);
+  }
+}
+
 void TestScreens() {
   const OwnServer server = Server();
   OwnFlow flow;
@@ -717,6 +798,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestAuthLog();
     TestHostKey();
     TestScripts();
+    TestFollow();
     TestScreens();
     TestClock();
   } catch (const std::exception& e) {

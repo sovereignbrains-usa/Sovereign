@@ -808,6 +808,71 @@ trap finish EXIT
 main </dev/null
 )sh";
 
+// The launch around it (InstallInput): the script written with its line's values (export -p quotes
+// them) as run.sh and started as systemd's sovereign-install, its output into a file; then the
+// follow. One at a time: one begun before (its ssh cut, the client gave up) is waited for. HOME
+// isn't set for a service; nothing in packetlab reads the ssh session (its ssh ports: ss, sshd -T).
+// KillMode=process: what the run starts outlives it, as under ssh.
+constexpr std::string_view kLaunchHead = R"sh(set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+D=/var/lib/sovereign/install
+nope() { echo "@@sov step check"; echo "@@sov why $1"; echo "@@sov fail check"; exit 1; }
+[ "$(id -u)" = 0 ] || nope "Нужен вход под root"
+command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 || nope "Нет systemd"
+case "${SOV_RUN:-}" in "" | *[!a-z0-9]*) nope "У установки нет имени" ;; esac
+umask 077
+mkdir -p "$D" && chmod 700 "$D" || nope "Не создать папку $D"
+i=0
+while systemctl is-active -q sovereign-install </dev/null; do
+  [ "$i" != 0 ] || echo "an install begun before is still going: waiting for its end"
+  i=$((i + 1))
+  [ "$i" -le 600 ] || nope "Прежняя установка на сервере идёт уже больше 20 минут: дождись её конца"
+  sleep 2
+done
+{
+  echo "exec >>$D/out 2>&1 </dev/null"
+  echo 'export HOME="${HOME:-/root}"'
+  export -p | grep -E '^export (ADDR|SOV_[A-Z_]+)='
+  cat <<'SOVEREIGN_INSTALL_END'
+)sh";
+constexpr std::string_view kLaunchTail = R"sh(SOVEREIGN_INSTALL_END
+} >"$D/run.sh" || nope "Не записать $D/run.sh"
+: >"$D/out" || nope "Не записать $D/out"
+printf '%s\n' "$SOV_RUN" >"$D/id"
+systemd-run --quiet --unit=sovereign-install --collect -p KillMode=process sh "$D/run.sh" </dev/null ||
+  nope "systemd-run не запустил установку"
+)sh";
+
+// The follow (FollowInput; the launch's end): the run's file from the line after SOV_FROM, whole
+// lines only (one still being written waits for its end), until the run is over. A later ssh finds
+// the run by its name. The file stays (root's, 0600, in a 0700 folder; nothing in it the server
+// doesn't hold anyway) until the next install empties it: a follow whose ssh is gone lives on until
+// it writes (15.12.2026: one removed the file before the new one had read the run's last lines).
+constexpr std::string_view kFollow = R"sh(set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+D=/var/lib/sovereign/install
+RUN="${SOV_RUN:-}"
+n="${SOV_FROM:-0}"
+case "$RUN" in "" | *[!a-z0-9]*) RUN=- ;; esac
+case "$n" in "" | *[!0-9]*) n=0 ;; esac
+if [ "$(cat "$D/id" 2>/dev/null)" != "$RUN" ] || [ ! -f "$D/out" ]; then
+  echo "@@sov lost"
+  exit 0
+fi
+echo "@@sov run $RUN"
+while :; do
+  systemctl is-active -q sovereign-install </dev/null
+  alive=$?
+  total="$(wc -l 2>/dev/null <"$D/out")" || total=$n
+  if [ "$total" -gt "$n" ] 2>/dev/null; then
+    tail -n "+$((n + 1))" "$D/out" | head -n "$((total - n))" || exit 0
+    n=$total
+  fi
+  [ "$alive" = 0 ] || break
+  sleep 1
+done
+)sh";
+
 UiOwnRow Row(OwnMark mark, std::string_view title, std::string_view detail = {}, std::string_view value = {}) {
   return {static_cast<int>(mark), WidenUtf8(title), WidenUtf8(detail), WidenUtf8(value)};
 }
@@ -1433,6 +1498,81 @@ std::string InstallLine(const OwnServer& server, const std::vector<OwnChoice>& c
                      server.host, Join(mods, ","), Join(drop, ","), ChoiceOn(choices, "upgrade") ? 1 : 0,
                      ChoiceOn(choices, "firewall") ? "reset" : "keep", ChoiceOn(choices, "tune") ? 1 : 0,
                      ChoiceOn(choices, "core") ? kCore : std::string_view());
+}
+
+std::string_view InstallInput() {
+  static const std::string input = [] {
+    std::string script(InstallScriptV3());
+    if (!script.ends_with('\n')) {
+      script.push_back('\n');
+    }
+    return WithoutCr(kLaunchHead) + script + WithoutCr(kLaunchTail) + WithoutCr(kFollow);
+  }();
+  return input;
+}
+
+std::string_view FollowInput() {
+  static const std::string input = WithoutCr(kFollow);
+  return input;
+}
+
+namespace {
+
+bool RunName(std::string_view run) {
+  return !run.empty() && run.size() <= 32 &&
+         std::all_of(run.begin(), run.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); });
+}
+
+}  // namespace
+
+std::string RunLine(std::string_view line, std::string_view run) {
+  if (line.empty() || !RunName(run)) {
+    return {};
+  }
+  return "SOV_RUN=" + std::string(run) + " " + std::string(line);
+}
+
+std::string FollowLine(std::string_view run, int had) {
+  if (!RunName(run)) {
+    return {};
+  }
+  return std::format("SOV_RUN={} SOV_FROM={} sh -s", run, std::max(had, 0));
+}
+
+bool ReadFollowLine(InstallFollow& follow, std::string_view line) {
+  if (follow.reached) {
+    ++follow.had;
+    return true;
+  }
+  const std::string_view clean = TrimRight(line);
+  if (clean == "@@sov run " + follow.run) {
+    follow.reached = true;
+    follow.ever = true;
+    return false;
+  }
+  if (clean == "@@sov lost") {
+    follow.lost = true;
+    return false;
+  }
+  return true;
+}
+
+void NoteCut(OwnFlow& flow, int misses, std::int64_t now) {
+  flow.lastLineAt = now;
+  flow.tail.emplace_back(misses == 0 ? "· связь с сервером прервалась (VPN через него же?): установка идёт там сама, "
+                                       "подключаюсь снова"
+                                     : std::format("· не подключиться ({}-я попытка), ещё раз через 5 с", misses));
+  if (flow.tail.size() > 4) {
+    flow.tail.erase(flow.tail.begin());
+  }
+}
+
+void NoteBack(OwnFlow& flow, std::int64_t now) {
+  flow.lastLineAt = now;
+  flow.tail.emplace_back("· снова на связи: читаю, что сервер сделал без меня");
+  if (flow.tail.size() > 4) {
+    flow.tail.erase(flow.tail.begin());
+  }
 }
 
 std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_view raw, std::int64_t now) {

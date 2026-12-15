@@ -36,7 +36,8 @@ constexpr std::size_t kMaxLine = std::size_t{64} * 1024;
 constexpr wchar_t kAskpassVariable[] = L"SOVEREIGN_ASKPASS";
 
 // Reads a pipe to its end on a thread of its own: two full pipes would stop the child.
-// `into` keeps the first 256 KB; `onLine`, if any, gets every line however long it runs.
+// `into` keeps the first 256 KB; `onLine`, if any, gets every whole line however long it runs - not
+// one the end cut off before its '\n' (the install counts lines to go on from after a cut).
 void Drain(HANDLE pipe, std::string& into, const SshLine& onLine) {
   char buffer[4096];
   DWORD got = 0;
@@ -57,9 +58,6 @@ void Drain(HANDLE pipe, std::string& into, const SshLine& onLine) {
         line.push_back(c);
       }
     }
-  }
-  if (onLine && !line.empty()) {
-    onLine(line);
   }
 }
 

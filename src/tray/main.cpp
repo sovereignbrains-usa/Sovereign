@@ -6752,28 +6752,71 @@ void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign:
   if (sniWant > 0 && !OwnSniScan(id, run, server, sniWant, log, line)) {
     return;
   }
-  log << line << "\n";
+  // The run on the server by itself (own_flow.h InstallInput), found again by this name.
+  st::InstallFollow follow;
+  {
+    std::random_device random;
+    follow.run = std::format("{:08x}{:08x}", random(), random());
+  }
+  log << line << "\n" << "--- the run on the server: " << follow.run << " ---\n";
   st::InstallReader reader;
-  const st::SshResult result =
-      st::RunSsh(server, OwnAuth(hostLine, false), line, st::kInstallTimeoutSeconds, st::InstallScriptV3(),
-                 [&](std::string_view text) {
-                   std::string said;
-                   const bool ours = EditFlow(id, run, [&](st::OwnFlow& flow) {
-                     said = st::ReadInstallLine(reader, flow, text, UnixNow());
-                   });
-                   if (!ours) {  // started over: the lines still go through a reader, for the config's sake
-                     st::OwnFlow away;
-                     said = st::ReadInstallLine(reader, away, text, UnixNow());
-                   }
-                   if (!said.empty() && log) {
-                     log << said << "\n";
-                     log.flush();
-                   }
-                 });
-  log << "--- ssh: started " << result.started << ", exit " << result.exitCode
-      << (result.timedOut ? ", timed out" : "") << " ---\n"
-      << st::WithoutDebug(result.error).substr(0, std::size_t{64} * 1024) << "\n";
-  log.flush();
+  const auto onLine = [&](std::string_view text) {
+    if (!st::ReadFollowLine(follow, text)) {
+      if (follow.reached && follow.cuts > 0) {
+        EditFlow(id, run, [](st::OwnFlow& flow) { st::NoteBack(flow, UnixNow()); });
+      }
+      if (log) {
+        log << text << "\n";
+        log.flush();
+      }
+      return;
+    }
+    std::string said;
+    const bool ours =
+        EditFlow(id, run, [&](st::OwnFlow& flow) { said = st::ReadInstallLine(reader, flow, text, UnixNow()); });
+    if (!ours) {  // started over: the lines still go through a reader, for the config's sake
+      st::OwnFlow away;
+      said = st::ReadInstallLine(reader, away, text, UnixNow());
+    }
+    if (!said.empty() && log) {
+      log << said << "\n";
+      log.flush();
+    }
+  };
+  // Cut off from a run that goes on on the server - the VPN through this very server dropped as its
+  // sing-box restarted (the core, a protocol put), or the network did: back to it, on from the lines
+  // read. 12 tries in a row that don't get there (10 s to connect, 5 s apart): about 3 minutes.
+  constexpr int kTries = 12;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(st::kInstallTimeoutSeconds);
+  std::string remote = st::RunLine(line, follow.run);
+  std::string_view input = st::InstallInput();
+  st::SshResult result;
+  int misses = 0;
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::seconds>(until - std::chrono::steady_clock::now()).count();
+    follow.reached = false;
+    result = st::RunSsh(server, OwnAuth(hostLine, false), remote, static_cast<int>(std::max<long long>(left, 1)), input,
+                        onLine);
+    log << "--- ssh: started " << result.started << ", exit " << result.exitCode
+        << (result.timedOut ? ", timed out" : "") << ", lines of the run " << follow.had << " ---\n"
+        << st::WithoutDebug(result.error).substr(0, std::size_t{64} * 1024) << "\n";
+    log.flush();
+    misses = follow.reached ? 0 : misses + 1;
+    const bool cut = follow.ever && !follow.lost && !reader.done && !reader.failed && !reader.stopped &&
+                     result.started && !result.timedOut && result.exitCode != 0;
+    if (!cut || misses > kTries || left < 20) {
+      break;
+    }
+    if (!EditFlow(id, run, [misses](st::OwnFlow& flow) { st::NoteCut(flow, misses, UnixNow()); })) {
+      break;  // started over meanwhile
+    }
+    ++follow.cuts;
+    log << "--- cut off: back to the run from its line " << follow.had + 1 << " ---\n";
+    log.flush();
+    std::this_thread::sleep_for(misses == 0 ? std::chrono::seconds(2) : std::chrono::seconds(5));
+    remote = st::FollowLine(follow.run, follow.had);
+    input = st::FollowInput();
+  }
   const std::int64_t now = UnixNow();
   if (reader.done && reader.configEnded && !reader.config.empty()) {
     if (EditFlow(id, run, [now](st::OwnFlow& flow) { st::FinishInstall(flow, now); })) {
@@ -6784,7 +6827,8 @@ void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign:
                             .hours = static_cast<int>(run)});
     }
   } else {
-    const std::string problem = st::SshProblem(result);
+    const std::string problem = follow.lost ? std::string("на сервере этой установки больше нет (он перезагрузился?)")
+                                            : st::SshProblem(result);
     EditFlow(id, run, [&](st::OwnFlow& flow) { st::FailInstall(flow, reader, problem, now); });
   }
   SecureZeroMemory(reader.config.data(), reader.config.size());

@@ -37,7 +37,8 @@ using EnvChange = std::pair<std::wstring, std::wstring>;
 std::wstring OpenSshTool(std::wstring_view name);
 
 // Runs `exe` with `args` (UTF-8), no window. `input` goes to its stdin, which is then closed (none:
-// stdin on NUL); `onLine` gets each line of its stdout as it comes, on a thread of RunProcess's own;
+// stdin on NUL); `onLine` gets each whole line of its stdout as it comes (not a last one with no '\n'),
+// on a thread of RunProcess's own;
 // `started` its process id once it runs.
 SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& args, int timeoutSeconds,
                      std::string_view input = {}, const SshLine& onLine = {}, const std::vector<EnvChange>& env = {},

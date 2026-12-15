@@ -198,6 +198,37 @@ inline constexpr int kOwnScriptVersion = 3;
 // it takes the first one no other protocol has that answers the server. None: the line as it is.
 std::string WithSni(std::string_view line, const std::vector<std::string>& domains, std::string_view net);
 
+// The install runs on the server by itself (systemd's sovereign-install, its output into a file) and
+// ssh follows that file: sing-box restarted under it (the core, a protocol put) drops the VPN, and an
+// ssh that came through this very server with it (15.12.2026). InstallInput is the first ssh's stdin
+// (the script inside it), with RunLine's line: the install line and the run's name. Cut off, a later
+// ssh follows the run on: FollowInput with FollowLine (`had`: the run's lines read).
+std::string_view InstallInput();
+std::string_view FollowInput();
+// "SOV_RUN=<run> <line>"; "" when `run` isn't [0-9a-z] (1 to 32) or the line is empty.
+std::string RunLine(std::string_view line, std::string_view run);
+std::string FollowLine(std::string_view run, int had);
+
+// An ssh to the run, as its lines come: "@@sov run <name>" opens the run's own lines (counted, for a
+// later ssh to go on from), "@@sov lost" says the server has no run by that name; the lines before
+// the first are the launch's own (a reason it couldn't start, say) - all but those two the reader's.
+struct InstallFollow {
+  std::string run;       // its name on the server
+  int had = 0;           // the run's lines read so far
+  int cuts = 0;          // ssh got cut and came back
+  bool reached = false;  // this ssh got to it: reset before each
+  bool ever = false;     // one did: it runs on the server
+  bool lost = false;
+};
+// True: the line is for ReadInstallLine.
+bool ReadFollowLine(InstallFollow& follow, std::string_view line);
+
+// Cut off from the run, about to go back to it (`misses`: tries in a row that didn't get there): a line
+// of the client's own under the running step.
+void NoteCut(OwnFlow& flow, int misses, std::int64_t now);
+// Back to the run after a cut: that line taken back.
+void NoteBack(OwnFlow& flow, std::int64_t now);
+
 // The script's output, line by line, into the flow. The client's config (keys) and the tg link stay
 // in `reader`, never in the flow's lines or the log.
 struct InstallReader {

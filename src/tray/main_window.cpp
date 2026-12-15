@@ -63,10 +63,11 @@ constexpr wchar_t kClassName[] = L"SovereignMainWindow";
 
 // Layout, in DIPs (1/96 inch): render targets work in DIPs at the window's
 // DPI, so nothing below is scaled by hand.
-constexpr float kDefaultWidth = 420;
-constexpr float kDefaultHeight = 660;
+constexpr float kDefaultWidth = 420;   // the window, its borders with it: the overview's, every page's width
+constexpr float kDefaultHeight = 660;  // ...and the shortest a page opens at (Fit)
 constexpr float kMinWidth = 360;
 constexpr float kMinHeight = 440;
+constexpr float kScreenGap = 12;  // from the work area's edges, where the window is put (Place) and grows to (Fit)
 constexpr float kPad = 16;         // the page's margins
 constexpr float kCaption = 36;     // our own title bar (Painter::Caption): the system's is gone
 constexpr float kMaxPage = 560;    // wider windows keep the page at this, centered
@@ -1909,6 +1910,55 @@ class Painter {
       out += L"\n";
     }
     return out;
+  }
+
+  // How wide a client area the log's rows want, in DIPs (MainWindow's Fit): a row's words with its
+  // count's badge, or the line under them, whole (DrawLog's places) - for nine of the newest ten
+  // rows: one address of a mile doesn't widen the window for every other.
+  float LogWidth(const LogView& log) const {
+    constexpr int kRows = 200;
+    std::vector<float> widths;
+    const int count = log.Count();
+    for (int i = std::max(0, count - kRows); i < count; ++i) {
+      const std::wstring& title = log.Title(i);
+      float w = TextWidth(title.empty() ? std::wstring_view(log.Line(i)) : std::wstring_view(title), body_.get());
+      if (const int times = log.Repeats(i); times > 1) {
+        w += TextWidth(std::format(L"×{}", times), chip_.get()) + 14 + 8;
+      }
+      if (const LogEvent& event = log.Event(i); !event.detail.empty()) {
+        w = std::max(w, TextWidth(event.detail, caption_.get()));
+      }
+      widths.push_back(w);
+    }
+    if (widths.empty()) {
+      return 0;
+    }
+    const auto tenth = widths.begin() + static_cast<std::ptrdiff_t>(widths.size() * 9 / 10);
+    std::nth_element(widths.begin(), tenth, widths.end());
+    // The page's padding, the box's edge, the time and the dot before the words, the scrollbar's strip.
+    return 2 * kPad + 1 + 12 + 60 + std::ceil(*tenth) + kLogBar + 1 + 4;
+  }
+
+  // How wide a client area the config's text wants, in DIPs (Fit): its lines whole in the editor's
+  // font (Consolas 13, as FontCode) beside a scrollbar `bar` wide - all but the longest twentieth:
+  // a certificate's one line doesn't take the screen.
+  float CodeWidth(std::wstring_view text, float bar) const {
+    std::vector<std::size_t> lengths;
+    std::size_t at = 0;
+    while (at < text.size()) {
+      const std::size_t end = std::min(text.find(L'\n', at), text.size());
+      lengths.push_back(end - at);
+      at = end + 1;
+    }
+    if (lengths.empty()) {
+      return 0;
+    }
+    const auto twentieth = lengths.begin() + static_cast<std::ptrdiff_t>(lengths.size() * 19 / 20);
+    std::nth_element(lengths.begin(), twentieth, lengths.end());
+    // Consolas: every character as wide as an "m"; tabs aren't JSON's way.
+    const float glyph = TextWidth(L"mmmmmmmmmm", code_.get()) / 10;
+    // The page's padding, the card's inset, the editor's margins, a little air.
+    return 2 * kPad + 2 * 8 + 2 * 4 + glyph * static_cast<float>(*twentieth) + bar + 6;
   }
 
   // The program icons and the flags are the render target's: a new target
@@ -8397,6 +8447,19 @@ struct MainWindow::Impl {
   bool panEndedByRight = false;  // a right press ended it: no menu on its release
   std::optional<POINT> mouse;  // the cursor over the client area, in pixels
   bool placed = false;  // sized and put by the tray once, on the first show
+  // The window by page (Fit): the sizes the user gave pages - kept here as sent, so an update made
+  // before the worker heard of a drag doesn't undo it - and the content's as last heard (Update
+  // takes what changed in it).
+  UiPageSizes taught{};
+  UiPageSizes taughtHeard{};
+  std::optional<SIZE> sizing;  // the client area when a drag of the border or the window began, pixels
+  UINT sizingDpi = 96;
+  // The corner Fit grows the window from (Pin), in screen pixels, and which of the four it is.
+  POINT pin{};
+  bool pinned = false;
+  bool anchorRight = true;
+  bool anchorBottom = true;
+  bool fitting = false;  // Fit's own move: not a place the window was put
 
   wil::com_ptr<ID2D1HwndRenderTarget> target;
   ULONGLONG deactivatedAt = 0;  // GetTickCount64 when the window last lost the focus
@@ -8927,6 +8990,19 @@ struct MainWindow::Impl {
     }
   }
 
+  // The window's own of what the page shows, into the content it's built from.
+  void StampContent() {
+    content.settingsMore = settingsMore;
+    content.addOpen = addOpen;
+    content.profileTab = profileTab;
+    content.sharePick = sharePick;
+    content.shareShown = shareShown;
+    content.lidUp = lidUp;
+    content.serverOrder = serverOrder;
+    content.serverFolds = serverFolds;
+    content.question = question;
+  }
+
   void Relayout() {
     const D2D1_SIZE_F size = ClientDip();
     LogState state;
@@ -8986,15 +9062,7 @@ struct MainWindow::Impl {
         }
       }
     }
-    content.settingsMore = settingsMore;
-    content.addOpen = addOpen;
-    content.profileTab = profileTab;
-    content.sharePick = sharePick;
-    content.shareShown = shareShown;
-    content.lidUp = lidUp;
-    content.serverOrder = serverOrder;
-    content.serverFolds = serverFolds;
-    content.question = question;
+    StampContent();
     const std::optional<D2D1_RECT_F> wasLog = layout.logBox;
     layout = painter.Build(content, page, openProfile, size.width, size.height, scroll, state,
                            ConfigState{code.dirty, code.saved, code.error, code.note, {}});
@@ -9425,6 +9493,7 @@ struct MainWindow::Impl {
       scroll = 0;
       in.focus = -1;
       in.pressed = -1;
+      Fit();  // the page's size
     }
     Relayout();
     KickVitrine();  // back on the overview, the case's idle life starts again
@@ -10690,6 +10759,29 @@ struct MainWindow::Impl {
         info->ptMinTrackSize = {Scale(kMinWidth, dpi), Scale(kMinHeight, dpi)};
         return 0;
       }
+      case WM_ENTERSIZEMOVE: {
+        RECT client{};
+        GetClientRect(w, &client);
+        sizing = SIZE{client.right, client.bottom};
+        sizingDpi = GetDpiForWindow(w);
+        return 0;
+      }
+      case WM_EXITSIZEMOVE:
+        Learn();
+        return 0;
+      case WM_WINDOWPOSCHANGED: {
+        const auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);  // NOLINT(performance-no-int-to-ptr)
+        if (!fitting && (pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+          Pin();  // put by the tray, the user or the system: pages grow from there
+        }
+        return DefWindowProcW(w, message, wParam, lParam);  // its WM_SIZE and WM_MOVE
+      }
+      case WM_NCLBUTTONDBLCLK:
+        // Not the system's: the top's or the bottom's would stretch it to the screen's height.
+        if (Unlearn(wParam, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+          return 0;
+        }
+        return DefWindowProcW(w, message, wParam, lParam);
       case WM_DPICHANGED: {
         // The system's suggestion keeps the window the same physical size.
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);  // NOLINT(performance-no-int-to-ptr)
@@ -11169,9 +11261,195 @@ struct MainWindow::Impl {
     const RECT work = mi.rcWork;
     const int w = std::min(Scale(kDefaultWidth, dpiX), static_cast<int>(work.right - work.left));
     const int h = std::min(Scale(kDefaultHeight, dpiX), static_cast<int>(work.bottom - work.top));
-    const int margin = Scale(12, dpiX);
+    const int margin = Scale(kScreenGap, dpiX);
     SetWindowPos(hwnd, nullptr, std::max(work.left, work.right - w - margin), std::max(work.top, work.bottom - h - margin),
                  w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+  // The window by page (11.12.2026, he: "страницу настройки, маршруты, журнал или сервера - нужен
+  // разный размер, и я вручную растягиваю"): the size is the page's, not the window's. Each has its
+  // own - the overview the case's; the log as wide as its rows, the config as its lines, both as tall
+  // as the screen; the others as tall as they are, no shorter than the overview - and the window takes
+  // it as the page opens or the window shows, from the corner it's nearest to (the tray's: it grows up
+  // and to the left), inside the screen. Not while the page's content changes: what's under the
+  // pointer doesn't jump. What the user drags a page to is that page's from then on, the width and
+  // the height each (Learn, tray.json); a double click on a side gives the page its own width again,
+  // on the top or the bottom its height, on a corner or the title bar both (Unlearn).
+  void Fit() {
+    if (hwnd == nullptr || IsIconic(hwnd) != FALSE || IsZoomed(hwnd) != FALSE) {
+      return;
+    }
+    RECT frame{};
+    RECT client{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    if (GetWindowRect(hwnd, &frame) == FALSE || GetClientRect(hwnd, &client) == FALSE ||
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) == FALSE) {
+      return;
+    }
+    const RECT work = mi.rcWork;
+    const UINT dpi = Dpi();
+    const int margin = Scale(kScreenGap, dpi);
+    // The borders beyond the client area (the sides' and the bottom's, there to be taken).
+    const int edgeW = (frame.right - frame.left) - (client.right - client.left);
+    const int edgeH = (frame.bottom - frame.top) - (client.bottom - client.top);
+    const int minW = Scale(kMinWidth, dpi);
+    const int minH = Scale(kMinHeight, dpi);
+    const int roomW = std::max(minW, static_cast<int>(work.right - work.left) - 2 * margin);
+    const int roomH = std::max(minH, static_cast<int>(work.bottom - work.top) - 2 * margin);
+    const SIZE base{std::min(Scale(kDefaultWidth, dpi), roomW) - edgeW, std::min(Scale(kDefaultHeight, dpi), roomH) - edgeH};
+    const SIZE want = Wanted(dpi, base, SIZE{roomW - edgeW, roomH - edgeH});
+    const int w = std::clamp(static_cast<int>(want.cx) + edgeW, minW, roomW);
+    const int h = std::clamp(static_cast<int>(want.cy) + edgeH, minH, roomH);
+    if (!pinned) {
+      Pin();
+    }
+    // From the pinned corner; a page that doesn't fit from there is moved in, the gap from the
+    // screen's edge kept - and back at the corner on the next page that fits.
+    const auto along = [margin](LONG corner, bool fromEnd, int size, LONG lo, LONG hi) {
+      int at = static_cast<int>(fromEnd ? corner - size : corner);
+      if (at + size > hi) {
+        at = static_cast<int>(hi) - margin - size;
+      }
+      if (at < lo) {
+        at = static_cast<int>(lo) + margin;
+      }
+      return std::clamp(at, static_cast<int>(lo), std::max(static_cast<int>(lo), static_cast<int>(hi) - size));
+    };
+    const int x = along(pin.x, anchorRight, w, work.left, work.right);
+    const int y = along(pin.y, anchorBottom, h, work.top, work.bottom);
+    if (x != frame.left || y != frame.top || w != frame.right - frame.left || h != frame.bottom - frame.top) {
+      fitting = true;
+      SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+      fitting = false;
+    }
+  }
+
+  // The corner Fit grows pages from: the one nearest to where the window was put - by the tray, the
+  // user's drag, the system - not by Fit itself, so a page taller than the room left below doesn't
+  // carry the next one away from it. Nearest: the side of the screen's middle the window's middle is
+  // on; a window across the whole of it (the log as tall as the screen) keeps the one it had.
+  void Pin() {
+    RECT frame{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    if (hwnd == nullptr || IsIconic(hwnd) != FALSE || IsZoomed(hwnd) != FALSE || GetWindowRect(hwnd, &frame) == FALSE ||
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) == FALSE) {
+      return;
+    }
+    const RECT& work = mi.rcWork;
+    const LONG margin = Scale(kScreenGap, Dpi());
+    const LONG offX = (frame.left + frame.right) - (work.left + work.right);
+    const LONG offY = (frame.top + frame.bottom) - (work.top + work.bottom);
+    if (std::abs(offX) > margin) {
+      anchorRight = offX > 0;
+    }
+    if (std::abs(offY) > margin) {
+      anchorBottom = offY > 0;
+    }
+    pin = POINT{anchorRight ? frame.right : frame.left, anchorBottom ? frame.bottom : frame.top};
+    pinned = true;
+  }
+
+  // The client area the page wants, in pixels: the user's for it, else its own; `base` is the
+  // overview's, `room` the most the screen has.
+  SIZE Wanted(UINT dpi, SIZE base, SIZE room) {
+    const UiPageSize user = taught[static_cast<std::size_t>(page)];
+    const bool wide = page == UiPage::Logs || page == UiPage::Config;
+    LONG width = base.cx;
+    if (user.width > 0) {
+      width = Scale(static_cast<float>(user.width), dpi);
+    } else if (wide) {
+      const float bar = static_cast<float>(GetSystemMetricsForDpi(SM_CXVSCROLL, dpi)) * 96.0f / static_cast<float>(dpi);
+      const float lines = page == UiPage::Logs ? painter.LogWidth(log) : painter.CodeWidth(CodeText(), bar);
+      // As wide as the lines, up to two thirds of the screen: past it a line is a rare one.
+      width = std::clamp<LONG>(Scale(lines, dpi), base.cx, std::max(base.cx, room.cx * 2 / 3));
+    }
+    LONG height = base.cy;
+    if (user.height > 0) {
+      height = Scale(static_cast<float>(user.height), dpi);
+    } else if (wide) {
+      height = room.cy;  // the more lines in sight, the better
+    } else if (page != UiPage::Overview) {
+      StampContent();
+      float top = 0;
+      const Layout whole = painter.Build(content, page, openProfile, static_cast<float>(width) * 96.0f / static_cast<float>(dpi),
+                                         100000.0f, top, LogState{});
+      height = std::max<LONG>(base.cy, Scale(kCaption + whole.contentHeight, dpi));
+    }
+    return {width, height};
+  }
+
+  // A drag of the border ended (WM_EXITSIZEMOVE): what it changed - the width, the height or both -
+  // is the page's now. A move changes neither; a DPI's change on the way keeps the DIPs.
+  void Learn() {
+    if (!sizing || IsIconic(hwnd) != FALSE || IsZoomed(hwnd) != FALSE) {
+      sizing.reset();
+      return;
+    }
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const auto dip = [](LONG px, UINT dpi) {
+      return static_cast<int>(std::lround(static_cast<float>(px) * 96.0f / static_cast<float>(dpi)));
+    };
+    const UINT dpi = Dpi();
+    const int width = dip(client.right, dpi);
+    const int height = dip(client.bottom, dpi);
+    UiPageSize size = taught[static_cast<std::size_t>(page)];
+    if (std::abs(width - dip(sizing->cx, sizingDpi)) > 1) {
+      size.width = width;
+    }
+    if (std::abs(height - dip(sizing->cy, sizingDpi)) > 1) {
+      size.height = height;
+    }
+    sizing.reset();
+    Teach(size);
+  }
+
+  // A double click on the border (`hit`, WM_NCHITTEST's): the page's own width, height or both again.
+  bool Unlearn(WPARAM hit, POINT at) {
+    bool width = false;
+    bool height = false;
+    switch (hit) {
+      case HTLEFT:
+      case HTRIGHT: width = true; break;
+      case HTTOP:
+      case HTBOTTOM: height = true; break;
+      case HTTOPLEFT:
+      case HTTOPRIGHT:
+      case HTBOTTOMLEFT:
+      case HTBOTTOMRIGHT: width = height = true; break;
+      case HTCAPTION:  // the title bar's, not the cards' empty space: that's a drag's only
+        ScreenToClient(hwnd, &at);
+        width = height = ToDip(at.y) < kCaption;
+        break;
+      default: break;
+    }
+    if (!width && !height) {
+      return false;
+    }
+    UiPageSize size = taught[static_cast<std::size_t>(page)];
+    if (width) {
+      size.width = 0;
+    }
+    if (height) {
+      size.height = 0;
+    }
+    Teach(size);
+    Fit();
+    return true;
+  }
+
+  void Teach(UiPageSize size) {
+    UiPageSize& slot = taught[static_cast<std::size_t>(page)];
+    if (slot == size) {
+      return;
+    }
+    slot = size;
+    UiArgs args;
+    args.index = static_cast<int>(page);
+    args.size = size;
+    onCommand(UiCommand::SetPageSize, args);
   }
 };
 
@@ -11186,7 +11464,11 @@ void MainWindow::Show(UiPage page) {
     m.placed = true;
     m.Place();
   }
+  const bool hidden = !IsVisible();
   m.Go(page);
+  if (hidden) {
+    m.Fit();  // the page measured anew: the log's new rows, another screen
+  }
   ShowWindow(m.hwnd, IsIconic(m.hwnd) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(m.hwnd);
   m.KickVitrine();  // breaking or flowing while it was hidden: the timer stopped
@@ -11236,6 +11518,11 @@ void MainWindow::Update(const UiContent& content) {
     m.reorderAfterTest = false;
   }
   m.content = content;
+  for (std::size_t i = 0; i < kUiPages; ++i) {  // what the worker says anew; not what it hasn't heard of yet
+    if (content.pageSizes[i] != m.taughtHeard[i]) {
+      m.taught[i] = m.taughtHeard[i] = content.pageSizes[i];
+    }
+  }
   m.NoteFolds();
   if (m.log.SetWays(WaysOf(content))) {
     m.log.Rebuild(!m.log.follow || m.log.HasSelection());  // a server's name or place changed: the rows say it now

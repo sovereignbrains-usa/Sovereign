@@ -14,6 +14,7 @@
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -349,6 +350,39 @@ struct UiQuestion {
   std::wstring glyph{};  // a Segoe Fluent Icons character, in a circle before the title; empty: a "!"
 };
 
+// The window's pages: the overview, and the ones it opens (back with Esc).
+// Profile: one configuration's page, opened from the list on Subscription.
+// Routing: where traffic goes and DNS - the per-app list too. Config: a
+// configuration's config.json, edited (MainWindow::EditConfig). Share: the
+// own server's links as QR codes, from its Profile page.
+enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config, Share };
+inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to Settings
+inline constexpr std::size_t kUiPages = 9;  // all of them
+static_assert(static_cast<std::size_t>(UiPage::Share) + 1 == kUiPages);
+
+// The window's size on a page, as the user set it by dragging its border, in DIPs of
+// the client area; 0: the page's own (MainWindow fits the window to the page - the
+// log as wide as its lines, the settings as tall as they are). A width and a height
+// are each the user's or the page's.
+struct UiPageSize {
+  int width = 0;
+  int height = 0;
+  bool operator==(const UiPageSize&) const = default;
+};
+using UiPageSizes = std::array<UiPageSize, kUiPages>;
+
+// A page's name in tray.json's "pageSizes" (settings.h), and back; nullopt: no page.
+inline constexpr std::array<std::string_view, kUiPages> kUiPageNames = {
+    "overview", "servers", "subscription", "logs", "settings", "profile", "routing", "config", "share"};
+inline std::optional<UiPage> UiPageNamed(std::string_view name) {
+  for (std::size_t i = 0; i < kUiPages; ++i) {
+    if (kUiPageNames[i] == name) {
+      return static_cast<UiPage>(i);
+    }
+  }
+  return std::nullopt;
+}
+
 // What the tray's window shows; built by main.cpp from the worker's view.
 // Strings are ready to draw.
 struct UiContent {
@@ -450,6 +484,7 @@ struct UiContent {
   // The servers' cards opened or folded by their chevrons (the window's own), by the card's key
   // (MainWindow's Servers); one not here is open while the traffic goes to it.
   std::vector<std::pair<std::wstring, bool>> serverFolds;
+  UiPageSizes pageSizes{};              // the sizes the user gave pages (tray.json); 0: the page's own
   std::wstring logLevel;                // what the core writes; empty = the config's
   bool killSwitch = false;              // the setting
   bool lanClosed = false;               // the local network closed both ways (settings.h)
@@ -501,14 +536,6 @@ struct UiContent {
   int updateProgress = -1;     // Downloading: percent, -1 unknown
   int updateSecondsLeft = -1;  // Downloading: seconds to the end at the speed so far, -1 unknown
 };
-
-// The window's pages: the overview, and the ones it opens (back with Esc).
-// Profile: one configuration's page, opened from the list on Subscription.
-// Routing: where traffic goes and DNS - the per-app list too. Config: a
-// configuration's config.json, edited (MainWindow::EditConfig). Share: the
-// own server's links as QR codes, from its Profile page.
-enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config, Share };
-inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to Settings
 
 enum class UiCommand : std::uint8_t {
   Toggle,
@@ -632,6 +659,7 @@ enum class UiCommand : std::uint8_t {
   Exit,
   Reconnect,     // the connection stopped and started again with the config as it is (the checks' way out)
   ReportProblem, // a GitHub issue opened with the client's report filled in (problem_report.h)
+  SetPageSize,   // index: the UiPage; size: its UiPageSize, the user's drag or a double click's reset (0s)
 };
 
 struct UiArgs {
@@ -640,6 +668,7 @@ struct UiArgs {
   int sub = 0;  // a second index: a server within a configuration
   std::wstring text;  // what was typed in place (MainWindow::EditInPlace)
   HWND owner = nullptr;  // the window a menu or a dialog belongs to
+  UiPageSize size{};  // SetPageSize's
 };
 
 // UiArgs::index of ToggleKillSwitch from the overview's banner (not the

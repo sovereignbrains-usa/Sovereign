@@ -28,8 +28,8 @@ namespace sovereign::tray {
 //
 //   tray.json    {"wantOn", "profiles", "protocol", "routing", "appsMode", "apps",
 //                 "appPaths", "hideExitIp", "delaysDetailed", "routeDetailed", "serversByDelay", "connectAtStartup",
-//                 "routingMore", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed", "lanAllowed",
-//                 "updates"}
+//                 "routingMore", "pageSizes", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed",
+//                 "lanAllowed", "updates"}
 //   profiles\<id>\         one configuration (profiles.h), each with:
 //     config.json            the sing-box config: the subscription's copy,
 //                            the user's edits on it, or the user's own; the
@@ -124,6 +124,14 @@ struct TraySettings {
   // off. False: starts turned off whatever it was.
   bool connectAtStartup = true;
   bool routingMore = false;  // the settings' fine settings (QUIC, IPv4, DNS) unfolded
+  // The window's size the user gave a page by dragging its border, by the page's name
+  // (ui_content.h kUiPageNames), in DIPs; a 0 width or height: the page's own. Pages
+  // with none aren't listed. Not a std::map (appPaths).
+  struct PageSize {
+    int width = 0;
+    int height = 0;
+  };
+  std::vector<std::pair<std::string, PageSize>> pageSizes;
   UpdateMode updates = UpdateMode::Check;  // what the updater does unasked (update.h)
   int updateQuietMinutes = static_cast<int>(kQuietInput.count());  // installing unasked: minutes without input (kQuietChoices)
   std::string logLevel;     // what the core writes (log_level.h); empty = the config's

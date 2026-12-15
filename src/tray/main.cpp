@@ -414,6 +414,7 @@ struct View {
   bool hideExitIp = false;
   bool delaysDetailed = false;
   bool routeDetailed = false;
+  sovereign::tray::UiPageSizes pageSizes{};  // tray.json's, by page
   bool connectAtStartup = true;
   bool routingMore = false;
   // Turned on, shut by the kill switch, nothing getting through for a while
@@ -573,6 +574,7 @@ struct Shared {
   bool pendingToggleExitIp = false;
   bool pendingToggleDelayDetails = false;
   bool pendingToggleRouteDetails = false;
+  std::vector<std::pair<UiPage, sovereign::tray::UiPageSize>> pendingPageSizes;  // the user's sizes, oldest first
   std::optional<bool> pendingConnectAtStartup;
   std::optional<sovereign::tray::UpdateMode> pendingUpdates;
   std::optional<int> pendingUpdateQuiet;
@@ -601,7 +603,7 @@ struct Shared {
     return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
+           pendingUrlTest || pendingSpeed.has_value() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice;
   }
@@ -907,6 +909,27 @@ std::string CacheFilePath() {
   return Narrow(std::wstring(programData.get()) + L"\\Sovereign\\cache.db");
 }
 
+// tray.json's sizes the user gave the window's pages, by page; a name no page has (a newer
+// tray's) stays in the file, unshown.
+sovereign::tray::UiPageSizes PageSizes(const TraySettings& settings) {
+  sovereign::tray::UiPageSizes sizes{};
+  for (const auto& [name, size] : settings.pageSizes) {
+    if (const auto page = sovereign::tray::UiPageNamed(name)) {
+      sizes[static_cast<std::size_t>(*page)] = {size.width, size.height};
+    }
+  }
+  return sizes;
+}
+
+// The size the user gave `page`, replacing its last; 0s: none, the page's own.
+void SetPageSize(TraySettings& settings, UiPage page, sovereign::tray::UiPageSize size) {
+  const std::string_view name = sovereign::tray::kUiPageNames[static_cast<std::size_t>(page)];
+  std::erase_if(settings.pageSizes, [name](const auto& p) { return p.first == name; });
+  if (size.width != 0 || size.height != 0) {
+    settings.pageSizes.emplace_back(std::string(name), TraySettings::PageSize{size.width, size.height});
+  }
+}
+
 // The worker's state besides the model: the settings it owns and saves.
 void RequestProfileChange(ProfileChange change);  // below: the probe's thread answers through it
 
@@ -946,6 +969,7 @@ class Worker {
       bool toggleExitIp = false;
       bool toggleDelayDetails = false;
       bool toggleRouteDetails = false;
+      std::vector<std::pair<UiPage, sovereign::tray::UiPageSize>> pageSizes;
       std::optional<bool> connectAtStartup;
       std::optional<sovereign::tray::UpdateMode> updates;
       std::optional<int> updateQuiet;
@@ -977,6 +1001,7 @@ class Worker {
         toggleExitIp = std::exchange(shared.pendingToggleExitIp, false);
         toggleDelayDetails = std::exchange(shared.pendingToggleDelayDetails, false);
         toggleRouteDetails = std::exchange(shared.pendingToggleRouteDetails, false);
+        pageSizes = std::exchange(shared.pendingPageSizes, {});
         connectAtStartup = std::exchange(shared.pendingConnectAtStartup, std::nullopt);
         updates = std::exchange(shared.pendingUpdates, std::nullopt);
         updateQuiet = std::exchange(shared.pendingUpdateQuiet, std::nullopt);
@@ -1128,6 +1153,12 @@ class Worker {
       }
       if (toggleRouteDetails) {
         settings_.routeDetailed = !settings_.routeDetailed;
+        Save();
+      }
+      if (!pageSizes.empty()) {
+        for (const auto& [page, size] : pageSizes) {
+          SetPageSize(settings_, page, size);
+        }
         Save();
       }
       if (connectAtStartup && *connectAtStartup != settings_.connectAtStartup) {
@@ -3862,6 +3893,7 @@ class Worker {
       v.hideExitIp = settings_.hideExitIp;
       v.delaysDetailed = settings_.delaysDetailed;
       v.routeDetailed = settings_.routeDetailed;
+      v.pageSizes = PageSizes(settings_);
       v.connectAtStartup = settings_.connectAtStartup;
       v.routingMore = settings_.routingMore;
       v.lockedOut = LockedOut();
@@ -5647,6 +5679,16 @@ void RequestToggleRouteDetails() {
   Wake();
 }
 
+// The window's size the user gave a page (the window's drag, its double click's reset: 0s).
+void RequestPageSize(UiPage page, sovereign::tray::UiPageSize size) {
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    shared.pendingPageSizes.emplace_back(page, size);
+  }
+  Wake();
+}
+
 sovereign::tray::Updater* g_updater = nullptr;  // the UI thread's; the updater has its own
 // What the updater does unasked: the UI thread's copy of tray.json's, which
 // the worker keeps (pendingUpdates) - a pick acts at once, before it's saved.
@@ -6281,6 +6323,7 @@ UiContent ContentFrom(const View& v) {
   c.hideExitIp = v.hideExitIp;
   c.delaysDetailed = v.delaysDetailed;
   c.routeDetailed = v.routeDetailed;
+  c.pageSizes = v.pageSizes;
   c.connectAtStartup = v.connectAtStartup;
   c.routingMore = v.routingMore;
   c.lockedOut = v.lockedOut;
@@ -8533,6 +8576,11 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     case UiCommand::ToggleRouteDetails:
       RequestToggleRouteDetails();
+      break;
+    case UiCommand::SetPageSize:
+      if (args.index >= 0 && std::cmp_less(args.index, sovereign::tray::kUiPages)) {
+        RequestPageSize(static_cast<UiPage>(args.index), args.size);
+      }
       break;
     case UiCommand::TestDelays:
       RequestUrlTest();

@@ -102,6 +102,33 @@ void TestUpdates(const fs::path& data) {
   fs::remove_all(data, ec);
 }
 
+// The window's sizes the user gave pages: kept by name through a save; what no window can
+// be (a negative, a hundred thousand, text) is the page's own, a page with none isn't kept.
+void TestPageSizes(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  CHECK(LoadSettings().pageSizes.empty());
+  Write(data / "tray.json",
+        R"({"pageSizes":{"logs":{"width":900,"height":0},"settings":{"height":1000},)"
+        R"("routing":{"width":-5,"height":100000},"servers":{"width":"wide"},"config":7}})");
+  {
+    TraySettings s = LoadSettings();
+    CHECK(s.pageSizes.size() == 2);
+    for (const auto& [name, size] : s.pageSizes) {
+      CHECK((name == "logs" && size.width == 900 && size.height == 0) ||
+            (name == "settings" && size.width == 0 && size.height == 1000));
+    }
+    s.pageSizes.emplace_back("servers", TraySettings::PageSize{500, 700});
+    SaveSettings(s);
+  }
+  const TraySettings s = LoadSettings();
+  CHECK(s.pageSizes.size() == 3);
+  CHECK(std::ranges::any_of(s.pageSizes, [](const auto& p) {
+    return p.first == "servers" && p.second.width == 500 && p.second.height == 700;
+  }));
+  fs::remove_all(data, ec);
+}
+
 void TestMigration(const fs::path& data) {
   Write(data / "tray.json",
         R"({"wantOn":true,"subscriptionUrl":"https://sub.example.com/s?token=x","lastRefresh":1790770050,)"
@@ -460,6 +487,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     const fs::path data = root / "Sovereign";
     TestKillSwitchDefault(data);
     TestUpdates(data);
+    TestPageSizes(data);
     TestMigration(data);
     TestFrom043(data);
     TestRelay(data);

@@ -458,6 +458,24 @@ TraySettings LoadSettings() {
   if (const auto v = json.find("routingMore"); v != json.end() && v->is_boolean()) {
     settings.routingMore = v->get<bool>();
   }
+  if (const auto v = json.find("pageSizes"); v != json.end() && v->is_object()) {
+    for (const auto& [name, size] : v->items()) {
+      if (!size.is_object()) {
+        continue;
+      }
+      // DIPs a window can have: a broken file doesn't open one off every screen.
+      const auto dip = [&size](const char* key) {
+        const auto it = size.find(key);
+        const int n = it != size.end() && it->is_number_integer() ? it->get<int>() : 0;
+        return n >= 200 && n <= 10000 ? n : 0;
+      };
+      const TraySettings::PageSize page{dip("width"), dip("height")};
+      if ((page.width != 0 || page.height != 0) &&
+          std::ranges::none_of(settings.pageSizes, [&name](const auto& p) { return p.first == name; })) {
+        settings.pageSizes.emplace_back(name, page);
+      }
+    }
+  }
   if (const auto v = json.find("updates"); v != json.end() && v->is_string()) {
     settings.updates = ParseUpdateMode(v->get<std::string>());
   }
@@ -602,6 +620,12 @@ void SaveSettings(const TraySettings& settings) {
   json["serversByDelay"] = settings.serversByDelay;
   json["connectAtStartup"] = settings.connectAtStartup;
   json["routingMore"] = settings.routingMore;
+  if (!settings.pageSizes.empty()) {
+    json["pageSizes"] = nlohmann::json::object();
+    for (const auto& [name, size] : settings.pageSizes) {
+      json["pageSizes"][name] = {{"width", size.width}, {"height", size.height}};
+    }
+  }
   json["updates"] = std::string(UpdateModeName(settings.updates));
   json["updateQuietMinutes"] = settings.updateQuietMinutes;
   json["logLevel"] = settings.logLevel;

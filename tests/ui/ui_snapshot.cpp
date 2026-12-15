@@ -1324,13 +1324,15 @@ int ConfigTest(HINSTANCE instance, const wchar_t* shots) {
     ++commands;
   });
   window.Update(SampleContent());
-  // Long and wide enough for both scroll bars.
+  // Long and wide enough for both scroll bars: the window grows to its lines (Fit) up to two thirds of the
+  // screen's width and its whole height, so past both on any screen.
   std::wstring config = L"{\n  \"log\": {\"level\": \"info\"},\n  \"outbounds\": [\n";
-  for (int i = 1; i <= 40; ++i) {
+  const std::wstring path(480, L'a');
+  for (int i = 1; i <= 160; ++i) {
     config += std::format(L"    {{\"type\": \"vless\", \"tag\": \"Сервер {0}\", \"server\": \"203.0.113.{0}\", "
                           L"\"server_port\": 443, \"uuid\": \"00000000-0000-4000-8000-{0:012}\", "
-                          L"\"flow\": \"xtls-rprx-vision\"}},\n",
-                          i);
+                          L"\"flow\": \"xtls-rprx-vision\", \"transport\": {{\"type\": \"ws\", \"path\": \"/{1}\"}}}},\n",
+                          i, path);
   }
   config += L"    {\"type\": \"direct\", \"tag\": \"direct\"}\n  ]\n}";
   window.EditConfig(0, config, {}, /*asChange=*/false);

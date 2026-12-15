@@ -83,6 +83,7 @@ struct ServerLook {
   std::vector<Listener> listening;
   std::vector<int> sshPorts;
   std::string singbox;      // its version; empty: none
+  std::string singboxCustom;  // "mieru": a build with Mieru; "nodeb": not the package's; empty: the official package
   std::vector<std::string> foreign;  // sing-box inbounds not packetlab's: "shadowsocks:8080"
   std::string ufw;          // "none", "inactive", "active"
   int ufwRules = 0;
@@ -151,6 +152,12 @@ std::string ServerNames(std::string_view outbounds);
 
 // The packetlab commit the install puts on the server (and its first 7 for the page).
 std::string_view PacketlabRef();
+
+// The sing-box version the client has, the one the install brings the server's up to ("1.14.9").
+std::string_view CoreVersion();
+// Is the server's sing-box `server` older than `client`? "1.14.8" < "1.14.9", "1.15.0-beta.1" < "1.15.0";
+// one that isn't a version: no (left as it is).
+bool CoreOlder(std::string_view server, std::string_view client);
 
 // The script that looks (nothing changed but apt's lists): "key=value" lines, "@@look end" last.
 std::string_view LookScript();

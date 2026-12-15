@@ -19,6 +19,14 @@ namespace {
 // modules come from the same one, and its `packetlab state` (62f9410 has it) the look reads.
 constexpr std::string_view kRef = "4212b032703a8dfab250876c7abe78af19692f1b";
 
+// The server's sing-box is brought up to the client's own (tools/codegen/sing-box.version): one core
+// on both ends. packetlab's install.sh puts GitHub's latest on a server without one and never touches
+// one that's there, so an old server stays old - since 15.12.2026 the client offers the update.
+#ifndef SOVEREIGN_SINGBOX_VERSION
+#error "SOVEREIGN_SINGBOX_VERSION: src/tray/CMakeLists.txt sets it from tools/codegen/sing-box.version"
+#endif
+constexpr std::string_view kCore = SOVEREIGN_SINGBOX_VERSION;
+
 // The packetlab modules the page offers. REALITY, Hysteria2 and AnyTLS + REALITY are what the client
 // takes (one UDP way, TCP ones beside it for a network that filters UDP); MTProxy is a link for
 // Telegram, outside the VPN. ShadowTLS isn't offered: "Серверы" can't hold its detour. The port is
@@ -82,6 +90,27 @@ std::string_view NextWord(std::string_view& rest, char separator = ' ') {
   const std::string_view word = rest.substr(0, at);
   rest = at == std::string_view::npos ? std::string_view() : rest.substr(at + 1);
   return word;
+}
+
+// "1.14.9", "1.15.0-beta.1": the three numbers and whether it's a pre-release; `ok` false otherwise.
+struct CoreNumber {
+  std::array<int, 3> part{};
+  bool pre = false;
+  bool ok = false;
+};
+
+CoreNumber ParseCore(std::string_view text) {
+  CoreNumber number;
+  const std::size_t tail = text.find_first_of("-+");
+  std::string_view rest = text.substr(0, tail);
+  number.pre = tail != std::string_view::npos && text[tail] == '-';
+  for (int& part : number.part) {
+    if (rest.empty() || !ToNumber(NextWord(rest, '.'), part)) {
+      return number;
+    }
+  }
+  number.ok = rest.empty();
+  return number;
 }
 
 template <typename Each>
@@ -292,6 +321,16 @@ look() {
   echo "sshports=$( { sshd -T | awk '$1 == "port" {print $2}'; ss -H -ltnp | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}'; systemctl show -p Listen ssh.socket | grep -o '[0-9]* (Stream)' | cut -d' ' -f1; } | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')"
   if command -v sing-box >/dev/null; then
     echo "singbox=$(sing-box version | awk 'NR == 1 {print $3}')"
+    # Not the official package's: a build with Mieru (it knows the inbound, the official one doesn't),
+    # or one put by hand - the client won't swap either for the package.
+    t="$(mktemp)"
+    printf '%s' '{"inbounds":[{"type":"mieru","tag":"t","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"t","password":"t"}]}]}' >"$t"
+    if sing-box check -c "$t" >/dev/null; then
+      echo "sbcustom=mieru"
+    elif [ "$(command -v sing-box)" != /usr/bin/sing-box ] || ! dpkg -s sing-box >/dev/null; then
+      echo "sbcustom=nodeb"
+    fi
+    rm -f "$t"
     python3 -c 'import json; d = json.load(open("/etc/sing-box/config.json")); print("foreign=" + " ".join("%s:%s" % (i.get("type"), i.get("listen_port")) for i in d.get("inbounds", []) if not i.get("tag")))'
   fi
   if ! command -v ufw >/dev/null; then
@@ -340,7 +379,8 @@ addkey </dev/null || echo "@@key failed"
 )sh";
 
 // The install, version 3: packetlab from one commit (install.sh with PL_REF, no domain, no
-// questions - there is no terminal over ssh), then each protocol the user picked, one by one, then
+// questions - there is no terminal over ssh), sing-box up to the client's own when asked (core), then
+// each protocol the user picked, one by one, then
 // its own `packetlab outbounds` - the client's side, the server field made the address the client
 // dials. Every step says itself ("@@sov step <key>"), and between two steps the script looks for
 // the client's stop (a file a second ssh puts). packetlab with a domain already there is left as
@@ -356,6 +396,8 @@ MODS="${SOV_MODS:-}"
 DROP="${SOV_DROP:-}"
 SNI="${SOV_SNI:-}"
 SNI_NET="${SOV_SNI_NET:-}"
+CORE="${SOV_CORE:-}"
+CORE_DIR=/var/lib/sovereign/core
 RAW="https://raw.githubusercontent.com/sovereignbrains-usa/packetlab/$REF"
 STOP=/run/sovereign-install.stop
 key=check
@@ -454,7 +496,158 @@ with open(path, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2, ensure_ascii=False)
 PY
 }
+)sh"
+                                    // MSVC takes one literal up to 16 KB (C2026): the script goes on in the next.
+                                    R"sh(
+sbver() { "${1:-sing-box}" version 2>/dev/null | awk 'NR == 1 {print $3}'; }
 
+# sing-box itself up to the client's version (SOV_CORE): the official .deb from GitHub, held to the
+# sha256 GitHub gives for it, the server's config checked by the new binary before anything changes.
+# The swap and the restart run apart from this ssh (systemd-run): the restart cuts the VPN through
+# this server for a few seconds, this ssh too if it goes that way, and the swap must end either way -
+# a new one that doesn't come up as the old one did (active, the same ports) is put back. "Повторить"
+# finds it done ("from" and "result" stay) or still going, and waits. Only the official package is
+# swapped: a build with Mieru or one put by hand is left as it is.
+core() {
+  if systemctl is-active -q sovereign-core 2>/dev/null; then
+    echo "sing-box: the update begun before still goes"
+  else
+    have="$(sbver)"
+    if [ -z "$have" ]; then
+      say skip core "sing-box не стоит"
+      return 0
+    fi
+    if [ "$have" = "$CORE" ]; then
+      if [ "$(cat "$CORE_DIR/result" 2>/dev/null)" = ok ] && [ -n "$(find "$CORE_DIR/result" -mmin -60 2>/dev/null)" ]; then
+        say ok core "$(cat "$CORE_DIR/from" 2>/dev/null) → $CORE"
+      else
+        say skip core "уже $CORE"
+      fi
+      return 0
+    fi
+    if dpkg --compare-versions "$have" gt "$CORE" 2>/dev/null; then
+      say skip core "на сервере новее: $have"
+      return 0
+    fi
+    printf '%s' '{"inbounds":[{"type":"mieru","tag":"t","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"t","password":"t"}]}]}' >"$work/mieru.json"
+    if sing-box check -c "$work/mieru.json" >/dev/null 2>&1; then
+      say skip core "sing-box $have собран с Mieru — не трогаю"
+      return 0
+    fi
+    if [ "$(command -v sing-box)" != /usr/bin/sing-box ] || ! dpkg -s sing-box >/dev/null 2>&1; then
+      say skip core "sing-box $have поставлен не пакетом — не трогаю"
+      return 0
+    fi
+    command -v curl >/dev/null 2>&1 || { say warn core "нет curl, нечем скачать"; return 0; }
+    free="$(df -Pm /var/lib | awk 'NR == 2 {print $4}')"
+    [ "${free:-0}" -ge 400 ] 2>/dev/null || { say warn core "на диске меньше 400 МБ"; return 0; }
+    rm -rf "$CORE_DIR"
+    mkdir -p "$CORE_DIR" && chmod 700 "$CORE_DIR" || { say warn core "не создать $CORE_DIR"; return 0; }
+    printf '%s\n' "$have" >"$CORE_DIR/from"
+    name="sing-box_${CORE}_linux_amd64.deb"
+    echo "sing-box $have -> $CORE: $name"
+    curl -fsSL --retry 3 -o "$CORE_DIR/sing-box.deb" "https://github.com/SagerNet/sing-box/releases/download/v$CORE/$name" ||
+      { say warn core "$name не скачался с GitHub"; return 0; }
+    want="$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$CORE" 2>/dev/null |
+      python3 -c 'import json, sys; print(next((a.get("digest") or "" for a in json.load(sys.stdin).get("assets", []) if a.get("name") == sys.argv[1]), ""))' "$name" 2>/dev/null)"
+    got="sha256:$(sha256sum "$CORE_DIR/sing-box.deb" | cut -d' ' -f1)"
+    case "$want" in
+      sha256:*) [ "$want" = "$got" ] || { say warn core "$name не совпал с суммой на GitHub"; return 0; } ;;
+      *) echo "no sha256 for $name from GitHub's API: HTTPS alone" ;;
+    esac
+    mkdir "$CORE_DIR/x" && dpkg-deb -x "$CORE_DIR/sing-box.deb" "$CORE_DIR/x" ||
+      { say warn core "$name не распаковался"; return 0; }
+    [ "$(sbver "$CORE_DIR/x/usr/bin/sing-box")" = "$CORE" ] || { say warn core "в $name не sing-box $CORE"; return 0; }
+    if ! "$CORE_DIR/x/usr/bin/sing-box" -D /var/lib/sing-box -C /etc/sing-box check >"$CORE_DIR/check" 2>&1; then
+      say warn core "новый не принимает конфиг сервера: $(head -n2 "$CORE_DIR/check" | tr '\n' ' ' | cut -c1-200)"
+      return 0
+    fi
+    rm -rf "$CORE_DIR/x"
+    cp -p /usr/bin/sing-box "$CORE_DIR/sing-box.old" || { say warn core "копию прежнего не сделать"; return 0; }
+    cat >"$CORE_DIR/swap.sh" <<'SWAP'
+#!/bin/sh
+# Sovereign, apart from its install's ssh: sing-box's package in, the service restarted, the old
+# binary back if the new one doesn't come up as the old one did. The end goes into "result".
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+d="$(dirname "$0")"
+exec >>"$d/log" 2>&1 </dev/null
+# "As the old one did": active, listening on its inbounds' ports. Only those: ss -l shows sing-box's
+# own UDP sockets out too, on ports of the moment (10240-65535 after packetlab's tuning).
+want="$(python3 -c 'import glob, json
+p = set()
+for f in glob.glob("/etc/sing-box/*.json"):
+    try:
+        p.update(str(i["listen_port"]) for i in json.load(open(f)).get("inbounds") or [] if isinstance(i.get("listen_port"), int))
+    except Exception:
+        pass
+print(" ".join(sorted(p)))' 2>/dev/null)"
+ports() {
+  ss -H -lntup | awk -v w=" $want " '/"sing-box"/ {p = $5; sub(/.*:/, "", p); if (index(w, " " p " ")) print $1, $5}' |
+    sort -u
+}
+before="$(ports)"
+echo "listening before: $(echo $before)"
+said() { journalctl -u sing-box -n 2 --no-pager -o cat 2>/dev/null | tr '\n' ' ' | cut -c1-200; }
+end() {
+  rm -f "$d/sing-box.deb"
+  case "$*" in lost*) ;; *) rm -f "$d/sing-box.old" ;; esac  # lost: the old binary kept for a hand
+  printf '%s\n' "$*" >"$d/result.new"
+  mv -f "$d/result.new" "$d/result"
+  exit 0
+}
+up() {
+  i=0
+  while [ "$i" -lt 20 ]; do
+    sleep 1
+    i=$((i + 1))
+    systemctl is-active -q sing-box && { [ -z "$before" ] || [ "$(ports)" = "$before" ]; } && return 0
+  done
+  return 1
+}
+back() {
+  echo "the old sing-box back: $1"
+  { cp -p "$d/sing-box.old" /usr/bin/sing-box.sovereign && mv -f /usr/bin/sing-box.sovereign /usr/bin/sing-box; } ||
+    end "lost $1, и прежний sing-box не вернуть"
+  systemctl restart sing-box
+  up || end "lost $1; прежний вернул, но и он не поднялся: $(said)"
+  end "back $1"
+}
+echo "installing $(basename "$1")"
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=120 \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$1" || back "пакет не встал"
+systemctl restart sing-box || back "sing-box не перезапустился: $(said)"
+up || back "новый не поднялся как прежний: $(said)"
+echo "sing-box $(sing-box version | awk 'NR == 1 {print $3}') is up"
+end ok
+SWAP
+    systemctl reset-failed sovereign-core >/dev/null 2>&1
+    systemd-run --quiet --unit=sovereign-core --collect /bin/sh "$CORE_DIR/swap.sh" "$CORE_DIR/sing-box.deb" ||
+      { say warn core "systemd-run не запустил обновление"; return 0; }
+    echo "sing-box restarts in a moment: the VPN through this server drops for a few seconds"
+  fi
+  n=0
+  i=0
+  while [ ! -f "$CORE_DIR/result" ] && [ "$i" -lt 180 ]; do
+    sleep 1
+    i=$((i + 1))
+    if [ -f "$CORE_DIR/log" ]; then
+      m="$(wc -l <"$CORE_DIR/log")"
+      [ "$m" -le "$n" ] || sed -n "$((n + 1)),${m}p" "$CORE_DIR/log"
+      n=$m
+    fi
+  done
+  [ ! -f "$CORE_DIR/log" ] || sed -n "$((n + 1)),\$p" "$CORE_DIR/log"
+  [ -f "$CORE_DIR/result" ] || fail "sing-box обновляется дольше трёх минут: смотри journalctl -u sovereign-core"
+  r="$(cat "$CORE_DIR/result")"
+  from="$(cat "$CORE_DIR/from" 2>/dev/null)"
+  case "$r" in
+    ok) say ok core "$from → $CORE" ;;
+    back\ *) say warn core "вернул $from — ${r#back }" ;;
+    *) fail "sing-box не работает: ${r#lost }" ;;
+  esac
+}
+)sh"
+                                    R"sh(
 main() {
   rm -f "$STOP"
   go check
@@ -468,6 +661,7 @@ main() {
   command -v ss >/dev/null 2>&1 || fail "Нет ss (пакет iproute2)"
   case "$MODS,$DROP" in *[!a-z0-9,-]*) fail "Список протоколов не разобрать" ;; esac
   case "$SNI$SNI_NET" in *[!a-z0-9./,-]*) fail "Список сайтов для REALITY не разобрать" ;; esac
+  case "$CORE" in *[!a-z0-9.-]*) fail "Версию sing-box не разобрать" ;; esac
   [ -n "$MODS" ] || fail "Не выбран ни один протокол"
   t="$(ss -H -ltnp 'sport = :443' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx haproxy | head -n1)"
   [ -z "$t" ] || fail "Порт 443/TCP занят программой $t: на нём будет haproxy packetlab — освободи порт"
@@ -503,6 +697,11 @@ main() {
   command -v packetlab >/dev/null 2>&1 || fail "packetlab не встал: команды packetlab нет"
   packetlab state >/dev/null 2>&1 </dev/null ||
     fail "packetlab на сервере старый, без команды state: обнови его (install.sh) и повтори"
+
+  if [ -n "$CORE" ]; then
+    go core
+    core
+  fi
 
   for m in $(printf '%s' "$DROP" | tr ',' ' '); do
     go "drop:$m"
@@ -672,6 +871,17 @@ std::string ServerNames(std::string_view outbounds) {
 
 std::string_view PacketlabRef() { return kRef; }
 
+std::string_view CoreVersion() { return kCore; }
+
+bool CoreOlder(std::string_view server, std::string_view client) {
+  const CoreNumber have = ParseCore(server);
+  const CoreNumber want = ParseCore(client);
+  if (!have.ok || !want.ok) {
+    return false;
+  }
+  return have.part != want.part ? have.part < want.part : have.pre && !want.pre;
+}
+
 // A checkout with CRLF (git's autocrlf on Windows) would put a CR at the end of every line of the
 // raw strings - and sh reads "fi\r" as a word, not "fi". The scripts go out with LF whatever the checkout.
 std::string_view LookScript() {
@@ -780,6 +990,8 @@ ServerLook ParseLook(std::string_view output) {
       }
     } else if (key == "singbox") {
       look.singbox = std::string(value.substr(0, 32));
+    } else if (key == "sbcustom") {
+      look.singboxCustom = std::string(value.substr(0, 16));
     } else if (key == "foreign") {
       while (!value.empty()) {
         const std::string_view inbound = NextWord(value);
@@ -910,17 +1122,23 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
         "на нём будет haproxy packetlab — освободи порт и войди снова · " + sshLine);
   }
 
-  // sing-box and what's in it that isn't packetlab's.
+  // sing-box and what's in it that isn't packetlab's; older than the client's: it can be brought up.
+  const std::string core = look.singboxCustom == "mieru" ? std::string(" · сборка с Mieru")
+                           : CoreOlder(look.singbox, kCore) && look.singboxCustom.empty()
+                               ? " · в клиенте новее, " + std::string(kCore) + ": можно обновить"
+                               : std::string();
   if (look.singbox.empty()) {
     add(OwnMark::Info, "sing-box не стоит", "поставлю свежий с GitHub SagerNet");
   } else if (!look.foreign.empty()) {
     add(OwnMark::Warn, "Уже стоит sing-box " + look.singbox,
         ForeignText(look.foreign) +
             (KeepMode(look) ? std::string(": packetlab с доменом, не трогаю")
-                            : std::string(": установщик уберёт из конфига, копия останется рядом")));
+                            : std::string(": установщик уберёт из конфига, копия останется рядом")) +
+            core);
   } else {
     add(OwnMark::Info, "Уже стоит sing-box " + look.singbox,
-        look.packetlab ? "его ставил packetlab" : "чужих инбаундов нет, оставлю как есть");
+        (look.packetlab ? std::string("его ставил packetlab") : std::string("чужих инбаундов нет, конфиг оставлю как есть")) +
+            core);
   }
 
   // The firewall.
@@ -1011,6 +1229,23 @@ std::vector<OwnChoice> PlanChoices(const ServerLook& look) {
   }
 
   const bool keep = KeepMode(look);
+  // sing-box itself up to the client's: only the official package, never down. Even with packetlab's
+  // domain - its config stays as it is, and the new binary checks it before the swap.
+  if (!look.singbox.empty()) {
+    OwnChoice core;
+    core.key = "core";
+    core.name = "Обновить sing-box до " + std::string(kCore);
+    core.server = true;
+    core.detail = "сейчас " + look.singbox + " · новый сперва проверит конфиг сервера, не поднимется — вернётся прежний";
+    core.can = look.singboxCustom.empty() && CoreOlder(look.singbox, kCore);
+    core.why = look.singboxCustom == "mieru"   ? "sing-box " + look.singbox + " собран с Mieru: не трогаю"
+               : !look.singboxCustom.empty() ? "sing-box " + look.singbox + " поставлен не пакетом: не трогаю"
+               : look.singbox == kCore       ? "на сервере " + look.singbox + ", как в клиенте"
+                                             : "на сервере " + look.singbox + ", не старше клиентского " + std::string(kCore);
+    core.on = core.can;
+    choices.push_back(std::move(core));
+  }
+
   OwnChoice upgrade;
   upgrade.key = "upgrade";
   upgrade.name = "Обновить систему";
@@ -1084,11 +1319,17 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
   if (ChoiceOn(choices, "firewall") && look.ufw == "active" && look.ufwRules > 0) {
     parts.push_back("Правила ufw сбросятся.");
   }
+  if (ChoiceOn(choices, "core")) {
+    parts.push_back("sing-box перезапустится: VPN через этот сервер прервётся на несколько секунд.");
+  }
   if (!ChoiceOn(choices, "firewall") && !keep) {
     parts.push_back(look.ufw == "active" ? "В ufw добавятся SSH, 443/TCP и порты протоколов, остальное как есть."
                                          : "Firewall останется выключенным.");
   }
   std::int64_t seconds = keep ? 0 : look.packetlab ? 60 : 150;
+  if (ChoiceOn(choices, "core")) {
+    seconds += 40;
+  }
   if (ChoiceOn(choices, "upgrade")) {
     seconds += look.upgrades > 0 ? std::min<std::int64_t>(600, 30 + 3 * static_cast<std::int64_t>(look.upgrades)) : 120;
   }
@@ -1146,6 +1387,9 @@ std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const Serv
     add("fetch", "Скачиваю packetlab " + std::string(kRef.substr(0, 7)));
     add("base", ChoiceOn(choices, "upgrade") ? "Система, sing-box, haproxy, firewall" : "sing-box, haproxy, firewall");
   }
+  if (ChoiceOn(choices, "core")) {
+    add("core", "sing-box " + look.singbox + " → " + std::string(kCore));
+  }
   for (const OwnChoice& choice : choices) {
     if (!choice.server && choice.installed && !choice.on) {
       add("drop:" + choice.key, "Убираю " + choice.name);
@@ -1185,9 +1429,10 @@ std::string InstallLine(const OwnServer& server, const std::vector<OwnChoice>& c
   if (std::none_of(mods.begin(), mods.end(), [](const std::string& id) { return ClientModule(id); })) {
     return {};
   }
-  return std::format("ADDR={} SOV_MODS={} SOV_DROP={} SOV_UPGRADE={} SOV_UFW={} SOV_TUNE={} sh -s", server.host,
-                     Join(mods, ","), Join(drop, ","), ChoiceOn(choices, "upgrade") ? 1 : 0,
-                     ChoiceOn(choices, "firewall") ? "reset" : "keep", ChoiceOn(choices, "tune") ? 1 : 0);
+  return std::format("ADDR={} SOV_MODS={} SOV_DROP={} SOV_UPGRADE={} SOV_UFW={} SOV_TUNE={} SOV_CORE={} sh -s",
+                     server.host, Join(mods, ","), Join(drop, ","), ChoiceOn(choices, "upgrade") ? 1 : 0,
+                     ChoiceOn(choices, "firewall") ? "reset" : "keep", ChoiceOn(choices, "tune") ? 1 : 0,
+                     ChoiceOn(choices, "core") ? kCore : std::string_view());
 }
 
 std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_view raw, std::int64_t now) {
@@ -1332,7 +1577,14 @@ void FinishInstall(OwnFlow& flow, std::int64_t now) {
   flow.endedAt = now;
   CloseRunning(flow, OwnMark::Ok, now);
   for (const OwnStep& step : flow.steps) {
-    if (step.key.starts_with("drop:")) {
+    if (step.key == "core") {
+      // "1.14.8 → 1.14.9"; a warned one: what kept it, the old one running.
+      if (step.mark == OwnMark::Ok) {
+        flow.changes.push_back("sing-box обновлён" + (step.detail.empty() ? std::string() : ": " + step.detail));
+      } else if (step.mark == OwnMark::Warn) {
+        flow.changes.push_back("! sing-box не обновлён" + (step.detail.empty() ? std::string() : ": " + step.detail));
+      }
+    } else if (step.key.starts_with("drop:")) {
       if (step.mark == OwnMark::Ok) {
         flow.changes.push_back("убран " + NameOf(flow.look, step.key.substr(5)));
       }

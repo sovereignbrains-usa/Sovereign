@@ -170,11 +170,12 @@ void TestPlan() {
                                                                       "anytls-reality", "verify", "config"}));
   CHECK(NeedsSni(choices, fresh) == 2);  // VLESS and AnyTLS over REALITY, both new
   CHECK(InstallLine(Server(), choices) ==
-        "ADDR=203.0.113.7 SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 sh -s");
+        "ADDR=203.0.113.7 SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 "
+        "SOV_CORE= sh -s");
   // The sites the client found go in front of the line, only names that are names.
   CHECK(WithSni(InstallLine(Server(), choices), {"shop.example.com", "www.cafe.example"}, "203.0.113.7/22") ==
         "SOV_SNI=shop.example.com,www.cafe.example SOV_SNI_NET=203.0.113.7/22 ADDR=203.0.113.7 "
-        "SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 sh -s");
+        "SOV_MODS=reality,hy2,anytls-reality SOV_DROP= SOV_UPGRADE=1 SOV_UFW=reset SOV_TUNE=1 SOV_CORE= sh -s");
   CHECK(WithSni("sh -s", {"a.example", "bad name", "a.example", "x;reboot", "B.example", "b.example"}, "") ==
         "SOV_SNI=a.example,b.example sh -s");
   // A network that isn't an address and /22: left out, the sites still go.
@@ -252,6 +253,91 @@ void TestPlan() {
   const std::vector<std::string> keptSteps = Keys(PlanSteps(kept, domain));
   CHECK(std::find(keptSteps.begin(), keptSteps.end(), "fetch") == keptSteps.end());
   CHECK(std::find(keptSteps.begin(), keptSteps.end(), "base") == keptSteps.end());
+}
+
+// sing-box on the server brought up to the client's own (SOV_CORE): when, when not, what it says.
+void TestCore() {
+  CHECK(CoreOlder("1.14.8", "1.14.9") && CoreOlder("1.9.9", "1.10.0") && CoreOlder("1.14.9", "2.0.0"));
+  CHECK(!CoreOlder("1.14.9", "1.14.9") && !CoreOlder("1.14.10", "1.14.9") && !CoreOlder("1.15.0", "1.14.9"));
+  CHECK(CoreOlder("1.15.0-beta.1", "1.15.0") && !CoreOlder("1.15.0", "1.15.0-beta.1"));
+  CHECK(!CoreOlder("1.15.0-beta.1", "1.15.0-beta.2"));  // two betas: not told apart, left alone
+  CHECK(CoreOlder("1.14.8+custom", "1.14.9"));
+  for (const std::string_view bad : {"", "1.14", "1.14.x", "v1.14.8", "1.14.8.1", "garbage", "1..9"}) {
+    CHECK(!CoreOlder(bad, "1.14.9") && !CoreOlder("1.14.9", bad));
+  }
+  const std::string core(CoreVersion());
+  CHECK(std::count(core.begin(), core.end(), '.') == 2 && !core.starts_with("v"));
+  CHECK(CoreOlder("0.0.1", core) && !CoreOlder(core, core));
+
+  // An older official package: on by default, its step after the base one, the line carries the version.
+  const ServerLook old = ParseLook("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nsingbox=1.0.0\npacketlab=1\n"
+                                   "pl=reality\tup\t1\t8443/tcp\tVLESS + REALITY\n@@look end\n");
+  CHECK(old.singbox == "1.0.0" && old.singboxCustom.empty());
+  std::vector<OwnChoice> choices = PlanChoices(old);
+  const OwnChoice& up = Choice(choices, "core");
+  CHECK(up.can && up.on && up.server && up.name == "Обновить sing-box до " + core);
+  CHECK(up.detail.starts_with("сейчас 1.0.0"));
+  const std::vector<std::string> steps = Keys(PlanSteps(choices, old));
+  const auto base = std::find(steps.begin(), steps.end(), "base");
+  CHECK(base != steps.end() && base + 1 != steps.end() && *(base + 1) == "core");
+  OwnFlow planned;
+  planned.steps = PlanSteps(choices, old);
+  CHECK(Step(planned, "core").name == "sing-box 1.0.0 → " + core);
+  CHECK(InstallLine(Server(), choices).find(" SOV_CORE=" + core + " sh -s") != std::string::npos);
+  CHECK(PlanNote(choices, old).find("прервётся на несколько секунд") != std::string::npos);
+  bool blocked = true;
+  const std::vector<OwnFact> facts = LookFacts(old, OwnFlow{}, blocked);
+  CHECK(std::any_of(facts.begin(), facts.end(), [&core](const OwnFact& f) {
+    return f.detail.find("в клиенте новее, " + core) != std::string::npos;
+  }));
+  Choice(choices, "core").on = false;  // turned off: no step, no version
+  CHECK(!HasStep(PlanSteps(choices, old), "core") && InstallLine(Server(), choices).find(" SOV_CORE= sh -s") != std::string::npos);
+  CHECK(PlanNote(choices, old).find("прервётся") == std::string::npos);
+
+  // The same as the client's, a build with Mieru, one not from the package: shown, can't.
+  const auto with = [](const std::string& lines) {
+    return ParseLook("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\n" + lines + "@@look end\n");
+  };
+  const std::vector<OwnChoice> same = PlanChoices(with("singbox=" + core + "\n"));
+  CHECK(!Choice(same, "core").can && !Choice(same, "core").on &&
+        Choice(same, "core").why == "на сервере " + core + ", как в клиенте");
+  const ServerLook mieruLook = with("singbox=1.0.0\nsbcustom=mieru\n");
+  CHECK(mieruLook.singboxCustom == "mieru");
+  const std::vector<OwnChoice> mieru = PlanChoices(mieruLook);
+  CHECK(!Choice(mieru, "core").can && !Choice(mieru, "core").on &&
+        Choice(mieru, "core").why.find("Mieru") != std::string::npos);
+  const std::vector<OwnChoice> byHand = PlanChoices(with("singbox=1.0.0\nsbcustom=nodeb\n"));
+  CHECK(!Choice(byHand, "core").can && Choice(byHand, "core").why.find("не пакетом") != std::string::npos);
+  const std::vector<OwnChoice> newer = PlanChoices(with("singbox=99.0.0\n"));
+  CHECK(!Choice(newer, "core").can && Choice(newer, "core").why.find("не старше") != std::string::npos);
+  const std::vector<OwnChoice> none = PlanChoices(with(""));
+  CHECK(std::none_of(none.begin(), none.end(), [](const OwnChoice& c) { return c.key == "core"; }));
+
+  // packetlab with a domain: the system left alone, sing-box still can be brought up.
+  const ServerLook domain = with("singbox=1.0.0\npacketlab=1\npldomain=vpn.example.org\n"
+                                 "pl=reality\tup\t1\t8443/tcp\tVLESS + REALITY\n");
+  const std::vector<OwnChoice> kept = PlanChoices(domain);
+  CHECK(Choice(kept, "core").on && !Choice(kept, "upgrade").can);
+  CHECK(Keys(PlanSteps(kept, domain)) == (std::vector<std::string>{"check", "core", "reality", "verify", "config"}));
+
+  // What the page keeps: brought up, or not and why (the old one runs on).
+  for (const bool fine : {true, false}) {
+    OwnFlow flow;
+    flow.stage = OwnStage::Installing;
+    flow.look = old;
+    flow.choices = PlanChoices(old);
+    flow.steps = PlanSteps(flow.choices, old);
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step core", 1000);
+    ReadInstallLine(reader, flow,
+                    fine ? "@@sov ok core 1.0.0 → " + core : "@@sov warn core новый не принимает конфиг сервера: x",
+                    1030);
+    ReadInstallLine(reader, flow, "@@sov done", 1040);
+    FinishInstall(flow, 1041);
+    const std::string said = fine ? "sing-box обновлён: 1.0.0 → " + core
+                                  : "! sing-box не обновлён: новый не принимает конфиг сервера: x";
+    CHECK(std::find(flow.changes.begin(), flow.changes.end(), said) != flow.changes.end());
+  }
 }
 
 OwnFlow Planned() {
@@ -525,6 +611,13 @@ void TestScripts() {
   CHECK(InstallScriptV3().find("\nREF=" + std::string(PacketlabRef()) + "\n") != std::string_view::npos);
   CHECK(InstalledProtocols() == (std::vector<std::string>{"packetlab", "script-" + std::to_string(kOwnScriptVersion)}));
   CHECK(PacketlabRef().size() >= 7);
+  // The swap: dpkg not asking about the config, out of the ssh session, the version from the line only.
+  const std::string_view install = InstallScriptV3();
+  CHECK(install.find("CORE=\"${SOV_CORE:-}\"") != std::string_view::npos);
+  CHECK(install.find("--force-confold") != std::string_view::npos);
+  CHECK(install.find("systemd-run --quiet --unit=sovereign-core") != std::string_view::npos);
+  CHECK(install.find("case \"$CORE\" in *[!a-z0-9.-]*)") != std::string_view::npos);
+  CHECK(look.find("sbcustom=mieru") != std::string_view::npos);
 }
 
 void TestScreens() {
@@ -618,6 +711,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestParseLook();
     TestLookFacts();
     TestPlan();
+    TestCore();
     TestInstallLines();
     TestInstallEnds();
     TestAuthLog();

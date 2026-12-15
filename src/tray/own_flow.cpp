@@ -17,12 +17,14 @@ namespace {
 
 // packetlab (github.com/sovereignbrains-usa/packetlab) from one commit: install.sh with PL_REF, so its
 // modules come from the same one, and its `packetlab state` (62f9410 has it) the look reads.
-constexpr std::string_view kRef = "62f9410fc1f36bbb3d7cb4eca95605b812c66eaa";
+constexpr std::string_view kRef = "4212b032703a8dfab250876c7abe78af19692f1b";
 
 // The packetlab modules the page offers. REALITY, Hysteria2 and AnyTLS + REALITY are what the client
 // takes (one UDP way, TCP ones beside it for a network that filters UDP); MTProxy is a link for
 // Telegram, outside the VPN. ShadowTLS isn't offered: "Серверы" can't hold its detour. The port is
-// the module's own (haproxy takes 443/TCP and hands the TCP ones over by SNI).
+// the module's own (haproxy takes 443/TCP and hands the TCP ones over by SNI). packetlab from 4212b03
+// has haproxy on a spare TCP port too (2053, install.sh), and a link per port: since 14.12.2026 a home
+// provider drops 443 to the server's address while 2053 goes through.
 struct ModuleInfo {
   std::string_view id;
   std::string_view name;
@@ -33,12 +35,14 @@ struct ModuleInfo {
   std::string_view ports;  // for the Done rows
 };
 constexpr std::array<ModuleInfo, 4> kModules{{
-    {"reality", "VLESS + REALITY", "tcp", 8443, true, "443/TCP · основной, выглядит как чужой сайт", "443/TCP"},
+    {"reality", "VLESS + REALITY", "tcp", 8443, true, "443/TCP и 2053/TCP · основной, выглядит как чужой сайт",
+     "443/TCP и 2053/TCP"},
     {"hy2", "Hysteria2", "udp", 9445, true, "9445/UDP и 20000–20100/UDP · быстрый, если UDP не режут",
      "9445/UDP · с перескоком 20000–20100/UDP"},
-    {"anytls-reality", "AnyTLS + REALITY", "tcp", 8448, true, "443/TCP · запасной, если режут первый", "443/TCP"},
-    {"telemt", "Telegram MTProxy", "tcp", 8450, false, "443/TCP · ссылка tg:// для Telegram, в VPN не входит",
-     "443/TCP · ссылка tg://"},
+    {"anytls-reality", "AnyTLS + REALITY", "tcp", 8448, true, "443/TCP и 2053/TCP · запасной, если режут первый",
+     "443/TCP и 2053/TCP"},
+    {"telemt", "Telegram MTProxy", "tcp", 8450, false,
+     "443/TCP и 2053/TCP · ссылки tg:// для Telegram, в VPN не входят", "443/TCP и 2053/TCP · ссылки tg://"},
 }};
 
 const ModuleInfo* FindModule(std::string_view id) {
@@ -346,7 +350,7 @@ constexpr std::string_view kInstall = R"sh(#!/bin/sh
 set -u
 exec 2>&1
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-REF=62f9410fc1f36bbb3d7cb4eca95605b812c66eaa
+REF=4212b032703a8dfab250876c7abe78af19692f1b
 ADDR="${ADDR:?}"
 MODS="${SOV_MODS:-}"
 DROP="${SOV_DROP:-}"
@@ -573,7 +577,8 @@ for o in every:
 with open(dst, "w", encoding="utf-8") as f:
     json.dump({"outbounds": keep}, f, ensure_ascii=False, indent=2)
 udp = [o["server_port"] for o in keep if o["type"] == "hysteria2" and o.get("server_port")]
-print(udp[0] if udp else 0, sum(o["type"] != "hysteria2" for o in keep), len(keep))
+tcp = sorted({int(o["server_port"]) for o in keep if o["type"] != "hysteria2" and o.get("server_port")})
+print(udp[0] if udp else 0, ",".join(map(str, tcp)) or "-", len(keep))
 PY
 )" || fail "Ответ packetlab не разобрать"
   set -- $got
@@ -582,9 +587,16 @@ PY
   if [ "$1" != 0 ]; then
     ss -H -lunp "sport = :$1" | grep -q '"sing-box"' || fail "Hysteria2 в конфиге, но sing-box не слушает $1/UDP"
   fi
-  if [ "$2" != 0 ]; then
-    ss -H -ltnp "sport = :443" | grep -q '"haproxy"' || fail "haproxy не слушает 443/TCP: REALITY и AnyTLS не дойдут"
-  fi
+  # Every TCP port the client will dial: 443 is haproxy's, and so is the spare one (2053); any
+  # other a module's own.
+  for p in $(printf '%s' "$2" | tr ',' ' '); do
+    [ "$p" != - ] || continue
+    if [ "$p" = 443 ]; then
+      ss -H -ltnp "sport = :443" | grep -q '"haproxy"' || fail "haproxy не слушает 443/TCP: REALITY и AnyTLS не дойдут"
+    else
+      ss -H -ltn "sport = :$p" | grep -q . || fail "В конфиге порт $p/TCP, но на сервере его никто не слушает"
+    fi
+  done
   go config
   say config
   cat "$work/client.json"
@@ -1384,6 +1396,17 @@ std::string ChangeFromBaseLine(std::string_view line) {
   }
   if (good && line == "haproxy поднят") {
     return "haproxy на 443/TCP";
+  }
+  // "✓ запасной порт 2053/tcp: тот же haproxy, …", "! запасной порт 2053/tcp не поставлен: <why>. Другой: …".
+  if (line.starts_with("запасной порт ")) {
+    const std::string port(Between(line, "запасной порт ", "/tcp"));
+    if (good) {
+      return "haproxy и на запасном " + port + "/TCP: REALITY и AnyTLS и через него, в ufw открыт";
+    }
+    if (mark == "! ") {
+      const std::string_view why = Between(line, "не поставлен", ". Другой");
+      return "! запасной порт " + port + "/TCP не поставлен" + std::string(why);
+    }
   }
   if (good && line.starts_with("убраны чужие инбаунды: ")) {
     return "из sing-box убраны " + std::string(Between(line, ": ", " (")) + " · копия /etc/sing-box/config.json.bak-*";

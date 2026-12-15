@@ -514,6 +514,15 @@ void TestScripts() {
   CHECK(ChangeFromBaseLine("✓ sing-box 1.12.4") == "поставлен sing-box 1.12.4");
   CHECK(ChangeFromBaseLine("✓ sing-box 1.12.4 уже стоит").empty());
   CHECK(ChangeFromBaseLine("просто строка").empty());
+  // packetlab's spare port (4212b03): set, or not and why.
+  CHECK(ChangeFromBaseLine("  ✓ запасной порт 2053/tcp: тот же haproxy, ссылки REALITY и AnyTLS и на него") ==
+        "haproxy и на запасном 2053/TCP: REALITY и AnyTLS и через него, в ufw открыт");
+  CHECK(ChangeFromBaseLine("  ! запасной порт 2053/tcp не поставлен: занят программой nginx. Другой: packetlab "
+                           "altport <порт>") == "! запасной порт 2053/TCP не поставлен: занят программой nginx");
+  CHECK(ChangeFromBaseLine("! запасной порт 2053/tcp не поставлен") == "! запасной порт 2053/TCP не поставлен");
+  CHECK(ChangeFromBaseLine("· запасной порт 2053/tcp").empty());
+  // The script installs the very packetlab the look compares with.
+  CHECK(InstallScriptV3().find("\nREF=" + std::string(PacketlabRef()) + "\n") != std::string_view::npos);
   CHECK(InstalledProtocols() == (std::vector<std::string>{"packetlab", "script-" + std::to_string(kOwnScriptVersion)}));
   CHECK(PacketlabRef().size() >= 7);
 }

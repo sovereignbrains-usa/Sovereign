@@ -360,6 +360,8 @@ struct Item {
   UiCommand command = UiCommand::Toggle;
   int index = 0;
   int sub = 0;  // a second index for the command: a server within a configuration
+  int target = -1;  // the command's index where it isn't `index`: a server's head (its figures a way's) that takes
+                    // the server's own auto; -1: `index`
   bool checked = false;
   bool enabled = true;
   bool warn = false;    // something's wrong with it (a ProfileRow's refresh failed)
@@ -2316,7 +2318,9 @@ class Painter {
                 L"«Подробно» (и когда имени не хватает места) — только те, что не открываются.\n\nВ карточке сервера — способы до него. "
                 L"Точка: зелёная — работает, жёлтая — с перебоями, красная — не проходит, серая — ещё не "
                 L"проверен. «сейчас» в рамке — трафик идёт через него, его выбрало Авто; «закреплён» — выбран "
-                L"тобой, Авто выключено. Щелчок по способу закрепляет его.\n\nСтолбцы: «Открытие» — сколько новый "
+                L"тобой, Авто выключено. Щелчок по способу закрепляет его. Щелчок по строке сервера (где у него "
+                L"несколько способов) закрепляет сервер, а способ выбирает Авто: перестанет работать — возьмёт "
+                L"другой способ этого же сервера, не другой сервер.\n\nСтолбцы: «Открытие» — сколько новый "
                 L"сайт ждёт первого ответа, по нему и порядок способов. С «Подробно» ещё два: «Игры» — насколько "
                 L"ровно идут UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его "
                 L"запускает «замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у "
@@ -2327,7 +2331,8 @@ class Painter {
                 L"цифры, в которых замер не уверен, бледнее, — и внизу «Без VPN»: твою линию напрямую, для "
                 L"сравнения (это не режим); «Авто» — берёт сервер с лучшей задержкой и стабильностью: с "
                 L"переставшего отвечать уходит сразу, а на просто более быстрый — когда тот заметно быстрее два "
-                L"замера подряд.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
+                L"замера подряд; нажать его, когда он включён, — остаться на нынешнем сервере, способ "
+                L"по-прежнему выберет Авто.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
                 L"постоянную."};
       case UiPage::Subscription:
         // Two tabs (12.11.2026): what services gave, and VPS of one's own.
@@ -2974,14 +2979,47 @@ class Painter {
       if (c.autoOption >= 0 && static_cast<std::size_t>(c.autoOption) < c.protocols.size()) {
         Item autoKey = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Авто",
                                           kGlyphLightning, UiCommand::SetProtocol, c.autoOption));
+        // Lit while Auto picks the server too (17.12.2026, his: "а если я хочу только на 1 сервере авто
+        // режим, а не из всех"): pressed then, it keeps the server it runs on and goes on picking that
+        // server's way (its own auto, AddHostAuto; a lone way is pinned); unlit, Auto picks both again.
         autoKey.checked = c.protocol == c.autoOption;
-        // What it does, not "самый быстрый": it weighs the latency and how steady a server is.
         const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
-        autoKey.tip = L"Авто: берёт сервер с лучшей задержкой и стабильностью и переключает, если он перестанет работать";
-        if (!c.autoServer.empty()) {
-          autoKey.tip += (idle ? L".\nВ прошлый раз — " : L".\nСейчас — ") + WayPlaceName(c, c.autoServer);
+        if (autoKey.checked) {
+          const auto at = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
+          const auto way = static_cast<std::size_t>(at - c.protocols.begin());
+          // What it does, not "самый быстрый": it weighs the latency and how steady a server is. One
+          // server alone: only its way is Auto's, and there's no server to keep.
+          const wchar_t* const picks = c.autoOneHost ? L"Авто выбирает способ" : L"Авто выбирает сервер и способ";
+          autoKey.tip = std::wstring(picks) + L": лучший по задержке и стабильности, и сменит его, если он "
+                                              L"перестанет работать";
+          if (at == c.protocols.end()) {
+            autoKey.action = ItemAction::Hint;  // nothing to keep yet
+            autoKey.tip += idle ? L".\nВыберет при включении VPN" : L".\nВыберет после первого замера";
+          } else if (c.autoOneHost) {
+            autoKey.action = ItemAction::Hint;
+            autoKey.tip = std::wstring(picks) + (idle ? L" — в прошлый раз " : L" — сейчас ") +
+                          WithoutFlagEmoji(OptionTitle(c, way)) +
+                          L": лучший по задержке и стабильности, и сменит его, если он перестанет работать";
+          } else {
+            const int own = HostAutoOf(c, way);
+            autoKey.index = own >= 0 ? own : static_cast<int>(way);
+            const std::wstring place = ServerPlace(c, way);
+            autoKey.tip = std::wstring(L"Авто выбирает сервер и способ — ") + (idle ? L"в прошлый раз " : L"сейчас ") +
+                          (place.empty() ? L"" : place + L", ") + WithoutFlagEmoji(OptionTitle(c, way)) +
+                          (own >= 0 ? std::wstring(L".\nНажми — останешься на этом сервере, способ по-прежнему "
+                                                   L"выберет Авто")
+                                    : std::wstring(L".\nНажми — закрепишь этот способ, Авто выключится"));
+          }
         } else {
-          autoKey.tip += idle ? L".\nВыберет при включении VPN" : L".\nВыберет после первого замера";
+          const bool server = c.protocol >= 0 && IsHostAutoOption(c, static_cast<std::size_t>(c.protocol));
+          autoKey.tip = c.protocol < 0 ? L"Нажми — выбирать будет Авто: лучший по задержке и стабильности, и "
+                                         L"сменит, если перестанет работать"
+                        : server ? L"Сервер выбрал ты, способ выбирает Авто.\nНажми — Авто снова выберет и сервер"
+                        : c.autoOneHost
+                            ? L"Способ выбрал ты.\nНажми — Авто снова выберет его сам: лучший по задержке и "
+                              L"стабильности, и сменит, если перестанет работать"
+                            : L"Сервер и способ выбрал ты.\nНажми — Авто снова выберет их сам: лучший по задержке и "
+                              L"стабильности, и сменит, если перестанет работать";
         }
         keys.push_back(std::move(autoKey));
         right -= kKey;
@@ -3454,12 +3492,30 @@ class Painter {
     // The server: the pick, or what auto runs on.
     int shown = c.protocol;
     const bool isAuto = c.protocol >= 0 && c.protocol == c.autoOption;
-    if (isAuto && !c.autoServer.empty()) {
+    // A server taken by hand, its way Auto's (AddHostAuto): the way, or before it's picked the server's first.
+    const bool serverAuto = c.protocol >= 0 && IsHostAutoOption(c, static_cast<std::size_t>(c.protocol));
+    if ((isAuto || serverAuto) && !c.autoServer.empty()) {
       const auto it = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
       shown = it == c.protocols.end() ? c.protocol : static_cast<int>(it - c.protocols.begin());
     }
+    for (std::size_t j = 0; serverAuto && shown == c.protocol && j < c.protocols.size(); ++j) {
+      if (HostAutoOf(c, j) == c.protocol && !IsHostAutoOption(c, j)) {
+        shown = static_cast<int>(j);
+      }
+    }
     const auto i = static_cast<std::size_t>(std::max(shown, 0));
+    // Off, nothing runs: the name stays grey. Auto picks nothing until it's on - its last pick with its
+    // network and latency read as if it already ran (20.11.2026); it says what it will do instead.
+    const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
+    // A server by hand, its way Auto's, before Auto took one (off, or not measured yet): the server,
+    // not one of its ways as if that were picked.
+    const bool serverOnly = serverAuto && (idle || c.autoServer.empty());
     std::wstring name = shown >= 0 && i < c.protocols.size() ? OptionTitle(c, i) : std::wstring(L"выбор сервера");
+    if (serverOnly) {
+      if (std::wstring place = ServerPlace(c, i); !place.empty()) {
+        name = std::move(place);
+      }
+    }
     const UiLocation* location = shown >= 0 && i < c.locations.size() ? &c.locations[i] : nullptr;
     std::wstring country = location != nullptr ? location->country : std::wstring();
     if (country.empty() && c.display == Display::On) {
@@ -3472,9 +3528,6 @@ class Painter {
         name = flag + L" " + WithoutFlagEmoji(name);
       }
     }
-    // Off, nothing runs: the name stays grey. Auto picks nothing until it's on - its last pick with its
-    // network and latency read as if it already ran (20.11.2026); it says what it will do instead.
-    const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
     card.quiet = idle;
     if (idle && isAuto) {
       card.text = L"Авто";
@@ -3486,9 +3539,23 @@ class Painter {
       l.items.push_back(std::move(card));
       return y + h;
     }
+    if (idle && serverAuto) {
+      card.text = name;
+      card.detail = L"способ выберет Авто при включении VPN";
+      card.tip = L"Выбрать сервер; на этом способ берёт Авто — лучший по задержке и стабильности";
+      if (const auto last = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
+          last != c.protocols.end()) {
+        card.tip += L"\n\nВ прошлый раз выбрал: " +
+                    WithoutFlagEmoji(OptionTitle(c, static_cast<std::size_t>(last - c.protocols.begin())));
+      }
+      l.items.push_back(std::move(card));
+      return y + h;
+    }
     std::vector<std::wstring> parts;
     if (isAuto) {
       parts.emplace_back(c.autoServer.empty() ? L"авто: выберет после замера" : L"авто");
+    } else if (serverAuto) {
+      parts.emplace_back(c.autoServer.empty() ? L"способ — авто, выберет после замера" : L"способ — авто");
     }
     // Where the traffic comes out - unless hidden (the right-click menu).
     if (c.display == Display::On && !c.hideExitIp) {
@@ -3583,17 +3650,22 @@ class Painter {
   // known), the way and its note - "Германия · Hysteria 2, порты 20000-20100". Two "Hysteria 2" on the
   // card, "PFWeb Solutions · Hysteria 2" didn't say which, nor which was "Германия" (20.11.2026). The
   // tag itself where it's not an option of the list.
+  // Where way i's server is: its country, else its network; empty while not known.
+  static std::wstring ServerPlace(const UiContent& c, std::size_t i) {
+    const UiLocation* loc = i < c.locations.size() ? &c.locations[i] : nullptr;
+    return loc == nullptr                ? std::wstring()
+           : !loc->countryName.empty() ? loc->countryName
+           : !loc->country.empty()     ? loc->country
+                                       : loc->isp;
+  }
+
   static std::wstring WayPlaceName(const UiContent& c, const std::wstring& tag) {
     const auto at = std::find(c.protocols.begin(), c.protocols.end(), tag);
     if (at == c.protocols.end()) {
       return WithoutFlagEmoji(tag);
     }
     const auto i = static_cast<std::size_t>(at - c.protocols.begin());
-    const UiLocation* loc = i < c.locations.size() ? &c.locations[i] : nullptr;
-    const std::wstring place = loc == nullptr                ? std::wstring()
-                               : !loc->countryName.empty() ? loc->countryName
-                               : !loc->country.empty()     ? loc->country
-                                                           : loc->isp;
+    const std::wstring place = ServerPlace(c, i);
     const std::wstring wayNote = i < c.protocolNotes.size() ? WithoutFlagEmoji(c.protocolNotes[i]) : std::wstring();
     const auto noteAt = wayNote.find_first_not_of(L' ');
     return (place.empty() ? L"" : place + L" · ") + WithoutFlagEmoji(OptionTitle(c, i)) +
@@ -3706,10 +3778,14 @@ class Painter {
       l.items[card].rect.bottom = std::max(y + 56, bottom + 17);  // round the words and the link, however they lay
       return l.items[card].rect.bottom;
     }
+    // Auto over every server; or over one's ways (`serverAuto`, AddHostAuto: the server by hand, its
+    // way Auto's) - either way the way in use is Auto's (`wayAuto`), not pinned.
     const bool onAuto = c.autoOption >= 0 && c.protocol == c.autoOption;
+    const bool serverAuto = c.protocol >= 0 && IsHostAutoOption(c, static_cast<std::size_t>(c.protocol));
+    const bool wayAuto = onAuto || serverAuto;
     // The way the traffic goes by now: auto's pick, or the one picked by hand.
     int now = c.protocol;
-    if (onAuto) {
+    if (wayAuto) {
       const auto at = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
       now = at == c.protocols.end() ? -1 : static_cast<int>(at - c.protocols.begin());
     }
@@ -3727,6 +3803,24 @@ class Painter {
                                         : L" — другой сервер чуть быстрее, но разница мала");
       }
       y = Paragraph(l, Kind::Caption, line, x0, x1, y) + kGap;
+    } else if (serverAuto) {
+      // The server by hand, its way Auto's: a way that fails gives way to the next of the same server,
+      // never to another server - said, with the way back to Auto over all of them.
+      std::size_t way = 0;
+      while (way < c.protocols.size() && (HostAutoOf(c, way) != c.protocol || IsHostAutoOption(c, way))) {
+        ++way;
+      }
+      const std::wstring place = now >= 0 ? ServerPlace(c, static_cast<std::size_t>(now)) : ServerPlace(c, way);
+      std::wstring line = L"Сервер закреплён" + (place.empty() ? L"" : L": " + place);
+      if (now >= 0) {
+        line += (idle ? L" — способ выбирает Авто, в прошлый раз " : L" — способ выбирает Авто, сейчас ") +
+                WithoutFlagEmoji(OptionTitle(c, static_cast<std::size_t>(now)));
+      } else {
+        line += idle ? L" — способ Авто выберет при включении VPN" : L" — способ Авто выберет после первого замера";
+      }
+      Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
+      back.tip = L"Авто снова выберет и сервер: возьмёт лучший и сменит его, если тот перестанет работать";
+      y = NoteWithLink(l, line, std::move(back), x0, x1, y) + kGap;
     } else if (c.autoOption >= 0 && c.protocol >= 0 && static_cast<std::size_t>(c.protocol) < c.protocols.size()) {
       // Pinned by hand: Auto is off and won't step in when the way fails - said, with the way back.
       Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
@@ -3777,7 +3871,7 @@ class Painter {
       sections.push_back({WideId(c.profiles[p].id), static_cast<int>(p), {}, {}});
     }
     for (const std::size_t i : order) {
-      if (i >= c.protocols.size() || static_cast<int>(i) == c.autoOption) {
+      if (i >= c.protocols.size() || static_cast<int>(i) == c.autoOption || IsHostAutoOption(c, i)) {
         continue;
       }
       const std::wstring source = sourceOf(i);
@@ -3826,9 +3920,13 @@ class Painter {
     if (sections.empty()) {
       return y - kGap;
     }
+    // A server taken by hand whose way Auto hasn't picked yet (not measured) is the one in use all the same.
     const auto holds = [&](const Server& server) {
-      return now >= 0 &&
-             std::find(server.ways.begin(), server.ways.end(), static_cast<std::size_t>(now)) != server.ways.end();
+      if (now < 0) {
+        return serverAuto && std::any_of(server.ways.begin(), server.ways.end(),
+                                         [&](std::size_t w) { return HostAutoOf(c, w) == c.protocol; });
+      }
+      return std::find(server.ways.begin(), server.ways.end(), static_cast<std::size_t>(now)) != server.ways.end();
     };
     // Open: the server the traffic goes to (none yet - the first), and the ones opened by their
     // chevrons to look in without switching (12.11.2026, his: "не могу посмотреть что на сервере не
@@ -3909,7 +4007,7 @@ class Painter {
         top += 20;
       }
       for (const std::size_t i : ways) {
-        top = Way(l, c, i, now, onAuto, x0 + 4, x1 - 4, top);
+        top = Way(l, c, i, now, wayAuto, x0 + 4, x1 - 4, top);
       }
       return top + 6;
     };
@@ -4022,15 +4120,43 @@ class Painter {
       // way's, not the one the traffic took - and it takes no click. A click took the first way and
       // left Auto quietly, on a head already lit (20.11.2026, his screenshot): a way is pinned below.
       // A lone way's head is its way's row: Auto's pick there pins it by a click.
+      // Auto on one server (17.12.2026): a server of more ways than one has its own auto (AddHostAuto) - a
+      // click on its head takes the server and leaves its way to Auto, a way that fails giving way to the
+      // next of the same server, never to another; from Auto over all, from a pinned way, from another
+      // server alike. Its ways may reach more than one host (a name and an address): the one of most.
+      int own = -1;
+      if (!lone) {
+        std::ptrdiff_t most = 0;
+        for (const std::size_t w : ways) {
+          const int group = HostAutoOf(c, w);
+          const auto count =
+              group < 0 ? 0 : std::count_if(ways.begin(), ways.end(), [&](std::size_t o) { return HostAutoOf(c, o) == group; });
+          if (count > most) {
+            most = count;
+            own = group;
+          }
+        }
+      }
+      // Taken by hand: by any of its hosts' autos, not only the one of most - a name's ways and an
+      // address's are two autos of one server, the pick may be the other.
+      const bool ownPicked = serverAuto && std::any_of(ways.begin(), ways.end(), [&](std::size_t w) {
+                               return HostAutoOf(c, w) == c.protocol;
+                             });
+      if (ownPicked) {
+        own = c.protocol;
+      }
       const bool inUse = holds(server);
-      const std::size_t shown = inUse ? static_cast<std::size_t>(now) : first;
+      const std::size_t shown = inUse && now >= 0 ? static_cast<std::size_t>(now) : first;
       Item head = CommandItem(Kind::Choice, {x0 + 4, top + 3, x1 - 4, top + kLatencyRow - 3}, name, nullptr,
                               UiCommand::SetProtocol, static_cast<int>(shown));
+      // Taken but not where Auto's way stands (a way of it among the failing): a click keeps it so, it
+      // never pins the first way.
+      head.target = ownPicked && inUse ? -1 : own;
       head.checked = inUse;
-      head.ring = inUse && onAuto;  // Auto's pick: its dot a ring, not a pin
+      head.ring = inUse && wayAuto;  // Auto's pick: its dot a ring, not a pin
       head.lone = lone;
-      const bool pins = lone && !expanded && onAuto;
-      if (inUse && !pins) {
+      const bool pins = lone && !expanded && wayAuto;
+      if (inUse && !pins && head.target < 0) {
         head.action = ItemAction::Hint;  // its tip and menu stay; its command too: DrawItem knows a server's head by it
       }
       head.detail = std::move(detail);
@@ -4055,16 +4181,40 @@ class Painter {
       grow(head);
       const std::wstring autoKey = c.autoOption >= 0 ? L" Отдать выбор Авто — кнопка ⚡ вверху" : L"";
       if (lone && !expanded) {
-        head.tip = !inUse           ? std::wstring(L"Взять этот сервер") + (onAuto ? L" (Авто выключится)" : L"")
+        head.tip = !inUse           ? std::wstring(L"Взять этот сервер") + (wayAuto ? L" (Авто выключится)" : L"")
                    : onAuto && idle ? L"Авто взяло его в прошлый раз; при включении VPN выберет заново.\n"
                                       L"Щелчок закрепит его (Авто выключится)"
                    : onAuto         ? L"Сейчас трафик идёт через этот сервер, его выбрало Авто.\n"
                                       L"Щелчок закрепит его (Авто выключится)"
+                   : ownPicked && idle
+                       ? L"Сервер закреплён: при включении VPN трафик пойдёт через него, способ выберет Авто.\n"
+                         L"Щелчок закрепит этот способ (Авто выключится)"
+                   : ownPicked ? L"Сейчас трафик идёт через этот сервер: сервер закреплён, способ выбирает Авто.\n"
+                                 L"Щелчок закрепит этот способ (Авто выключится)"
                    : idle           ? L"Закреплён: при включении VPN трафик пойдёт через него." + autoKey
                                     : L"Сейчас трафик идёт через этот сервер, он закреплён." + autoKey;
+      } else if (own >= 0) {
+        // Taking it keeps Auto on its ways: said what a failure does then, the way to Auto over all.
+        const std::wstring stays = L"Щелчок — остаться на нём: способ по-прежнему выберет Авто";
+        const std::wstring back = c.autoOption >= 0 ? L" Авто снова выберет и сервер — кнопка ⚡ вверху" : L"";
+        head.tip = !inUse           ? std::wstring(L"Взять этот сервер: способ выберет Авто — если способ перестанет "
+                                                   L"работать, возьмёт другой способ этого сервера, не другой сервер")
+                   : onAuto && idle ? L"Авто взяло его в прошлый раз; при включении VPN выберет заново.\n" + stays
+                   : onAuto         ? L"Сейчас трафик идёт через этот сервер, его выбрало Авто.\n" + stays +
+                                  L". Закрепить способ — щелчок по нему ниже"
+                   : ownPicked && idle
+                       ? L"Сервер закреплён: при включении VPN трафик пойдёт через него, способ выберет Авто.\n"
+                         L"Закрепить способ — щелчок по нему ниже." + back
+                   : ownPicked ? L"Сейчас трафик идёт через этот сервер, он закреплён; способ выбирает Авто — при "
+                                 L"сбое возьмёт другой способ этого сервера.\nЗакрепить способ — щелчок по нему ниже." +
+                                     back
+                   : idle ? L"Закреплён: при включении VPN трафик пойдёт через него.\nЩелчок — способ снова выберет Авто, "
+                            L"сервер останется этот. Другой способ — щелчок по нему ниже." + autoKey
+                          : L"Сейчас трафик идёт через этот сервер, способ закреплён.\nЩелчок — способ снова выберет "
+                            L"Авто, сервер останется этот. Другой способ — щелчок по нему ниже." + autoKey;
       } else {
         head.tip = !inUse            ? std::wstring(L"Взять этот сервер: способ, который быстрее открывает сайты") +
-                                           (onAuto ? L" (Авто выключится)" : L"")
+                                           (wayAuto ? L" (Авто выключится)" : L"")
                    : onAuto && idle  ? L"Авто взяло его в прошлый раз; при включении VPN выберет заново.\n"
                                        L"Закрепить способ — щелчок по нему ниже"
                    : onAuto          ? L"Сейчас трафик идёт через этот сервер, способ выбирает Авто.\n"
@@ -4457,7 +4607,8 @@ class Painter {
     way.rect.bottom = top + h;
     way.tip = way.sub == 1 ? std::wstring(L"Закреплён: Авто выключено — если способ перестанет работать, клиент сам "
                                           L"не переключится") +
-                                 (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"")
+                                 (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"") +
+                                 (HostAutoOf(c, i) >= 0 ? L"; только способ — щелчок по строке сервера" : L"")
               : onAuto     ? L"Закрепить этот способ (Авто выключится)"
                            : L"Закрепить этот способ";
     if (noUdp) {
@@ -8314,7 +8465,7 @@ bool CopyToClipboard(HWND owner, const std::wstring& text) {
 // delay - the pick, or the one auto runs on - and the user's own network bad around it.
 float LinkShaky(const UiContent& c) {
   int shown = c.protocol;
-  if (c.protocol >= 0 && c.protocol == c.autoOption && !c.autoServer.empty()) {
+  if (PickIsAuto(c) && !c.autoServer.empty()) {
     const auto it = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
     if (it != c.protocols.end()) {
       shown = static_cast<int>(it - c.protocols.begin());
@@ -9627,7 +9778,7 @@ struct MainWindow::Impl {
       KillTimer(hwnd, kLidTimer);
     }
     UiArgs args;
-    args.index = item.index;
+    args.index = item.target >= 0 ? item.target : item.index;
     args.sub = item.sub;
     args.owner = hwnd;
     const float scale = static_cast<float>(Dpi()) / 96.0f;
@@ -11501,7 +11652,8 @@ void MainWindow::Update(const UiContent& content) {
   m.VitrineTo(content.display);
   m.VitrineTraffic(content);
   m.ApplyBorder(content);
-  const bool sameList = content.protocols == m.content.protocols && content.autoOption == m.content.autoOption;
+  const bool sameList = content.protocols == m.content.protocols && content.autoOption == m.content.autoOption &&
+                        content.hostAuto == m.content.hostAuto;
   // While the servers' page is in sight with figures on it, its rows stay where they are: a new
   // measurement that shuffles 179 and 180 ms made one look for the server again (06.11.2026). It's
   // sorted again when the list changes or the page is out of sight; and when a round ends that he
@@ -11584,6 +11736,20 @@ std::wstring DescribeMainWindowLayout(const UiContent& content, UiPage page, flo
   const std::string profile = content.profiles.empty() ? std::string() : content.profiles.front().id;
   const Layout layout = painter.Build(content, page, profile, width, height, scroll, LogState{});
   return painter.Describe(layout, content, width);
+}
+
+int MainWindowClickOption(const UiContent& content, UiPage page, float width, float height, std::wstring_view tipFor) {
+  const Painter painter;
+  float scroll = 0;
+  const std::string profile = content.profiles.empty() ? std::string() : content.profiles.front().id;
+  const Layout layout = painter.Build(content, page, profile, width, height, scroll, LogState{});
+  const auto it = std::find_if(layout.items.begin(), layout.items.end(),
+                               [&](const Item& item) { return TipText(item).starts_with(tipFor); });
+  THROW_HR_IF(E_INVALIDARG, tipFor.empty() || it == layout.items.end());
+  // As Activate gives it: the target where there is one.
+  return it->action == ItemAction::Command && it->command == UiCommand::SetProtocol
+             ? (it->target >= 0 ? it->target : it->index)
+             : -1;
 }
 
 void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::vector<std::wstring>& logs, UINT width,

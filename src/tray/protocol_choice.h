@@ -3,6 +3,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Which proxy the box uses: subscriptions (packetlab's among them) route
@@ -41,6 +42,25 @@ std::string ApplyProtocolChoice(std::string_view config, const std::string& choi
 // list; this is only what the box runs. Unchanged if there is no such group.
 std::string ApplyCoreAuto(std::string_view config);
 
+// Auto on one server (17.12.2026, his ask: "а если я хочу только на 1 сервере
+// авто режим, а не из всех"): every host with two ways or more among the
+// servers auto picks from gets a URL test over them - "sov-host:<host>", an
+// option of the selector as auto is - which the core runs as sov-auto too
+// (ApplyCoreAuto): a way that fails goes to the next one of the same server,
+// never to another server. Picked like any option (box_select, no restart);
+// the tag is the host's, so a pick of it outlives a refresh. Only where the
+// config has an auto of its own; the lists leave these out (IsHostAuto).
+// Unchanged if no host has two ways, or each has its group already; and with
+// one server alone - the config's own auto is over its ways then.
+inline constexpr std::string_view kHostAutoPrefix = "sov-host:";
+std::string AddHostAuto(std::string_view config);
+bool IsHostAuto(std::string_view tag);
+
+// The ways auto picks from that are ways to `host`, in the selector's order
+// (AutoHosts): what's left of a server whose own auto went (a refresh took its
+// ways but one, or every other server).
+std::vector<std::string> HostWays(std::string_view config, std::string_view host);
+
 // What a server is, from its outbound - not from the name a subscription
 // gave it: "AnyTLS + REALITY", "Hysteria 2", "VLESS + Vision + REALITY",
 // "VLESS + WebSocket + TLS", "Shadowsocks 2022"; a URL test is "Авто".
@@ -52,6 +72,14 @@ struct ServerTitle {
 // By tag, for every outbound and endpoint it can tell (an unknown type, a
 // selector: none - shown by its tag).
 std::map<std::string, ServerTitle> ServerTitles(std::string_view config);
+
+// What auto picks from, by server (AddHostAuto counts with this, and so do the
+// ⚡ key and HostWays - one count): the selector's options that are ways, not
+// groups, in an auto of the config's own (not one server's), with a host they
+// connect to; each host's ways in the selector's order, the hosts in the order
+// their first ways come. A way of no host (a chain's link alone) isn't one.
+using HostList = std::vector<std::pair<std::string, std::vector<std::string>>>;
+HostList AutoHosts(const ProtocolChoices& choices, const std::map<std::string, ServerTitle>& titles);
 
 // Whether a server's name says no more than its title: "AnyTLS-REALITY" for
 // "AnyTLS + REALITY", "hysteria2" for "Hysteria 2" - the same letters and

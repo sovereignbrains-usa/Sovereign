@@ -261,6 +261,22 @@ void TestWays() {
   c.delays.push_back(UiDelay{});
   c.delays.push_back(UiDelay{.state = UiDelay::State::Ok, .ms = 40});
   CHECK(ServerOrder(c) == (std::vector<std::size_t>{1, 0, 4, 3, 2}));
+  // Auto on one server: "a" and "b" are one server's ways, its auto the last option - not listed
+  // itself, and picked it is an auto as the one over all is.
+  c.protocols.push_back(L"sov-host:203.0.113.7");
+  c.delays.push_back(UiDelay{});
+  c.hostAuto = {5, 5, -1, -1, -1, 5};
+  CHECK(HostAutoOf(c, 0) == 5 && HostAutoOf(c, 2) == -1 && HostAutoOf(c, 9) == -1);
+  CHECK(IsHostAutoOption(c, 5) && !IsHostAutoOption(c, 0) && !IsHostAutoOption(c, 9));
+  CHECK(ServerOrder(c) == (std::vector<std::size_t>{1, 0, 4, 3, 2}));
+  c.protocol = 5;
+  CHECK(PickIsAuto(c));
+  c.protocol = 0;
+  CHECK(!PickIsAuto(c));
+  c.autoOption = 0;
+  CHECK(PickIsAuto(c));
+  c.protocol = -1;
+  CHECK(!PickIsAuto(c));
 }
 
 // The user's own network, judged by the way around the proxy.

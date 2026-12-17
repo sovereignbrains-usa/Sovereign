@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -385,6 +386,81 @@ std::string ApplyCoreAuto(std::string_view config) {
     changed = true;
   }
   return changed ? json.dump() : std::string(config);
+}
+
+bool IsHostAuto(std::string_view tag) { return tag.starts_with(kHostAutoPrefix); }
+
+HostList AutoHosts(const ProtocolChoices& choices, const std::map<std::string, ServerTitle>& titles) {
+  std::set<std::string> inAuto;  // what auto picks from: not a chain's inner links, not another group
+  for (const auto& [tag, members] : choices.groups) {
+    if (!IsHostAuto(tag)) {
+      inAuto.insert(members.begin(), members.end());
+    }
+  }
+  HostList hosts;
+  for (const std::string& option : choices.options) {
+    const auto title = titles.find(option);
+    if (!inAuto.contains(option) || choices.groups.contains(option) || title == titles.end() ||
+        title->second.host.empty()) {
+      continue;
+    }
+    const auto host = std::find_if(hosts.begin(), hosts.end(),
+                                   [&](const auto& h) { return h.first == title->second.host; });
+    if (host == hosts.end()) {
+      hosts.emplace_back(title->second.host, std::vector<std::string>{option});
+    } else {
+      host->second.push_back(option);
+    }
+  }
+  return hosts;
+}
+
+std::string AddHostAuto(std::string_view config) {
+  Json json = Json::parse(config, nullptr, /*allow_exceptions=*/false);
+  Json* selector = FindSelector(json);
+  if (selector == nullptr || !selector->contains("outbounds") || !(*selector)["outbounds"].is_array()) {
+    return std::string(config);
+  }
+  const HostList hosts = AutoHosts(FindProtocolChoices(config), ServerTitles(config));
+  // One server: Auto over its ways is the config's own auto already - a copy of it would only say
+  // "сервер закреплён" where there is nothing else to take.
+  if (hosts.size() < 2) {
+    return std::string(config);
+  }
+  std::set<std::string> taken;  // a group made before, or a name of the config's own
+  for (const char* list : {"outbounds", "endpoints"}) {
+    if (json.contains(list) && json[list].is_array()) {
+      for (const Json& o : json[list]) {
+        taken.insert(Field<std::string>(o, "tag", {}));
+      }
+    }
+  }
+  std::vector<Json> made;
+  for (const auto& [host, ways] : hosts) {
+    std::string tag = std::string(kHostAutoPrefix) + host;
+    if (ways.size() < 2 || taken.contains(tag)) {
+      continue;
+    }
+    (*selector)["outbounds"].push_back(tag);
+    made.push_back(Json{{"type", "urltest"}, {"tag", std::move(tag)}, {"outbounds", ways}});
+  }
+  if (made.empty()) {
+    return std::string(config);
+  }
+  // After the selector's own list grew: `selector` points into this one.
+  for (Json& group : made) {
+    json["outbounds"].push_back(std::move(group));
+  }
+  return json.dump(2, ' ', false, Json::error_handler_t::replace);
+}
+
+std::vector<std::string> HostWays(std::string_view config, std::string_view host) {
+  if (host.empty()) {
+    return {};
+  }
+  HostList hosts = AutoHosts(FindProtocolChoices(config), ServerTitles(config));
+  const auto it = std::find_if(hosts.begin(), hosts.end(), [&](const auto& h) { return h.first == host; });
+  return it == hosts.end() ? std::vector<std::string>() : std::move(it->second);
 }
 
 }  // namespace sovereign::tray

@@ -160,6 +160,75 @@ void TestCoreAuto() {
   CHECK(ApplyCoreAuto(plain) == plain);
 }
 
+// Auto on one server: each host with two ways or more among auto's servers
+// gets a URL test over them, an option of the selector as auto is, which the
+// core runs as sov-auto too.
+void TestHostAuto() {
+  constexpr std::string_view config = R"({"outbounds":[
+    {"type":"selector","tag":"proxy","outbounds":["auto","a","b","c","d","e"],"default":"auto"},
+    {"type":"urltest","tag":"auto","outbounds":["a","b","c","d"]},
+    {"type":"anytls","tag":"a","server":"us.example.com","server_port":443},
+    {"type":"hysteria2","tag":"b","server":"nl.example.com","server_port":443},
+    {"type":"vless","tag":"c","server":"us.example.com","server_port":2053},
+    {"type":"tuic","tag":"d","server":"de.example.com","server_port":443},
+    {"type":"tuic","tag":"e","server":"de.example.com","server_port":8443},{"type":"direct","tag":"direct"}],
+    "route":{"final":"proxy"}})";
+  const std::string added = AddHostAuto(config);
+  const ProtocolChoices c = FindProtocolChoices(added);
+  CHECK(c.options == std::vector<std::string>({"auto", "a", "b", "c", "d", "e", "sov-host:us.example.com"}));
+  // "nl" has one way; of "de"'s two only one is auto's.
+  CHECK(c.groups.size() == 2 && c.groups.at("sov-host:us.example.com") == std::vector<std::string>({"a", "c"}));
+  CHECK(c.configDefault == "auto");
+  CHECK(IsHostAuto("sov-host:us.example.com") && !IsHostAuto("auto") && !IsHostAuto("a"));
+  CHECK(AddHostAuto(added) == added);  // made once: a refresh finds it there
+  const json core = json::parse(ApplyCoreAuto(added));
+  const json& host = core["outbounds"].back();
+  CHECK(host["type"] == "sov-auto" && host["tag"] == "sov-host:us.example.com");
+  CHECK(host["outbounds"] == json::array({"a", "c"}) && host["hosts"]["c"] == "us.example.com");
+  // No auto of the config's own: none of these either, two servers of two ways though.
+  constexpr std::string_view plain = R"({"outbounds":[{"type":"selector","tag":"p","outbounds":["a","c","b","d"]},)"
+                                     R"({"type":"anytls","tag":"a","server":"h"},{"type":"vless","tag":"c","server":"h"},)"
+                                     R"({"type":"anytls","tag":"b","server":"g"},{"type":"vless","tag":"d","server":"g"}]})";
+  CHECK(AddHostAuto(plain) == plain);
+  CHECK(AddHostAuto("not json") == "not json");
+  // One server of many ways (his own box): auto is over its ways already - no copy of it.
+  constexpr std::string_view one = R"({"outbounds":[
+    {"type":"selector","tag":"proxy","outbounds":["auto","a","c"]},
+    {"type":"urltest","tag":"auto","outbounds":["a","c"]},
+    {"type":"anytls","tag":"a","server":"us.example.com"},{"type":"vless","tag":"c","server":"us.example.com"}]})";
+  CHECK(AddHostAuto(one) == one);
+  // The servers ⚡ counts are the ones the autos are made of: a host's ways out of auto aren't.
+  CHECK(AutoHosts(c, ServerTitles(added)).size() == 3);
+  CHECK(AutoHosts(FindProtocolChoices(one), ServerTitles(one)).size() == 1);
+  // What's left of a server: its ways, not its group, not another host's, not a way out of auto.
+  CHECK(HostWays(added, "us.example.com") == std::vector<std::string>({"a", "c"}));
+  CHECK(HostWays(added, "nl.example.com") == std::vector<std::string>({"b"}));
+  CHECK(HostWays(added, "de.example.com") == std::vector<std::string>({"d"}));
+  CHECK(HostWays(added, "gone.example.com").empty() && HostWays(added, "").empty());
+  CHECK(HostWays("not json", "us.example.com").empty());
+  // Ways of no address (no server of their own) are no server: none made for them, none counted; an
+  // IPv6 address is a host as any.
+  constexpr std::string_view mixed = R"({"outbounds":[
+    {"type":"selector","tag":"proxy","outbounds":["auto","a","c","b","d","x","y"]},
+    {"type":"urltest","tag":"auto","outbounds":["a","c","b","d","x","y"]},
+    {"type":"anytls","tag":"a","server":"2001:db8::1"},{"type":"vless","tag":"c","server":"2001:db8::1"},
+    {"type":"anytls","tag":"b","server":"198.51.100.4"},{"type":"vless","tag":"d","server":"198.51.100.4"},
+    {"type":"shadowsocks","tag":"x"},{"type":"shadowsocks","tag":"y"}]})";
+  CHECK(AutoHosts(FindProtocolChoices(mixed), ServerTitles(mixed)).size() == 2);
+  const std::string mixedAdded = AddHostAuto(mixed);
+  const ProtocolChoices m = FindProtocolChoices(mixedAdded);
+  CHECK(m.groups.size() == 3 && m.groups.at("sov-host:2001:db8::1") == std::vector<std::string>({"a", "c"}) &&
+        m.groups.at("sov-host:198.51.100.4") == std::vector<std::string>({"b", "d"}));
+  CHECK(HostWays(mixedAdded, "2001:db8::1") == std::vector<std::string>({"a", "c"}));
+  // Without them, one server: Auto over all is its own already.
+  constexpr std::string_view lone = R"({"outbounds":[
+    {"type":"selector","tag":"proxy","outbounds":["auto","a","c","x","y"]},
+    {"type":"urltest","tag":"auto","outbounds":["a","c","x","y"]},
+    {"type":"anytls","tag":"a","server":"2001:db8::1"},{"type":"vless","tag":"c","server":"2001:db8::1"},
+    {"type":"shadowsocks","tag":"x"},{"type":"shadowsocks","tag":"y"}]})";
+  CHECK(AddHostAuto(lone) == lone);
+}
+
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestFindsTheSelector();
@@ -170,6 +239,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestHostileTypes();
     TestServerTitles();
     TestCoreAuto();
+    TestHostAuto();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

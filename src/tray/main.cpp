@@ -402,6 +402,8 @@ struct View {
   std::uint64_t delaysRound = 0;  // tests over so far: a new one is done once this moves on
   std::string delayError;
   int autoOption = -1;      // the protocol that is auto (a URL test), if any
+  std::vector<int> hostAuto;  // per protocol: its server's own auto (AddHostAuto); -1: none
+  bool autoOneHost = false;   // auto is over one server's ways alone
   std::string autoServer;   // with an auto pick, the server it runs on; "" until measured
   bool autoIsBest = true;   // the server auto runs on is the best of the last test (else it holds on, see JudgeAuto)
   std::string selectError;  // why the box couldn't be switched to the pick
@@ -1077,11 +1079,22 @@ class Worker {
       }
       FindAppPaths();
       if (protocol) {
+        // The way in use before, if the new pick is its own server's auto: it
+        // stays - taking the server is no reason to drop its connections.
+        std::string stay;
+        if (sovereign::tray::IsHostAuto(*protocol)) {
+          const auto [choices, current] = Choices();
+          const auto group = choices.groups.find(*protocol);
+          const std::string now = Wanted(choices, current);
+          if (group != choices.groups.end() && std::find(group->second.begin(), group->second.end(), now) != group->second.end()) {
+            stay = now;
+          }
+        }
         settings_.protocol = *protocol;
         Save();  // the running box switches to it (ApplySelection), no restart
         // A pick of auto is a request for the best now: the last test's, not
         // the server it held on to before the user went to a pick of their own.
-        autoPick_ = {};
+        autoPick_ = {.server = std::move(stay)};
         PickAutoServer();
       }
       KeepSealed();
@@ -1360,6 +1373,8 @@ class Worker {
       quicBlocked_ = sovereign::tray::QuicBlocked(routing, *combined.config);
       routing.directIpv4Only = !sovereign::tray::HasNativeIpv6();
       combined.config = sovereign::tray::ApplyRouting(*combined.config, routing, ruleFiles_);
+      // Auto on one server: each server's own auto over its ways, picked as auto is.
+      combined.config = sovereign::tray::AddHostAuto(*combined.config);
     }
     combined_ = combined.config;
     serverTitles_ = combined_ ? sovereign::tray::ServerTitles(*combined_)
@@ -3054,8 +3069,17 @@ class Worker {
     }
     const auto [choices, current] = Choices();
     const std::string want = Wanted(choices, current);
-    if (choices.selector.empty() || want.empty() ||
-        (want == selected_ && stats->generation == selectedGeneration_)) {
+    // An auto pick is the core's sov-auto (gocore/auto.go): the main selector
+    // stays on it, and what the tray's measurements chose is only the way it
+    // tries first - the next ones are its own, on a failure at once.
+    const std::string pick = current >= 0 && static_cast<std::size_t>(current) < choices.options.size()
+                                 ? choices.options[static_cast<std::size_t>(current)]
+                                 : std::string();
+    // Done by the pair: a server taken by hand keeps the way it ran on (stay), so
+    // the way alone is the same while the main selector has to move - to the
+    // server's own auto, or back from it (17.12.2026, review).
+    if (choices.selector.empty() || want.empty() || pick.empty() ||
+        (want == selected_ && pick == selectedPick_ && stats->generation == selectedGeneration_)) {
       return;
     }
     // The box on the config before, a restart for the new one due or just
@@ -3070,10 +3094,6 @@ class Worker {
       return;
     }
     lastSelectTry_ = now;
-    // An auto pick is the core's sov-auto (gocore/auto.go): the main selector
-    // stays on it, and what the tray's measurements chose is only the way it
-    // tries first - the next ones are its own, on a failure at once.
-    const std::string pick = choices.options[static_cast<std::size_t>(current)];
     selectError_ = ServiceCall(
         nlohmann::json{{"cmd", "box_select"}, {"selector", choices.selector}, {"outbound", pick}}, "box_selected");
     if (selectError_.empty() && want != pick) {
@@ -3082,6 +3102,7 @@ class Worker {
     }
     if (selectError_.empty()) {
       selected_ = want;
+      selectedPick_ = pick;
       selectedGeneration_ = stats->generation;
     }
   }
@@ -3704,11 +3725,30 @@ class Worker {
     if (combined_ && !settings_.protocol.empty()) {
       const auto options = sovereign::tray::FindProtocolChoices(*combined_).options;
       if (!options.empty() && std::find(options.begin(), options.end(), settings_.protocol) == options.end()) {
-        Notify(L"Sovereign: выбранного сервера больше нет",
-               L"«" + Widen(settings_.protocol) + L"» пропал из списка — выбираю лучший сам (Авто).", false,
-               UiPage::Servers);
-        settings_.protocol.clear();
-        Save();
+        const std::string gone = settings_.protocol;
+        const bool host = sovereign::tray::IsHostAuto(gone);
+        const std::string hostName = host ? gone.substr(sovereign::tray::kHostAutoPrefix.size()) : std::string();
+        // A server's own auto goes with its ways but one, or with every other server (AddHostAuto):
+        // the server itself is still there - kept, not given to Auto over all.
+        const auto left = host ? sovereign::tray::HostWays(*combined_, hostName) : std::vector<std::string>();
+        // More ways left: the only server left (the others' configuration off for a while) - Auto over
+        // all is over its ways now, the same; the pick stays for when the others are back (review,
+        // 17.12.2026), Choices() runs the config's default meanwhile.
+        if (left.size() == 1) {
+          Notify(L"Sovereign: у сервера остался один способ",
+                 L"Сервер " + Widen(hostName) + L": остался один способ — он закреплён (Авто выключено).", false,
+                 UiPage::Servers);
+          settings_.protocol = left.front();
+        } else if (left.empty()) {
+          Notify(L"Sovereign: выбранного сервера больше нет",
+                 (host ? L"Сервер " + Widen(hostName) : L"«" + Widen(gone) + L"»") +
+                     L" пропал из списка — выбираю лучший сам (Авто).",
+                 false, UiPage::Servers);
+          settings_.protocol.clear();
+        }
+        if (left.size() <= 1) {
+          Save();
+        }
       }
     }
     auto [choices, current] = Choices();
@@ -3729,8 +3769,28 @@ class Worker {
         autoIsBest = best.empty() || hostOf(best) == hostOf(autoServer);
       }
     }
-    const auto autoOption = std::find_if(choices.options.begin(), choices.options.end(),
-                                         [&](const std::string& tag) { return choices.groups.contains(tag); });
+    // Auto over every server: the config's own group, not one server's (AddHostAuto).
+    const auto autoOption = std::find_if(choices.options.begin(), choices.options.end(), [&](const std::string& tag) {
+      return choices.groups.contains(tag) && !sovereign::tray::IsHostAuto(tag);
+    });
+    // Per option, its server's own auto (AddHostAuto): for a way, the one it's in; for that auto, itself.
+    std::vector<int> hostAuto(choices.options.size(), -1);
+    for (std::size_t i = 0; i < choices.options.size(); ++i) {
+      const auto group = choices.groups.find(choices.options[i]);
+      if (group == choices.groups.end() || !sovereign::tray::IsHostAuto(group->first)) {
+        continue;
+      }
+      hostAuto[i] = static_cast<int>(i);
+      for (std::size_t j = 0; j < choices.options.size(); ++j) {
+        if (std::find(group->second.begin(), group->second.end(), choices.options[j]) != group->second.end()) {
+          hostAuto[j] = static_cast<int>(i);
+        }
+      }
+    }
+    // Auto over one server's ways alone: no server of its to keep - the ⚡ key says so. Counted as
+    // AddHostAuto counts (AutoHosts): one server there is no server's own auto here.
+    const bool autoOneHost = autoOption != choices.options.end() &&
+                             sovereign::tray::AutoHosts(choices, serverTitles_).size() < 2;
     UpdateConfigState();  // reads the files: outside the lock
     HWND window = nullptr;
     {
@@ -3832,6 +3892,8 @@ class Worker {
       v.serverTitles = serverTitles_;
       v.protocol = current;
       v.autoOption = autoOption == choices.options.end() ? -1 : static_cast<int>(autoOption - choices.options.begin());
+      v.hostAuto = std::move(hostAuto);
+      v.autoOneHost = autoOneHost;
       v.autoServer = autoServer;
       v.autoIsBest = autoIsBest;
       v.selectError = selectError_;
@@ -3840,7 +3902,9 @@ class Worker {
       for (const std::string& option : v.protocols) {
         // A group shows the latency of the server it runs on.
         const auto group = choices.groups.find(option);
-        const std::string& tag = group != choices.groups.end() && !v.autoServer.empty() ? v.autoServer : option;
+        const bool runsOn = group != choices.groups.end() && !v.autoServer.empty() &&
+                            std::find(group->second.begin(), group->second.end(), v.autoServer) != group->second.end();
+        const std::string& tag = runsOn ? v.autoServer : option;
         const auto it = delays_.find(tag);
         if (it == delays_.end()) {
           v.delays.emplace_back();
@@ -4043,6 +4107,7 @@ class Worker {
   std::string delayError_;
   sovereign::tray::AutoPick autoPick_;  // the server auto runs on
   std::string selected_;                // what the running selector was last switched to
+  std::string selectedPick_;            // and the main selector's option with it (a group: selected_ is in it)
   std::int64_t selectedGeneration_ = -1;  // in which box
   // The services' country selectors (ApplyServiceSelections): what each was
   // switched to in which box, when a failed switch was last tried, and the
@@ -6217,6 +6282,13 @@ UiContent ContentFrom(const View& v) {
     c.protocolSources.push_back(Widen(originOf(p).first));
   }
   c.protocol = v.protocol;
+  // The way UDP goes by is the auto's in use: every sov-auto the core runs says its own (auto.go
+  // autoStates), and one not in use says what it was when it was - a server's own auto left for Auto
+  // over all, or either before a pin.
+  const bool overAll = v.protocol >= 0 && v.protocol == v.autoOption;
+  const auto underPick = [&](std::size_t i) {
+    return overAll || (v.protocol >= 0 && i < v.hostAuto.size() && v.hostAuto[i] == v.protocol);
+  };
   for (const auto& delay : v.delays) {
     sovereign::tray::UiDelay d;
     if (delay) {
@@ -6236,7 +6308,7 @@ UiContent ContentFrom(const View& v) {
       d.udpError = Widen(delay->udpError);
       d.seenDownKbps = delay->seenDownKbps;
       d.failedRecently = delay->failedAt > 0 && std::time(nullptr) - delay->failedAt < 120;
-      d.udpWay = delay->udpWay;
+      d.udpWay = delay->udpWay && underPick(c.delays.size());
       d.udpInTcp = delay->udpInTcp;
       d.stale = delay->stale;
       d.measuredAt = delay->measuredAt;
@@ -6284,6 +6356,8 @@ UiContent ContentFrom(const View& v) {
   c.reportPending = g_pendingReport.has_value();
   c.delayError = Widen(v.delayError);
   c.autoOption = v.autoOption;
+  c.hostAuto = v.hostAuto;
+  c.autoOneHost = v.autoOneHost;
   c.autoServer = Widen(v.autoServer);
   c.autoIsBest = v.autoIsBest;
   // The core's words for a failed switch, said plainly; it's retried every kSelectRetry.

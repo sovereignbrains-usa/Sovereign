@@ -70,6 +70,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ConfigHasTun(text);
   (void)ParseUpdateInterval(text);
   (void)FindProtocolChoices(text);
+  (void)ApplyCoreAuto(AddHostAuto(text));
   (void)ParseLogsResponse(text);
   (void)ParseDelaysResponse(text);
   if (const auto exit = ParseExitIpResponse(text)) {

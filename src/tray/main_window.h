@@ -106,4 +106,9 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
 // overlap - for tests/ui's layout check.
 std::wstring DescribeMainWindowLayout(const UiContent& content, UiPage page, float width, float height);
 
+// The option a click on the item whose tip starts with `tipFor` picks (SetProtocol:
+// its target, else its index); -1 where it picks none (a hint, another command) -
+// for tests/ui. Throws if no tip starts so.
+int MainWindowClickOption(const UiContent& content, UiPage page, float width, float height, std::wstring_view tipFor);
+
 }  // namespace sovereign::tray

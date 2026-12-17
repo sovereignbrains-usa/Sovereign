@@ -355,6 +355,7 @@ void HisBox(UiContent& box) {
   box.locations[0] = {};
   box.protocol = 0;
   box.autoOption = 0;
+  box.autoOneHost = true;  // one box: Auto picks its way alone
   box.autoServer = L"hy2-hop";
   box.autoIsBest = true;
   box.delays = {
@@ -464,6 +465,45 @@ void HisSubscription(UiContent& c) {
   c.serverFolds.clear();
   c.sites.assign(c.protocols.size(), {});
   c.delaysDetailed = false;
+}
+
+// Auto on one server (17.12.2026, his: "а если я хочу только на 1 сервере авто режим, а не из всех"):
+// his own server's auto over its four ways (AddHostAuto), not listed itself; the subscription's
+// servers of a way each have none.
+void HostAutoOver(UiContent& c) {
+  c.protocols.emplace_back(L"sov-host:203.0.113.7");
+  c.protocolTitles.emplace_back(L"Авто");  // a urltest's title (ServerTitles)
+  c.protocolNotes.emplace_back();
+  c.protocolSources.emplace_back();
+  c.locations.emplace_back();
+  c.delays.emplace_back();
+  c.sites.emplace_back();
+  const int own = static_cast<int>(c.protocols.size() - 1);
+  c.hostAuto.assign(c.protocols.size(), -1);
+  for (std::size_t i = 1; i <= 4; ++i) {
+    c.hostAuto[i] = own;
+  }
+  c.hostAuto.back() = own;
+}
+
+// Auto's way `way` (HostAutoOver's server's): a group shows the latency of the way it runs on, as
+// main.cpp's View gives it.
+void HostAutoRunsOn(UiContent& c, const std::wstring& way) {
+  c.autoServer = way;
+  const auto at = std::find(c.protocols.begin(), c.protocols.end(), way);
+  if (at != c.protocols.end() && c.delays.size() == c.protocols.size()) {
+    c.delays.back() = c.delays[static_cast<std::size_t>(at - c.protocols.begin())];
+  }
+}
+
+// What a click on the item of that tip picks (MainWindowClickOption): `option`, or it throws.
+void ExpectClick(const UiContent& c, UiPage page, std::wstring_view tip, int option) {
+  const int picked = sovereign::tray::MainWindowClickOption(c, page, 400, 1000, tip);
+  if (picked != option) {
+    std::fwprintf(stderr, L"click on \"%.*ls\": option %d, not %d\n", static_cast<int>(tip.size()), tip.data(), picked,
+                  option);
+    THROW_HR(E_UNEXPECTED);
+  }
 }
 
 int Snapshots(const std::wstring& dir) {
@@ -922,6 +962,59 @@ int Snapshots(const std::wstring& dir) {
     pinned.protocol = 4;
     sovereign::tray::RenderMainWindowSnapshot(pinned, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-pinned.png", L"Закреплён");
+  });
+  // Auto on one server (HostAutoOver): on Auto over all, a server of more ways than one is taken
+  // with its way left to Auto, by its head or by ⚡; taken, the note says so and ⚡, unlit, what it
+  // gives back. His box alone: ⚡ picks the way only, nothing to keep.
+  variant([&](UiContent& own) {
+    HisSubscription(own);
+    HostAutoOver(own);
+    const int hostAuto = static_cast<int>(own.protocols.size() - 1);
+    const int autoAll = own.autoOption;
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto-take.png",
+                                              L"Взять этот сервер: способ выберет Авто");
+    ExpectClick(own, UiPage::Servers, L"Взять этот сервер: способ выберет Авто", hostAuto);
+    HostAutoRunsOn(own, L"hy2");
+    constexpr std::wstring_view kTaken = L"Сейчас трафик идёт через этот сервер, его выбрало Авто.\nЩелчок — остаться";
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto-head.png", kTaken);
+    ExpectClick(own, UiPage::Servers, kTaken, hostAuto);
+    constexpr std::wstring_view kKey = L"Авто выбирает сервер и способ — сейчас США, Hysteria 2.\nНажми — останешься на "
+                                       L"этом сервере, способ по-прежнему выберет Авто";
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto-key.png", kKey);
+    ExpectClick(own, UiPage::Servers, kKey, hostAuto);
+    own.protocol = hostAuto;
+    constexpr std::wstring_view kKept = L"Сейчас трафик идёт через этот сервер, он закреплён; способ";
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto.png", kKept);
+    ExpectClick(own, UiPage::Servers, kKept, -1);  // taken already: its tip, no click
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto-off.png",
+                                              L"Сервер выбрал ты, способ выбирает Авто");
+    ExpectClick(own, UiPage::Servers, L"Сервер выбрал ты, способ выбирает Авто", autoAll);
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Overview, logs, 400, 620, 96,
+                                              dir + L"\\overview-host-auto.png");
+    // Off: the overview's card names the server, not a way as if it ran.
+    own.display = sovereign::tray::Display::Off;
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Overview, logs, 400, 620, 96,
+                                              dir + L"\\overview-host-auto-off.png",
+                                              L"Выбрать сервер; на этом способ берёт Авто");
+    own.display = sovereign::tray::Display::On;
+    // A way of it pinned: its head gives the way back to Auto, the server kept. Auto runs on none then.
+    own.protocol = 2;
+    own.autoServer.clear();
+    own.autoIsBest = true;
+    constexpr std::wstring_view kPinned = L"Сейчас трафик идёт через этот сервер, способ закреплён.\nЩелчок";
+    sovereign::tray::RenderMainWindowSnapshot(own, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-host-auto-pinned.png", kPinned);
+    ExpectClick(own, UiPage::Servers, kPinned, hostAuto);
+  });
+  variant([&](UiContent& box) {
+    HisBox(box);
+    sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-auto-key.png", L"Авто выбирает способ — сейчас");
   });
   // The VPN off: the last figures pale, nothing to measure by, no "сейчас".
   variant([&](UiContent& off) {
@@ -1817,7 +1910,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(27, content);
+  std::vector<UiContent> variants(30, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -1949,12 +2042,24 @@ int LayoutTest(const std::wstring& dir) {
   UiContent& groupsDetailed = variants[26];
   HisSubscription(groupsDetailed);
   groupsDetailed.delaysDetailed = true;
+  // Auto on one server: its group's head offers it; taken, the note says so.
+  UiContent& hostAuto = variants[27];
+  HisSubscription(hostAuto);
+  HostAutoOver(hostAuto);
+  UiContent& hostAutoTaken = variants[28];
+  HisSubscription(hostAutoTaken);
+  HostAutoOver(hostAutoTaken);
+  hostAutoTaken.protocol = static_cast<int>(hostAutoTaken.protocols.size() - 1);
+  HostAutoRunsOn(hostAutoTaken, L"hy2");  // the way its auto runs on is of that server (main.cpp Wanted)
+  UiContent& hostAutoOff = variants[29];
+  hostAutoOff = hostAutoTaken;
+  hostAutoOff.display = sovereign::tray::Display::Off;
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 36> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 41> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Share, L"share", &shared},
                                       {UiPage::Share, L"share-reading", &shareReading},
                                       {UiPage::Share, L"share-failed", &shareFailed},
@@ -1989,7 +2094,12 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Servers, L"servers-box-compact", &boxCompact},
                                       {UiPage::Servers, L"servers-groups", &groups},
                                       {UiPage::Servers, L"servers-groups-dead", &groupsDead},
-                                      {UiPage::Servers, L"servers-groups-detailed", &groupsDetailed}}};
+                                      {UiPage::Servers, L"servers-groups-detailed", &groupsDetailed},
+                                      {UiPage::Servers, L"servers-host-auto", &hostAuto},
+                                      {UiPage::Servers, L"servers-host-auto-taken", &hostAutoTaken},
+                                      {UiPage::Overview, L"overview-host-auto", &hostAutoTaken},
+                                      {UiPage::Overview, L"overview-host-auto-off", &hostAutoOff},
+                                      {UiPage::Servers, L"servers-host-auto-off", &hostAutoOff}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

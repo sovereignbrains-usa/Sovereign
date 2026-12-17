@@ -461,7 +461,12 @@ struct UiContent {
   bool canTestDelays = false;           // the box runs: its servers can be tested
   std::wstring delayError;              // why the last test didn't start
   int autoOption = -1;                  // the protocol that is auto (a URL test), if any
-  std::wstring autoServer;              // the server auto runs on; empty until measured
+  // Auto on one server (protocol_choice.h AddHostAuto): per protocol, the option that is auto over
+  // its server's ways alone - for a way, its server's; for that option, its own index; -1: none.
+  // Not listed itself: the server's card stands for it.
+  std::vector<int> hostAuto;
+  bool autoOneHost = false;             // auto is over one server's ways alone: no server to keep
+  std::wstring autoServer;              // the server auto runs on (either auto); empty until measured
   bool autoIsBest = true;               // the best of the last test is on this server (else auto holds on)
   std::wstring selectError;             // why the box couldn't be switched to the pick, said plainly
   std::wstring selectErrorDetail;       // ...and in the core's own words, for its tip
@@ -795,6 +800,22 @@ inline std::wstring MbitText(int kbps) {
   return std::format(L"{} Мбит/с", (kbps + 500) / 1000);
 }
 
+// The auto over the ways of protocol i's server alone (UiContent::hostAuto); -1: none.
+inline int HostAutoOf(const UiContent& c, std::size_t i) {
+  return i < c.hostAuto.size() ? c.hostAuto[i] : -1;
+}
+
+// Whether protocol i is one server's auto itself, not a way.
+inline bool IsHostAutoOption(const UiContent& c, std::size_t i) {
+  return HostAutoOf(c, i) == static_cast<int>(i);
+}
+
+// Whether the pick is an auto - over every server or over one's ways: the way then is auto's.
+inline bool PickIsAuto(const UiContent& c) {
+  return c.protocol >= 0 &&
+         (c.protocol == c.autoOption || IsHostAutoOption(c, static_cast<std::size_t>(c.protocol)));
+}
+
 // Whether any measured server lost requests: the failures column shows only then.
 inline bool AnyDelayFailures(const UiContent& c) {
   for (const UiDelay& delay : c.delays) {
@@ -816,7 +837,7 @@ inline bool AnyDelayFailures(const UiContent& c) {
 inline std::vector<std::size_t> ServerOrder(const UiContent& c) {
   std::vector<std::size_t> order;
   for (std::size_t i = 0; i < c.protocols.size(); ++i) {
-    if (static_cast<int>(i) != c.autoOption) {
+    if (static_cast<int>(i) != c.autoOption && !IsHostAutoOption(c, i)) {
       order.push_back(i);
     }
   }

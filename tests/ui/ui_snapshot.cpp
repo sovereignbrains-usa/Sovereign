@@ -934,7 +934,7 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-head.png", L"Сейчас трафик идёт");
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 400, 760, 96,
-                                              dir + L"\\servers-ways-games.png", L"Игры и звонки");
+                                              dir + L"\\servers-ways-column.png", L"Открытие: сколько");
     // The key of the way that carried something in the hour: what it carried is only in its tip.
     sovereign::tray::RenderMainWindowSnapshot(
         box, UiPage::Servers, logs, 400, 760, 96, dir + L"\\servers-ways-carried.png",

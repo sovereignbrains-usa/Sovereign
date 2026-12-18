@@ -303,9 +303,6 @@ enum class Kind : std::uint8_t {
                  // index for the menu (-1: none)
 };
 
-// A server's latency at its head's (Choice) right edge, as wide as its figure (PlaceHead).
-constexpr float kColGap = 12;  // the Choice's inner margin to the right of the latency
-
 // The routing scheme's lines (Kind::Route's sub). The trunk, all the traffic, runs from the mode
 // down to the last way; each way branches off it in its colour, an arrow at its end, the block's a
 // "no entry" sign.
@@ -390,6 +387,8 @@ struct Item {
   bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
   bool fewSites = false;  // a server's head (Choice): only the marks of sites that don't open (HeadSites)
   bool lone = false;      // a server's head (Choice) of one way: its menu is the way's (Hysteria 2's bandwidth)
+  int flag = -1;          // a server's head (Choice): its country's flag in the sprite (flags.h FlagIndex), drawn
+                          // before the name on the line 20 - not an emoji in it; -1: none
   int badge = 0;        // a way's (Way) word after its name: 0 none, 1 "сейчас" (Auto's pick, the VPN on), 2 "закреплён"
 };
 
@@ -436,6 +435,10 @@ constexpr float kRailQuiet = 12;  // an empty way's rail: a short stroke, not a 
 constexpr float kIconStroke = 1.3f;
 constexpr float kSiteIcon = 16;  // a site's mark on a server's head (DrawSiteIcon)
 constexpr float kServerFold = 32;  // a server's chevron (opens its card) at its head's right, the latency left of it
+// A server's head (Kind::Choice), from its left (4 in from the card), as the mockup's (servers redesign
+// S3a): its flag on the card's line 20, the name at 44 - over its ways' names.
+constexpr float kHeadFlag = 16;
+constexpr float kHeadName = 40;
 // A configuration's head on the servers' page (Kind::ServerGroup), from its left (4 in from the card): the
 // name on the line 20, its chevron in the servers' chevrons' column (its middle 24 from the head's right).
 constexpr float kGroupText = 16;
@@ -1154,6 +1157,54 @@ std::wstring UpdateStatus(const UiContent& c) {
   return {};
 }
 
+// The sprite's flag `index` (flags.h) in `place`: a small enamel badge, not a
+// bare rectangle - rounded corners, the flag inset a pixel of the sprite (no
+// neighbour's colour at the edge), a gloss down from the top, a dark hairline
+// round it and a light one inside.
+void DrawFlagSprite(ID2D1RenderTarget* target, ID2D1Bitmap* sprite, std::size_t index, D2D1_RECT_F place) {
+  const auto n = static_cast<float>(index);
+  const float column = std::fmod(n, static_cast<float>(kFlagColumns));
+  const float row = std::floor(n / static_cast<float>(kFlagColumns));
+  const D2D1_RECT_F source{column * kFlagWidth, row * kFlagHeight, (column + 1) * kFlagWidth, (row + 1) * kFlagHeight};
+  const D2D1_RECT_F inner{source.left + 1, source.top + 1, source.right - 1, source.bottom - 1};
+  const float scaleX = (place.right - place.left) / (inner.right - inner.left);
+  const float scaleY = (place.bottom - place.top) / (inner.bottom - inner.top);
+  wil::com_ptr<ID2D1BitmapBrush> brush;
+  if (FAILED(target->CreateBitmapBrush(
+          sprite, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
+                                              D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+          D2D1::BrushProperties(1.0f, D2D1::Matrix3x2F::Scale(scaleX, scaleY) *
+                                          D2D1::Matrix3x2F::Translation(place.left - inner.left * scaleX,
+                                                                        place.top - inner.top * scaleY)),
+          brush.put()))) {
+    target->DrawBitmap(sprite, place, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
+    return;
+  }
+  const float radius = std::max(1.5f, (place.bottom - place.top) * 0.17f);
+  const D2D1_ROUNDED_RECT shape{place, radius, radius};
+  target->FillRoundedRectangle(shape, brush.get());
+  wil::com_ptr<ID2D1SolidColorBrush> ink;
+  if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.16f), ink.put()))) {
+    const D2D1_ROUNDED_RECT light{D2D1::RectF(place.left + 0.5f, place.top + 0.5f, place.right - 0.5f, place.bottom - 0.5f),
+                                  radius - 0.5f, radius - 0.5f};
+    target->DrawRoundedRectangle(light, ink.get(), 1.0f);
+    ink->SetColor(D2D1::ColorF(0, 0, 0, 0.45f));
+    const D2D1_ROUNDED_RECT dark{D2D1::RectF(place.left - 0.5f, place.top - 0.5f, place.right + 0.5f, place.bottom + 0.5f),
+                                 radius + 0.5f, radius + 0.5f};
+    target->DrawRoundedRectangle(dark, ink.get(), 1.0f);
+  }
+  wil::com_ptr<ID2D1GradientStopCollection> stops;
+  wil::com_ptr<ID2D1LinearGradientBrush> gloss;
+  const std::array<D2D1_GRADIENT_STOP, 2> pair{{{0, D2D1::ColorF(1, 1, 1, 0.22f)}, {1, D2D1::ColorF(1, 1, 1, 0)}}};
+  if (SUCCEEDED(target->CreateGradientStopCollection(pair.data(), 2, stops.put())) &&
+      SUCCEEDED(target->CreateLinearGradientBrush(
+          D2D1::LinearGradientBrushProperties({place.left, place.top},
+                                              {place.left, place.top + (place.bottom - place.top) * 0.55f}),
+          stops.get(), gloss.put()))) {
+    target->FillRoundedRectangle(shape, gloss.get());
+  }
+}
+
 // A flag emoji in a text layout (flags.h FindFlagEmoji), drawn as the
 // sprite's flag, 4:3, centered on the text's capitals. Kept next to the
 // layout it's in and outliving it, so AddRef and Release count nothing.
@@ -1183,54 +1234,7 @@ class FlagInline final : public IDWriteInlineObject {
     if (target_ == nullptr || sprite_ == nullptr) {
       return S_OK;
     }
-    const auto n = static_cast<float>(index_);
-    const float column = std::fmod(n, static_cast<float>(kFlagColumns));
-    const float row = std::floor(n / static_cast<float>(kFlagColumns));
-    const D2D1_RECT_F source{column * kFlagWidth, row * kFlagHeight, (column + 1) * kFlagWidth,
-                             (row + 1) * kFlagHeight};
-    const D2D1_RECT_F place{originX + 1, originY, originX + 1 + Width(), originY + height_};
-    // A small enamel badge, not a bare rectangle: rounded corners, the flag
-    // inset a pixel of the sprite (no neighbour's colour at the edge), a
-    // gloss down from the top, a dark hairline round it and a light one inside.
-    const D2D1_RECT_F inner{source.left + 1, source.top + 1, source.right - 1, source.bottom - 1};
-    const float scaleX = (place.right - place.left) / (inner.right - inner.left);
-    const float scaleY = (place.bottom - place.top) / (inner.bottom - inner.top);
-    wil::com_ptr<ID2D1BitmapBrush> brush;
-    if (FAILED(target_->CreateBitmapBrush(
-            sprite_, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
-                                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
-            D2D1::BrushProperties(1.0f, D2D1::Matrix3x2F::Scale(scaleX, scaleY) *
-                                            D2D1::Matrix3x2F::Translation(place.left - inner.left * scaleX,
-                                                                          place.top - inner.top * scaleY)),
-            brush.put()))) {
-      target_->DrawBitmap(sprite_, place, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
-      return S_OK;
-    }
-    const float radius = std::max(1.5f, height_ * 0.17f);
-    const D2D1_ROUNDED_RECT shape{place, radius, radius};
-    target_->FillRoundedRectangle(shape, brush.get());
-    wil::com_ptr<ID2D1SolidColorBrush> ink;
-    if (SUCCEEDED(target_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.16f), ink.put()))) {
-      const D2D1_ROUNDED_RECT light{
-          D2D1::RectF(place.left + 0.5f, place.top + 0.5f, place.right - 0.5f, place.bottom - 0.5f),
-          radius - 0.5f, radius - 0.5f};
-      target_->DrawRoundedRectangle(light, ink.get(), 1.0f);
-      ink->SetColor(D2D1::ColorF(0, 0, 0, 0.45f));
-      const D2D1_ROUNDED_RECT dark{
-          D2D1::RectF(place.left - 0.5f, place.top - 0.5f, place.right + 0.5f, place.bottom + 0.5f),
-          radius + 0.5f, radius + 0.5f};
-      target_->DrawRoundedRectangle(dark, ink.get(), 1.0f);
-    }
-    wil::com_ptr<ID2D1GradientStopCollection> stops;
-    wil::com_ptr<ID2D1LinearGradientBrush> gloss;
-    const std::array<D2D1_GRADIENT_STOP, 2> pair{{{0, D2D1::ColorF(1, 1, 1, 0.22f)}, {1, D2D1::ColorF(1, 1, 1, 0)}}};
-    if (SUCCEEDED(target_->CreateGradientStopCollection(pair.data(), 2, stops.put())) &&
-        SUCCEEDED(target_->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({place.left, place.top},
-                                                {place.left, place.top + (place.bottom - place.top) * 0.55f}),
-            stops.get(), gloss.put()))) {
-      target_->FillRoundedRectangle(shape, gloss.get());
-    }
+    DrawFlagSprite(target_, sprite_, index_, D2D1_RECT_F{originX + 1, originY, originX + 1 + Width(), originY + height_});
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetMetrics(DWRITE_INLINE_OBJECT_METRICS* metrics) noexcept override {
@@ -1808,18 +1812,18 @@ class Painter {
         case Kind::Instrument: room = w - kInstrumentText - InstrumentControl(it); need = TextWidth(it.text, heading_.get()); break;
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
         case Kind::Choice:
-          room = PlaceHead(it, content, r).nameRight - (r.left + 42);
+          room = PlaceHead(it, content, r).nameRight - (r.left + kHeadName);
           need = TextWidth(it.text, heading_.get());
           break;
         case Kind::ServerGroup: room = w - kGroupText - kGroupFold; need = TextWidth(it.text, heading_.get()); break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
           const WayWords words = PlaceWay(it, w, content.delaysDetailed);
-          room = words.stacked ? w - kWayLeft - kWayRight : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
+          room = words.stacked ? w - kWayLeft - kWayText : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
           const float line = words.nameWidth + (words.badgeWidth > 0 ? 8 + words.badgeWidth : 0.0f) +
                              (words.noteLine == 0 && words.noteWidth > 0 ? 8 + words.noteWidth : 0.0f);
           need = line - 2;
           // A note on a line of its own has the row's whole width: checked there if it overflows more.
-          if (const float whole = w - kWayLeft - kWayRight;
+          if (const float whole = w - kWayLeft - kWayText;
               words.noteLine == 2 && words.noteWidth - 2 - whole > need - room) {
             room = whole;
             need = words.noteWidth - 2;
@@ -3956,13 +3960,14 @@ class Painter {
     // The order shown stays put between rounds (Update); a click on a server takes its fastest way by
     // the figures as they are now, not as they were when the list was laid.
     const std::vector<std::size_t> liveOrder = ServerOrder(c);
-    const float detailWidth = (x1 - 4) - (x0 + 4) - 42 - 12;
-    // More than a line under the name (the summary, or facts that wrap): the head grows, the name stays.
+    const float detailWidth = (x1 - 4) - (x0 + 4) - kHeadName - 16;
+    // More than a line under the name (the summary, or facts that wrap): the head grows, the name stays
+    // (PlaceHead: the name's line 9 under its top, the detail from 29, 9 under it).
     const auto grow = [&](Item& head) {
       if (const float lines = TextHeight(head.detail, captionWrap_.get(), detailWidth);
           !head.detail.empty() && lines > TextHeight(L"0", captionWrap_.get(), detailWidth) + 1) {
         head.stacked = true;
-        head.rect.bottom = std::max(head.rect.bottom, head.rect.top + (kLatencyRow - 6) / 2 + 2 + lines + 6);
+        head.rect.bottom = std::max(head.rect.bottom, std::ceil(head.rect.top + 29 + lines + 9));
       }
     };
     // A chevron on the head's first line, at the card's right: opens and folds the row (over the head:
@@ -3976,40 +3981,45 @@ class Painter {
       it.tip = expanded ? L"Свернуть" : openTip;
       l.items.push_back(std::move(it));
     };
-    // An open row's ways under a hairline: their columns' heads first where they have figures.
+    // An open row's ways under the seam (the mockup's 2 px: a dark line and a light one), then a band
+    // of 24: when the figures came at the left (SeamText), the columns' heads over the figures where
+    // there are any; the ways right under it, row to row.
     const auto waysUnder = [&](const std::vector<std::size_t>& ways, bool heads, float top) {
-      l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 1}));
-      top += 4;
-      if (heads) {
+      l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
+      top += 2;
+      const std::wstring when = SeamText(c, ways);
+      if (heads || !when.empty()) {
         // Each head says what its column means when pointed at (20.11.2026: "ИГРЫ" with "нет UDP"
         // under it told him nothing): right-aligned over its figures, a head wider than its
-        // column reaching left. Off "Подробно", the opening's alone.
-        static constexpr std::array<std::pair<const wchar_t*, const wchar_t*>, 3> kColumns{{
+        // column reaching left. Off "Подробно", the opening's alone. Games have no column since
+        // S3a: a way says them under its name when they're news.
+        static constexpr std::array<std::pair<const wchar_t*, const wchar_t*>, 2> kColumns{{
             {L"ОТКРЫТИЕ", L"Открытие: сколько новый сайт ждёт первого ответа через этот способ. Меньше — "
                           L"быстрее открываются страницы. По нему и порядок способов"},
-            {L"ИГРЫ", L"Игры и звонки: насколько ровно идут UDP-пакеты — разброс задержки, меньше — ровнее.\n"
-                      L"«−12%» — 12% пакетов теряется; «нет» — проверка UDP не прошла.\n"
-                      L"«нет UDP» — способ его не возит: на Авто игры и звонки пойдут другим способом (у него "
-                      L"пометка «игры и звонки идут через него»), закреплённый — их не повезёт.\n"
-                      L"Бледная цифра — UDP идёт внутри TCP: на ровной линии хорошо, при потерях подвисает"},
             {L"СКОРОСТЬ", L"Скорость загрузки через способ: 8 секунд скачивания.\n"
                           L"Пусто — ещё не мерили; «замерить» в этой колонке, когда VPN включён"},
         }};
-        const auto cells = WayCells(x1 - 4, top, top + 20, detailed);
-        for (std::size_t k = 0; k < (detailed ? kColumns.size() : 1); ++k) {
+        const auto cells = WayCells(x1 - 4, top, top + 24, detailed);
+        float headsLeft = x1 - 20;
+        for (std::size_t k = 0; heads && k < (detailed ? kColumns.size() : 1); ++k) {
           const float width = std::ceil(TextWidth(kColumns.at(k).first, trailing_.get())) + 2;
-          Item column = Make(Kind::ServerColumns, {cells.at(k).right - width, top, cells.at(k).right, top + 20},
+          Item column = Make(Kind::ServerColumns, {cells.at(k).right - width, top, cells.at(k).right, top + 24},
                              kColumns.at(k).first);
           column.action = ItemAction::Hint;
           column.tip = kColumns.at(k).second;
+          headsLeft = std::min(headsLeft, column.rect.left);
           l.items.push_back(std::move(column));
         }
-        top += 20;
+        if (!when.empty()) {
+          const float right = std::min(x0 + 44 + std::ceil(TextWidth(when, caption_.get())) + 2, headsLeft - 8);
+          l.items.push_back(Make(Kind::Muted, {x0 + 44, top, right, top + 24}, when));
+        }
+        top += 24;
       }
       for (const std::size_t i : ways) {
         top = Way(l, c, i, now, wayAuto, x0 + 4, x1 - 4, top);
       }
-      return top + 6;
+      return top;
     };
     // The ways that don't connect: a red lamp, how many and why, no figure; their rows under the
     // chevron, each with its own reason.
@@ -4022,7 +4032,7 @@ class Painter {
           why.push_back(said);
         }
       }
-      Item head = Make(Kind::Choice, {x0 + 4, top + 3, x1 - 4, top + kLatencyRow - 3}, L"Не подключаются");
+      Item head = Make(Kind::Choice, {x0 + 4, top, x1 - 4, top + kLatencyRow}, L"Не подключаются");
       head.index = -1;  // no way's figure or sites
       head.action = ItemAction::Hint;
       head.lamp = 3;
@@ -4035,10 +4045,10 @@ class Painter {
       head.tip = L"Эти способы не подключились при последней проверке — где их серверы, не узнать.\n"
                  L"Разверни: у каждого своя причина";
       const float headBottom = head.rect.bottom;
-      const float cy = head.rect.top + 15.5f;
+      const float cy = head.rect.top + 19;  // on the name's line (PlaceHead: 9 to 29)
       l.items.push_back(std::move(head));
       chevron(server.key, expanded, cy, L"Показать способы, которые не подключаются");
-      return expanded ? waysUnder(server.ways, false, headBottom + 3) : headBottom + 3;
+      return expanded ? waysUnder(server.ways, false, headBottom) : headBottom;
     };
     // A server: its head - where it is, its latency, the sites' marks - and, open, its ways. `room`: a
     // lone way's head keeps the chevrons' column where another server of its card has one, its
@@ -4052,10 +4062,13 @@ class Painter {
         first = *best;
       }
       const UiLocation* loc = ways.front() < c.locations.size() ? &c.locations[ways.front()] : nullptr;
-      const std::wstring flag = loc != nullptr && loc->country.size() == 2
-                                    ? FlagEmojiFor(std::string{static_cast<char>(loc->country[0]),
-                                                               static_cast<char>(loc->country[1])})
-                                    : std::wstring();
+      // The flag a mark of its own before the name (PlaceHead), not an emoji in it: on the card's
+      // line 20, the names of the heads and the ways at one left.
+      std::optional<std::size_t> sprite;
+      if (loc != nullptr && loc->country.size() == 2) {
+        sprite = FlagIndex(std::string{static_cast<char>(loc->country[0]), static_cast<char>(loc->country[1])});
+      }
+      const int flag = sprite ? static_cast<int>(*sprite) : -1;
       // Its name: where it is - the flag, the country, the city (11.11.2026, his: "флаг, название
       // страны, ip, хостинг, провайдера, задержку до него, а ниже уже протоколы"); under it its
       // address, who hosts it and whose network it's in. Not placed yet: a lone way's own name.
@@ -4070,9 +4083,6 @@ class Painter {
         }
       } else {
         name = ways.size() > 1 && loc != nullptr && !loc->ip.empty() ? loc->ip : WithoutFlagEmoji(OptionTitle(c, first));
-      }
-      if (!flag.empty()) {
-        name = std::format(L"{} {}", flag, name);
       }
       // One way: nothing to fold - the way is said under the name, its row (games, speed) in "Подробно"
       // only (11.12.2026, his: "когда 1 протокол всего юзается как то не очень в свернутом виде его скрывать").
@@ -4147,8 +4157,9 @@ class Painter {
       }
       const bool inUse = holds(server);
       const std::size_t shown = inUse && now >= 0 ? static_cast<std::size_t>(now) : first;
-      Item head = CommandItem(Kind::Choice, {x0 + 4, top + 3, x1 - 4, top + kLatencyRow - 3}, name, nullptr,
+      Item head = CommandItem(Kind::Choice, {x0 + 4, top, x1 - 4, top + kLatencyRow}, name, nullptr,
                               UiCommand::SetProtocol, static_cast<int>(shown));
+      head.flag = flag;
       // Taken but not where Auto's way stands (a way of it among the failing): a click keeps it so, it
       // never pins the first way.
       head.target = ownPicked && inUse ? -1 : own;
@@ -4278,19 +4289,16 @@ class Painter {
         head.tip += L"\n" + sites;
       }
       const float headBottom = head.rect.bottom;
-      const float chevronY = head.detail.empty() ? (head.rect.top + head.rect.bottom) / 2 : head.rect.top + 15.5f;
+      const float chevronY = head.detail.empty() ? std::floor((head.rect.top + head.rect.bottom) / 2) : head.rect.top + 19;
       // A lone one has no chevron; its figure keeps their column (PlaceHead reserves it by `fold`).
       head.fold = !lone ? (expanded ? 1.0f : 0.0f) : room ? 0.0f : -1.0f;
       // The city where it fits: "Германия, Франкфурт-на-Майне" cut at 360 (04.12.2026) - the
       // country alone then, the city stays in the tip's "Где:".
       const auto nameFits = [&] {
-        return TextWidth(head.text, heading_.get()) <= PlaceHead(head, c, head.rect).nameRight - (head.rect.left + 42);
+        return TextWidth(head.text, heading_.get()) <= PlaceHead(head, c, head.rect).nameRight - (head.rect.left + kHeadName);
       };
       if (placed && !loc->cityName.empty() && !nameFits()) {
         head.text = loc->countryName.empty() ? loc->country : loc->countryName;
-        if (!flag.empty()) {
-          head.text = std::format(L"{} {}", flag, head.text);
-        }
       }
       // Still no room: the marks of sites that open give way - "Ger…" by four of them (05.12.2026, 342 wide).
       if (!nameFits()) {
@@ -4300,7 +4308,7 @@ class Painter {
       if (!lone) {
         chevron(server.key, expanded, chevronY, L"Показать способы до этого сервера, не переключаясь на него");
       }
-      return expanded ? waysUnder(ways, columns, headBottom + 3) : headBottom + 3;
+      return expanded ? waysUnder(ways, columns, headBottom) : headBottom;
     };
     const bool sectioned = sections.size() > 1;
     for (std::size_t s = 0; s < sections.size(); ++s) {
@@ -4340,13 +4348,13 @@ class Painter {
           detail += std::format(L" · {} {} {}", failing, WaysWord(failing),
                                 failing % 10 == 1 && failing % 100 != 11 ? L"не подключается" : L"не подключаются");
         }
-        Item group = Make(Kind::ServerGroup, {x0 + 4, y + 3, x1 - 4, y + kLatencyRow - 3},
+        Item group = Make(Kind::ServerGroup, {x0 + 4, y, x1 - 4, y + kLatencyRow},
                           profile != nullptr ? profile->name : std::wstring(L"Другие"));
         group.detail = std::move(detail);
         const float textWidth = (x1 - 4) - (x0 + 4) - kGroupText - kGroupFold;
         if (const float lines = TextHeight(group.detail, captionWrap_.get(), textWidth);
             lines > TextHeight(L"0", captionWrap_.get(), textWidth) + 1) {
-          group.rect.bottom = group.rect.top + (kLatencyRow - 6) / 2 + 2 + lines + 6;
+          group.rect.bottom = std::ceil(group.rect.top + 29 + lines + 9);  // as a server's head (grow)
         }
         group.action = ItemAction::ToggleServer;
         group.text2 = L"config:" + section.source;
@@ -4357,15 +4365,15 @@ class Painter {
                     (profile == nullptr     ? L""
                      : profile->subscription ? L"\nПравый клик — открыть конфигурацию, обновить подписку"
                                              : L"\nПравый клик — открыть конфигурацию");
-        top = group.rect.bottom + 3;
+        top = group.rect.bottom;
         l.items.push_back(std::move(group));
       }
       const bool room = std::any_of(section.servers.begin(), section.servers.end(),
                                     [](const Server& server) { return !server.dead && server.ways.size() > 1; });
       for (std::size_t v = 0; shown && v < section.servers.size(); ++v) {
-        if (sectioned || v > 0) {  // the servers apart by a hairline, the head from them too
-          l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 1}));
-          top += 1;
+        if (sectioned || v > 0) {  // the servers apart by the seam, the head from them too
+          l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
+          top += 2;
         }
         const Server& server = section.servers[v];
         top = server.dead ? deadRow(server, top) : serverRow(server, room, top);
@@ -4380,7 +4388,7 @@ class Painter {
   // from a slow line (the checks' page measured only the tray's own way, which in "only what's
   // chosen" is this one - "—" beside a VPN that worked, 11.11.2026). A line of words, not a row among
   // the servers' ways: there it read as a mode to pick (03.12.2026) - "Без VPN, для сравнения:
-  // открытие 90 мс · игры ±1 мс · 94 Мбит/с", what isn't known left out. Its speed key needs no
+  // открытие 90 мс · 94 Мбит/с", what isn't known left out (the games went with their column, S3a). Its speed key needs no
   // round's answer: where sites don't open directly (a white list) a run still says what the line
   // carries.
   float DirectWay(Layout& l, const UiContent& c, float x0, float x1, float y) const {
@@ -4393,9 +4401,6 @@ class Painter {
     };
     if (const std::wstring open = OpenText(delay); !open.empty()) {
       add(L"открытие " + open);
-    }
-    if (const std::wstring games = GamesText(delay); !games.empty()) {
-      add(L"игры " + games);
     }
     const bool canMeasure = c.canTestDelays && !delay.measuring;
     if (const std::wstring speed = SpeedText(delay); !speed.empty() && !canMeasure) {
@@ -4460,30 +4465,29 @@ class Painter {
   }
 
   // The columns of a way, right to left from its row's `right`: what a new site waits (ОТКРЫТИЕ),
-  // UDP's spread (ИГРЫ), the speed (СКОРОСТЬ) - their right edges and widths. The speed's right
-  // edge on the card's line 20, as the heads over the columns (the row is 4 in): kWayRight.
+  // the speed (СКОРОСТЬ) - their right edges and widths. The figures end 28 short of the card's
+  // line 20 (the row is 4 in): kWayRight. Games went from a column of their own to the line under
+  // the way, when they're news (servers redesign S3a, wf-spec 23).
   static constexpr float kWayOpen = 46;
-  static constexpr float kWayGames = 56;
   static constexpr float kWaySpeed = 84;  // "250 Мбит/с…" with digits of one width
   static constexpr float kWaySplit = 6;
-  static constexpr float kWayRight = 16;
-  static constexpr float kWayLeft = 38;  // the name's left, after the dot
-  static constexpr float kWayLine = 30;  // a way's line; a note under it, kWayNote more
-  static constexpr float kWayNote = 18;
-  // Off "Подробно" (`all` false) the opening alone, at the edge; the other two cells empty there.
-  static std::array<D2D1_RECT_F, 3> WayCells(float right, float top, float bottom, bool all) {
+  static constexpr float kWayRight = 44;
+  static constexpr float kWayText = 16;  // a line of words across the row ends on the card's line 20
+  static constexpr float kWayLeft = 40;  // the name's left, after the dot: the card's 44, as the heads' names
+  static constexpr float kWayRow = 34;   // a way's row of one line; with a second, 44 and up
+  static constexpr float kWayLine = 20;  // a line of a way: its name, its figures
+  static constexpr float kWayNote = 18;  // a line of words under it: its note, what's wrong
+  // Off "Подробно" (`all` false) the opening alone, at the edge; the speed's cell empty there.
+  static std::array<D2D1_RECT_F, 2> WayCells(float right, float top, float bottom, bool all) {
     const float speed = right - kWayRight;
     if (!all) {
-      const D2D1_RECT_F none{speed, top, speed, bottom};
-      return {D2D1_RECT_F{speed - kWayOpen, top, speed, bottom}, none, none};
+      return {D2D1_RECT_F{speed - kWayOpen, top, speed, bottom}, D2D1_RECT_F{speed, top, speed, bottom}};
     }
-    const float games = speed - kWaySpeed - kWaySplit;
-    const float open = games - kWayGames - kWaySplit;
-    return {D2D1_RECT_F{open - kWayOpen, top, open, bottom}, D2D1_RECT_F{games - kWayGames, top, games, bottom},
-            D2D1_RECT_F{speed - kWaySpeed, top, speed, bottom}};
+    const float open = speed - kWaySpeed - kWaySplit;
+    return {D2D1_RECT_F{open - kWayOpen, top, open, bottom}, D2D1_RECT_F{speed - kWaySpeed, top, speed, bottom}};
   }
   static float WayColumnsWidth(bool all) {
-    return all ? kWayOpen + kWayGames + kWaySpeed + 2 * kWaySplit + kWayRight : kWayOpen + kWayRight;
+    return all ? kWayOpen + kWaySplit + kWaySpeed + kWayRight : kWayOpen + kWayRight;
   }
 
   // Where a way's words go - Way lays the row out by it, DrawWay draws by it, Describe checks by it.
@@ -4515,40 +4519,70 @@ class Painter {
     }
     // The name and its badge by the figures, the note on a line of its own under them: "185 мс"
     // alone on a second line read as a row of its own (05.12.2026, off "Подробно").
-    if (tail > 0 && head <= beside && p.noteWidth <= width - kWayLeft - kWayRight) {
+    if (tail > 0 && head <= beside && p.noteWidth <= width - kWayLeft - kWayText) {
       p.noteLine = 2;
       return p;
     }
     p.stacked = true;
-    if (head + tail <= width - kWayLeft - kWayRight) {
+    if (head + tail <= width - kWayLeft - kWayText) {
       return p;
     }
     p.noteLine = p.noteWidth <= beside ? 1 : 2;
     return p;
   }
-  // The figures' line of a way laid out by `p`, from its row's top.
-  static float WayFiguresTop(const WayWords& p, float top) {
-    return !p.stacked ? top : top + kWayLine - 4 + (p.noteLine == 2 ? kWayNote : 0.0f);
+  // A way's lines laid out by `p` from its row's top, each line's top: the name's; the note's on a
+  // line of its own (noteLine 2); the figures' (the name's unless stacked); what's wrong (`detail`)
+  // last. The row is kWayRow high for one line, the lines and 3 over and under them for more - the
+  // mockup's 34 and 44 - with the lines in its middle.
+  struct WayLines {
+    float first = 0;
+    float note = 0;
+    float figures = 0;
+    float detail = 0;
+    float bottom = 0;
+  };
+  static WayLines WayLinesOf(const WayWords& p, bool detail, float top) {
+    const float content = kWayLine + (p.noteLine == 2 ? kWayNote : 0.0f) + (p.stacked ? kWayLine : 0.0f) +
+                          (detail ? kWayNote : 0.0f);
+    const float height = std::max(kWayRow, content + 6);
+    WayLines lines;
+    float y = top + std::floor((height - content) / 2);
+    lines.first = y;
+    y += kWayLine;
+    if (p.noteLine == 2) {
+      lines.note = y;
+      y += kWayNote;
+    }
+    lines.figures = p.stacked ? y : lines.first;
+    y += p.stacked ? kWayLine : 0.0f;
+    lines.detail = y;
+    lines.bottom = top + height;
+    return lines;
   }
 
   // A server's head (Choice) laid out - DrawItem draws by it, Describe checks by it: the line of its
-  // name, the latency's cell at the right (empty when the figure ends the facts' line), the sites'
-  // marks right to left from sitesRight, the name up to nameRight.
+  // name, its flag before it, the latency's cell at the right (empty when the figure ends the facts'
+  // line), the sites' marks right to left from sitesRight, the name up to nameRight.
   struct ServerHead {
     D2D1_RECT_F line{};
-    float mid = 0;
+    D2D1_RECT_F flag{};
     D2D1_RECT_F delay{};
     float sitesRight = 0;
     float nameRight = 0;
   };
   ServerHead PlaceHead(const Item& it, const UiContent& c, D2D1_RECT_F r) const {
     ServerHead h;
-    // With a detail: the name and the latency on top, the detail under them. A detail that wrapped
-    // (stacked) makes the row taller: the first line stays where it is.
-    h.mid = it.stacked ? r.top + (kLatencyRow - 6) / 2 : (r.top + r.bottom) / 2;
-    h.line = it.detail.empty() ? r : D2D1_RECT_F{r.left, r.top + 4, r.right, h.mid + 2};
-    // The failures' column went with the ways' figures (06.11.2026); a server's chevron takes the edge.
-    const float delayRight = h.line.right - kColGap - (it.fold >= 0 ? kServerFold : 0.0f);
+    // The mockup's head, 56 high: with a detail the name's line 20 9 under its top, the detail's lines
+    // of 18 under it (a detail that wrapped makes the head taller, the first line stays); without one
+    // the name's line in the middle.
+    const bool two = !it.detail.empty();
+    const float mid = std::floor((r.top + r.bottom) / 2);
+    h.line = two ? D2D1_RECT_F{r.left, r.top + 9, r.right, r.top + 29} : D2D1_RECT_F{r.left, mid - 10, r.right, mid + 10};
+    // The flag on the card's line 20, 16 x 12 on the name's capitals (the mockup's 13 and 21 from the top).
+    const float flagTop = h.line.top + (two ? 4.0f : 3.0f);
+    h.flag = {r.left + kHeadFlag, flagTop, r.left + kHeadFlag + 16, flagTop + 12};
+    // The figure ends where the ways' figures end, a chevron or not (its place is kept).
+    const float delayRight = r.right - kWayRight;
     // The figure's own width, right-aligned at one edge: a column of 80 for "310 мс" cut the names
     // of the 360-wide window ("AnyTLS · Финлянд…", 04.12.2026).
     float figure = 0;
@@ -4558,8 +4592,9 @@ class Painter {
     }
     const float delayLeft = delayRight - figure;
     h.delay = {delayLeft, h.line.top, delayRight, h.line.bottom};
-    h.sitesRight = delayLeft - (figure > 0 ? 6.0f : 0.0f);
-    h.nameRight = h.sitesRight - static_cast<float>(HeadSites(it, c).size()) * (kSiteIcon + 6) - 8;
+    h.sitesRight = figure > 0 ? delayLeft - 16 : delayRight;
+    const auto sites = static_cast<float>(HeadSites(it, c).size());
+    h.nameRight = sites > 0 ? h.sitesRight - sites * kSiteIcon - (sites - 1) * 6 - 12 : h.sitesRight;
     return h;
   }
   // The sites a server's head marks: all, or with `fewSites` the ones that don't open.
@@ -4592,19 +4627,20 @@ class Painter {
     way.badge = !way.checked ? 0 : way.sub == 1 ? 2 : idle ? 0 : 1;
     const WayWords words = PlaceWay(way, right - left, c.delaysDetailed);
     way.stacked = words.stacked;
-    const float line = WayFiguresTop(words, top);  // the columns' line
-    float h = line - top + kWayLine + (!words.stacked && words.noteLine == 2 ? kWayNote : 0.0f);
     way.detail = WayNote(delay, c.delaysDetailed);
-    // Pinned to a way with no UDP, its games all go nowhere: said without "Подробно" too, where
-    // the games column isn't (05.12.2026, review).
+    // The games' column went (S3a): what it warned of is said under the way, as and when it's news.
+    if (const std::wstring games = RunsText(GamesNews(delay));
+        !games.empty() && way.detail.find(L"игры и звонки") == std::wstring::npos) {
+      way.detail += (way.detail.empty() ? L"" : L" · ") + games;
+    }
+    // Pinned to a way with no UDP, its games all go nowhere: said without "Подробно" too
+    // (05.12.2026, review).
     const bool noUdp = GamesText(delay) == L"нет UDP";
     if (way.sub == 1 && noUdp && !c.delaysDetailed && way.detail.empty()) {
       way.detail = L"не возит UDP: игры и звонки не идут";
     }
-    if (!way.detail.empty()) {
-      h += kWayNote;
-    }
-    way.rect.bottom = top + h;
+    const WayLines lines = WayLinesOf(words, !way.detail.empty(), top);
+    way.rect.bottom = lines.bottom;
     way.tip = way.sub == 1 ? std::wstring(L"Закреплён: Авто выключено — если способ перестанет работать, клиент сам "
                                           L"не переключится") +
                                  (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"") +
@@ -4623,10 +4659,13 @@ class Painter {
     }
     l.items.push_back(std::move(way));
     if (c.delaysDetailed && CanMeasure(c, delay)) {
-      const D2D1_RECT_F cell = WayCells(right, line, line + kWayLine, true)[2];
+      // The key a row's height round the figures' line (MeasureKey takes 4 off it top and bottom):
+      // 26 to click on, not the line's 20.
+      const float mid = lines.figures + kWayLine / 2;
+      const D2D1_RECT_F cell = WayCells(right, mid - kWayRow / 2, mid + kWayRow / 2, true)[1];
       l.items.push_back(MeasureKey(c, delay, cell, static_cast<int>(i), L"через этот способ"));
     }
-    return top + h;
+    return lines.bottom;
   }
 
   // The speed cell takes a click whenever a run can start: "замерить" where nothing is known, the
@@ -4668,7 +4707,7 @@ class Painter {
   }
 
   // A way's row (Servers' Way): the dot of whether it works here, its name - its note dimmer, "сейчас"
-  // or "закреплён" after them - and its three figures; what's wrong with it under them. Figures of a
+  // or "закреплён" after them - and its two figures; what's wrong with it under them. Figures of a
   // round before (stale) or with the VPN off (nothing to check them by) are pale.
   void DrawWay(const Canvas& k, const Item& it, const UiContent& c, float hoverAlpha) const {
     const D2D1_RECT_F r = Seen(it);
@@ -4692,14 +4731,14 @@ class Painter {
                                  : tone == WayTone::Warn ? FromColorRef(ui::kWarning, pale ? 0.45f : 1.0f)
                                  : tone == WayTone::Bad  ? FromColorRef(ui::kDanger, pale ? 0.45f : 1.0f)
                                                          : dim;
-    const D2D1_RECT_F first{r.left, r.top, r.right, r.top + kWayLine};
-    const float cy = (first.top + first.bottom) / 2;
-    k.t->FillEllipse(D2D1::Ellipse({r.left + 22, cy}, 4, 4), k.Color(toneInk));
     const bool all = c.delaysDetailed;
     const WayWords words = PlaceWay(it, r.right - r.left, all);
-    const float figuresTop = WayFiguresTop(words, r.top);
-    const auto cells = WayCells(r.right, figuresTop, figuresTop + kWayLine, all);
-    const float lineRight = words.stacked ? r.right - kWayRight : cells[0].left - 8;
+    const WayLines lines = WayLinesOf(words, !it.detail.empty(), r.top);
+    const D2D1_RECT_F first{r.left, lines.first, r.right, lines.first + kWayLine};
+    const float cy = (first.top + first.bottom) / 2;
+    k.t->FillEllipse(D2D1::Ellipse({r.left + 20, cy}, 4, 4), k.Color(toneInk));
+    const auto cells = WayCells(r.right, lines.figures, lines.figures + kWayLine, all);
+    const float lineRight = words.stacked ? r.right - kWayText : cells[0].left - 8;
     float x = r.left + kWayLeft;
     k.Text(it.text, body_.get(), {x, first.top, std::min(x + words.nameWidth, lineRight), first.bottom}, primary);
     x += words.nameWidth + 8;
@@ -4719,32 +4758,24 @@ class Painter {
       }
     }
     if (!it.text2.empty() && words.noteLine == 1) {
-      drawNote({r.left + kWayLeft, figuresTop, cells[0].left - 8, figuresTop + kWayLine});
+      drawNote({r.left + kWayLeft, lines.figures, cells[0].left - 8, lines.figures + kWayLine});
     } else if (!it.text2.empty() && words.noteLine == 2) {
-      drawNote({r.left + kWayLeft, first.bottom - 6, r.right - kWayRight, first.bottom - 6 + kWayNote});
+      drawNote({r.left + kWayLeft, lines.note, r.right - kWayText, lines.note + kWayNote});
     }
     const std::wstring open = OpenText(delay);
-    const std::wstring games = GamesText(delay);
     const std::wstring speed = SpeedText(delay);
     const std::wstring dash = delay.state == UiDelay::State::Failed ? L"—" : L"";
     k.TextNumbers(open.empty() ? dash : open, trailing_.get(), cells[0], open.empty() ? dim : ink(ui::ConnectColor(delay)));
-    if (all) {  // off "Подробно" the opening alone
-      // UDP inside TCP: the figure is a calm line's - pale (the column's tip says why).
-      k.TextNumbers(games.empty() ? dash : games, trailing_.get(), cells[1],
-                    games.empty() || games == L"нет UDP" ? dim
-                    : GamesWarn(delay) || games == L"нет" ? ink(ui::kWarning)
-                    : delay.udpInTcp                      ? secondary
-                                                          : ink(ui::kPrimaryText));
-    }
-    if (all && !CanMeasure(c, delay)) {  // else its key (MeasureKey) says it
-      k.TextNumbers(speed.empty() ? dash : speed, trailing_.get(), cells[2],
+    if (all && !CanMeasure(c, delay)) {  // off "Подробно" the opening alone; else its key (MeasureKey) says it
+      k.TextNumbers(speed.empty() ? dash : speed, trailing_.get(), cells[1],
                     delay.measuring || speed.empty() ? dim : ink(ui::kPrimaryText));
     }
     if (!it.detail.empty()) {
-      const D2D1_COLOR_F noteInk = tone == WayTone::Bad    ? FromColorRef(ui::kDanger)
-                                   : tone == WayTone::Warn ? FromColorRef(ui::kWarning)
-                                                           : secondary;
-      k.Text(it.detail, caption_.get(), {r.left + kWayLeft, r.bottom - kWayNote - 4, r.right - kWayRight, r.bottom - 2},
+      // The games' news (Way) is a warning on a way that works.
+      const D2D1_COLOR_F noteInk = tone == WayTone::Bad                              ? FromColorRef(ui::kDanger)
+                                   : tone == WayTone::Warn || !GamesNews(delay).empty() ? FromColorRef(ui::kWarning)
+                                                                                      : secondary;
+      k.Text(it.detail, caption_.get(), {r.left + kWayLeft, lines.detail, r.right - kWayText, lines.detail + kWayNote},
              noteInk);
     }
   }
@@ -7019,34 +7050,30 @@ class Painter {
         if (hoverAlpha > 0 && it.action != ItemAction::Hint) {  // the server in use: a tip, no click to light
           k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
         }
-        const D2D1_POINT_2F dot{r.left + 22, it.stacked ? r.top + (kLatencyRow - 6) / 2 : (r.top + r.bottom) / 2};
-        if (it.lamp > 0) {  // the ways that don't connect: nothing to pick, a red lamp in the marks' column
-          k.t->FillEllipse(D2D1::Ellipse(dot, 4, 4), k.Color(FromColorRef(ui::kDanger)));
-        } else if (it.ring) {  // Auto's pick: a ring round a point - lit, but not a pin
-          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(lit), kIconStroke);
-          k.t->FillEllipse(D2D1::Ellipse(dot, 3, 3), k.Color(lit));
-        } else if (it.checked) {
-          k.t->FillEllipse(D2D1::Ellipse(dot, 9, 9), k.Color(lit));
-          k.t->FillEllipse(D2D1::Ellipse(dot, 4, 4), k.Color(FromColorRef(ui::kLitInk)));
-        } else {
-          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(secondary), kIconStroke);
-        }
         const ServerHead head = PlaceHead(it, c, r);
+        const float lineMid = std::floor((head.line.top + head.line.bottom) / 2);
+        // Which one carries the traffic says the card (S3b's rail), not a mark here: where the pick's
+        // dot was stands the flag. The ways that don't connect (`lamp`): a red dot on the flags' line.
+        if (it.lamp > 0) {
+          k.t->FillEllipse(D2D1::Ellipse({r.left + 20, lineMid}, 4, 4), k.Color(FromColorRef(ui::kDanger)));
+        } else if (it.flag >= 0 && k.sprite != nullptr) {
+          DrawFlagSprite(k.t, k.sprite, static_cast<std::size_t>(it.flag), head.flag);
+        }
         // Which sites open through the server, their marks right to left before the latency:
         // the logo in its own colours opens, faded and struck out in red answers "not from here", faded
         // doesn't answer (the head's tip says it in words).
         {
           float siteRight = head.sitesRight;
           const std::vector<const UiSite*> sites = HeadSites(it, c);
-          const float iconY = std::floor((head.line.top + head.line.bottom) / 2) + 0.5f;
+          const float iconY = lineMid + 0.5f;
           for (auto site = sites.rbegin(); site != sites.rend(); ++site) {
             DrawSiteIcon(k, **site, std::floor(siteRight - kSiteIcon / 2), iconY, secondary);
             siteRight -= kSiteIcon + 6;
           }
         }
         // The server's name a step over its ways' (heading_ over body_): the card's head, not a row.
-        k.Text(it.text, heading_.get(), {head.line.left + 42, head.line.top, head.nameRight, head.line.bottom}, primary);
-        const D2D1_RECT_F under{r.left + 42, head.mid + 2, r.right - 12, r.bottom - 4};
+        k.Text(it.text, heading_.get(), {r.left + kHeadName, head.line.top, head.nameRight, head.line.bottom}, primary);
+        const D2D1_RECT_F under{r.left + kHeadName, head.line.bottom, r.right - 16, r.bottom - 4};
         // `warn`: it doesn't answer and isn't placed - why, under the name in the figure's colour, no figure.
         const UiDelay* headDelay =
             it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size() ? &c.delays[static_cast<std::size_t>(it.index)] : nullptr;
@@ -7083,12 +7110,12 @@ class Painter {
           k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
         }
         const float textRight = r.right - kGroupFold;
-        const float mid = r.top + (kLatencyRow - 6) / 2;
-        k.Text(it.text, heading_.get(), {r.left + kGroupText, r.top + 4, textRight, mid + 2}, primary);
+        // As a server's head (PlaceHead): the name's line 9 under its top, what it is from 29.
+        k.Text(it.text, heading_.get(), {r.left + kGroupText, r.top + 9, textRight, r.top + 29}, primary);
         if (!it.detail.empty()) {
-          k.Text(it.detail, captionWrap_.get(), {r.left + kGroupText, mid + 2, textRight, r.bottom - 4}, secondary);
+          k.Text(it.detail, captionWrap_.get(), {r.left + kGroupText, r.top + 29, textRight, r.bottom - 4}, secondary);
         }
-        const float cy = r.top + 15.5f;
+        const float cy = r.top + 19;
         DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
                  std::max(it.fold, 0.0f));
         break;

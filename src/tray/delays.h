@@ -36,6 +36,8 @@ struct Delay {
   bool udpInTcp = false;  // its UDP goes inside a stream: a lost segment holds back what's behind it
   int failedInRow = 0;  // the tray's count, not the service's: tests in a row this server failed
   std::int64_t measuredAt = 0;  // the tray's: when the result came (unix s); 0 while pending
+  // The tray's: Failed - when the first test of this run of failures came (unix s), "не отвечает с 09:47".
+  std::int64_t failedSince = 0;
   bool stale = false;  // the tray's: the last round's result, shown while a new one runs
 };
 

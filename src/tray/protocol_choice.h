@@ -68,6 +68,10 @@ struct ServerTitle {
   std::string title;
   std::string host;  // where it connects ("de1.example.com"), for telling apart two of one title
   int port = 0;
+  // The ports it hops over instead (Hysteria's server_ports): "20000–20100" with an en dash, several
+  // joined with ", "; empty: the one port above.
+  std::string ports;
+  bool udp = false;  // it rides UDP (Hysteria, TUIC, WireGuard, QUIC), not TCP
 };
 // By tag, for every outbound and endpoint it can tell (an unknown type, a
 // selector: none - shown by its tag).

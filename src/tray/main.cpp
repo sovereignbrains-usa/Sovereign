@@ -400,6 +400,7 @@ struct View {
   std::vector<std::optional<sovereign::tray::Delay>> delays;  // per protocol; nullopt: not tested
   bool delaysTesting = false;
   std::uint64_t delaysRound = 0;  // tests over so far: a new one is done once this moves on
+  std::int64_t nextCheckAt = 0;   // when the next round starts by itself (unix s); 0: none planned, or held
   std::string delayError;
   int autoOption = -1;      // the protocol that is auto (a URL test), if any
   std::vector<int> hostAuto;  // per protocol: its server's own auto (AddHostAuto); -1: none
@@ -3246,6 +3247,13 @@ class Worker {
           // When it came, not when it was last read: every poll reads them all again.
           const bool known = kept.state != sovereign::tray::Delay::State::Pending && kept.measuredAt > 0;
           delay.measuredAt = known ? kept.measuredAt : now;
+          // Failing on: since the first of the run (the last round's, or this one read before).
+          if (delay.state == sovereign::tray::Delay::State::Failed) {
+            const auto last = lastDelays_.find(tag);
+            const bool before = last != lastDelays_.end() && last->second.state == sovereign::tray::Delay::State::Failed &&
+                                last->second.failedSince > 0;
+            delay.failedSince = before ? last->second.failedSince : delay.measuredAt;
+          }
           lastDelays_[tag] = delay;  // what the page shows through the next round (View)
         }
         kept = delay;
@@ -3791,6 +3799,22 @@ class Worker {
     // AddHostAuto counts (AutoHosts): one server there is no server's own auto here.
     const bool autoOneHost = autoOption != choices.options.end() &&
                              sovereign::tray::AutoHosts(choices, serverTitles_).size() < 2;
+    // When the next round starts by itself (UpdateDelays): a failing server's recheck or auto's every
+    // kAutoRetest, the earlier - none while one runs, a speed run holds them off, or the VPN is off.
+    std::int64_t nextCheckAt = 0;
+    {
+      const auto clock = TrayModel::Clock::now();
+      std::optional<TrayModel::Clock::time_point> next = recheckAt_;
+      if (IsAuto(choices, current)) {
+        next = next ? (std::min)(*next, testStarted_ + kAutoRetest) : testStarted_ + kAutoRetest;
+      }
+      const bool held = testing_ || model_.GetDisplay() != Display::On ||
+                        std::ranges::any_of(serverSpeeds_, [](const auto& run) { return run.second.pending; });
+      if (next && !held) {
+        nextCheckAt = std::time(nullptr) +
+                      std::chrono::duration_cast<std::chrono::seconds>((std::max)(*next, clock) - clock).count();
+      }
+    }
     UpdateConfigState();  // reads the files: outside the lock
     HWND window = nullptr;
     {
@@ -3924,6 +3948,7 @@ class Worker {
       }
       v.delaysTesting = testing_;
       v.delaysRound = delaysRound_;
+      v.nextCheckAt = nextCheckAt;
       v.delayError = delayError_;
       v.exitIp = exit_;
       v.locations.clear();
@@ -6260,6 +6285,16 @@ UiContent ContentFrom(const View& v) {
     const sovereign::tray::ServerTitle* title = titleOf(p);
     c.protocolTitles.push_back(title != nullptr ? Widen(title->title) : std::wstring());
     std::string note = noteOf(p);
+    c.protocolOwnNotes.push_back(Widen(note));
+    sovereign::tray::UiWayAddress address;
+    if (title != nullptr) {
+      address.host = Widen(title->host);
+      address.port = !title->ports.empty() ? Widen(title->ports)
+                     : title->port > 0     ? std::to_wstring(title->port)
+                                           : std::wstring();
+      address.udp = title->udp;
+    }
+    c.protocolAddresses.push_back(std::move(address));
     // The host, the port too, for ways of one configuration still not told from another; another
     // configuration's are on a card of their own.
     const std::string source = originOf(p).first;
@@ -6312,6 +6347,7 @@ UiContent ContentFrom(const View& v) {
       d.udpInTcp = delay->udpInTcp;
       d.stale = delay->stale;
       d.measuredAt = delay->measuredAt;
+      d.failedSince = delay->failedSince;
     }
     c.delays.push_back(d);
   }
@@ -6352,6 +6388,7 @@ UiContent ContentFrom(const View& v) {
   }
   speedOf(v.directSpeed, c.directSpeed);
   c.delaysTesting = v.delaysTesting;
+  c.nextCheckAt = v.nextCheckAt;
   c.canTestDelays = v.display == Display::On && !v.protocols.empty();
   c.reportPending = g_pendingReport.has_value();
   c.delayError = Widen(v.delayError);

@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
+#include <string_view>
+#include <system_error>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -122,6 +125,41 @@ std::string_view TransportName(std::string_view type) {
 
 int Port(std::int64_t port) { return port > 0 && port <= 65535 ? static_cast<int>(port) : 0; }
 
+// Hysteria's server_ports as the page says them: ["20000:20100", "443"] - "20000–20100, 443" (an en
+// dash); a string the core would refuse - empty, the one port stands.
+std::string HopPorts(const Json& o) {
+  if (!o.contains("server_ports")) {
+    return {};
+  }
+  std::vector<std::string> entries;
+  if (o["server_ports"].is_string()) {
+    entries.push_back(o["server_ports"].get<std::string>());
+  } else if (o["server_ports"].is_array()) {
+    for (const Json& entry : o["server_ports"]) {
+      if (entry.is_string()) {
+        entries.push_back(entry.get<std::string>());
+      }
+    }
+  }
+  const auto number = [](std::string_view text) {
+    int value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc() && end == text.data() + text.size() ? Port(value) : 0;
+  };
+  std::string out;
+  for (const std::string& entry : entries) {
+    const auto colon = entry.find(':');
+    const int from = number(std::string_view(entry).substr(0, colon));
+    const int to = colon == std::string::npos ? from : number(std::string_view(entry).substr(colon + 1));
+    if (from == 0 || to == 0) {
+      return {};
+    }
+    out += (out.empty() ? "" : ", ") + std::to_string(from) +
+           (to != from ? "\xE2\x80\x93" + std::to_string(to) : std::string());
+  }
+  return out;
+}
+
 bool Enabled(const Json& o, const char* key) {
   return o.contains(key) && o[key].is_object() && Field<bool>(o[key], "enabled", false);
 }
@@ -130,7 +168,7 @@ bool Enabled(const Json& o, const char* key) {
 std::optional<ServerTitle> TitleOf(const Json& o, std::string_view viaType = {}) {
   const auto type = Field<std::string>(o, "type", {});
   if (type == "urltest") {
-    return ServerTitle{.title = "Авто", .host = {}, .port = 0};
+    return ServerTitle{.title = "Авто", .host = {}, .port = 0, .ports = {}, .udp = false};
   }
   std::string name(ProtocolName(type));
   if (name.empty()) {
@@ -173,6 +211,11 @@ std::optional<ServerTitle> TitleOf(const Json& o, std::string_view viaType = {})
     title.host = Field<std::string>(o["peers"][0], "address", {});  // a WireGuard endpoint
     title.port = Port(Field<std::int64_t>(o["peers"][0], "port", 0));
   }
+  title.ports = HopPorts(o);
+  const bool quic = (o.contains("transport") && o["transport"].is_object() &&
+                     Field<std::string>(o["transport"], "type", {}) == "quic") ||
+                    (type == "naive" && Field<bool>(o, "quic", false));
+  title.udp = type == "hysteria" || type == "hysteria2" || type == "tuic" || type == "wireguard" || quic;
   return title;
 }
 

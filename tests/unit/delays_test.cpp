@@ -279,6 +279,222 @@ void TestWays() {
   CHECK(!PickIsAuto(c));
 }
 
+// ---- The servers page redesigned (wf-spec 11-27): its words, before the page draws them.
+
+std::wstring Nb(const wchar_t* left, const wchar_t* right) { return std::wstring(left) + kNbsp + right; }
+
+UiDelay Answers(int connect) { return {.state = UiDelay::State::Ok, .ms = connect / 2, .connect = connect}; }
+
+UiDelay Fails(const wchar_t* error, std::int64_t since = 0) {
+  return {.state = UiDelay::State::Failed, .error = error, .failedSince = since};
+}
+
+// One server of the mockup's frame 6: three ways on 443 (two TCP, Hysteria 2 on UDP), one on 2053,
+// one hopping over 20000-20100.
+UiContent PortCard() {
+  UiContent c;
+  c.display = Display::On;
+  c.protocols = {L"a", L"v", L"hy", L"x", L"hop"};
+  c.protocolTitles = {L"AnyTLS + REALITY", L"VLESS + Vision + REALITY", L"Hysteria 2", L"VLESS + gRPC + TLS",
+                      L"Hysteria 2"};
+  c.protocolAddresses = {{.host = L"203.0.113.7", .port = L"443", .udp = false},
+                         {.host = L"203.0.113.7", .port = L"443", .udp = false},
+                         {.host = L"203.0.113.7", .port = L"443", .udp = true},
+                         {.host = L"203.0.113.7", .port = L"2053", .udp = false},
+                         {.host = L"203.0.113.7", .port = L"20000–20100", .udp = true}};
+  c.delays = {Fails(L"context deadline exceeded", 1'797'000'600), Fails(L"i/o timeout", 1'797'000'000),
+              Fails(L"context deadline exceeded", 1'797'000'300), Answers(190), Answers(240)};
+  return c;
+}
+
+const std::vector<std::size_t> kPortWays = {0, 1, 2, 3, 4};
+
+void TestWayFacts() {
+  CHECK(WayPortText({.host = L"h", .port = L"20000–20100", .udp = true}) == Nb(L"UDP", L"20000–20100"));
+  CHECK(WayPortText({.host = L"h", .port = L"2053", .udp = false}) == Nb(L"TCP", L"2053"));
+  CHECK(WayPortText({.host = L"h", .port = {}, .udp = false}).empty());
+  UiContent c = PortCard();
+  c.protocolAddresses[3].host = L"de.example.com";
+  c.protocolOwnNotes = {L"", L"4G", L"", L"", L""};
+  CHECK(CardHost(c, kPortWays) == L"203.0.113.7");
+  CHECK(WayFacts(c, 1, L"203.0.113.7") == Nb(L"TCP", L"443") + L" · 4G");
+  CHECK(WayFacts(c, 2, L"203.0.113.7") == Nb(L"UDP", L"443"));
+  CHECK(WayFacts(c, 3, L"203.0.113.7") == Nb(L"TCP", L"2053") + L" · de.example.com");  // not the card's host
+  CHECK(WayFacts(c, 9, L"203.0.113.7").empty());  // no address, no note: nothing
+}
+
+void TestPortDiagnoses() {
+  UiContent c = PortCard();
+  auto found = PortDiagnoses(c, kPortWays, true);
+  CHECK(found.size() == 1);
+  if (found.size() != 1) {
+    return;
+  }
+  const UiPortDiagnosis& d = found.front();
+  CHECK(d.port == L"443" && d.host == L"203.0.113.7" && d.ways == (std::vector<std::size_t>{0, 1, 2}));
+  CHECK(d.others == (std::vector<std::wstring>{L"2053", L"20000–20100"}) && d.own);
+  CHECK(d.since == 1'797'000'000);  // the earliest of them
+  // Their errors differ ("deadline" and "timeout" are one word on the page): one per way.
+  CHECK(d.errors.size() == 3 && d.errors[1] == L"VLESS + Vision + REALITY: i/o timeout");
+  CHECK(RunsText(DiagnosisTitle(d, false)) == Nb(L"Порт", L"443 не проходит") &&
+        DiagnosisTitle(d, false).back().ink == UiInk::Bad);
+  CHECK(RunsText(DiagnosisTitle(d, true)) == Nb(L"Порт", L"443 не проходил"));
+  CHECK(DiagnosisSummary(false) == L"на других портах сервер отвечает" &&
+        DiagnosisSummary(true) == L"на других портах сервер отвечал");
+  CHECK(DiagnosisGuess(d) == L"похоже, режут по дороге: на 2053 и 20000–20100 этот же сервер отвечает");
+  CHECK(DiagnosisWayText(c, 0) == L"AnyTLS + REALITY · TCP" && DiagnosisWayText(c, 2) == L"Hysteria 2 · UDP");
+  CHECK(!DiagnosisPast(c, d));
+  c.delays[1].stale = true;  // being tested again
+  CHECK(DiagnosisPast(c, d));
+  c.delays[1].stale = false;
+  // A subscription's: no guess - it could be its provider's doing.
+  CHECK(DiagnosisGuess(PortDiagnoses(c, kPortWays, false).front()).empty());
+  // The same words in all: one line.
+  c.delays[1].error = L"context deadline exceeded";
+  CHECK(PortDiagnoses(c, kPortWays, true).front().errors == (std::vector<std::wstring>{L"context deadline exceeded"}));
+  // UDP 443 answers: TCP 443 is a port of its own, and UDP 443 is one that answers.
+  c.delays[2] = Answers(200);
+  found = PortDiagnoses(c, kPortWays, true);
+  CHECK(found.size() == 1 && found.front().port == Nb(L"TCP", L"443") &&
+        found.front().ways == (std::vector<std::size_t>{0, 1}) &&
+        found.front().others == (std::vector<std::wstring>{Nb(L"UDP", L"443"), L"2053", L"20000–20100"}));
+  // Failed apart (refused and a timeout): not one cause.
+  c.delays[1] = Fails(L"connection refused");
+  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+  // One way on the port: it may be the way, not the port.
+  c.delays[1] = Answers(210);
+  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+  // Nothing of the host answers: the server, not a port.
+  c = PortCard();
+  c.delays[3] = Fails(L"i/o timeout");
+  c.delays[4] = Fails(L"i/o timeout");
+  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+}
+
+void TestCardSummary() {
+  UiContent c = PortCard();
+  c.nextCheckAt = 1'797'004'000;
+  UiRuns runs = CardSummary(c, kPortWays);
+  CHECK(RunsText(runs) == L"работают 2 из 5 · 443 не проходит" && runs.back().ink == UiInk::Bad &&
+        runs.front().ink == UiInk::Plain);
+  CHECK(RunsText(CardSummary(c, {3, 4})) == L"2 способа, оба работают");
+  c.delays[0] = Answers(300);
+  CHECK(RunsText(CardSummary(c, {0, 3, 4})) == L"3 способа, все работают");
+  CHECK(RunsText(CardSummary(c, {0, 1, 3})) == L"работают 2 из 3");  // one way down on 443: no diagnosis
+  // A way with trouble answers: "работают" with the rest - its colour and its row say the trouble.
+  c.delays[3].loss = 12;
+  CHECK(RunsText(CardSummary(c, {3, 4})) == L"2 способа, оба работают");
+  CHECK(RunsText(CardSummary(c, {3})) == L"теряет 12% запросов" && CardSummary(c, {3}).front().ink == UiInk::Warn);
+  CHECK(CardSummary(c, {4}).empty());  // one way that works: the head's figures say it
+  // None answers: since when, and the next check.
+  runs = CardSummary(c, {1, 2});
+  CHECK(RunsText(runs) == FailedSinceText(false, 1'797'000'000, 1'797'004'000) && runs.front().ink == UiInk::Bad);
+  c.delays[4].state = UiDelay::State::Pending;
+  CHECK(RunsText(CardSummary(c, {3, 4})) == L"проверяю…");
+  CHECK(CardSummary(c, {}).empty());
+}
+
+void TestClockAndSince() {
+  CHECK(ClockText(0).empty());
+  const std::wstring at = ClockText(1'797'000'000);
+  CHECK(at.size() == 5 && at[2] == L':');
+  CHECK(FailedSinceText(false, 1'797'000'000, 1'797'004'000) ==
+        L"не отвечает с " + at + L" · проверка около " + ClockText(1'797'004'000));
+  CHECK(FailedSinceText(true, 1'797'000'000, 0) == L"не отвечают с " + at);
+  CHECK(FailedSinceText(false, 0, 0) == L"не отвечает");
+  CHECK(JoinAnd({}).empty() && JoinAnd({L"a"}) == L"a" && JoinAnd({L"a", L"b", L"c"}) == L"a, b и c");
+}
+
+void TestSitesText() {
+  using State = SiteCheck::State;
+  std::vector<UiSite> sites = {{.label = L"YT", .state = State::Blocked, .name = L"YouTube", .logo = "youtube"},
+                               {.label = L"TG", .state = State::Ok, .name = L"Telegram", .logo = "telegram"},
+                               {.label = L"IG", .state = State::Fail, .name = L"Instagram", .logo = "instagram"}};
+  CHECK(SitesText(sites) == L"не открываются YouTube и Instagram");
+  sites[2].state = State::Ok;
+  CHECK(SitesText(sites) == L"не открывается YouTube");
+  sites[0].state = State::Ok;
+  CHECK(SitesText(sites).empty() && SitesText({}).empty());
+}
+
+void TestGroupFacts() {
+  UiRuns runs = GroupFacts(6, 27);
+  CHECK(RunsText(runs) == L"подписка · 6 серверов · осталось 27 дней" && runs.back().ink == UiInk::Plain);
+  CHECK(GroupFacts(2, 7).back().ink == UiInk::Warn && GroupFacts(2, 3).back().ink == UiInk::Bad);
+  runs = GroupFacts(1, 0);
+  CHECK(RunsText(runs) == L"подписка · 1 сервер · закончилась" && runs.back().ink == UiInk::Bad);
+  CHECK(RunsText(GroupFacts(3, -1)) == L"подписка · 3 сервера");
+}
+
+void TestGamesNews() {
+  UiDelay way{.state = UiDelay::State::Ok, .ms = 60, .udpMs = 62, .udpJitter = 14};
+  CHECK(GamesNews(way).empty());  // below the threshold: nothing
+  way.udpJitter = 20;
+  UiRuns runs = GamesNews(way);
+  CHECK(RunsText(runs) == Nb(L"игры и звонки дёргаются · ±20", L"мс") && runs.front().ink == UiInk::Warn &&
+        runs.back().ink == UiInk::Plain);
+  way.udpLoss = 12;
+  CHECK(RunsText(GamesNews(way)) == L"игры и звонки теряют 12%");  // the loss before the stutter
+  way.udpMs = 0;
+  way.udpError = L"i/o timeout";
+  CHECK(RunsText(GamesNews(way)) == L"игры и звонки не проходят");
+  way.udpError = L"no udp";
+  CHECK(GamesNews(way).empty());  // said as it is, grey
+  CHECK(GamesNews(UiDelay{}).empty());
+}
+
+void TestProvenMs() {
+  CHECK(ProvenMs({.state = UiDelay::State::Ok, .ms = 81, .jitter = 11, .samples = 15}) == 80);
+  CHECK(ProvenMs({.state = UiDelay::State::Ok, .ms = 53, .jitter = 1, .samples = 5}) == 53);
+  CHECK(ProvenMs({.state = UiDelay::State::Ok, .ms = 186, .jitter = 0, .samples = 9}) == 186);
+  CHECK(ProvenMs({.state = UiDelay::State::Ok, .ms = 345, .jitter = 400, .samples = 4}) == 300);
+}
+
+void TestOpenCellAndSeam() {
+  CHECK(OpenCellText(UiDelay{}) == L"ждёт" && OpenCellText({.state = UiDelay::State::Pending}) == L"ждёт");
+  CHECK(OpenCellText(Answers(190)) == Nb(L"190", L"мс") && OpenCellText(Fails(L"i/o timeout")).empty());
+  UiContent c = PortCard();
+  c.delays[3].measuredAt = 1'797'000'100;
+  c.delays[4].measuredAt = 1'797'000'200;
+  CHECK(SeamText(c, kPortWays) == L"замер в " + ClockText(1'797'000'200));
+  c.delaysTesting = true;
+  c.delays[0].stale = true;
+  c.delays[1].state = UiDelay::State::Pending;
+  CHECK(SeamText(c, kPortWays) == L"идёт замер · 3 из 5");
+  // A first round under Auto: nothing from before.
+  c.protocols.push_back(L"auto");
+  c.autoOption = 5;
+  c.protocol = 5;
+  c.delays[0].stale = false;
+  c.delays[0].state = UiDelay::State::Pending;
+  CHECK(SeamText(c, kPortWays) == L"первый замер · Авто выберет после него");
+  c.display = Display::Off;
+  CHECK(SeamText(c, kPortWays).empty());
+}
+
+void TestHeadAndBanner() {
+  UiContent c = PortCard();
+  CHECK(FastestWay(c, kPortWays) == 3 && FastestWay(c, {0, 1}) == -1);
+  CHECK(HoldNews(c, true).empty());  // not under Auto
+  c.protocols.push_back(L"auto");
+  c.autoOption = 5;
+  c.protocol = 5;
+  c.autoIsBest = false;
+  CHECK(HoldNews(c, true) == L"другой сервер чуть быстрее, но разница мала" && HoldNews(c, false).empty());
+  c.delays[3].measuredAt = 1'797'000'100;
+  c.autoServer = L"x";
+  UiLocation us;
+  us.country = L"US";
+  us.countryName = L"США";
+  c.locations = {{}, {}, {}, us};
+  CHECK(BannerFacts(c) == L"цифры на " + ClockText(1'797'000'100) + L" · в прошлый раз Авто выбрало США");
+  c.locations.clear();
+  CHECK(BannerFacts(c) == L"цифры на " + ClockText(1'797'000'100) + L" · в прошлый раз Авто выбрало VLESS + gRPC + TLS");
+  c.protocol = 3;
+  c.delays[3].measuredAt = 0;
+  CHECK(BannerFacts(c).empty());
+}
+
 // The user's own network, judged by the way around the proxy.
 void TestLocalNetwork() {
   Delay direct{.state = Delay::State::Ok, .ms = 12};
@@ -313,6 +529,16 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestDelayWords();
     TestWays();
     TestParsesSpeed();
+    TestWayFacts();
+    TestPortDiagnoses();
+    TestCardSummary();
+    TestClockAndSince();
+    TestSitesText();
+    TestGroupFacts();
+    TestGamesNews();
+    TestProvenMs();
+    TestOpenCellAndSeam();
+    TestHeadAndBanner();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

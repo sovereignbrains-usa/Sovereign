@@ -116,7 +116,22 @@ void TestServerTitles() {
   CHECK(title("stls") == "Shadowsocks 2022 + ShadowTLS" && titles.at("stls").host == "nl.example.com");
   CHECK(title("wg") == "WireGuard" && titles.at("wg").host == "wg.example.com");
   CHECK(title("proxy") == "-" && title("direct") == "-" && title("n") == "-");
+  // What carries each and on which port (the servers page's "UDP 443", "TCP 2053").
+  CHECK(titles.at("Hy2").udp && titles.at("tuic-5").udp && titles.at("wg").udp && titles.at("wg").port == 51820);
+  CHECK(!titles.at("🇩🇪 Germany").udp && !titles.at("v2").udp && !titles.at("stls").udp && !titles.at("t").udp);
+  CHECK(titles.at("🇩🇪 Germany").ports.empty() && titles.at("Hy2").ports.empty());
   CHECK(ServerTitles("not json").empty());
+  const auto hops = ServerTitles(R"({"outbounds":[
+    {"type":"hysteria2","tag":"range","server":"1.2.3.4","server_ports":["20000:20100","443"]},
+    {"type":"hysteria2","tag":"one","server":"1.2.3.4","server_port":443,"server_ports":"8443"},
+    {"type":"hysteria2","tag":"bad","server":"1.2.3.4","server_port":443,"server_ports":["20000-x"]},
+    {"type":"vless","tag":"q","server":"1.2.3.4","transport":{"type":"quic"}},
+    {"type":"naive","tag":"nq","server":"1.2.3.4","quic":true},
+    {"type":"naive","tag":"nh","server":"1.2.3.4"}]})");
+  CHECK(hops.at("range").ports == "20000\xE2\x80\x93" "20100, 443" && hops.at("range").port == 0);
+  CHECK(hops.at("one").ports == "8443" && hops.at("one").port == 443);
+  CHECK(hops.at("bad").ports.empty() && hops.at("bad").port == 443);  // the core would refuse it: the one port
+  CHECK(hops.at("q").udp && hops.at("nq").udp && !hops.at("nh").udp);
   CHECK(NameIsTitle("AnyTLS-REALITY", "AnyTLS + REALITY") && NameIsTitle("hysteria2", "Hysteria 2"));
   CHECK(!NameIsTitle("🇪🇺 4G | Whitelist №2", "VLESS + Vision + REALITY") && !NameIsTitle("", ""));
   // Protocol words, a country code and numbers only: nothing the title doesn't say (29.10.2026, the servers page).

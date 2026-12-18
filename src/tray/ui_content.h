@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 #include <format>
 #include <optional>
 #include <string>
@@ -56,6 +57,15 @@ struct UiDelay {
   // The figures are the last round's while a new one runs (the page doesn't blank to "…" and back).
   bool stale = false;
   std::int64_t measuredAt = 0;  // when the figures were taken, unix seconds; 0: not known
+  std::int64_t failedSince = 0;  // Failed: since when, the first test of the run of failures (unix s); 0: not known
+};
+
+// Where a way goes in (protocol_choice.h ServerTitle): its server, its port - "443", a hop range
+// "20000–20100" - and what carries it. Empty: not told (a way the client can't read).
+struct UiWayAddress {
+  std::wstring host;
+  std::wstring port;
+  bool udp = false;
 };
 
 // Where the updater is (updater.h), as the windows show it.
@@ -447,6 +457,10 @@ struct UiContent {
   // "AnyTLS-REALITY"), and the host for one still not told from another.
   std::vector<std::wstring> protocolTitles;
   std::vector<std::wstring> protocolNotes;
+  // The redesigned page's (WayFacts), one per protocol: where each goes in, and its note's own words
+  // alone - "4G", no host or port, which the address says.
+  std::vector<UiWayAddress> protocolAddresses;
+  std::vector<std::wstring> protocolOwnNotes;
   // Which configuration each came from (its id; empty: not told): a way whose exit isn't known goes
   // on the card of the one server the configuration's other ways reach.
   std::vector<std::wstring> protocolSources;
@@ -458,6 +472,7 @@ struct UiContent {
   std::vector<UiLocation> locations;    // one per protocol (may be shorter: not known)
   std::vector<std::vector<UiSite>> sites;  // one per protocol: which sites open through it (empty: not checked)
   bool delaysTesting = false;           // a latency test is running
+  std::int64_t nextCheckAt = 0;         // when the next round starts by itself (unix s); 0: none planned
   bool canTestDelays = false;           // the box runs: its servers can be tested
   std::wstring delayError;              // why the last test didn't start
   int autoOption = -1;                  // the protocol that is auto (a URL test), if any
@@ -1039,6 +1054,451 @@ inline const wchar_t* ServersWord(std::int64_t n) {
 // "осталось 6 дней", "остался 1 день" - till a payment.
 inline std::wstring DaysLeftText(std::int64_t n) {
   return std::format(L"{} {} {}", n % 10 == 1 && n % 100 != 11 ? L"остался" : L"осталось", n, DaysWord(n));
+}
+
+// ---- The servers page redesigned (A:\work\sovereign-servers, wf-spec 11-27): its words, built
+// here before the page draws them.
+
+// A piece of a line in its colour: the page's grey, a trouble's yellow, a failure's red.
+enum class UiInk : std::uint8_t { Plain, Warn, Bad };
+struct UiRun {
+  std::wstring text;
+  UiInk ink = UiInk::Plain;
+};
+using UiRuns = std::vector<UiRun>;
+
+// The runs as one text, for a tip or a test.
+inline std::wstring RunsText(const UiRuns& runs) {
+  std::wstring text;
+  for (const UiRun& run : runs) {
+    text += run.text;
+  }
+  return text;
+}
+
+// A clock time as the page says it, local: "09:47"; 0: empty.
+inline std::wstring ClockText(std::int64_t unixSeconds) {
+  if (unixSeconds <= 0) {
+    return {};
+  }
+  const auto time = static_cast<std::time_t>(unixSeconds);
+  std::tm local{};
+  if (localtime_s(&local, &time) != 0) {
+    return {};
+  }
+  return std::format(L"{:02}:{:02}", local.tm_hour, local.tm_min);
+}
+
+// "a", "a и b", "a, b и c".
+inline std::wstring JoinAnd(const std::vector<std::wstring>& parts) {
+  std::wstring text;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    text += (i == 0 ? L"" : i + 1 == parts.size() ? L" и " : L", ") + parts[i];
+  }
+  return text;
+}
+
+// A way's port as the page says it: "UDP 20000–20100", "TCP 443"; empty: not told.
+inline std::wstring WayPortText(const UiWayAddress& address) {
+  if (address.port.empty()) {
+    return {};
+  }
+  return std::wstring(address.udp ? L"UDP" : L"TCP") + kNbsp + address.port;
+}
+
+// The host most of a card's ways go to (the first of equals): a way to another says its own.
+inline std::wstring CardHost(const UiContent& c, const std::vector<std::size_t>& ways) {
+  std::wstring best;
+  std::size_t bestCount = 0;
+  for (const std::size_t i : ways) {
+    if (i >= c.protocolAddresses.size() || c.protocolAddresses[i].host.empty()) {
+      continue;
+    }
+    const std::wstring& host = c.protocolAddresses[i].host;
+    const auto count = static_cast<std::size_t>(std::count_if(ways.begin(), ways.end(), [&](std::size_t j) {
+      return j < c.protocolAddresses.size() && c.protocolAddresses[j].host == host;
+    }));
+    if (count > bestCount) {
+      best = host;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+// A way's words beside its name (wf-spec 13): its port, its host when not the card's, its note's own
+// words - "UDP 443 · 4G"; no ":443" in the note any more.
+inline std::wstring WayFacts(const UiContent& c, std::size_t i, const std::wstring& cardHost) {
+  std::wstring text;
+  const auto add = [&text](const std::wstring& part) {
+    if (!part.empty()) {
+      text += (text.empty() ? L"" : L" · ") + part;
+    }
+  };
+  if (i < c.protocolAddresses.size()) {
+    add(WayPortText(c.protocolAddresses[i]));
+    if (c.protocolAddresses[i].host != cardHost) {
+      add(c.protocolAddresses[i].host);
+    }
+  }
+  if (i < c.protocolOwnNotes.size()) {
+    add(c.protocolOwnNotes[i]);
+  }
+  return text;
+}
+
+// A port that doesn't pass to a server that answers on others (wf-spec 14): two ways or more on it
+// failed alike - ShortDelayError's words, not the core's - while a way on another port of the same
+// host answers. The line's doing, likely, not the server's. A port is its number for TCP and UDP
+// alike ("Порт 443": the mockup lists Hysteria 2 · UDP under it); when one of them answers on it,
+// the other one's ways are "TCP 443" of their own.
+// A way's title (ServerTitles'), or its tag where there's none.
+inline std::wstring WayTitle(const UiContent& c, std::size_t i) {
+  if (i < c.protocolTitles.size() && !c.protocolTitles[i].empty()) {
+    return c.protocolTitles[i];
+  }
+  return i < c.protocols.size() ? c.protocols[i] : std::wstring();
+}
+
+struct UiPortDiagnosis {
+  std::wstring host;
+  std::wstring port;                 // "443"; "TCP 443" when UDP 443 answers
+  std::vector<std::size_t> ways;     // the dead ways on it, indices into protocols, in the card's order
+  std::vector<std::wstring> others;  // the host's ports that answer, in the card's order: "2053", "UDP 443"
+  bool own = false;                  // the user's own server: the guess is said
+  std::int64_t since = 0;            // the earliest of their failures (UiDelay::failedSince); 0: not known
+  std::vector<std::wstring> errors;  // the core's words: one when all say the same, else "title: error" per way
+};
+
+inline std::vector<UiPortDiagnosis> PortDiagnoses(const UiContent& c, const std::vector<std::size_t>& ways, bool own) {
+  const auto addressOf = [&c](std::size_t i) {
+    return i < c.protocolAddresses.size() ? c.protocolAddresses[i] : UiWayAddress{};
+  };
+  const auto delayOf = [&c](std::size_t i) { return i < c.delays.size() ? c.delays[i] : UiDelay{}; };
+  // The port's label as the diagnosis says it, by whether it's one for both networks.
+  const auto label = [](const UiWayAddress& a, bool split) { return split ? WayPortText(a) : a.port; };
+  std::vector<UiPortDiagnosis> found;
+  std::vector<std::pair<std::wstring, std::wstring>> seen;  // host and port looked at
+  for (const std::size_t i : ways) {
+    const UiWayAddress a = addressOf(i);
+    if (a.host.empty() || a.port.empty() ||
+        std::find(seen.begin(), seen.end(), std::pair{a.host, a.port}) != seen.end()) {
+      continue;
+    }
+    seen.emplace_back(a.host, a.port);
+    // Its ways on this port, by network (TCP, UDP): a network that answers on it splits the port in two.
+    std::array<std::vector<std::size_t>, 2> onPort;
+    std::array<bool, 2> answers{};
+    for (const std::size_t j : ways) {
+      const UiWayAddress b = addressOf(j);
+      if (b.host == a.host && b.port == a.port) {
+        const std::size_t net = b.udp ? 1 : 0;
+        onPort.at(net).push_back(j);
+        answers.at(net) = answers.at(net) || delayOf(j).state == UiDelay::State::Ok;
+      }
+    }
+    const bool split = answers[0] != answers[1] && !onPort[0].empty() && !onPort[1].empty();
+    for (std::size_t net = 0; net < 2; ++net) {
+      std::vector<std::size_t> dead = split ? onPort.at(net) : onPort[0];
+      if (!split) {
+        if (net == 1) {
+          break;
+        }
+        dead.insert(dead.end(), onPort[1].begin(), onPort[1].end());
+        std::ranges::sort(dead, [&ways](std::size_t x, std::size_t y) {
+          return std::ranges::find(ways, x) < std::ranges::find(ways, y);
+        });
+      } else if (answers.at(net)) {
+        continue;
+      }
+      // Failed together: two or more, all failed, in the same words.
+      const bool together = dead.size() >= 2 && std::ranges::all_of(dead, [&](std::size_t j) {
+        return delayOf(j).state == UiDelay::State::Failed &&
+               ShortDelayError(delayOf(j).error) == ShortDelayError(delayOf(dead.front()).error);
+      });
+      if (!together) {
+        continue;
+      }
+      UiPortDiagnosis d{.host = a.host,
+                      .port = label(addressOf(dead.front()), split),
+                      .ways = dead,
+                      .others = {},
+                      .own = own,
+                      .since = 0,
+                      .errors = {}};
+      for (const std::size_t j : ways) {
+        const UiWayAddress b = addressOf(j);
+        const bool samePort = b.port == a.port && (!split || b.udp == (net == 1));
+        if (b.host != a.host || samePort || delayOf(j).state != UiDelay::State::Ok) {
+          continue;
+        }
+        const std::wstring other = label(b, b.port == a.port);
+        if (std::ranges::find(d.others, other) == d.others.end()) {
+          d.others.push_back(other);
+        }
+      }
+      if (d.others.empty()) {
+        continue;  // nothing of the host answers: the server, not a port
+      }
+      bool alike = true;
+      for (const std::size_t j : dead) {
+        const UiDelay delay = delayOf(j);
+        if (delay.failedSince > 0 && (d.since == 0 || delay.failedSince < d.since)) {
+          d.since = delay.failedSince;
+        }
+        alike = alike && delay.error == delayOf(dead.front()).error;
+      }
+      for (const std::size_t j : dead) {
+        const std::wstring error = delayOf(j).error;
+        if (alike) {
+          if (!error.empty()) {
+            d.errors.push_back(error);
+          }
+          break;
+        }
+        d.errors.push_back(WayTitle(c, j) + L": " + error);
+      }
+      found.push_back(std::move(d));
+    }
+  }
+  return found;
+}
+
+// Whether a diagnosis is said as the past (wf-spec 50): its ways are being tested again, or the VPN
+// is off - what was found then, not what is.
+inline bool DiagnosisPast(const UiContent& c, const UiPortDiagnosis& d) {
+  return c.display != Display::On || std::ranges::any_of(d.ways, [&c](std::size_t i) {
+           return i < c.delays.size() && (c.delays[i].stale || c.delays[i].state == UiDelay::State::Pending);
+         });
+}
+
+// Its handle: "Порт 443 " and, red, "не проходит" / "не проходил".
+inline UiRuns DiagnosisTitle(const UiPortDiagnosis& d, bool past) {
+  return {{.text = std::wstring(L"Порт") + kNbsp + d.port + L" ", .ink = UiInk::Plain},
+          {.text = past ? L"не проходил" : L"не проходит", .ink = UiInk::Bad}};
+}
+
+// Under the handle.
+inline std::wstring DiagnosisSummary(bool past) {
+  return past ? L"на других портах сервер отвечал" : L"на других портах сервер отвечает";
+}
+
+// The guess, the user's own server only (a subscription's could be its provider's doing):
+// "похоже, режут по дороге: на 2053 и 20000–20100 этот же сервер отвечает".
+inline std::wstring DiagnosisGuess(const UiPortDiagnosis& d) {
+  if (!d.own || d.others.empty()) {
+    return {};
+  }
+  return L"похоже, режут по дороге: на " + JoinAnd(d.others) + L" этот же сервер отвечает";
+}
+
+// A dead way in its list: "AnyTLS + REALITY · TCP" - the port is the handle's.
+inline std::wstring DiagnosisWayText(const UiContent& c, std::size_t i) {
+  const std::wstring title = WayTitle(c, i);
+  if (i >= c.protocolAddresses.size() || c.protocolAddresses[i].port.empty()) {
+    return title;
+  }
+  return title + (c.protocolAddresses[i].udp ? L" · UDP" : L" · TCP");
+}
+
+// Since when and till when: "не отвечает с 09:47 · проверка около 11:09" (a server), "не отвечают
+// с 10:12 · …" (`many`: a diagnosis's ways); a time not known is left out.
+inline std::wstring FailedSinceText(bool many, std::int64_t since, std::int64_t nextCheckAt) {
+  std::wstring text = many ? L"не отвечают" : L"не отвечает";
+  if (since > 0) {
+    text += L" с " + ClockText(since);
+  }
+  if (nextCheckAt > 0) {
+    text += L" · проверка около " + ClockText(nextCheckAt);
+  }
+  return text;
+}
+
+// A server in its head's facts (wf-spec 17): "2 способа, оба работают" only when every way answers;
+// else "работают 3 из 6", then the ports that don't pass, red - "· 443 не проходит"; none answering:
+// "не отвечает с 09:47 · проверка около 11:09"; "проверяю…" while a way waits for its first answer.
+// A way with trouble answers: its figure's colour and its row say the trouble. One way that works -
+// nothing (the head's figures say it), one with trouble - what ("теряет 12% запросов").
+inline UiRuns CardSummary(const UiContent& c, const std::vector<std::size_t>& ways) {
+  std::size_t ok = 0;
+  std::size_t failed = 0;
+  std::size_t pending = 0;
+  std::int64_t since = 0;
+  for (const std::size_t i : ways) {
+    const UiDelay delay = i < c.delays.size() ? c.delays[i] : UiDelay{};
+    ok += delay.state == UiDelay::State::Ok ? 1 : 0;
+    pending += delay.state == UiDelay::State::Pending ? 1 : 0;
+    if (delay.state == UiDelay::State::Failed) {
+      ++failed;
+      since = delay.failedSince > 0 && (since == 0 || delay.failedSince < since) ? delay.failedSince : since;
+    }
+  }
+  const std::size_t n = ways.size();
+  if (n == 0) {
+    return {};
+  }
+  if (pending > 0) {
+    return {{.text = L"проверяю…", .ink = UiInk::Plain}};
+  }
+  if (failed == n) {
+    return {{.text = FailedSinceText(false, since, c.nextCheckAt), .ink = UiInk::Bad}};
+  }
+  if (n == 1) {
+    const UiDelay delay = ways.front() < c.delays.size() ? c.delays[ways.front()] : UiDelay{};
+    if (WayToneOf(delay) == WayTone::Warn) {
+      return {{.text = WayNote(delay, false), .ink = UiInk::Warn}};
+    }
+    return {};
+  }
+  UiRuns runs;
+  if (ok == n) {
+    runs.push_back({.text = std::format(L"{} {}, {}", n, WaysWord(n), n == 2 ? L"оба работают" : L"все работают")});
+    return runs;
+  }
+  runs.push_back({.text = std::format(L"{} {} из {}", ok % 10 == 1 && ok % 100 != 11 ? L"работает" : L"работают", ok, n)});
+  std::vector<std::wstring> ports;
+  for (const UiPortDiagnosis& d : PortDiagnoses(c, ways, false)) {
+    ports.push_back(d.port);
+  }
+  if (!ports.empty()) {
+    runs.push_back({.text = L" · "});
+    runs.push_back({.text = JoinAnd(ports) + (ports.size() == 1 ? L" не проходит" : L" не проходят"), .ink = UiInk::Bad});
+  }
+  return runs;
+}
+
+// The sites that don't open through a server, in words (wf-spec 18): "не открываются YouTube и
+// Instagram", "не открывается YouTube"; empty when all open or none was checked.
+inline std::wstring SitesText(const std::vector<UiSite>& sites) {
+  std::vector<std::wstring> names;
+  for (const UiSite& site : sites) {
+    if (site.state != SiteCheck::State::Ok) {
+      names.push_back(site.name.empty() ? site.label : site.name);
+    }
+  }
+  if (names.empty()) {
+    return {};
+  }
+  return (names.size() == 1 ? L"не открывается " : L"не открываются ") + JoinAnd(names);
+}
+
+// A subscription's group head (wf-spec 21): "подписка · 6 серверов · осталось 27 дней" - the days
+// yellow from a week left, red from three days, "закончилась" red; `daysLeft` -1: not said.
+inline UiRuns GroupFacts(std::size_t servers, int daysLeft) {
+  UiRuns runs{{.text = std::format(L"подписка · {} {}", servers, ServersWord(static_cast<std::int64_t>(servers)))}};
+  if (daysLeft >= 0) {
+    runs.push_back({.text = L" · "});
+    runs.push_back({.text = daysLeft == 0 ? std::wstring(L"закончилась") : DaysLeftText(daysLeft),
+                    .ink = daysLeft <= 3 ? UiInk::Bad : daysLeft <= 7 ? UiInk::Warn : UiInk::Plain});
+  }
+  return runs;
+}
+
+// A way's games line, when it's news (wf-spec 23, as GamesWarn judges): "игры и звонки дёргаются ·
+// ±20 мс", "игры и звонки теряют 12%", "игры и звонки не проходят" - the verdict yellow, the figure
+// grey; nothing below that, nor for a protocol that carries no UDP (its line says so as it is).
+inline UiRuns GamesNews(const UiDelay& delay) {
+  if (delay.state != UiDelay::State::Ok || delay.udpError == L"no udp") {
+    return {};
+  }
+  if (delay.udpMs <= 0) {
+    return delay.udpError.empty() ? UiRuns{} : UiRuns{{.text = L"игры и звонки не проходят", .ink = UiInk::Warn}};
+  }
+  if (delay.udpLoss >= 10) {
+    return {{.text = L"игры и звонки теряют", .ink = UiInk::Warn}, {.text = std::format(L" {}%", delay.udpLoss)}};
+  }
+  if (delay.udpJitter >= 15) {
+    return {{.text = L"игры и звонки дёргаются", .ink = UiInk::Warn},
+            {.text = std::format(L" · ±{}{}мс", delay.udpJitter, kNbsp)}};
+  }
+  return {};
+}
+
+// The latency as far as it's proven (wf-spec 24, instead of dim digits): a digit the measurement
+// doesn't prove (DelayDimDigits) is rounded off - "81 ±11" over 15 requests reads 80.
+inline int ProvenMs(const UiDelay& delay) {
+  int step = 1;
+  for (int dim = DelayDimDigits(delay); dim > 0; --dim) {
+    step *= 10;
+  }
+  return (delay.ms + step / 2) / step * step;
+}
+
+// ОТКРЫТИЕ's cell (wf-spec 25, 49): its figure; "ждёт" for a way not measured yet, no "—"; empty
+// for one that failed - its line says why.
+inline std::wstring OpenCellText(const UiDelay& delay) {
+  if (delay.state == UiDelay::State::None || delay.state == UiDelay::State::Pending) {
+    return L"ждёт";
+  }
+  return OpenText(delay);
+}
+
+// The columns band's words for a card (wf-spec 43): "замер в 11:04" - when its last round came;
+// "идёт замер · 3 из 7" - its ways done of its ways (the line without the VPN isn't a card's);
+// "первый замер · Авто выберет после него" - a first round under Auto; empty with the VPN off.
+inline std::wstring SeamText(const UiContent& c, const std::vector<std::size_t>& ways) {
+  if (c.display != Display::On || ways.empty()) {
+    return {};
+  }
+  std::size_t done = 0;
+  bool before = false;  // a figure from a round before this one
+  std::int64_t last = 0;
+  for (const std::size_t i : ways) {
+    const UiDelay delay = i < c.delays.size() ? c.delays[i] : UiDelay{};
+    const bool known = delay.state == UiDelay::State::Ok || delay.state == UiDelay::State::Failed;
+    done += known && !delay.stale ? 1 : 0;
+    before = before || (known && delay.stale);
+    last = known ? (std::max)(last, delay.measuredAt) : last;
+  }
+  if (c.delaysTesting && done < ways.size()) {
+    if (!before && PickIsAuto(c)) {
+      return L"первый замер · Авто выберет после него";
+    }
+    return std::format(L"идёт замер · {} из {}", done, ways.size());
+  }
+  return last > 0 ? L"замер в " + ClockText(last) : std::wstring();
+}
+
+// The label under a server's figure when it's news (wf-spec 26): Auto holds on to it though another
+// measured a little faster (JudgeAuto's threshold).
+inline std::wstring HoldNews(const UiContent& c, bool autoRunsHere) {
+  return autoRunsHere && PickIsAuto(c) && !c.autoIsBest ? L"другой сервер чуть быстрее, но разница мала"
+                                                         : std::wstring();
+}
+
+// The banner's line under "VPN выключен" (wf-spec 22): "цифры на 11:04 · в прошлый раз Авто выбрало
+// США" - when the page's figures are from, and where Auto went last (its country, else its server's
+// title); each part only when known.
+inline std::wstring BannerFacts(const UiContent& c) {
+  std::int64_t last = 0;
+  for (const UiDelay& delay : c.delays) {
+    last = (std::max)(last, delay.measuredAt);
+  }
+  std::wstring text = last > 0 ? L"цифры на " + ClockText(last) : std::wstring();
+  if (PickIsAuto(c) && !c.autoServer.empty()) {
+    const auto it = std::ranges::find(c.protocols, c.autoServer);
+    const auto i = static_cast<std::size_t>(it - c.protocols.begin());
+    const std::wstring where = i < c.locations.size() && !c.locations[i].countryName.empty() ? c.locations[i].countryName
+                               : it != c.protocols.end()                                    ? WayTitle(c, i)
+                                                                                            : std::wstring();
+    if (!where.empty()) {
+      text += (text.empty() ? L"" : L" · ") + std::wstring(L"в прошлый раз Авто выбрало ") + where;
+    }
+  }
+  return text;
+}
+
+// The way a server's head figure is of (wf-spec 19): the one that opens fastest of those that
+// answer; -1: none.
+inline int FastestWay(const UiContent& c, const std::vector<std::size_t>& ways) {
+  int best = -1;
+  for (const std::size_t i : ways) {
+    if (i < c.delays.size() && c.delays[i].state == UiDelay::State::Ok && c.delays[i].connect > 0 &&
+        (best < 0 || c.delays[i].connect < c.delays[static_cast<std::size_t>(best)].connect)) {
+      best = static_cast<int>(i);
+    }
+  }
+  return best;
 }
 
 inline std::wstring FormatRate(double bytesPerSecond) {

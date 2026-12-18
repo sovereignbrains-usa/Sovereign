@@ -307,7 +307,7 @@ UiContent PortCard() {
   return c;
 }
 
-const std::vector<std::size_t> kPortWays = {0, 1, 2, 3, 4};
+std::vector<std::size_t> PortWays() { return {0, 1, 2, 3, 4}; }
 
 void TestWayFacts() {
   CHECK(WayPortText({.host = L"h", .port = L"20000–20100", .udp = true}) == Nb(L"UDP", L"20000–20100"));
@@ -316,7 +316,7 @@ void TestWayFacts() {
   UiContent c = PortCard();
   c.protocolAddresses[3].host = L"de.example.com";
   c.protocolOwnNotes = {L"", L"4G", L"", L"", L""};
-  CHECK(CardHost(c, kPortWays) == L"203.0.113.7");
+  CHECK(CardHost(c, PortWays()) == L"203.0.113.7");
   CHECK(WayFacts(c, 1, L"203.0.113.7") == Nb(L"TCP", L"443") + L" · 4G");
   CHECK(WayFacts(c, 2, L"203.0.113.7") == Nb(L"UDP", L"443"));
   CHECK(WayFacts(c, 3, L"203.0.113.7") == Nb(L"TCP", L"2053") + L" · de.example.com");  // not the card's host
@@ -325,7 +325,7 @@ void TestWayFacts() {
 
 void TestPortDiagnoses() {
   UiContent c = PortCard();
-  auto found = PortDiagnoses(c, kPortWays, true);
+  auto found = PortDiagnoses(c, PortWays(), true);
   CHECK(found.size() == 1);
   if (found.size() != 1) {
     return;
@@ -348,33 +348,33 @@ void TestPortDiagnoses() {
   CHECK(DiagnosisPast(c, d));
   c.delays[1].stale = false;
   // A subscription's: no guess - it could be its provider's doing.
-  CHECK(DiagnosisGuess(PortDiagnoses(c, kPortWays, false).front()).empty());
+  CHECK(DiagnosisGuess(PortDiagnoses(c, PortWays(), false).front()).empty());
   // The same words in all: one line.
   c.delays[1].error = L"context deadline exceeded";
-  CHECK(PortDiagnoses(c, kPortWays, true).front().errors == (std::vector<std::wstring>{L"context deadline exceeded"}));
+  CHECK(PortDiagnoses(c, PortWays(), true).front().errors == (std::vector<std::wstring>{L"context deadline exceeded"}));
   // UDP 443 answers: TCP 443 is a port of its own, and UDP 443 is one that answers.
   c.delays[2] = Answers(200);
-  found = PortDiagnoses(c, kPortWays, true);
+  found = PortDiagnoses(c, PortWays(), true);
   CHECK(found.size() == 1 && found.front().port == Nb(L"TCP", L"443") &&
         found.front().ways == (std::vector<std::size_t>{0, 1}) &&
         found.front().others == (std::vector<std::wstring>{Nb(L"UDP", L"443"), L"2053", L"20000–20100"}));
   // Failed apart (refused and a timeout): not one cause.
   c.delays[1] = Fails(L"connection refused");
-  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+  CHECK(PortDiagnoses(c, PortWays(), true).empty());
   // One way on the port: it may be the way, not the port.
   c.delays[1] = Answers(210);
-  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+  CHECK(PortDiagnoses(c, PortWays(), true).empty());
   // Nothing of the host answers: the server, not a port.
   c = PortCard();
   c.delays[3] = Fails(L"i/o timeout");
   c.delays[4] = Fails(L"i/o timeout");
-  CHECK(PortDiagnoses(c, kPortWays, true).empty());
+  CHECK(PortDiagnoses(c, PortWays(), true).empty());
 }
 
 void TestCardSummary() {
   UiContent c = PortCard();
   c.nextCheckAt = 1'797'004'000;
-  UiRuns runs = CardSummary(c, kPortWays);
+  UiRuns runs = CardSummary(c, PortWays());
   CHECK(RunsText(runs) == L"работают 2 из 5 · 443 не проходит" && runs.back().ink == UiInk::Bad &&
         runs.front().ink == UiInk::Plain);
   CHECK(RunsText(CardSummary(c, {3, 4})) == L"2 способа, оба работают");
@@ -456,25 +456,25 @@ void TestOpenCellAndSeam() {
   UiContent c = PortCard();
   c.delays[3].measuredAt = 1'797'000'100;
   c.delays[4].measuredAt = 1'797'000'200;
-  CHECK(SeamText(c, kPortWays) == L"замер в " + ClockText(1'797'000'200));
+  CHECK(SeamText(c, PortWays()) == L"замер в " + ClockText(1'797'000'200));
   c.delaysTesting = true;
   c.delays[0].stale = true;
   c.delays[1].state = UiDelay::State::Pending;
-  CHECK(SeamText(c, kPortWays) == L"идёт замер · 3 из 5");
+  CHECK(SeamText(c, PortWays()) == L"идёт замер · 3 из 5");
   // A first round under Auto: nothing from before.
   c.protocols.push_back(L"auto");
   c.autoOption = 5;
   c.protocol = 5;
   c.delays[0].stale = false;
   c.delays[0].state = UiDelay::State::Pending;
-  CHECK(SeamText(c, kPortWays) == L"первый замер · Авто выберет после него");
+  CHECK(SeamText(c, PortWays()) == L"первый замер · Авто выберет после него");
   c.display = Display::Off;
-  CHECK(SeamText(c, kPortWays).empty());
+  CHECK(SeamText(c, PortWays()).empty());
 }
 
 void TestHeadAndBanner() {
   UiContent c = PortCard();
-  CHECK(FastestWay(c, kPortWays) == 3 && FastestWay(c, {0, 1}) == -1);
+  CHECK(FastestWay(c, PortWays()) == 3 && FastestWay(c, {0, 1}) == -1);
   CHECK(HoldNews(c, true).empty());  // not under Auto
   c.protocols.push_back(L"auto");
   c.autoOption = 5;

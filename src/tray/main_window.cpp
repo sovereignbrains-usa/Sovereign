@@ -278,7 +278,7 @@ enum class Kind : std::uint8_t {
   GhostAdd,      // a dashed key adding to a way (rail: the way); its text empty: a square "+"
   ServerColumns, // the heads of a server's ways' columns: ОТКРЫТИЕ, СКОРОСТЬ, over them
   Way,           // a way to a server (index: protocols; checked: the traffic goes by it, sub 1: pinned by hand): dot, name, figures
-  Link,          // a word that is a button, in the VPN's blue (a way's "замерить")
+  Link,          // a word that is a button, white as the text (a way's "замерить", "вернуть Авто")
   Instrument,    // a Settings card's head: a lamp (lamp), the name, what it does now under it (detail; `loud`: in white),
                  // on the right a switch (sub 1; `lid`: under a lid) or a fold's chevron (sub 2) - circle = state
   Dot,           // an on/off filter as a thing: a hairline rectangle, a dot in it that's lit when on (`checked`)
@@ -1345,6 +1345,8 @@ class Painter {
     trailing_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     pill_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     engraved_ = MakeFormat(Text(), ui::kTMicro, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    columnHead_ = MakeFormat(Text(), ui::kTMicro, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    columnHead_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     hint_ = MakeFormat(Text(), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     hint_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     tip_ = MakeFormat(Text(), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
@@ -2093,6 +2095,40 @@ class Painter {
       wil::com_ptr<ID2D1SolidColorBrush> dimBrush;
       if (count > 0 && SUCCEEDED(t->CreateSolidColorBrush(dim, dimBrush.put()))) {
         layout->SetDrawingEffect(dimBrush.get(), {from, count});
+      }
+      t->DrawTextLayout({r.left, r.top}, layout.get(), Color(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    // A piece of a line drawn its own way: its ink, its weight, either kept where not set.
+    struct InkRun {
+      UINT32 from = 0;
+      UINT32 count = 0;
+      std::optional<D2D1_COLOR_F> ink;
+      std::optional<DWRITE_FONT_WEIGHT> weight;
+    };
+    // `s` in `c`, its `runs` their own way - a way's verdict yellow before its grey figure, a city
+    // lighter after its country. No flags.
+    void TextRuns(std::wstring_view s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c,
+                  const std::vector<InkRun>& runs) const {
+      if (s.empty()) {
+        return;
+      }
+      wil::com_ptr<IDWriteTextLayout> layout;
+      if (FAILED(dwrite->CreateTextLayout(s.data(), static_cast<UINT32>(s.size()), f, std::max(r.right - r.left, 0.0f),
+                                          std::max(r.bottom - r.top, 0.0f), layout.put()))) {
+        Text(s, f, r, c);
+        return;
+      }
+      for (const InkRun& run : runs) {
+        if (run.count == 0) {
+          continue;
+        }
+        wil::com_ptr<ID2D1SolidColorBrush> brush;  // the layout keeps its own reference
+        if (run.ink && SUCCEEDED(t->CreateSolidColorBrush(*run.ink, brush.put()))) {
+          layout->SetDrawingEffect(brush.get(), {run.from, run.count});
+        }
+        if (run.weight) {
+          layout->SetFontWeight(*run.weight, {run.from, run.count});
+        }
       }
       t->DrawTextLayout({r.left, r.top}, layout.get(), Color(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
@@ -4001,20 +4037,27 @@ class Painter {
             {L"СКОРОСТЬ", L"Скорость загрузки через способ: 8 секунд скачивания.\n"
                           L"Пусто — ещё не мерили; «замерить» в этой колонке, когда VPN включён"},
         }};
-        const auto cells = WayCells(x1 - 4, top, top + 24, detailed);
+        const auto cells = WayCells(x1 - 4, 0, 0, detailed);  // their edges; the band's top comes below
+        const std::size_t shown = heads ? (detailed ? kColumns.size() : 1) : 0;
+        std::array<float, kColumns.size()> widths{};
         float headsLeft = x1 - 20;
-        for (std::size_t k = 0; heads && k < (detailed ? kColumns.size() : 1); ++k) {
-          const float width = std::ceil(TextWidth(kColumns.at(k).first, trailing_.get())) + 2;
-          Item column = Make(Kind::ServerColumns, {cells.at(k).right - width, top, cells.at(k).right, top + 24},
+        for (std::size_t k = 0; k < shown; ++k) {
+          widths.at(k) = std::ceil(TextWidth(Spaced(kColumns.at(k).first), columnHead_.get())) + 2;  // as drawn
+          headsLeft = std::min(headsLeft, cells.at(k).right - widths.at(k));
+        }
+        // The time beside the heads where it fits; else a line of its own over them - "идёт замер · 0 и"
+        // was cut by them at 400 (19.12.2026), "первый замер · Авто выберет после него" never fits there.
+        if (!when.empty()) {
+          const float right = x0 + 44 + std::ceil(TextWidth(when, caption_.get())) + 2;
+          l.items.push_back(Make(Kind::Muted, {x0 + 44, top, std::min(right, x1 - 20), top + 24}, when));
+          top += right <= headsLeft - 8 || shown == 0 ? 0.0f : 24.0f;
+        }
+        for (std::size_t k = 0; k < shown; ++k) {
+          Item column = Make(Kind::ServerColumns, {cells.at(k).right - widths.at(k), top, cells.at(k).right, top + 24},
                              kColumns.at(k).first);
           column.action = ItemAction::Hint;
           column.tip = kColumns.at(k).second;
-          headsLeft = std::min(headsLeft, column.rect.left);
           l.items.push_back(std::move(column));
-        }
-        if (!when.empty()) {
-          const float right = std::min(x0 + 44 + std::ceil(TextWidth(when, caption_.get())) + 2, headsLeft - 8);
-          l.items.push_back(Make(Kind::Muted, {x0 + 44, top, right, top + 24}, when));
         }
         top += 24;
       }
@@ -4707,7 +4750,9 @@ class Painter {
     Item measure = CommandItem(Kind::Link, {cell.left, cell.top + 4, cell.right, cell.bottom - 4},
                                figure.empty() ? std::wstring(L"замерить") : figure, nullptr, UiCommand::MeasureSpeed,
                                index);
-    measure.sub = figure.empty() ? 0 : 1;  // a figure: its own ink, the key's blue under the mouse
+    // A figure: white, as the text it stands in; one of a round before grey as the other stale figures
+    // (wf-spec 31), lit under the mouse as "замерить".
+    measure.sub = figure.empty() || delay.stale ? 0 : 1;
     measure.quiet = true;                  // "замерить" grey at rest, lit under the mouse: five of them shouted
     // Not "до 100 МБ": the run takes what the line gives in 8 seconds (03.12.2026).
     const std::wstring run = std::format(L"8{}секунд загрузки {} — около 100{}МБ на каждые 100{}Мбит/с", kNbsp, through,
@@ -4726,10 +4771,11 @@ class Painter {
     return measure;
   }
 
-  // A way's row (Servers' Way): the dot of whether it works here, its name - its note dimmer after it -
-  // and its two figures; what's wrong with it under them. Figures of a round before (stale) or with the
-  // VPN off (nothing to check them by) are pale. The traffic's way has no plate or badge of its own: the
-  // rail on the card's edge (Kind::Rail) says it.
+  // A way's row (Servers' Way): the dot of whether it works here (none while it isn't known), its name -
+  // its note dimmer after it - and its two figures, their units grey; what's wrong with it under them.
+  // Grey means one thing on the page (wf-spec 31, 62): a figure of a round before (stale) or with the
+  // VPN off (nothing to check it by); the dot keeps its tone. The traffic's way has no plate or badge of
+  // its own: the rail on the card's edge (Kind::Rail) says it.
   void DrawWay(const Canvas& k, const Item& it, const UiContent& c, float hoverAlpha) const {
     const D2D1_RECT_F r = Seen(it);
     if (hoverAlpha > 0) {
@@ -4742,19 +4788,18 @@ class Painter {
     const bool pale = delay.stale || !c.canTestDelays;
     const D2D1_COLOR_F primary = FromColorRef(ui::kPrimaryText);
     const D2D1_COLOR_F secondary = FromColorRef(ui::kSecondaryText);
-    const D2D1_COLOR_F dim = FromColorRef(ui::kSecondaryText, 0.6f);
-    const auto ink = [&](COLORREF color) { return pale ? secondary : FromColorRef(color); };
+    const D2D1_COLOR_F warning = FromColorRef(ui::kWarning);
+    const D2D1_COLOR_F danger = FromColorRef(ui::kDanger);
     const WayTone tone = WayToneOf(delay);
-    const D2D1_COLOR_F toneInk = tone == WayTone::Ok     ? FromColorRef(ui::kUpload, pale ? 0.45f : 1.0f)
-                                 : tone == WayTone::Warn ? FromColorRef(ui::kWarning, pale ? 0.45f : 1.0f)
-                                 : tone == WayTone::Bad  ? FromColorRef(ui::kDanger, pale ? 0.45f : 1.0f)
-                                                         : dim;
     const bool all = c.delaysDetailed;
     const WayWords words = PlaceWay(it, r.right - r.left, all);
     const WayLines lines = WayLinesOf(words, !it.detail.empty(), r.top);
     const D2D1_RECT_F first{r.left, lines.first, r.right, lines.first + kWayLine};
     const float cy = (first.top + first.bottom) / 2;
-    k.t->FillEllipse(D2D1::Ellipse({r.left + 20, cy}, 4, 4), k.Color(toneInk));
+    if (tone != WayTone::Idle) {
+      const COLORREF dot = tone == WayTone::Ok ? ui::kUpload : tone == WayTone::Warn ? ui::kWarning : ui::kDanger;
+      k.t->FillEllipse(D2D1::Ellipse({r.left + 20, cy}, 4, 4), k.Color(FromColorRef(dot)));
+    }
     const auto cells = WayCells(r.right, lines.figures, lines.figures + kWayLine, all);
     const float lineRight = words.stacked ? r.right - kWayText : cells[0].left - 8;
     float x = r.left + kWayLeft;
@@ -4769,21 +4814,44 @@ class Painter {
     } else if (!it.text2.empty() && words.noteLine == 2) {
       drawNote({r.left + kWayLeft, lines.note, r.right - kWayText, lines.note + kWayNote});
     }
+    // A figure's digits in `digits`, its unit after the last space grey; a word ("ждёт") all `digits`.
+    // No "—": a way that failed has its cells empty, its line says why (wf-spec 49).
+    const auto figure = [&](const std::wstring& s, D2D1_RECT_F cell, D2D1_COLOR_F digits) {
+      const std::size_t space = s.find_last_of(std::wstring{L' ', kNbsp});
+      if (space == std::wstring::npos) {
+        k.TextNumbers(s, trailing_.get(), cell, digits);
+        return;
+      }
+      const auto from = static_cast<UINT32>(space + 1);
+      k.TextNumbers(s, trailing_.get(), cell, digits, from, static_cast<UINT32>(s.size()) - from, secondary);
+    };
     const std::wstring open = OpenText(delay);
-    const std::wstring speed = SpeedText(delay);
-    const std::wstring dash = delay.state == UiDelay::State::Failed ? L"—" : L"";
-    k.TextNumbers(open.empty() ? dash : open, trailing_.get(), cells[0], open.empty() ? dim : ink(ui::ConnectColor(delay)));
+    // Not measured yet: "ждёт" while a round can come - with the VPN off none will.
+    figure(open.empty() && c.canTestDelays ? OpenCellText(delay) : open, cells[0],
+           open.empty() || pale ? secondary : FromColorRef(ui::ConnectColor(delay)));
     if (all && !CanMeasure(c, delay)) {  // off "Подробно" the opening alone; else its key (MeasureKey) says it
-      k.TextNumbers(speed.empty() ? dash : speed, trailing_.get(), cells[1],
-                    delay.measuring || speed.empty() ? dim : ink(ui::kPrimaryText));
+      figure(SpeedText(delay), cells[1], delay.measuring || pale ? secondary : primary);
     }
     if (!it.detail.empty()) {
-      // The games' news (Way) is a warning on a way that works.
-      const D2D1_COLOR_F noteInk = tone == WayTone::Bad                              ? FromColorRef(ui::kDanger)
-                                   : tone == WayTone::Warn || !GamesNews(delay).empty() ? FromColorRef(ui::kWarning)
-                                                                                      : secondary;
-      k.Text(it.detail, caption_.get(), {r.left + kWayLeft, lines.detail, r.right - kWayText, lines.detail + kWayNote},
-             noteInk);
+      // What's wrong in its tone - a way that fails red, one with trouble yellow - the rest grey; the
+      // games' news (Way) at its end, their verdict yellow and their figure grey (wf-spec 48).
+      const D2D1_COLOR_F noteInk = tone == WayTone::Bad ? danger : tone == WayTone::Warn ? warning : secondary;
+      const UiRuns games = GamesNews(delay);
+      const std::wstring news = RunsText(games);
+      const bool told = !news.empty() && it.detail.ends_with(news);
+      const std::size_t at = told ? it.detail.size() - news.size() : it.detail.size();
+      const std::size_t said = told && at >= 3 ? at - 3 : at;  // the note before its " · "
+      std::vector<Canvas::InkRun> runs{{.from = 0, .count = static_cast<UINT32>(said), .ink = noteInk, .weight = {}}};
+      auto from = static_cast<UINT32>(at);
+      for (std::size_t n = 0; told && n < games.size(); ++n) {
+        const auto count = static_cast<UINT32>(games[n].text.size());
+        if (games[n].ink != UiInk::Plain) {
+          runs.push_back({.from = from, .count = count, .ink = games[n].ink == UiInk::Bad ? danger : warning, .weight = {}});
+        }
+        from += count;
+      }
+      k.TextRuns(it.detail, caption_.get(), {r.left + kWayLeft, lines.detail, r.right - kWayText, lines.detail + kWayNote},
+                 secondary, runs);
     }
   }
 
@@ -6924,26 +6992,19 @@ class Painter {
         k.Text(it.detail, body_.get(), {r.left + 110, r.top, r.right, r.bottom}, primary);
         break;
       case Kind::ServerColumns:  // a column's head, its own words' width: pointed at, it lights for its tip
-        k.Text(it.text, trailing_.get(), r, FromColorRef(ui::kSecondaryText, hovered ? 1.0f : 0.75f));
+        k.Text(Spaced(it.text), columnHead_.get(), r, hovered ? primary : secondary);
         break;
       case Kind::Way: DrawWay(k, it, c, hoverAlpha); break;
       case Kind::Rail: k.Round(r, 1.5f, FromColorRef(ui::kVpn, 0.7f)); break;
       case Kind::Link: {
-        // quiet (a speed cell's "замерить"): grey at rest, five blue keys down a column shouted; under the
-        // mouse the key's blue, underlined. A figure (sub 1) keeps its own ink at rest. Hint: another run
-        // goes - only its tip, nothing lights.
+        // A word-button (wf-spec 49): the text's own white, no blue, no underline - blue keys down a
+        // column shouted. quiet (a speed cell's "замерить"): grey at rest, white under the mouse. A
+        // figure (sub 1) white. Hint: another run goes - only its tip, nothing lights.
         const bool live = it.action != ItemAction::Hint && (hovered || pressed);
-        const D2D1_COLOR_F ink = live ? FromColorRef(ui::kVpn, pressed ? 0.7f : 1.0f)
-                                 : it.action == ItemAction::Hint ? FromColorRef(ui::kSecondaryText, it.sub == 1 ? 0.9f : 0.6f)
-                                 : it.sub == 1                   ? primary
-                                 : it.quiet                      ? secondary
-                                                                 : FromColorRef(ui::kVpn, 0.85f);
+        const D2D1_COLOR_F ink = live && pressed                    ? FromColorRef(ui::kPrimaryText, 0.7f)
+                                 : live || it.sub == 1 || !it.quiet ? primary
+                                                                    : secondary;
         k.TextNumbers(it.text, trailing_.get(), r, ink);
-        if (live && it.quiet) {
-          const float w = TextWidthNumbers(it.text, trailing_.get());
-          const float base = std::round((r.top + r.bottom) / 2 + 6) + 0.5f;  // under the baseline of 12.5 centred
-          k.t->DrawLine({r.right - w, base}, {r.right, base}, k.Color(ink), 1);
-        }
         break;
       }
       case Kind::Power: DrawPower(k, it, c, hovered, pressed); break;
@@ -8456,6 +8517,7 @@ class Painter {
   wil::com_ptr<IDWriteTextFormat> hint_;      // the "?" of a hint
   wil::com_ptr<IDWriteTextFormat> pill_;      // a new version's number on its pill in the title bar
   wil::com_ptr<IDWriteTextFormat> engraved_;  // a panel's label: small capitals, spaced
+  wil::com_ptr<IDWriteTextFormat> columnHead_;  // engraved_ at its right edge: a servers' column's head
   wil::com_ptr<IDWriteTextFormat> tip_;       // a tip's text, wrapped
   wil::com_ptr<IDWriteTextFormat> ask_;       // a question's title, wrapped
   wil::com_ptr<IDWriteTextFormat> glyph_;

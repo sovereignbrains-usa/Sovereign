@@ -446,6 +446,8 @@ constexpr float kHeadName = 40;
 // name on the line 20, its chevron in the servers' chevrons' column (its middle 24 from the head's right).
 constexpr float kGroupText = 16;
 constexpr float kGroupFold = 40;
+// A banner of the law (wf-spec 52): its words 20 in from the plate's sides - the cards' line.
+constexpr float kBannerPad = 20;
 
 // A Settings card as an instrument (docs/design/settings-instruments.html, 11.11.2026): its head a lamp,
 // the name and what it does now, its rows in under the name. From the head's left (4 in from the card):
@@ -1824,6 +1826,12 @@ class Painter {
           break;
         case Kind::ServerGroup: room = w - kGroupText - kGroupFold; need = TextWidth(it.text, heading_.get()); break;
         case Kind::Diagnosis: room = w - kWayLeft - kGroupFold; need = TextWidth(it.text, body_.get()); break;
+        case Kind::Banner:
+          if (it.glyph.empty()) {  // a banner of the law: its title in the padding, left of its verb
+            room = w - 2 * kBannerPad - BannerVerbWidth(it);
+            need = TextWidth(it.text, body_.get());
+          }
+          break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
           const WayWords words = PlaceWay(it, w, content.delaysDetailed);
           room = words.stacked ? w - kWayLeft - kWayText : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
@@ -3755,6 +3763,19 @@ class Painter {
     return keyY + 22;
   }
 
+  // A banner of the law (wf-spec 52, a Banner without a glyph): its verb's room on the title's line,
+  // 8 from the title; its height - min 56, 8 over the title's line of 20, the facts under it wrapped
+  // in the padding, 8 under them.
+  float BannerVerbWidth(const Item& banner) const {
+    return banner.text2.empty() ? 0.0f : std::ceil(TextWidth(banner.text2, caption_.get())) + 2 + 8;
+  }
+  float BannerFactsHeight(const Item& banner, float width) const {
+    return banner.detail.empty() ? 0.0f : TextHeight(banner.detail, captionWrap_.get(), width - 2 * kBannerPad);
+  }
+  float BannerHeight(const Item& banner, float width) const {
+    return std::max(kLatencyRow, std::ceil(8 + 20 + BannerFactsHeight(banner, width) + 8));
+  }
+
   // Words over the list and a link after them: on their line where it fits, else under them.
   float NoteWithLink(Layout& l, const std::wstring& said, Item link, float x0, float x1, float y) const {
     const float keyWidth = std::ceil(TextWidthNumbers(link.text, trailing_.get())) + 2;  // drawn so (Kind::Link)
@@ -3798,12 +3819,23 @@ class Painter {
                    3, nullptr, x0, x1, y) +
           kGap;
     } else if (c.display == Display::Off && !c.protocols.empty()) {
-      Item turnOn = CommandItem(Kind::Link, {}, L"включить", nullptr, UiCommand::Toggle);
-      turnOn.tip = L"Включить VPN";
-      y = LampLine(l, L"VPN выключен — задержку и скорость не проверить",
-                   L"Серверы проверяются через VPN. Цифры ниже — последний замер, пока VPN был включён", 2,
-                   c.hasConfig ? &turnOn : nullptr, x0, x1, y) +
-          kGap;
+      // A banner of the law, not a lamp (wf-spec 52): the VPN off is one's choice, not trouble - no yellow
+      // dot. The whole plate turns it on, its verb where a banner's chevron is: it acts in place, leads
+      // nowhere. Under it when the figures are from and where Auto went last (BannerFacts), wrapped.
+      // No configuration on: nothing to turn on - no verb, no click.
+      Item banner = c.hasConfig ? CommandItem(Kind::Banner, {x0, y, x1, y + kLatencyRow}, L"VPN выключен", nullptr,
+                                              UiCommand::Toggle)
+                                : Make(Kind::Banner, {x0, y, x1, y + kLatencyRow}, L"VPN выключен");
+      banner.text2 = c.hasConfig ? L"включить" : L"";
+      banner.detail = BannerFacts(c);
+      banner.tip = std::wstring(c.hasConfig ? L"Включить VPN\n\n" : L"") +
+                   L"Серверы проверяются через VPN. Цифры ниже — последний замер, пока VPN был включён";
+      if (!c.hasConfig) {
+        banner.action = ItemAction::Hint;
+      }
+      banner.rect.bottom = y + BannerHeight(banner, x1 - x0);
+      y = banner.rect.bottom + kGap;
+      l.items.push_back(std::move(banner));
     } else if (!c.canTestDelays && !c.protocols.empty()) {
       y = Paragraph(l, Kind::Caption,
                     c.display == Display::Error ? L"VPN не запустился — задержку не проверить"
@@ -3842,6 +3874,8 @@ class Painter {
     // Auto is a key in the title bar; here what it took and why, in words (WayPlaceName). "Лучший" is
     // of the server: auto picks by host. Off, it picks nothing: its last pick is only what it took
     // then (20.11.2026: "сейчас" on a VPN that's off read as running).
+    // The VPN off: the banner says where Auto went last (BannerFacts) - not twice.
+    const bool bannered = c.display == Display::Off;
     if (onAuto) {
       std::wstring line = idle ? std::wstring(L"Авто: при включении выберет лучший")
                                : std::wstring(L"Авто: выберет лучший после первого замера");
@@ -3852,7 +3886,9 @@ class Painter {
                           (c.autoIsBest ? L" — сервер лучший по замерам"
                                         : L" — другой сервер чуть быстрее, но разница мала");
       }
-      y = Paragraph(l, Kind::Caption, line, x0, x1, y) + kGap;
+      if (!bannered) {
+        y = Paragraph(l, Kind::Caption, line, x0, x1, y) + kGap;
+      }
     } else if (serverAuto) {
       // The server by hand, its way Auto's: a way that fails gives way to the next of the same server,
       // never to another server - said, with the way back to Auto over all of them.
@@ -7152,6 +7188,26 @@ class Painter {
         break;
       }
       case Kind::Banner: {
+        if (it.glyph.empty()) {
+          // A banner of the law (wf-spec 52): no glyph, no dot - the title 14/400 in the padding, its verb at
+          // the right of the title's line, 12.5 white, where a banner's chevron leads on; what it knows under
+          // them, grey, wrapped; all of it in the middle of the plate. Lit by the hand only where it acts.
+          const bool acts = it.action == ItemAction::Command && it.enabled;
+          k.Round(r, 6, FromColorRef(ui::kLit, acts && pressed ? 0.05f : (acts && hovered ? 0.12f : 0.08f)));
+          const float facts = BannerFactsHeight(it, r.right - r.left);
+          const float top = r.top + std::floor((r.bottom - r.top - 20 - facts) / 2);
+          const float verb = BannerVerbWidth(it);
+          if (verb > 0) {
+            k.Text(it.text2, caption_.get(), {r.right - kBannerPad - (verb - 8), top, r.right - kBannerPad, top + 20},
+                   primary);
+          }
+          k.Text(it.text, body_.get(), {r.left + kBannerPad, top, r.right - kBannerPad - verb, top + 20}, primary);
+          if (facts > 0) {
+            k.Text(it.detail, captionWrap_.get(), {r.left + kBannerPad, top + 20, r.right - kBannerPad, top + 20 + facts},
+                   secondary);
+          }
+          break;
+        }
         // The hand's plate, lit .08, for every banner. Checked: what's wrong (Overview's Issues) - the
         // warning's dot stands where the glyph would, the plate stays; the verdict is never a fill or a glyph.
         k.Round(r, kRadius, FromColorRef(ui::kLit, pressed ? 0.05f : (hovered ? 0.12f : 0.08f)));

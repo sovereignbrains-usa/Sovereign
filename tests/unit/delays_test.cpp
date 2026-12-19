@@ -488,6 +488,13 @@ void TestHeadAndBanner() {
   us.countryName = L"США";
   c.locations = {{}, {}, {}, us};
   CHECK(BannerFacts(c) == L"цифры на " + ClockText(1'797'000'100) + L" · в прошлый раз Авто выбрало США");
+  // A feminine name in the accusative; the rest as they are.
+  c.locations[3].countryName = L"Германия";
+  CHECK(BannerFacts(c).ends_with(L"в прошлый раз Авто выбрало Германию"));
+  c.locations[3].countryName = L"Польша";
+  CHECK(BannerFacts(c).ends_with(L"в прошлый раз Авто выбрало Польшу"));
+  c.locations[3].countryName = L"Нидерланды";
+  CHECK(BannerFacts(c).ends_with(L"в прошлый раз Авто выбрало Нидерланды"));
   c.locations.clear();
   CHECK(BannerFacts(c) == L"цифры на " + ClockText(1'797'000'100) + L" · в прошлый раз Авто выбрало VLESS + gRPC + TLS");
   c.protocol = 3;

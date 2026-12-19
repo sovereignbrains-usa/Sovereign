@@ -1479,9 +1479,19 @@ inline std::wstring BannerFacts(const UiContent& c) {
   if (PickIsAuto(c) && !c.autoServer.empty()) {
     const auto it = std::ranges::find(c.protocols, c.autoServer);
     const auto i = static_cast<std::size_t>(it - c.protocols.begin());
-    const std::wstring where = i < c.locations.size() && !c.locations[i].countryName.empty() ? c.locations[i].countryName
-                               : it != c.protocols.end()                                    ? WayTitle(c, i)
-                                                                                            : std::wstring();
+    std::wstring where = i < c.locations.size() && !c.locations[i].countryName.empty() ? c.locations[i].countryName
+                         : it != c.protocols.end()                                    ? WayTitle(c, i)
+                                                                                      : std::wstring();
+    // "выбрало Германию": a country's one-word feminine name takes -ю or -у (routing.cpp CountryNameVia's
+    // turn); США, Нидерланды, Кипр, a way's title and a name of more words stay.
+    if (i < c.locations.size() && where == c.locations[i].countryName && where.find(L' ') == std::wstring::npos) {
+      for (const auto& [from, to] : {std::pair{L'я', L'ю'}, std::pair{L'а', L'у'}}) {
+        if (where.ends_with(from)) {
+          where.back() = to;
+          break;
+        }
+      }
+    }
     if (!where.empty()) {
       text += (text.empty() ? L"" : L" · ") + std::wstring(L"в прошлый раз Авто выбрало ") + where;
     }

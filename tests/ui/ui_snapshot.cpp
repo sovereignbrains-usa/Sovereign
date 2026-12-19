@@ -1073,6 +1073,13 @@ int Snapshots(const std::wstring& dir) {
     off.canTestDelays = false;
     sovereign::tray::RenderMainWindowSnapshot(off, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ways-off.png");
+    // The banner (wf-spec 52) under the hand: the whole plate turns it on.
+    sovereign::tray::RenderMainWindowSnapshot(off, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-off-banner.png", L"Включить VPN\n\nСерверы");
+    // No configuration on: nothing to turn on - no verb, no click.
+    off.hasConfig = false;
+    sovereign::tray::RenderMainWindowSnapshot(off, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ways-off-noconfig.png");
   });
   // A new round running: the last one's figures stay, pale, the stopwatch lit.
   variant([&](UiContent& stale) {

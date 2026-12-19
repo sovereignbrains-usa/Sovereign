@@ -276,7 +276,7 @@ enum class Kind : std::uint8_t {
   ModeKey,       // one of them (`checked`: the mode on - a raised plate, a bar under its word: sub 0 the VPN's, 1 direct and VPN)
   Route,         // a line of the routing scheme (rail: its way; sub: kRouteSpine, kRouteStation, kRouteEnd)
   GhostAdd,      // a dashed key adding to a way (rail: the way); its text empty: a square "+"
-  ServerColumns, // the heads of a server's ways' columns: ОТКРЫТИЕ, ИГРЫ, СКОРОСТЬ, over them
+  ServerColumns, // the heads of a server's ways' columns: ОТКРЫТИЕ, СКОРОСТЬ, over them
   Way,           // a way to a server (index: protocols; checked: the traffic goes by it, sub 1: pinned by hand): dot, name, figures
   Link,          // a word that is a button, in the VPN's blue (a way's "замерить")
   Instrument,    // a Settings card's head: a lamp (lamp), the name, what it does now under it (detail; `loud`: in white),
@@ -298,6 +298,7 @@ enum class Kind : std::uint8_t {
                  // shown), its label, where it leads under it
   QrCode,        // that link's QR code on a white plate (index: the configuration, sub: its link - the link
                  // itself, a secret, never in an item); not `checked`: under a cover that a click lifts
+  Rail,          // the servers' page: a 3 px line in the VPN's blue at a card's left edge over the rows the traffic goes by
   ServerGroup,   // the servers' page: a configuration's head over its servers - its name, what it is and how many
                  // under it, a fold's chevron (fold); a click folds it (ToggleServer), sub: its UiContent::profiles
                  // index for the menu (-1: none)
@@ -383,13 +384,11 @@ struct Item {
   bool lid = false;     // an Instrument's switch under a lid: a click lifts it first
   bool lifted = false;  // the lid up: a click turns the switch now (its hinge drawn over the switch)
   bool loud = false;    // an Instrument's detail in white: it tells what's wrong
-  bool ring = false;    // a server's head (Choice) Auto runs on: its dot a ring with a point, not filled
   bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
   bool fewSites = false;  // a server's head (Choice): only the marks of sites that don't open (HeadSites)
   bool lone = false;      // a server's head (Choice) of one way: its menu is the way's (Hysteria 2's bandwidth)
   int flag = -1;          // a server's head (Choice): its country's flag in the sprite (flags.h FlagIndex), drawn
                           // before the name on the line 20 - not an emoji in it; -1: none
-  int badge = 0;        // a way's (Way) word after its name: 0 none, 1 "сейчас" (Auto's pick, the VPN on), 2 "закреплён"
 };
 
 // What of an item is seen: its rectangle, a moving fold's row cut at the fold's foot.
@@ -1761,6 +1760,7 @@ class Painter {
         const float bleed = (it.rect.right - it.rect.left - 16) / 2;
         return std::min(left, right) + bleed >= 20 - 0.5f;
       }
+      case Kind::Rail: return at(left, 0);  // on the card's very edge
       case Kind::Banner:
       case Kind::LogBox:
       case Kind::CodeBox: return true;  // not on a card's lines: a card of its own, or the page's
@@ -1773,7 +1773,7 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 54> kNames = {
+    static constexpr std::array<const wchar_t*, 55> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
@@ -1781,7 +1781,7 @@ class Painter {
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
         L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code",
-        L"LinkRow",  L"QrCode",   L"Group"};
+        L"LinkRow",  L"QrCode",   L"Rail",     L"Group"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
     static_assert(kNames.size() == static_cast<std::size_t>(Kind::ServerGroup) + 1);
     std::wstring out;
@@ -1819,8 +1819,7 @@ class Painter {
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
           const WayWords words = PlaceWay(it, w, content.delaysDetailed);
           room = words.stacked ? w - kWayLeft - kWayText : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
-          const float line = words.nameWidth + (words.badgeWidth > 0 ? 8 + words.badgeWidth : 0.0f) +
-                             (words.noteLine == 0 && words.noteWidth > 0 ? 8 + words.noteWidth : 0.0f);
+          const float line = words.nameWidth + (words.noteLine == 0 && words.noteWidth > 0 ? 8 + words.noteWidth : 0.0f);
           need = line - 2;
           // A note on a line of its own has the row's whole width: checked there if it overflows more.
           if (const float whole = w - kWayLeft - kWayText;
@@ -3983,7 +3982,10 @@ class Painter {
     };
     // An open row's ways under the seam (the mockup's 2 px: a dark line and a light one), then a band
     // of 24: when the figures came at the left (SeamText), the columns' heads over the figures where
-    // there are any; the ways right under it, row to row.
+    // there are any; the ways right under it, row to row. The traffic's ways first (wf-spec 35): the one
+    // it goes by, then the one games and calls take when that's another (udpWay); the rest by opening as
+    // they come. `carried`: the last of them's bottom, for the rail (0: none).
+    float carried = 0;
     const auto waysUnder = [&](const std::vector<std::size_t>& ways, bool heads, float top) {
       l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
       top += 2;
@@ -4016,10 +4018,29 @@ class Painter {
         }
         top += 24;
       }
-      for (const std::size_t i : ways) {
+      const auto rank = [&](std::size_t i) {
+        return static_cast<int>(i) == now ? 0 : i < c.delays.size() && c.delays[i].udpWay ? 1 : 2;
+      };
+      std::vector<std::size_t> sorted = ways;
+      std::stable_sort(sorted.begin(), sorted.end(), [&](std::size_t a, std::size_t b) { return rank(a) < rank(b); });
+      carried = 0;
+      for (const std::size_t i : sorted) {
         top = Way(l, c, i, now, wayAuto, x0 + 4, x1 - 4, top);
+        if (now >= 0 && rank(i) < 2) {
+          carried = top;
+        }
       }
       return top;
+    };
+    // The rail (wf-spec 34): the rows the traffic goes by - the server's head and, open, the ways it takes
+    // (first: waysUnder) - a line of the VPN's blue on the card's left edge, 8 in from the first one's top
+    // and the last one's bottom. Not the configuration's head over it. None with the VPN off: nothing goes
+    // by them then.
+    const auto rail = [&](float top, float headBottom, bool expanded) {
+      if (!idle) {
+        const float bottom = expanded && carried > headBottom ? carried : headBottom;
+        l.items.push_back(Make(Kind::Rail, {x0, top + 8, x0 + 3, bottom - 8}));
+      }
     };
     // The ways that don't connect: a red lamp, how many and why, no figure; their rows under the
     // chevron, each with its own reason.
@@ -4048,7 +4069,11 @@ class Painter {
       const float cy = head.rect.top + 19;  // on the name's line (PlaceHead: 9 to 29)
       l.items.push_back(std::move(head));
       chevron(server.key, expanded, cy, L"Показать способы, которые не подключаются");
-      return expanded ? waysUnder(server.ways, false, headBottom) : headBottom;
+      const float bottom = expanded ? waysUnder(server.ways, false, headBottom) : headBottom;
+      if (holds(server)) {
+        rail(top, headBottom, expanded);
+      }
+      return bottom;
     };
     // A server: its head - where it is, its latency, the sites' marks - and, open, its ways. `room`: a
     // lone way's head keeps the chevrons' column where another server of its card has one, its
@@ -4164,7 +4189,6 @@ class Painter {
       // never pins the first way.
       head.target = ownPicked && inUse ? -1 : own;
       head.checked = inUse;
-      head.ring = inUse && wayAuto;  // Auto's pick: its dot a ring, not a pin
       head.lone = lone;
       const bool pins = lone && !expanded && wayAuto;
       if (inUse && !pins && head.target < 0) {
@@ -4308,7 +4332,11 @@ class Painter {
       if (!lone) {
         chevron(server.key, expanded, chevronY, L"Показать способы до этого сервера, не переключаясь на него");
       }
-      return expanded ? waysUnder(ways, columns, headBottom) : headBottom;
+      const float bottom = expanded ? waysUnder(ways, columns, headBottom) : headBottom;
+      if (inUse) {
+        rail(top, headBottom, expanded);
+      }
+      return bottom;
     };
     const bool sectioned = sections.size() > 1;
     for (std::size_t s = 0; s < sections.size(); ++s) {
@@ -4491,33 +4519,28 @@ class Painter {
   }
 
   // Where a way's words go - Way lays the row out by it, DrawWay draws by it, Describe checks by it.
-  // The name, its badge and its note left of the figures where they fit; else the name and the badge
-  // there with the note on a line of its own under them; else the name and the badge on a line of
-  // their own over the figures (stacked), the note after them, or left of the figures,
-  // or on a line of its own under the name. The badge is never dropped and nothing is cut: "закреплён"
-  // vanished silently where 72 px were kept for its ~85 (03.12.2026).
+  // The name and its note left of the figures where they fit; else the name there with the note on a
+  // line of its own under it; else the name on a line of its own over the figures (stacked), the note
+  // after it, or left of the figures, or on a line of its own under the name. Nothing is cut. Which way
+  // the traffic takes is the rail's to say (Kind::Rail): the badges "сейчас" and "закреплён" went with
+  // the redesign (wf-spec 34).
   struct WayWords {
     bool stacked = false;
-    int noteLine = 0;  // 0: after the name and the badge, 1: left of the figures, 2: a line of its own
+    int noteLine = 0;  // 0: after the name, 1: left of the figures, 2: a line of its own
     float nameWidth = 0;
-    float badgeWidth = 0;
     float noteWidth = 0;
   };
-  static const wchar_t* WayBadge(const Item& it) {
-    return it.badge == 2 ? L"закреплён" : it.badge == 1 ? L"сейчас" : L"";
-  }
   WayWords PlaceWay(const Item& it, float width, bool all) const {
     WayWords p;
     p.nameWidth = std::ceil(TextWidth(it.text, body_.get())) + 2;
-    p.badgeWidth = it.badge > 0 ? std::ceil(TextWidth(WayBadge(it), pill_.get())) + 10 : 0.0f;
     p.noteWidth = it.text2.empty() ? 0.0f : std::ceil(TextWidth(it.text2, caption_.get())) + 2;
-    const float head = p.nameWidth + (p.badgeWidth > 0 ? 8 + p.badgeWidth : 0.0f);
+    const float head = p.nameWidth;
     const float tail = p.noteWidth > 0 ? 8 + p.noteWidth : 0.0f;
     const float beside = width - kWayLeft - WayColumnsWidth(all) - 8;  // left of the figures
     if (head + tail <= beside) {
       return p;
     }
-    // The name and its badge by the figures, the note on a line of its own under them: "185 мс"
+    // The name by the figures, the note on a line of its own under it: "185 мс"
     // alone on a second line read as a row of its own (05.12.2026, off "Подробно").
     if (tail > 0 && head <= beside && p.noteWidth <= width - kWayLeft - kWayText) {
       p.noteLine = 2;
@@ -4622,9 +4645,6 @@ class Painter {
     }
     way.checked = static_cast<int>(i) == now;
     way.sub = way.checked && !onAuto ? 1 : 0;  // picked by hand: pinned
-    // "сейчас" only while the traffic goes by it; a pin holds with the VPN off too.
-    const bool idle = c.display == Display::Off || c.display == Display::ServiceDown;
-    way.badge = !way.checked ? 0 : way.sub == 1 ? 2 : idle ? 0 : 1;
     const WayWords words = PlaceWay(way, right - left, c.delaysDetailed);
     way.stacked = words.stacked;
     way.detail = WayNote(delay, c.delaysDetailed);
@@ -4706,14 +4726,12 @@ class Painter {
     return measure;
   }
 
-  // A way's row (Servers' Way): the dot of whether it works here, its name - its note dimmer, "сейчас"
-  // or "закреплён" after them - and its two figures; what's wrong with it under them. Figures of a
-  // round before (stale) or with the VPN off (nothing to check them by) are pale.
+  // A way's row (Servers' Way): the dot of whether it works here, its name - its note dimmer after it -
+  // and its two figures; what's wrong with it under them. Figures of a round before (stale) or with the
+  // VPN off (nothing to check them by) are pale. The traffic's way has no plate or badge of its own: the
+  // rail on the card's edge (Kind::Rail) says it.
   void DrawWay(const Canvas& k, const Item& it, const UiContent& c, float hoverAlpha) const {
     const D2D1_RECT_F r = Seen(it);
-    if (it.checked) {
-      k.Round(r, 6, Rgb(255, 255, 255, 0.06f));
-    }
     if (hoverAlpha > 0) {
       k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
     }
@@ -4743,19 +4761,8 @@ class Painter {
     k.Text(it.text, body_.get(), {x, first.top, std::min(x + words.nameWidth, lineRight), first.bottom}, primary);
     x += words.nameWidth + 8;
     const auto drawNote = [&](D2D1_RECT_F at) { k.Text(it.text2, caption_.get(), at, secondary); };
-    if (!it.text2.empty() && words.noteLine == 0) {  // the note by the name, the badge after it
+    if (!it.text2.empty() && words.noteLine == 0) {  // the note by the name
       drawNote({x, first.top, x + words.noteWidth, first.bottom});
-      x += words.noteWidth + 8;
-    }
-    if (it.badge > 0) {
-      const D2D1_RECT_F b{x, cy - 9, x + words.badgeWidth, cy + 9};
-      if (it.badge == 2) {  // pinned by hand: a plate
-        k.Round(b, 4, FromColorRef(ui::kLit));
-        k.Text(WayBadge(it), pill_.get(), {b.left + 5, b.top, b.right, b.bottom}, FromColorRef(ui::kLitInk));
-      } else {  // Auto's pick: an outline, it's Auto's to change
-        k.Outline({b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f}, 4, FromColorRef(ui::kLit));
-        k.Text(WayBadge(it), pill_.get(), {b.left + 5, b.top, b.right, b.bottom}, primary);
-      }
     }
     if (!it.text2.empty() && words.noteLine == 1) {
       drawNote({r.left + kWayLeft, lines.figures, cells[0].left - 8, lines.figures + kWayLine});
@@ -6920,6 +6927,7 @@ class Painter {
         k.Text(it.text, trailing_.get(), r, FromColorRef(ui::kSecondaryText, hovered ? 1.0f : 0.75f));
         break;
       case Kind::Way: DrawWay(k, it, c, hoverAlpha); break;
+      case Kind::Rail: k.Round(r, 1.5f, FromColorRef(ui::kVpn, 0.7f)); break;
       case Kind::Link: {
         // quiet (a speed cell's "замерить"): grey at rest, five blue keys down a column shouted; under the
         // mouse the key's blue, underlined. A figure (sub 1) keeps its own ink at rest. Hint: another run

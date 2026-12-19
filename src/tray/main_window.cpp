@@ -302,6 +302,9 @@ enum class Kind : std::uint8_t {
   ServerGroup,   // the servers' page: a configuration's head over its servers - its name, what it is and how many
                  // under it, a fold's chevron (fold); a click folds it (ToggleServer), sub: its UiContent::profiles
                  // index for the menu (-1: none)
+  Diagnosis,     // the servers' page: a server's ways that fail together on a port (wf-spec 50) - a red dot, the
+                 // title "Порт 443 не проходит" (text; sub: where its red starts), what the rest of the server does
+                 // under it (detail), a fold's chevron (fold); the whole row folds it (ToggleServer)
 };
 
 // The routing scheme's lines (Kind::Route's sub). The trunk, all the traffic, runs from the mode
@@ -1750,6 +1753,7 @@ class Painter {
       case Kind::Way:
       case Kind::Instrument:
       case Kind::ServerGroup:
+      case Kind::Diagnosis:
       case Kind::FlowRow: return at(left, 4) && at(right, 4);
       case Kind::LinkRow: return at(left, 4) && right >= 4 - 0.5f;  // cut short by its copy key
       case Kind::FlowLog: return at(left, 8) && at(right, 8);  // a plate
@@ -1776,7 +1780,7 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 55> kNames = {
+    static constexpr std::array<const wchar_t*, 56> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
@@ -1784,9 +1788,9 @@ class Painter {
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
         L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code",
-        L"LinkRow",  L"QrCode",   L"Rail",     L"Group"};
+        L"LinkRow",  L"QrCode",   L"Rail",     L"Group",    L"Diagnosis"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
-    static_assert(kNames.size() == static_cast<std::size_t>(Kind::ServerGroup) + 1);
+    static_assert(kNames.size() == static_cast<std::size_t>(Kind::Diagnosis) + 1);
     std::wstring out;
     for (std::size_t i = 0; i < l.items.size(); ++i) {
       const Item& it = l.items[i];
@@ -1819,6 +1823,7 @@ class Painter {
           need = TextWidth(it.text, it.grouped ? body_.get() : heading_.get());
           break;
         case Kind::ServerGroup: room = w - kGroupText - kGroupFold; need = TextWidth(it.text, heading_.get()); break;
+        case Kind::Diagnosis: room = w - kWayLeft - kGroupFold; need = TextWidth(it.text, body_.get()); break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
           const WayWords words = PlaceWay(it, w, content.delaysDetailed);
           room = words.stacked ? w - kWayLeft - kWayText : w - kWayLeft - WayColumnsWidth(content.delaysDetailed) - 8;
@@ -4124,10 +4129,66 @@ class Painter {
       }
       return bottom;
     };
+    // A server's ways that fail together on one port while others of it answer (PortDiagnoses): under its
+    // ways, past the seam, one row says it - "Порт 443 не проходит", what the rest does under it (wf-spec 50)
+    // - not a dead row each. Open, a block under a seam (wf-spec 51): the guess (one's own server), which
+    // ways, since when and till the next check; paragraphs 8 apart, in 8/20/12/44.
+    const auto diagnosis = [&](const std::wstring& serverKey, const UiPortDiagnosis& d, float top) {
+      const std::wstring key = serverKey + L"\n#port " + d.port;
+      const bool expanded = opened(key, false);
+      const bool past = DiagnosisPast(c, d);
+      const UiRuns title = DiagnosisTitle(d, past);
+      l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
+      top += 2;
+      Item row = Make(Kind::Diagnosis, {x0 + 4, top, x1 - 4, top + kLatencyRow}, RunsText(title));
+      row.sub = static_cast<int>(title.front().text.size());  // the verdict red from here
+      row.detail = DiagnosisSummary(past);
+      const float textWidth = (x1 - 4) - (x0 + 4) - kWayLeft - kGroupFold;
+      if (const float lines = TextHeight(row.detail, captionWrap_.get(), textWidth);
+          lines > TextHeight(L"0", captionWrap_.get(), textWidth) + 1) {
+        row.rect.bottom = std::ceil(row.rect.top + 29 + lines + 9);  // as a server's head (grow)
+      }
+      row.action = ItemAction::ToggleServer;
+      row.text2 = key;
+      row.index = expanded ? 1 : 0;
+      row.fold = expanded ? 1.0f : 0.0f;
+      // The core's own words in the tip: the block says what was found, not how the core put it.
+      row.tip = expanded ? L"Свернуть" : L"Показать, какие способы и с каких пор";
+      if (!d.errors.empty()) {
+        row.tip += L"\n\nЯдро:";
+        for (const std::wstring& error : d.errors) {
+          row.tip += (d.errors.size() == 1 ? L" " : L"\n") + error;
+        }
+      }
+      top = row.rect.bottom;
+      l.items.push_back(std::move(row));
+      if (!expanded) {
+        return top;
+      }
+      l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
+      top += 2 + 8;
+      std::wstring ways;
+      for (const std::size_t i : d.ways) {
+        ways += (ways.empty() ? L"" : L"\n") + DiagnosisWayText(c, i);
+      }
+      const float width = (x1 - 20) - (x0 + 44);
+      bool first = true;
+      for (const std::wstring& paragraph : {DiagnosisGuess(d), ways, FailedSinceText(true, d.since, c.nextCheckAt)}) {
+        if (paragraph.empty()) {
+          continue;
+        }
+        top += first ? 0.0f : 8.0f;
+        first = false;
+        const float h = TextHeight(paragraph, captionWrap_.get(), width);
+        l.items.push_back(Make(Kind::Caption, {x0 + 44, top, x1 - 20, top + h}, paragraph));
+        top += h;
+      }
+      return top + 12;
+    };
     // A server: its head - where it is, its latency, the sites' marks - and, open, its ways. `room`: a
     // lone way's head keeps the chevrons' column where another server of its card has one, its
-    // figure in one column with theirs.
-    const auto serverRow = [&](const Server& server, bool room, float top) {
+    // figure in one column with theirs. `mine`: a server of the user's own - a diagnosis guesses why.
+    const auto serverRow = [&](const Server& server, bool room, bool mine, float top) {
       const std::vector<std::size_t>& ways = server.ways;
       std::size_t first = ways.front();
       if (const auto best = std::find_if(liveOrder.begin(), liveOrder.end(),
@@ -4387,7 +4448,22 @@ class Painter {
       if (!lone) {
         chevron(server.key, expanded, chevronY, L"Показать способы до этого сервера, не переключаясь на него");
       }
-      const float bottom = expanded ? waysUnder(ways, columns, headBottom) : headBottom;
+      // The ways that fail together on a port are its diagnosis's, not rows of their own - but the one the
+      // traffic is pinned to keeps its row for the rail: that port's ways stay rows then.
+      std::vector<UiPortDiagnosis> diagnoses = expanded && !lone ? PortDiagnoses(c, ways, mine) : std::vector<UiPortDiagnosis>{};
+      std::erase_if(diagnoses, [&](const UiPortDiagnosis& d) {
+        return now >= 0 && std::ranges::find(d.ways, static_cast<std::size_t>(now)) != d.ways.end();
+      });
+      std::vector<std::size_t> listed;
+      for (const std::size_t i : ways) {
+        if (std::ranges::none_of(diagnoses, [i](const UiPortDiagnosis& d) { return std::ranges::find(d.ways, i) != d.ways.end(); })) {
+          listed.push_back(i);
+        }
+      }
+      float bottom = expanded ? waysUnder(listed, columns, headBottom) : headBottom;
+      for (const UiPortDiagnosis& d : diagnoses) {
+        bottom = diagnosis(server.key, d, bottom);
+      }
       if (inUse) {
         rail(top, headBottom, expanded);
       }
@@ -4453,13 +4529,14 @@ class Painter {
       }
       const bool room = std::any_of(section.servers.begin(), section.servers.end(),
                                     [](const Server& server) { return !server.dead && server.ways.size() > 1; });
+      const bool mine = section.profile >= 0 && !c.profiles[static_cast<std::size_t>(section.profile)].ownHost.empty();
       for (std::size_t v = 0; shown && v < section.servers.size(); ++v) {
         if (sectioned || v > 0) {  // the servers apart by the seam, the head from them too
           l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
           top += 2;
         }
         const Server& server = section.servers[v];
-        top = server.dead ? deadRow(server, top) : serverRow(server, room, top);
+        top = server.dead ? deadRow(server, top) : serverRow(server, room, mine, top);
       }
       l.items[card].rect.bottom = top;
       y = top + (s + 1 < sections.size() ? kGap : 0.0f);
@@ -7223,6 +7300,27 @@ class Painter {
           k.Text(it.detail, captionWrap_.get(), {r.left + kGroupText, r.top + 29, textRight, r.bottom - 4}, secondary);
         }
         const float cy = r.top + 19;
+        DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
+                 std::max(it.fold, 0.0f));
+        break;
+      }
+      case Kind::Diagnosis: {
+        // Ways that fail together on a port (wf-spec 50): a red dot on the title's line, at the ways' dots; the
+        // title on the names' line 44 as a way's name (14/400), only its verdict red; what the rest of the
+        // server does under it; the chevron in the heads' column. Open or folded, the row says the same.
+        if (hoverAlpha > 0) {
+          k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
+        }
+        const float cy = r.top + 19;  // the title's line, 9 to 29, as a head's name (PlaceHead)
+        k.t->FillEllipse(D2D1::Ellipse({r.left + 20, cy}, 4, 4), k.Color(FromColorRef(ui::kDanger)));
+        const float textRight = r.right - kGroupFold;
+        const auto red = static_cast<UINT32>(std::clamp(it.sub, 0, static_cast<int>(it.text.size())));
+        k.TextRuns(it.text, body_.get(), {r.left + kWayLeft, r.top + 9, textRight, r.top + 29}, primary,
+                   {{.from = red, .count = static_cast<UINT32>(it.text.size()) - red, .ink = FromColorRef(ui::kDanger),
+                     .weight = {}}});
+        if (!it.detail.empty()) {
+          k.Text(it.detail, captionWrap_.get(), {r.left + kWayLeft, r.top + 29, textRight, r.bottom - 4}, secondary);
+        }
         DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
                  std::max(it.fold, 0.0f));
         break;

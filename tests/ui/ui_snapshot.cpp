@@ -467,6 +467,56 @@ void HisSubscription(UiContent& c) {
   c.delaysDetailed = false;
 }
 
+// His own server's port cut on the way (the mockup's case A, wf-spec 50-51): three ways on 443 failing in
+// the same words since 10:12-ish, the same server answering on 2053 and 20000-20100 - the three one
+// diagnosis's row under the two that work, not three dead rows. Not placed, the dead join the one server.
+void HisPorts(UiContent& c) {
+  using State = sovereign::tray::UiDelay::State;
+  using sovereign::tray::UiWayAddress;
+  sovereign::tray::UiProfile own;
+  own.id = "own";
+  own.name = L"Мой сервер";
+  own.ownHost = L"203.0.113.7";
+  c.profiles = {own};
+  c.protocols = {L"auto", L"hy2-hop", L"anytls-2053", L"anytls", L"vision", L"hy2"};
+  c.protocolTitles = {L"", L"Hysteria 2", L"AnyTLS + REALITY", L"AnyTLS + REALITY", L"VLESS + Vision + REALITY",
+                      L"Hysteria 2"};
+  c.protocolNotes.assign(c.protocols.size(), L"");
+  c.protocolSources = {L"", L"own", L"own", L"own", L"own", L"own"};
+  constexpr const wchar_t* kHost = L"203.0.113.7";
+  c.protocolAddresses = {UiWayAddress{},
+                         {.host = kHost, .port = L"20000–20100", .udp = true},
+                         {.host = kHost, .port = L"2053", .udp = false},
+                         {.host = kHost, .port = L"443", .udp = false},
+                         {.host = kHost, .port = L"443", .udp = false},
+                         {.host = kHost, .port = L"443", .udp = true}};
+  const sovereign::tray::UiLocation us{.country = L"US", .isp = L"Example Hosting", .ip = kHost,
+                                       .countryName = L"США", .city = L"New York", .cityName = L"Нью-Йорк",
+                                       .hoster = {}};
+  c.locations = {{}, us, us, {}, {}, {}};
+  constexpr std::int64_t kSince = 1'797'329'520;  // 2026-12-15 10:12 UTC
+  const sovereign::tray::UiDelay dead{.state = State::Failed, .error = L"context deadline exceeded",
+                                      .failedSince = kSince};
+  c.delays = {{},
+              {.state = State::Ok, .ms = 120, .jitter = 3, .samples = 7, .connect = 265, .udpMs = 118, .udpJitter = 3,
+               .udpWay = true},
+              {.state = State::Ok, .ms = 130, .jitter = 4, .samples = 7, .connect = 340, .udpMs = 131, .udpJitter = 6,
+               .udpInTcp = true},
+              dead,
+              dead,
+              dead};
+  c.delays[4].failedSince = kSince + 60;
+  c.nextCheckAt = kSince + std::int64_t{57} * 60;
+  c.protocol = 0;
+  c.autoOption = 0;
+  c.autoServer = L"hy2-hop";
+  c.autoIsBest = true;
+  c.serverOrder.clear();
+  c.serverFolds.clear();
+  c.sites.assign(c.protocols.size(), {});
+  c.delaysDetailed = false;
+}
+
 // Auto on one server (17.12.2026, his: "а если я хочу только на 1 сервере авто режим, а не из всех"):
 // his own server's auto over its four ways (AddHostAuto), not listed itself; the subscription's
 // servers of a way each have none.
@@ -1070,6 +1120,26 @@ int Snapshots(const std::wstring& dir) {
     groups.delaysDetailed = true;
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1500, 96,
                                               dir + L"\\servers-groups-detailed.png");
+  });
+  // His own server's port cut on the way (HisPorts): one row for the three ways on 443, under the two
+  // that work; the core's words in its tip; open, the guess, the ways, since when; the VPN off, past.
+  variant([&](UiContent& ports) {
+    HisPorts(ports);
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ports.png");
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ports-tip.png",
+                                              L"Показать, какие способы и с каких пор\n\nЯдро: context deadline exceeded");
+    ports.serverFolds = {{L"own\n203.0.113.7\n#port 443", true}};
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ports-open.png");
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 360, 760, 96,
+                                              dir + L"\\servers-ports-open-360.png");
+    ports.display = sovereign::tray::Display::Off;
+    ports.canTestDelays = false;
+    ports.nextCheckAt = 0;  // none planned with the VPN off (main.cpp: held)
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-ports-off.png");
   });
   // The window's own questions (MainWindow::Ask): the cross's over the
   // overview; a configuration's removal, narrow, its long name wrapped; a note.
@@ -1910,7 +1980,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(30, content);
+  std::vector<UiContent> variants(33, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -2054,12 +2124,23 @@ int LayoutTest(const std::wstring& dir) {
   UiContent& hostAutoOff = variants[29];
   hostAutoOff = hostAutoTaken;
   hostAutoOff.display = sovereign::tray::Display::Off;
+  // His own server's port cut on the way (HisPorts): the diagnosis's row; open; with the VPN off, "не проходил".
+  UiContent& ports = variants[30];
+  HisPorts(ports);
+  UiContent& portsOpen = variants[31];
+  HisPorts(portsOpen);
+  portsOpen.serverFolds = {{L"own\n203.0.113.7\n#port 443", true}};
+  UiContent& portsOff = variants[32];
+  portsOff = portsOpen;
+  portsOff.display = sovereign::tray::Display::Off;
+  portsOff.canTestDelays = false;
+  portsOff.nextCheckAt = 0;
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 41> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 44> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Share, L"share", &shared},
                                       {UiPage::Share, L"share-reading", &shareReading},
                                       {UiPage::Share, L"share-failed", &shareFailed},
@@ -2099,7 +2180,10 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Servers, L"servers-host-auto-taken", &hostAutoTaken},
                                       {UiPage::Overview, L"overview-host-auto", &hostAutoTaken},
                                       {UiPage::Overview, L"overview-host-auto-off", &hostAutoOff},
-                                      {UiPage::Servers, L"servers-host-auto-off", &hostAutoOff}}};
+                                      {UiPage::Servers, L"servers-host-auto-off", &hostAutoOff},
+                                      {UiPage::Servers, L"servers-ports", &ports},
+                                      {UiPage::Servers, L"servers-ports-open", &portsOpen},
+                                      {UiPage::Servers, L"servers-ports-off", &portsOff}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

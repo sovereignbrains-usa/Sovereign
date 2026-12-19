@@ -387,6 +387,7 @@ struct Item {
   bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
   bool fewSites = false;  // a server's head (Choice): only the marks of sites that don't open (HeadSites)
   bool lone = false;      // a server's head (Choice) of one way: its menu is the way's (Hysteria 2's bandwidth)
+  bool grouped = false;   // a server's head (Choice) in a configuration's group: its name a step down (14/400, wf-spec 37)
   int flag = -1;          // a server's head (Choice): its country's flag in the sprite (flags.h FlagIndex), drawn
                           // before the name on the line 20 - not an emoji in it; -1: none
 };
@@ -1815,7 +1816,7 @@ class Painter {
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
         case Kind::Choice:
           room = PlaceHead(it, content, r).nameRight - (r.left + kHeadName);
-          need = TextWidth(it.text, heading_.get());
+          need = TextWidth(it.text, it.grouped ? body_.get() : heading_.get());
           break;
         case Kind::ServerGroup: room = w - kGroupText - kGroupFold; need = TextWidth(it.text, heading_.get()); break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
@@ -2106,15 +2107,20 @@ class Painter {
       std::optional<DWRITE_FONT_WEIGHT> weight;
     };
     // `s` in `c`, its `runs` their own way - a way's verdict yellow before its grey figure, a city
-    // lighter after its country. No flags.
+    // lighter after its country, a latency's "мс" after its digits. No flags.
     void TextRuns(std::wstring_view s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c,
-                  const std::vector<InkRun>& runs) const {
+                  const std::vector<InkRun>& runs, bool numbers = false) const {
       if (s.empty()) {
         return;
       }
-      wil::com_ptr<IDWriteTextLayout> layout;
-      if (FAILED(dwrite->CreateTextLayout(s.data(), static_cast<UINT32>(s.size()), f, std::max(r.right - r.left, 0.0f),
-                                          std::max(r.bottom - r.top, 0.0f), layout.put()))) {
+      wil::com_ptr<IDWriteTextLayout> layout;  // `numbers`: a figure's digits of one width (MakeNumbersLayout)
+      if (numbers) {
+        layout = MakeNumbersLayout(dwrite, s, f, r.right - r.left, r.bottom - r.top);
+      } else if (FAILED(dwrite->CreateTextLayout(s.data(), static_cast<UINT32>(s.size()), f, std::max(r.right - r.left, 0.0f),
+                                                 std::max(r.bottom - r.top, 0.0f), layout.put()))) {
+        layout.reset();  // drawn plain below
+      }
+      if (!layout) {
         Text(s, f, r, c);
         return;
       }
@@ -4145,9 +4151,10 @@ class Painter {
       if (placed) {
         // The city in Russian where it's known (exit_ip.h CityNameRu); else the country alone and
         // the lookup's English name in the tip - "Германия, Frankfurt am Main" mixed two alphabets.
+        // No comma: the city is lighter after the country (DrawItem, wf-spec 37) - "Германия Франкфурт-на-Майне".
         name = loc->countryName.empty() ? loc->country : loc->countryName;
         if (!loc->cityName.empty()) {
-          name += L", " + loc->cityName;
+          name += L" " + loc->cityName;
         }
       } else {
         name = ways.size() > 1 && loc != nullptr && !loc->ip.empty() ? loc->ip : WithoutFlagEmoji(OptionTitle(c, first));
@@ -4228,6 +4235,8 @@ class Painter {
       Item head = CommandItem(Kind::Choice, {x0 + 4, top, x1 - 4, top + kLatencyRow}, name, nullptr,
                               UiCommand::SetProtocol, static_cast<int>(shown));
       head.flag = flag;
+      head.text2 = placed ? loc->cityName : std::wstring();
+      head.grouped = sections.size() > 1;
       // Taken but not where Auto's way stands (a way of it among the failing): a click keeps it so, it
       // never pins the first way.
       head.target = ownPicked && inUse ? -1 : own;
@@ -4250,7 +4259,7 @@ class Painter {
       // The sites' marks: off "Подробно", only the sites that don't open - the news; all opening is the rule.
       head.fewSites = !detailed;
       if (expanded && !head.detail.empty()) {
-        if (const std::wstring label = DelayLabel(headDelay, c.delaysDetailed);
+        if (const std::wstring label = HeadFigure(headDelay, c.delaysDetailed);
             !label.empty() && TextWidth(head.detail + L" · ", caption_.get()) + TextWidthNumbers(label, pill_.get()) + 2 <=
                                   detailWidth) {
           head.figureInline = true;
@@ -4361,11 +4370,14 @@ class Painter {
       head.fold = !lone ? (expanded ? 1.0f : 0.0f) : room ? 0.0f : -1.0f;
       // The city where it fits: "Германия, Франкфурт-на-Майне" cut at 360 (04.12.2026) - the
       // country alone then, the city stays in the tip's "Где:".
+      // Measured whole in the name's weight: the city's lighter one is narrower, a pixel or two to spare.
       const auto nameFits = [&] {
-        return TextWidth(head.text, heading_.get()) <= PlaceHead(head, c, head.rect).nameRight - (head.rect.left + kHeadName);
+        return TextWidth(head.text, head.grouped ? body_.get() : heading_.get()) <=
+               PlaceHead(head, c, head.rect).nameRight - (head.rect.left + kHeadName);
       };
       if (placed && !loc->cityName.empty() && !nameFits()) {
         head.text = loc->countryName.empty() ? loc->country : loc->countryName;
+        head.text2.clear();
       }
       // Still no room: the marks of sites that open give way - "Ger…" by four of them (05.12.2026, 342 wide).
       if (!nameFits()) {
@@ -4636,6 +4648,11 @@ class Painter {
     float sitesRight = 0;
     float nameRight = 0;
   };
+  // A server's head's figure: its way's latency (DelayLabel) - none while it's being measured, its
+  // line says "проверяю…" (no "…" or "—" for a figure, wf-spec 49).
+  static std::wstring HeadFigure(const UiDelay& delay, bool detailed) {
+    return delay.state == UiDelay::State::Pending ? std::wstring() : DelayLabel(delay, detailed);
+  }
   ServerHead PlaceHead(const Item& it, const UiContent& c, D2D1_RECT_F r) const {
     ServerHead h;
     // The mockup's head, 56 high: with a detail the name's line 20 9 under its top, the detail's lines
@@ -4653,7 +4670,7 @@ class Painter {
     // of the 360-wide window ("AnyTLS · Финлянд…", 04.12.2026).
     float figure = 0;
     if (!it.figureInline && !it.warn && it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
-      const std::wstring label = DelayLabel(c.delays[static_cast<std::size_t>(it.index)], c.delaysDetailed);
+      const std::wstring label = HeadFigure(c.delays[static_cast<std::size_t>(it.index)], c.delaysDetailed);
       figure = label.empty() ? 0.0f : std::ceil(TextWidthNumbers(label, delay_.get())) + 2;
     }
     const float delayLeft = delayRight - figure;
@@ -7140,8 +7157,21 @@ class Painter {
             siteRight -= kSiteIcon + 6;
           }
         }
-        // The server's name a step over its ways' (heading_ over body_): the card's head, not a row.
-        k.Text(it.text, heading_.get(), {r.left + kHeadName, head.line.top, head.nameRight, head.line.bottom}, primary);
+        // The server's name a step over its ways' (heading_ over body_): the card's head, not a row; in a
+        // configuration's group a step down, the group's name over it (wf-spec 37). Its city (text2) lighter
+        // after the country, no comma.
+        {
+          IDWriteTextFormat* format = it.grouped ? body_.get() : heading_.get();
+          const D2D1_RECT_F at{r.left + kHeadName, head.line.top, head.nameRight, head.line.bottom};
+          if (!it.text2.empty() && it.text.size() > it.text2.size() && it.text.ends_with(it.text2)) {
+            const auto city = static_cast<UINT32>(it.text2.size());
+            k.TextRuns(it.text, format, at, primary,
+                       {{.from = static_cast<UINT32>(it.text.size()) - city, .count = city, .ink = secondary,
+                         .weight = DWRITE_FONT_WEIGHT_NORMAL}});
+          } else {
+            k.Text(it.text, format, at, primary);
+          }
+        }
         const D2D1_RECT_F under{r.left + kHeadName, head.line.bottom, r.right - 16, r.bottom - 4};
         // `warn`: it doesn't answer and isn't placed - why, under the name in the figure's colour, no figure.
         const UiDelay* headDelay =
@@ -7155,20 +7185,28 @@ class Painter {
         }
         if (headDelay != nullptr && !it.warn) {
           const UiDelay& delay = *headDelay;
-          const std::wstring label = DelayLabel(delay, c.delaysDetailed);
-          // A round before's or with the VPN off: the figure is what it was - grey, not a verdict.
-          const D2D1_COLOR_F ink = delay.stale || !c.canTestDelays ? secondary : FromColorRef(ui::DelayColor(delay));
+          const std::wstring label = HeadFigure(delay, c.delaysDetailed);
+          // Its digits white - amber or red where slow or losing, never green (wf-spec 31, 41); a round
+          // before's or with the VPN off: what it was - grey, not a verdict, the one meaning of grey.
+          const COLORREF verdict = ui::DelayColor(delay);
+          const D2D1_COLOR_F ink = delay.stale || !c.canTestDelays ? secondary
+                                   : verdict == ui::kUpload          ? primary
+                                                                     : FromColorRef(verdict);
           IDWriteTextFormat* format = it.figureInline ? pill_.get() : delay_.get();
           D2D1_RECT_F cell = head.delay;
           if (it.figureInline) {  // after the facts: a box its own width, from where they end
             const float from = under.left + TextWidth(it.detail + L" · ", caption_.get());
             cell = {from, under.top, from + TextWidthNumbers(label, format) + 2, under.bottom};
           }
-          // "81 ±11 мс": the 1 of the 81 isn't proven - dim, the verdict's colour keeps the rest.
-          const int dimDigits = c.delaysDetailed ? DelayDimDigits(delay) : 0;
-          const auto digits = static_cast<UINT32>(std::to_wstring(delay.ms).size());
-          k.TextNumbers(label, format, cell, ink, dimDigits > 0 ? digits - static_cast<UINT32>(dimDigits) : 0,
-                        static_cast<UINT32>(std::max(dimDigits, 0)), secondary);
+          // "80 ±11 мс": the digits in the figure's ink and weight, the spread and "мс" grey and light (the
+          // mockup's .ro .n .u); an unproven digit rounded off (DelayLabel), not dimmed - no third grey.
+          std::vector<Canvas::InkRun> runs;
+          if (const std::size_t unit = label.find_first_of(std::wstring{L' ', kNbsp});
+              delay.state == UiDelay::State::Ok && unit != std::wstring::npos) {
+            runs.push_back({.from = static_cast<UINT32>(unit), .count = static_cast<UINT32>(label.size() - unit),
+                            .ink = secondary, .weight = DWRITE_FONT_WEIGHT_NORMAL});
+          }
+          k.TextRuns(label, format, cell, ink, runs, true);
         }
         break;
       }

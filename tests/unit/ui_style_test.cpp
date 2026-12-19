@@ -147,6 +147,7 @@ void TestDelayLabelSpread() {
   UiDelay d;
   d.state = UiDelay::State::Ok;
   d.ms = 154;
+  d.samples = 400;  // the mean's error at most 0.55: every digit holds
   d.jitter = 1;
   CHECK(DelayLabel(d, true) == L"154 мс");
   d.jitter = kJitterShownFrom - 1;
@@ -156,6 +157,8 @@ void TestDelayLabelSpread() {
   d.jitter = 11;
   CHECK(DelayLabel(d, true) == L"154 ±11 мс");
   CHECK(DelayLabel(d, false) == L"155 мс");  // the plain one rounded to 5, no spread
+  d.samples = 15;  // the mean's error 2.8: the units are noise, rounded off (ProvenMs) - not drawn dim
+  CHECK(DelayLabel(d, true) == L"150 ±11 мс");
 }
 
 void TestTypeScale() {

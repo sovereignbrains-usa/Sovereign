@@ -494,7 +494,7 @@ struct UiContent {
   // The servers' page in full: a server's address, hoster and provider, every
   // site's mark (else only those that don't open), the ways' games and speed
   // columns with "замерить" and their notes, latency with ± (DelayLabel,
-  // DelayDimDigits) and the line without the VPN at the bottom.
+  // ProvenMs) and the line without the VPN at the bottom.
   bool delaysDetailed = false;
   bool routeDetailed = false;           // the routing board with "сейчас: …" and the blocked counts (else the scheme alone)
   // The order the servers' page shows them in, indices into protocols (the
@@ -709,24 +709,6 @@ inline constexpr wchar_t kNbsp = L' ';
 // убрать шум") - a smaller one is below what two measurements a moment apart differ by.
 inline constexpr int kJitterShownFrom = 5;
 
-// "48 ±7 мс" (`detailed`, the spread from kJitterShownFrom) or "50 мс" - rounded to 5 ms: two
-// measurements of one server a moment apart differ by more than that (09.10.2026, four
-// protocols to one server read 48 to 62 ms) - "нет ответа", "…" or nothing.
-inline std::wstring DelayLabel(const UiDelay& delay, bool detailed) {
-  switch (delay.state) {
-    case UiDelay::State::None: return {};
-    case UiDelay::State::Pending: return L"…";
-    case UiDelay::State::Ok:
-      if (!detailed) {
-        return std::format(L"{} мс", delay.ms < 5 ? delay.ms : (delay.ms + 2) / 5 * 5);
-      }
-      return delay.jitter >= kJitterShownFrom ? std::format(L"{} ±{} мс", delay.ms, delay.jitter)
-                              : std::format(L"{} мс", delay.ms);
-    case UiDelay::State::Failed: return L"нет ответа";
-  }
-  return {};
-}
-
 // A wait as the page says it (04.12.2026: one unit across a row - the latency in ms beside an
 // opening in "0,19 с" read as two scales): "130 мс", rounded to 5 as the latency; from a second
 // "1,4 с".
@@ -757,6 +739,35 @@ inline int DelayDimDigits(const UiDelay& delay) {
     place *= 10;
   }
   return dim;
+}
+
+// The latency as far as it's proven (wf-spec 24, instead of dim digits): a digit the measurement
+// doesn't prove (DelayDimDigits) is rounded off - "81 ±11" over 15 requests reads 80.
+inline int ProvenMs(const UiDelay& delay) {
+  int step = 1;
+  for (int dim = DelayDimDigits(delay); dim > 0; --dim) {
+    step *= 10;
+  }
+  return (delay.ms + step / 2) / step * step;
+}
+
+// "48 ±7 мс" (`detailed`, the spread from kJitterShownFrom; a digit it doesn't prove rounded off,
+// ProvenMs - "81 ±11" over 15 requests reads "80 ±11") or "50 мс" - rounded to 5 ms: two
+// measurements of one server a moment apart differ by more than that (09.10.2026, four
+// protocols to one server read 48 to 62 ms) - "нет ответа", "…" or nothing.
+inline std::wstring DelayLabel(const UiDelay& delay, bool detailed) {
+  switch (delay.state) {
+    case UiDelay::State::None: return {};
+    case UiDelay::State::Pending: return L"…";
+    case UiDelay::State::Ok:
+      if (!detailed) {
+        return std::format(L"{} мс", delay.ms < 5 ? delay.ms : (delay.ms + 2) / 5 * 5);
+      }
+      return delay.jitter >= kJitterShownFrom ? std::format(L"{} ±{} мс", ProvenMs(delay), delay.jitter)
+                              : std::format(L"{} мс", delay.ms);
+    case UiDelay::State::Failed: return L"нет ответа";
+  }
+  return {};
 }
 
 // How many of a measurement's requests got no answer ("сбои"): the loss as a share of the requests.
@@ -1412,16 +1423,6 @@ inline UiRuns GamesNews(const UiDelay& delay) {
             {.text = std::format(L" · ±{}{}мс", delay.udpJitter, kNbsp)}};
   }
   return {};
-}
-
-// The latency as far as it's proven (wf-spec 24, instead of dim digits): a digit the measurement
-// doesn't prove (DelayDimDigits) is rounded off - "81 ±11" over 15 requests reads 80.
-inline int ProvenMs(const UiDelay& delay) {
-  int step = 1;
-  for (int dim = DelayDimDigits(delay); dim > 0; --dim) {
-    step *= 10;
-  }
-  return (delay.ms + step / 2) / step * step;
 }
 
 // ОТКРЫТИЕ's cell (wf-spec 25, 49): its figure; "ждёт" for a way not measured yet, no "—"; empty

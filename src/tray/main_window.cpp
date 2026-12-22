@@ -387,6 +387,7 @@ struct Item {
   bool lid = false;     // an Instrument's switch under a lid: a click lifts it first
   bool lifted = false;  // the lid up: a click turns the switch now (its hinge drawn over the switch)
   bool loud = false;    // an Instrument's detail in white: it tells what's wrong
+  bool found = false;   // a line of what a check found (TraceBlock), asked for and being read: a neighbour's tip keeps off it
   UiRuns runs;            // `detail` in its inks (Say): a server's head, its group's, a way's; empty: all grey
   std::wstring figure;    // a server's folded head (Choice): its fastest way's opening, at the right (wf-spec 41)
   std::wstring figureNote;  // what's news of the figure, a label under it
@@ -1729,7 +1730,7 @@ class Painter {
       plate();
     }
     if (in.tip >= 0 && static_cast<std::size_t>(in.tip) < l.items.size()) {
-      DrawTip(k, l.items[static_cast<std::size_t>(in.tip)], size);
+      DrawTip(k, l, l.items[static_cast<std::size_t>(in.tip)], size);
     }
   }
 
@@ -4102,7 +4103,7 @@ class Painter {
       const bool expanded = opened(server.key, holds(server));
       std::vector<std::wstring> why;
       for (const std::size_t i : server.ways) {
-        const std::wstring said = i < c.delays.size() ? ShortDelayError(c.delays[i].error) : std::wstring();
+        const std::wstring said = FailedReason(c, i);
         if (!said.empty() && std::find(why.begin(), why.end(), said) == why.end()) {
           why.push_back(said);
         }
@@ -4464,7 +4465,7 @@ class Painter {
         const std::wstring note = WayRow(c, first, std::wstring()).text2;
         head.tip += L"\n\nСпособ: " + title + (note.empty() ? L"" : L", " + note);
         if (headDelay.state == UiDelay::State::Failed) {  // no row under it folded: why, and the core's words
-          head.tip += L"\nНе отвечает: " + ShortDelayError(headDelay.error);
+          head.tip += L"\nНе отвечает: " + FailedReason(c, first);
           if (!headDelay.error.empty()) {
             head.tip += L"\n\nЯдро: ";
             head.tip += headDelay.error;
@@ -4952,6 +4953,7 @@ class Painter {
       Item line = Make(Kind::Caption, {left, y, right, y + h}, text);
       line.runs = runs;
       line.loud = loud;
+      line.found = true;
       l.items.push_back(std::move(line));
       y += h;
     };
@@ -5015,7 +5017,7 @@ class Painter {
     // (S3a): what it warned of is said here, as and when it's news, its verdict yellow, its figure grey.
     UiRuns said;
     const WayTone tone = WayToneOf(delay);
-    const std::wstring note = WayNote(delay, c.delaysDetailed);
+    const std::wstring note = tone == WayTone::Bad ? FailedReason(c, i) : WayNote(delay, c.delaysDetailed);
     if (!note.empty()) {
       said.push_back({.text = note, .ink = tone == WayTone::Bad    ? UiInk::Bad
                                            : tone == WayTone::Warn ? UiInk::Warn
@@ -7984,9 +7986,11 @@ class Painter {
   // A tip over everything, as AIControls has it (24.10.2026, he: "аккуратненько,
   // как в айконтролс"): a dark box hugging its words, a nose pointing at the
   // middle of what it's about - over it, under it where the window ends
-  // above, beside a title bar key, inside the window. A "?"'s paragraphs wrap
-  // and get more room round them.
-  void DrawTip(const Canvas& k, const Item& it, D2D1_SIZE_F size) const {
+  // above or where over it stands what a check found (22.12.2026: he went for
+  // the next way's "где режут?", and its tip lay over the answer), beside a
+  // title bar key, inside the window. A "?"'s paragraphs wrap and get more
+  // room round them.
+  void DrawTip(const Canvas& k, const Layout& l, const Item& it, D2D1_SIZE_F size) const {
     const std::wstring_view text = TipText(it);
     if (text.empty()) {
       return;
@@ -8017,7 +8021,18 @@ class Painter {
     float left = std::clamp(middle - w / 2, kEdge, std::max(kEdge, size.width - kEdge - w));
     const float above = at.top - kTipGap - kNose - kEdge;
     const float under = size.height - kEdge - (at.bottom + kTipGap + kNose);
-    const bool below = h > above && (h <= under || under > above);
+    // How much of the found lines the box would lie over, its top there: where it's less, it goes.
+    const auto covers = [&](float y) {
+      float sum = 0;
+      for (const Item& other : l.items) {
+        if (other.found) {
+          sum += std::max(0.0f, std::min(other.rect.bottom, y + h) - std::max(other.rect.top, y));
+        }
+      }
+      return sum;
+    };
+    const bool below = (h > above && (h <= under || under > above)) ||
+                       (h <= under && covers(at.top - kTipGap - kNose - h) > covers(at.bottom + kTipGap + kNose));
     float top = below ? std::min(at.bottom + kTipGap + kNose, std::max(kEdge, size.height - kEdge - h))
                       : std::max(kEdge, at.top - kTipGap - kNose - h);
     // A title bar key's line beside it, towards the window's middle, where it fits: under it, it would

@@ -30,6 +30,28 @@ bool FailedAs(const WayTrace& t, std::string_view id, std::string_view kind) {
   const TraceStep* step = StepOf(t, id);
   return step != nullptr && !step->ok && step->kind == kind;
 }
+// The handshake broke off on our side: the server's certificate wouldn't do (Go's own words for it).
+bool BadCertificate(const TraceStep& s) { return !s.ok && s.error.contains("x509:"); }
+TraceFinding JudgeAnswered(const WayTrace& t, std::string_view id) {
+  const TraceStep* step = StepOf(t, id);
+  return step != nullptr && BadCertificate(*step) ? TraceFinding::Certificate : TraceFinding::Refused;
+}
+// Which way it wouldn't do, and who can mend it.
+std::wstring CertificateText(const WayTrace& t) {
+  const TraceStep* step = StepOf(t, t.udp ? "quic" : "tls");
+  const std::string_view error = step == nullptr ? std::string_view() : std::string_view(step->error);
+  if (error.contains("expired")) {  // "has expired or is not yet valid": this computer's clock may be the one
+    return L"Не режут: у сертификата сервера вышел срок. Обновить его может хозяин сервера; проверь и часы на компьютере";
+  }
+  if (error.contains("unknown authority")) {
+    return L"Сервер отвечает, но его сертификат никем не заверен: самоподписанный или подменён по дороге. Способ починит "
+           L"только хозяин сервера";
+  }
+  if (error.contains("is valid for") || error.contains("SANs") || error.contains("not valid for any names")) {
+    return L"Не режут: сертификат сервера выписан на другое имя. Поправить имя или сертификат может хозяин сервера";
+  }
+  return L"Не режут: сертификат сервера не прошёл проверку. Поправить его может хозяин сервера";
+}
 // One of the server's other ports takes a connection: 0 - none.
 int OpenPort(const WayTrace& t) {
   const auto it = std::ranges::find_if(t.steps, [](const TraceStep& s) { return s.id == "port" && s.ok; });
@@ -64,7 +86,7 @@ TraceFinding JudgeTcp(const WayTrace& t) {
   if (!Failed(t, "tls") || FailedAs(t, "tls", "error")) {
     return TraceFinding::Unknown;
   }
-  return FailedAs(t, "tls", "answered") ? TraceFinding::Refused
+  return FailedAs(t, "tls", "answered") ? JudgeAnswered(t, "tls")
          : Passed(t, "sni")             ? TraceFinding::NameCut
          : through                      ? TraceFinding::TlsCut
                                         : TraceFinding::TlsSilent;
@@ -75,7 +97,7 @@ TraceFinding JudgeUdp(const WayTrace& t) {
     return Failed(t, "way") ? TraceFinding::Beyond : TraceFinding::Unknown;
   }
   if (FailedAs(t, "quic", "answered")) {
-    return TraceFinding::Refused;
+    return JudgeAnswered(t, "quic");
   }
   if (FailedAs(t, "quic", "error")) {
     return TraceFinding::Unknown;
@@ -97,7 +119,8 @@ TraceFinding JudgeUdp(const WayTrace& t) {
 
 // How a step failed, one word after its name.
 std::wstring KindText(const TraceStep& s) {
-  return s.kind == "refused"       ? L"отклоняет"
+  return BadCertificate(s)         ? L"не прошёл: сертификат"
+         : s.kind == "refused"     ? L"отклоняет"
          : s.kind == "reset"       ? L"сбрасывают"
          : s.kind == "closed"      ? L"обрывается"
          : s.kind == "unreachable" ? L"не достать"
@@ -217,8 +240,9 @@ std::wstring TraceVerdict(const WayTrace& t) {
       return L"TCP проходит, а на TLS ответа нет: похоже, режут по содержимому";
     case TraceFinding::ProtocolSilent:
       return L"TCP проходит, а протокол не отвечает: неверный пароль или режут по содержимому";
+    case TraceFinding::Certificate: return CertificateText(t);
     case TraceFinding::Refused:
-      return L"Не режут: сервер отвечает, но не принимает — проверь ключ, имя сайта и сертификат";
+      return L"Не режут: сервер отвечает, но не принимает — похоже, не подходит ключ или имя сайта";
     case TraceFinding::Beyond:
       return std::wstring(t.udp ? L"QUIC" : L"TLS") +
              L" проходит, а VPN не отвечает: похоже, дело в ключе или в самом сервере, не в дороге";
@@ -234,6 +258,21 @@ std::wstring TraceVerdict(const WayTrace& t) {
   return L"Где режут, не видно: проверки не сошлись. Попробуй ещё раз";
 }
 
+std::wstring TraceReason(const WayTrace& t) {
+  if (t.pending || Passed(t, "way")) {
+    return {};
+  }
+  if (Failed(t, "dns")) {
+    return L"имя сервера не найдено";
+  }
+  if (JudgeTrace(t) == TraceFinding::Certificate) {
+    return L"сертификат не подошёл";
+  }
+  return Failed(t, "tcp")    ? L"не прошёл TCP"
+         : Failed(t, "tls")  ? L"не прошёл TLS"
+         : Failed(t, "quic") ? L"не прошёл QUIC"
+                             : L"";
+}
 
 std::vector<TraceFact> TraceFacts(const WayTrace& t) {
   std::vector<TraceFact> facts;

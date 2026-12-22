@@ -1205,6 +1205,27 @@ int Snapshots(const std::wstring& dir) {
                                               dir + L"\\servers-groups-trace.png");
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 342, 1200, 96,
                                               dir + L"\\servers-groups-trace-342.png");
+    // His screen of 22.12.2026: the first walked, the next one pointed at - its tip under it, off the
+    // answer; the last two failing on the server's certificate, one of them walked.
+    {
+      UiContent next = groups;
+      next.traces.assign(next.protocols.size(), {});
+      const std::size_t last = next.delays.size() - 1;
+      next.delays[last - 1].error = L"Head \"https://www.gstatic.com/generate_204\": context deadline exceeded";
+      next.delays[last].error = L"tls: failed to verify certificate: x509: certificate signed by unknown authority";
+      next.traces[last - 2] = {.port = 443, .tls = true,
+                               .steps = {{.id = "line", .ok = true}, {.id = "abroad", .ok = true},
+                                         {.id = "tcp", .kind = "silent"}, {.id = "way", .kind = "silent"}},
+                               .at = 1'797'332'940};
+      next.traces[last] = {.port = 443, .tls = true,
+                           .steps = {{.id = "line", .ok = true}, {.id = "abroad", .ok = true}, {.id = "tcp", .ok = true},
+                                     {.id = "tls", .kind = "answered", .error = "x509: certificate signed by unknown authority"},
+                                     {.id = "way", .kind = "error"}},
+                           .at = 1'797'332'980};
+      sovereign::tray::RenderMainWindowSnapshot(next, UiPage::Servers, logs, 400, 1200, 96,
+                                                dir + L"\\servers-groups-trace-tip.png",
+                                                L"Закрепить этот способ (Авто выключится)\n\nЯдро: Head");
+    }
     groups.traces.clear();
     groups.serverFolds = {{L"config:sub", false}};
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 620, 96,

@@ -191,6 +191,9 @@ void TestDelayWords() {
   CHECK(ShortDelayError(L"read: connection reset by peer") == L"соединение обрывается");
   CHECK(ShortDelayError(L"unexpected EOF") == L"соединение обрывается");  // not a "блокировка": can't tell whose
   CHECK(ShortDelayError(L"lookup example.invalid: no such host") == L"имя сервера не найдено");
+  CHECK(ShortDelayError(L"remote error: tls: bad certificate") == L"не прошёл TLS");
+  CHECK(ShortDelayError(L"tls: failed to verify certificate: x509: certificate signed by unknown authority") ==
+        L"сертификат не подошёл");
   CHECK(ShortDelayError(L"something odd happened") == L"ошибка ядра");
 }
 

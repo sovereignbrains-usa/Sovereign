@@ -127,6 +127,49 @@ void TestWords() {
   CHECK(Has(TraceVerdict(Tcp({})), L"не видно"));
 }
 
+// A certificate that doesn't pass is the server's own trouble, not a cut nor a key.
+void TestCertificate() {
+  const auto with = [](std::string error, bool udp = false) {
+    TraceStep hello = Bad(udp ? "quic" : "tls", "answered");
+    hello.error = std::move(error);
+    return udp ? Udp({Ok("version"), hello, Bad("way")}) : Tcp({Ok("tcp"), hello, Bad("way")});
+  };
+  const WayTrace name = with("tls: failed to verify certificate: x509: cannot validate certificate for 203.0.113.7 "
+                             "because it doesn't contain any IP SANs");
+  CHECK(JudgeTrace(name) == TraceFinding::Certificate);
+  CHECK(Has(TraceVerdict(name), L"на другое имя"));
+  CHECK(Has(TraceVerdict(with("x509: certificate is valid for a.example, not b.example")), L"на другое имя"));
+  CHECK(Has(TraceVerdict(with("x509: certificate signed by unknown authority")), L"никем не заверен"));
+  CHECK(Has(TraceVerdict(with("x509: certificate has expired or is not yet valid: current time")), L"вышел срок"));
+  CHECK(Has(TraceVerdict(with("x509: something new")), L"не прошёл проверку"));
+  CHECK(JudgeTrace(with("CRYPTO_ERROR 0x12a (local): x509: certificate signed by unknown authority", true)) ==
+        TraceFinding::Certificate);
+  CHECK(JudgeTrace(with("remote error: tls: bad certificate")) == TraceFinding::Refused);
+  const auto facts = TraceFacts(name);
+  CHECK(facts.size() == 2);
+  if (facts.size() == 2) {
+    CHECK(facts[1].text == L"TLS не прошёл: сертификат" && facts[1].bad);
+  }
+}
+
+// The way's short reason names the step once a walk has seen it.
+void TestReason() {
+  CHECK(TraceReason(Tcp({Bad("tcp"), Bad("way")})) == L"не прошёл TCP");
+  CHECK(TraceReason(Tcp({Ok("tcp"), Bad("tls", "answered"), Bad("way")})) == L"не прошёл TLS");
+  CHECK(TraceReason(Udp({Ok("version"), Bad("quic"), Bad("way")})) == L"не прошёл QUIC");
+  CHECK(TraceReason(Tcp({Bad("dns"), Bad("way")})) == L"имя сервера не найдено");
+  CHECK(TraceReason(Tcp({Ok("tcp"), Ok("tls"), Bad("way")})).empty());
+  UiContent c;
+  c.delays.resize(1);
+  c.delays[0] = {.state = UiDelay::State::Failed, .error = L"context deadline exceeded"};
+  CHECK(FailedReason(c, 0) == L"не отвечает");
+  c.traces = {Tcp({Bad("tcp"), Bad("way")})};
+  CHECK(FailedReason(c, 0) == L"не прошёл TCP");
+  c.traces[0].pending = true;
+  CHECK(FailedReason(c, 0) == L"не отвечает");
+  CHECK(FailedReason(c, 5).empty());
+}
+
 void TestFacts() {
   // In the road's order, whatever order the steps ended in.
   const auto facts = TraceFacts(Tcp({Bad("way"), Bad("tls", "reset"), Ok("abroad"), Ok("tcp"), Ok("line"), Ok("through")}));
@@ -179,6 +222,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestTcp();
     TestUdp();
     TestWords();
+    TestCertificate();
+    TestReason();
     TestFacts();
     TestShown();
   } catch (const std::exception& e) {

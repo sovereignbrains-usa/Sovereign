@@ -794,6 +794,9 @@ inline bool AnyDelayAnswered(const UiContent& c) {
 // provider's filter - the page can't tell which.
 inline std::wstring ShortDelayError(const std::wstring& error) {
   const auto has = [&error](const wchar_t* part) { return error.find(part) != std::wstring::npos; };
+  if (has(L"x509:")) {  // the server answered, its certificate wouldn't do: nothing of the road
+    return L"сертификат не подошёл";
+  }
   if (has(L"deadline") || has(L"timeout") || has(L"timed out")) {
     return L"не отвечает";
   }
@@ -1254,6 +1257,16 @@ inline const WayTrace* ShownTrace(const UiContent& c, std::size_t i) {
   return i < c.traces.size() && i < c.delays.size() && c.delays[i].state == UiDelay::State::Failed && TraceKnown(c.traces[i])
              ? &c.traces[i]
              : nullptr;
+}
+// Why a failing way fails: the step a walk saw it break off at, else what the core's error tells - of
+// silence only that it's silent (22.12.2026, he: "пишет не прошёл TLS только, но там и TCP есть").
+inline std::wstring FailedReason(const UiContent& c, std::size_t i) {
+  if (const WayTrace* trace = ShownTrace(c, i)) {
+    if (std::wstring reason = TraceReason(*trace); !reason.empty()) {
+      return reason;
+    }
+  }
+  return i < c.delays.size() ? ShortDelayError(c.delays[i].error) : std::wstring();
 }
 // One walk at a time (the core's rule): the others' keys wait.
 inline bool TraceGoing(const UiContent& c) {

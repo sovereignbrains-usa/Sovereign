@@ -59,7 +59,8 @@ enum class TraceFinding : std::uint8_t {
   TlsCut,         // TLS is answered by way of another only
   TlsSilent,      // TCP passes, TLS gets no answer
   ProtocolSilent, // TCP passes, a protocol without TLS gets no answer
-  Refused,        // the server answered the hello and wouldn't have it: a key, a certificate
+  Certificate,    // the server answered with a certificate that doesn't pass
+  Refused,        // the server answered the hello and wouldn't have it: a key, a site's name
   Beyond,         // the hello is answered, the VPN isn't: a key or the server itself
   QuicCut,        // UDP passes, a QUIC hello doesn't
   QuicLineCut,    // no QUIC to other servers either, UDP passes
@@ -71,6 +72,10 @@ enum class TraceFinding : std::uint8_t {
 TraceFinding JudgeTrace(const WayTrace& t);
 // It in a sentence or two; "проверяю…" while the walk goes, why there's nothing when it failed.
 std::wstring TraceVerdict(const WayTrace& t);
+
+// The step it broke off at, as a way's short reason: "не прошёл TCP". Empty while the walk goes and
+// where every step tried passed.
+std::wstring TraceReason(const WayTrace& t);
 
 // What was tried, in the road's order, whatever order it ended in: "TCP 443 проходит", "TLS молчит".
 struct TraceFact {

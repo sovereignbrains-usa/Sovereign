@@ -708,7 +708,10 @@ void TestScreens() {
   CHECK(ui.stage == 0 && ui.strip == 0 && !ui.stripFailed);
   CHECK(!ui.rows.empty() && ui.rows[0].title == L"root@203.0.113.7");
   CHECK(ScreenOf(flow, server, false, true, true, 0).rows.size() == 2);  // installed before: said
-  CHECK(!ScreenOf(flow, server, true, false, true, 0).message.empty());  // a subscription: only the look
+  CHECK(ui.login == L"root@203.0.113.7");  // ssh's usual port goes unsaid
+  OwnServer moved = server;
+  moved.sshPort = 2222;
+  CHECK(ScreenOf(flow, moved, false, true, true, 0).login == L"root@203.0.113.7 · порт 2222");
 
   flow.stage = OwnStage::Trust;
   flow.fingerprint = "ED25519 SHA256:q3Vb";

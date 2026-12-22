@@ -2025,6 +2025,7 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
   ui.subscription = subscription;
   ui.installed = installed;
   const std::string login = Login(server);
+  ui.login = WidenUtf8(server.sshPort == 22 ? login : login + " · " + PortText(server));
   const std::string tried = flow.keysTried.empty() ? std::string("ключей нет") : Join(flow.keysTried, ", ");
 
   switch (flow.stage) {
@@ -2034,9 +2035,6 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
       if (installed) {
         ui.rows.push_back(Row(OwnMark::Ok, "VPN на сервер уже ставили",
                               "войди — посмотреть, что там сейчас, и поменять протоколы или поставить заново"));
-      }
-      if (subscription) {
-        ui.message = L"Это подписка: клиент только посмотрит сервер. Ставить VPN — из конфигурации «Свой сервер».";
       }
       break;
     case OwnStage::Entering:

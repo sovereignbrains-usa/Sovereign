@@ -2365,7 +2365,7 @@ class Worker {
     for (const Profile& existing : settings_.profiles) {
       if (existing.own && existing.own->host == own->host) {
         Notify(L"Sovereign: этот сервер уже есть",
-               L"«" + Widen(existing.name) + L"» — в «Подписки и серверы» → «Мои серверы», там «Войти».", false,
+               L"«" + Widen(existing.name) + L"» — в «Подписки и серверы» → «Мои серверы».", false,
                UiPage::Subscription, existing.id);
         return;
       }
@@ -7095,12 +7095,12 @@ void OwnShareThread(const std::string& id, std::uint64_t run, const sovereign::t
   std::string error;
   if (links.empty()) {
     if (result.started && !result.timedOut && result.exitCode == 3) {
-      error = "На сервере нет packetlab: поставь VPN через «Свой сервер»";
+      error = "На сервере нет packetlab: поставь VPN на странице сервера";
     } else if (const std::string problem = st::SshProblem(result); !problem.empty()) {
       error = problem;
       if (result.error.find("Host key verification failed") != std::string::npos ||
           result.error.find("Permission denied") != std::string::npos) {
-        error += ". Войди на сервер в «Свой сервер» и открой «Поделиться» снова";
+        error += ". На странице сервера нажми «VPN на сервере», войди и открой «Поделиться» снова";
       }
     } else {
       error = "packetlab не дал ни одной ссылки: на сервере не стоит ни один протокол";

@@ -5410,9 +5410,22 @@ class Painter {
     if (!nameWhole) {
       y = Paragraph(l, Kind::Wrap, p.name, x0, x1, y) + kGap;
     }
-    // Its own server: where getting in and putting the VPN on it stand - first, it's what the page is for then.
-    if (!p.ownHost.empty()) {
-      y = OwnSection(l, p, index, x0, x1, y) + 4;
+    // Its own server: getting in and putting the VPN on it has the page to itself while it's on, and what
+    // it asks for next while there's nothing on the server. With the VPN on it and nothing going on, the page
+    // is its settings and servers like any other's; the way in is a row of them. Till 22.12.2026 the steps, two
+    // tall rows and «Войти» stood over all that (his: "тут тоже порядок надо навести").
+    const bool own = !p.ownHost.empty();
+    const bool toSetUp = own && !p.subscription && p.servers.empty();
+    if (own) {
+      const bool idle = static_cast<sovereign::tray::OwnStage>(p.own.stage) == sovereign::tray::OwnStage::Idle;
+      if (!idle) {
+        return OwnSection(l, p, index, x0, x1, y);
+      }
+      if (toSetUp) {
+        y = OwnSection(l, p, index, x0, x1, y);
+      } else if (!p.subscription) {
+        y = Paragraph(l, Kind::Caption, p.own.login, x0 + 4, x1, y) + kGap;
+      }
     }
 
     // How fresh, where from, what its panel said: a line of facts, each whole.
@@ -5426,7 +5439,7 @@ class Painter {
       add(p.failed                           ? std::wstring(L"Обновить не удалось")
           : p.updated.starts_with(L"ещё") ? std::wstring(L"Ещё не загружена")
                                           : L"Обновлена " + p.updated);
-      add(p.host);
+      add(own ? p.own.login : p.host);
       constexpr std::wstring_view kDot = L" · ";
       for (std::wstring_view rest = p.usage; !rest.empty();) {
         const std::size_t end = rest.find(kDot);
@@ -5443,12 +5456,28 @@ class Painter {
     // (ProfileMoreMenu).
     {
       constexpr float kMoreWidth = 104;
-      const D2D1_RECT_F first{x0, y, x1 - kMoreWidth - 8, y + kButton};
+      D2D1_RECT_F first{x0, y, x1 - kMoreWidth - 8, y + kButton};
+      const bool share = own && !p.servers.empty();  // the VPN is on it: its links and QR codes for others' devices
+      if (share) {
+        D2D1_RECT_F at = first;
+        if (p.subscription) {  // beside "Обновить", half the room each
+          first.right = (first.left + first.right) / 2 - 4;
+          at.left = first.right + 8;
+        }
+        const wchar_t* glyph = at.right - at.left >= 120 ? kGlyphQrCode : nullptr;  // the narrow window: the word alone
+        Item links = CommandItem(Kind::Button, at, L"Поделиться", glyph, UiCommand::OwnShare, index);
+        links.tip = L"Ссылки и QR-коды сервера: подписка и ключи протоколов для других устройств";
+        l.items.push_back(std::move(links));
+      }
       if (p.subscription) {
         Item refresh = CommandItem(Kind::Button, first, L"Обновить", kGlyphRefresh, UiCommand::RefreshProfile, index);
         refresh.tip = L"Скачать подписку заново сейчас";
         l.items.push_back(std::move(refresh));
-      } else {
+      } else if (toSetUp) {
+        Item login = CommandItem(Kind::AccentButton, first, L"Войти", nullptr, UiCommand::OwnLogin, index);
+        login.tip = L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет";
+        l.items.push_back(std::move(login));
+      } else if (!own) {
         Item rename = Make(Kind::Button, first, L"Переименовать", kGlyphRename);
         rename.action = ItemAction::EditName;
         rename.index = index;
@@ -5457,7 +5486,9 @@ class Painter {
       Item more = Make(Kind::Button, {x1 - kMoreWidth, y, x1, y + kButton}, L"Ещё", kGlyphMore);
       more.action = ItemAction::ProfileMore;
       more.index = index;
-      more.tip = p.subscription ? L"Ссылка, поддержка, имя, удаление" : L"Чей это сервер, удаление";
+      more.tip = p.subscription ? L"Ссылка, поддержка, имя, удаление"
+                 : own          ? L"Имя, чей это сервер, удаление"
+                                : L"Чей это сервер, удаление";
       l.items.push_back(std::move(more));
       y += kButton + kGap;
       if (p.subscription && c.reportPending) {  // the report asked for in "Ещё" waits for its test of the servers
@@ -5483,8 +5514,13 @@ class Painter {
 
     // Its settings, rows of the settings' height: whether VPN takes its servers, how often it refreshes, a
     // chain (combine.h: its servers connect through another configuration's), the config's text (the Config page).
+    // An own server with nothing on it yet has nothing to set or list: it comes on by itself with the install.
+    if (toSetUp && !p.enabled) {
+      return y;
+    }
     {
-      const float h = static_cast<float>(p.subscription ? 4 : 3) * kSettingsRow;
+      const bool look = own && !toSetUp;  // the row that goes in and looks
+      const float h = static_cast<float>(3 + (p.subscription ? 1 : 0) + (look ? 1 : 0)) * kSettingsRow;
       l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
       const auto put = [&](Item row) {
         if (row.command != UiCommand::ToggleProfile) {
@@ -5494,16 +5530,19 @@ class Painter {
         l.items.push_back(std::move(row));
         y += kSettingsRow;
       };
-      // An own server with nothing on it yet has nothing to take: it comes on by itself with the install
-      // (main.cpp), the switch greyed till then.
-      const bool bare = !p.ownHost.empty() && p.servers.empty() && !p.enabled;
       Item on = CommandItem(Kind::Switch, {}, L"Использовать в VPN", nullptr, UiCommand::ToggleProfile, index);
-      on.tip = bare        ? L"Включится сам после установки"
-               : p.enabled ? L"VPN выбирает и из этих серверов"
-                           : L"VPN эти серверы не берёт";
+      on.tip = p.enabled ? L"VPN выбирает и из этих серверов" : L"VPN эти серверы не берёт";
       on.checked = p.enabled;
-      on.enabled = !bare;
       put(std::move(on));
+      if (look) {
+        Item server = CommandItem(Kind::ValueRow, {}, L"VPN на сервере", nullptr, UiCommand::OwnLogin, index);
+        server.detail = p.subscription ? L"посмотреть" : L"посмотреть, изменить";
+        server.tip = p.subscription
+                         ? L"Зайти по ssh и посмотреть, что стоит на сервере. Ничего не меняет"
+                         : L"Зайти по ssh и посмотреть, что стоит; дальше можно сменить протоколы или поставить "
+                           L"заново. До «Поставить» на сервере ничего не меняется";
+        put(std::move(server));
+      }
       if (p.subscription) {
         Item period = CommandItem(Kind::ValueRow, {}, L"Автообновление", nullptr, UiCommand::ChooseRefreshPeriod, index);
         period.detail = p.autoUpdate ? p.period : L"выключено";
@@ -5798,17 +5837,7 @@ class Painter {
 
     switch (stage) {
       case OwnStage::Idle:
-        rows(f.rows);
-        paragraph(f.message, Kind::Caption);
-        if (p.servers.empty()) {
-          keys({{Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
-                 L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
-        } else {  // VPN on it already: its links and QR codes for others' devices
-          keys({{Kind::Button, L"Поделиться", UiCommand::OwnShare, true,
-                 L"Ссылки и QR-коды сервера: подписка и ключи протоколов для других устройств"},
-                {Kind::AccentButton, L"Войти", UiCommand::OwnLogin, true,
-                 L"Зайти по ssh и посмотреть, что на сервере. Ничего не меняет"}});
-        }
+        rows(f.rows);  // «Войти» is the page's own key, by its "Ещё" (ProfilePage)
         break;
       case OwnStage::Entering:
         rows(f.rows);
@@ -5901,12 +5930,12 @@ class Painter {
           rows(f.changes);
         }
         std::vector<FlowKey> done = {{Kind::Button, L"Журнал", UiCommand::OwnLog, true, L"install.log в папке конфигурации"}};
-        // Its links (the tg:// one too, which had a key of its own here till 10.12.2026) on a page of their own.
-        done.push_back({Kind::Button, L"Поделиться", UiCommand::OwnShare, true,
-                        L"Ссылки и QR-коды сервера: подписка и ключи протоколов для других устройств"});
-        done.push_back(f.vpnOn ? FlowKey{Kind::AccentButton, L"Готово", UiCommand::OwnDone, true, {}}
-                               : FlowKey{Kind::AccentButton, L"Включить VPN", UiCommand::Toggle, true,
-                                         L"Его серверы уже в общем списке"});
+        // «Готово» opens the server's page, its links ("Поделиться") and settings on it.
+        done.push_back({f.vpnOn ? Kind::AccentButton : Kind::Button, L"Готово", UiCommand::OwnDone, true,
+                        L"К странице сервера: ссылки для других устройств, настройки"});
+        if (!f.vpnOn) {
+          done.push_back({Kind::AccentButton, L"Включить VPN", UiCommand::Toggle, true, L"Его серверы уже в общем списке"});
+        }
         keys(done);
         break;
       }
@@ -5928,7 +5957,7 @@ class Painter {
           failed.push_back({Kind::AccentButton, L"Повторить", UiCommand::OwnRetry, !f.busy,
                             L"Поставить то же ещё раз: готовые шаги пройдут быстро"});
           keys(failed);
-          keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, !f.busy, L"Назад, к «Войти»"}});
+          keys({{Kind::Button, L"Отмена", UiCommand::OwnCancel, !f.busy, L"Назад, на страницу сервера"}});
         }
         break;
     }
@@ -10488,6 +10517,8 @@ struct MainWindow::Impl {
       if (profile.edited || profile.waiting) {
         add(kMenuRevert, L"Вернуть конфиг как в подписке");
       }
+    }
+    if (profile.subscription || own) {
       add(kMenuRename, L"Переименовать");
     }
     // Which tab it's on (12.11.2026): a server of one's own is on "Мои серверы", a subscription from it too.

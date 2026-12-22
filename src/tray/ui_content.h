@@ -163,6 +163,7 @@ struct UiOwnFlow {
   bool vpnOn = false;
   bool subscription = false;  // a subscription from one's own server: only the look
   bool installed = false;     // the VPN went on it before
+  std::wstring login;         // "root@203.0.113.7", its port too unless it's 22: the page's line of facts
   std::wstring message;       // a paragraph under the rows
   std::vector<UiOwnRow> rows;  // the stage's facts, or the install's steps
   std::vector<UiOwnSwitch> choices;

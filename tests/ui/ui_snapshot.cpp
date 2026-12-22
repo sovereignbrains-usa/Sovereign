@@ -158,7 +158,7 @@ sovereign::tray::UiProfile OwnServerSample() {
   own.id = "p4";
   own.name = L"Мой VPS";
   own.ownHost = L"203.0.113.7";
-  own.own = OwnFlowAt(sovereign::tray::OwnStage::Done, false, false);
+  own.own = OwnFlowAt(sovereign::tray::OwnStage::Idle, false, false);
   own.detail = L"203.0.113.7 · 3 сервера";
   own.paidTill = L"01.12.2026";
   own.daysLeft = 19;
@@ -659,6 +659,22 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Subscription, logs, 400, 620, 96,
                                               dir + L"\\subscription-own.png");
     sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 900, 96, dir + L"\\profile-own.png");
+    // A subscription from it: three keys in the row. Then a server just added, nothing on it yet.
+    const sovereign::tray::UiProfile vps = owned.profiles.front();
+    owned.profiles.front().subscription = true;
+    owned.profiles.front().updated = L"сегодня, 14:05";
+    owned.profiles.front().period = L"каждые 12 ч";
+    owned.profiles.front().autoUpdate = true;
+    owned.profiles.front().own = OwnFlowAt(sovereign::tray::OwnStage::Idle, true);
+    sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 360, 900, 96,
+                                              dir + L"\\profile-own-subscription.png");
+    owned.profiles.front() = vps;
+    owned.profiles.front().servers.clear();
+    owned.profiles.front().serverCount = 0;
+    owned.profiles.front().enabled = false;
+    sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 620, 96,
+                                              dir + L"\\profile-own-new.png");
+    owned.profiles.front() = vps;
     owned.profiles.resize(1);
     owned.profileTab = 0;
     sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Subscription, logs, 400, 620, 96,

@@ -507,7 +507,7 @@ TraceResult GoCore::LookupTrace(const std::string& tag, const std::string& via, 
   };
   const auto number = [](const nlohmann::json& object, const char* key, std::uint64_t most) {
     const auto it = object.find(key);
-    return it != object.end() && it->is_number_unsigned() ? std::min(it->get<std::uint64_t>(), most) : std::uint64_t{0};
+    return it != object.end() && it->is_number_unsigned() ? std::min<std::uint64_t>(it->get<std::uint64_t>(), most) : std::uint64_t{0};
   };
   result.error = text(json, "error");
   result.pending = flag(json, "pending");

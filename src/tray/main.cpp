@@ -5988,7 +5988,8 @@ TraceAsk TraceAskOf(const View& v, std::size_t way) {
   const std::string origin = OriginOf(v, ask.tag).first;
   for (std::size_t i = 0; i < v.protocols.size() && i < v.delays.size(); ++i) {
     const std::string& tag = v.protocols[i];
-    if (i == way || !v.delays[i] || v.delays[i]->state != sovereign::tray::Delay::State::Ok || hostOf(tag).empty()) {
+    const std::optional<sovereign::tray::Delay>& delay = v.delays[i];
+    if (i == way || !delay || delay->state != sovereign::tray::Delay::State::Ok || hostOf(tag).empty()) {
       continue;  // a group has no host of its own
     }
     if (hostOf(tag) == host) {

@@ -79,10 +79,10 @@ constexpr float kPillPad = 8;      // a Pill's text from its edge, each side
 constexpr float kCheckRow = 42;    // a check: its title and "?", its result on the right
 constexpr float kSwitchRow = 48;   // a switch whose explanation is in its "?"
 constexpr float kHint = 18;        // a "?" that shows a tip when pointed at
+constexpr float kSwitchSides = 92; // what a Switch row keeps from its words: 16 before them, the switch and its air after
 
 constexpr float kRouteButton = 100;  // the route's "Проверить", a word, not an arrow
 constexpr float kStackLine = 18;     // what a row grows by when its value stands under its title (2026-11-03: words wrap, they aren't cut with "…")
-constexpr float kServerRow = 60;   // a server on a configuration's page: its name, protocol and switch
 constexpr float kLinkRow = 52;     // a link on the Share page: its label, where it leads under it
 constexpr float kLinkText = 46;    // ...its words from the row's left: the radio mark before them
 constexpr float kQrSide = 264;     // the Share page's code at most: a phone across a desk reads it
@@ -160,6 +160,9 @@ constexpr UINT kMenuRefreshDirect = 116;
 constexpr UINT kMenuCheckProtection = 117;
 constexpr UINT kMenuBlockedApps = 118;
 constexpr UINT kMenuHysteriaSpeed = 120;  // + its index in kHysteriaSpeeds
+constexpr UINT kMenuSupport = 140;     // a configuration's "Ещё" (ProfileMoreMenu), these three
+constexpr UINT kMenuRevert = 141;
+constexpr UINT kMenuOwnServer = 142;
 
 // A tip (TipText) shows when its item is pointed at this long; a "?"'s at once.
 constexpr UINT_PTR kTipTimer = 1;
@@ -197,14 +200,12 @@ constexpr const wchar_t* kGlyphWarning = L"\xE7BA";
 constexpr const wchar_t* kGlyphProgram = L"\xE7C4";
 constexpr const wchar_t* kGlyphStopwatch = L"\xE916";
 constexpr const wchar_t* kGlyphDownload = L"\xE896";
-constexpr const wchar_t* kGlyphUndo = L"\xE7A7";
 constexpr const wchar_t* kGlyphPause = L"\xE769";
 constexpr const wchar_t* kGlyphPlay = L"\xE768";
 constexpr const wchar_t* kGlyphMore = L"\xE712";    // "⋯": what else can be done here
 constexpr const wchar_t* kGlyphSearch = L"\xE721";
 constexpr const wchar_t* kGlyphLock = L"\xE72E";  // a password typed in (Interaction::editSecret)
 constexpr const wchar_t* kGlyphQrCode = L"\xED14";
-constexpr const wchar_t* kGlyphDelete = L"\xE74D";
 constexpr const wchar_t* kGlyphRename = L"\xE8AC";
 constexpr const wchar_t* kGlyphClock = L"\xE917";
 constexpr const wchar_t* kGlyphRoute = L"\xE8F0";
@@ -336,7 +337,7 @@ enum class ItemAction : std::uint8_t {
   LogServer,   // the servers' page, for the selected row's server
   LogRaw,      // the card's "Подробнее": the core's line shown or hidden (the window's own)
   LogSite,     // the card's "Направить…": the selected site's way, a rule for it
-  ToggleMore,  // the configurations' relay fold, folded or not (the window's own)
+  ProfileMore,  // a configuration's "Ещё" (index: which): its link, support, name, owner, removing it
   ToggleAdd,   // the configurations' "+": the add keys rolled out or put away (the window's own)
   ProfileTab,  // the configurations' tab (index: 0 subscriptions, 1 own servers; the window's own)
   ToggleServer,  // a server's card opened or folded (text2: its key, index: open now; the window's own)
@@ -1825,7 +1826,14 @@ class Painter {
           room = w - 4;
           need = TextWidth(it.text, body_.get()) + (it.glyph.empty() ? 0.0f : 26.0f);
           break;
-        case Kind::Switch: room = w - 16 - 76 - it.indent; need = TextWidth(it.text, body_.get()); break;
+        case Kind::Switch:
+          room = w - kSwitchSides - it.indent;
+          need = TextWidth(it.text, body_.get());
+          if (!it.detail.empty()) {  // on the title's line, or on a line of its own under it
+            need = r.bottom - r.top < kSettingsRow ? need + 12 + TextWidth(it.detail, trailing_.get())
+                                                   : std::max(need, TextWidth(it.detail, caption_.get()));
+          }
+          break;
         case Kind::Instrument: room = w - kInstrumentText - InstrumentControl(it); need = TextWidth(it.text, heading_.get()); break;
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
         case Kind::Choice:
@@ -5324,7 +5332,7 @@ class Painter {
       y += kButton + 8;
       return Paragraph(l, Kind::Caption,
                        L"Нужен VPS с чистым Debian и вход root по ssh-ключу — клиент сам поставит на него VPN. "
-                       L"Подписка уже с твоего сервера? Открой её и включи «Мой сервер» — она переедет сюда.",
+                       L"Подписка уже с твоего сервера? Открой её: «Ещё» → «Это мой сервер» — она переедет сюда.",
                        x0 + 4, x1, y);
     }
     // The ways to add a subscription, each with its word (12.11.2026: three bare icons in the
@@ -5348,64 +5356,47 @@ class Painter {
       y += kButton + kGap;
     }
 
-    // The subscription relay (relay.h), folded: the address and the key, each
-    // typed over its row; the key is never shown. Folded, only whether it's
-    // on - its address is the fold's. (In the settings till 17.10.2026: it's
-    // how subscriptions download, so here.)
+    // Subscriptions with the VPN off, through Sovereign's relay (relay.h): one switch (22.12.2026, his:
+    // "свой адрес свой ключ не понятно для чего" - they stood here for everybody, "не задан"). A relay of
+    // one's own comes in by its relay.json, pasted or opened like any config (main.cpp's ImportText); only
+    // then it's here instead of the switch, its address and key each typed over its row. The key is never shown.
     {
       const auto row = [&](float top) { return D2D1_RECT_F{x0 + 4, top + 2, x1 - 4, top + kRow - 2}; };
-      const auto line = [&](float top) { l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 1})); };
-      l.items.push_back(Make(Kind::Card, {x0, y, x1, y}));
-      const std::size_t card = l.items.size() - 1;
-      const float fold = FoldOf(c.settingsMore, c.relayFold);
-      Item relay = Make(Kind::ValueRow, row(y), L"Обновлять без VPN", kGlyphChevronDown);
-      relay.action = ItemAction::ToggleMore;
-      relay.fold = fold;
-      if (fold < 0.5f) {  // the summary is the folded fold's; open, the rows say it
-        relay.detail = !c.relayHost.empty() ? L"свой" : (c.sharedRelay ? L"Sovereign" : L"выключено");
+      constexpr const wchar_t* kTitle = L"Обновлять без VPN";
+      const bool own = !c.relayHost.empty();
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + (own ? 2.0F : 1.0F) * kRow}));
+      Item relay = CommandItem(own ? Kind::ValueRow : Kind::Switch, row(y), kTitle, nullptr,
+                               own ? UiCommand::EditRelayUrl : UiCommand::ToggleSharedRelay);
+      if (own) {
+        relay.detail = L"через свой сервер";
+        relay.hinted = true;
+        relay.tip = c.relayHost + L"\nНажми, чтобы поменять адрес; пустой — снова через сервер Sovereign";
+      } else {
+        relay.checked = c.sharedRelay;
       }
       l.items.push_back(std::move(relay));
-      HintAfter(l, L"Обновлять без VPN", body_.get(), x0 + 20, x1 - 160, y + kRow / 2,
-                L"Пока подключение работает, подписки скачиваются через него. Когда его нет, напрямую их сервер "
-                L"увидел бы твой настоящий IP — поэтому они скачиваются через пересыльщик (Cloudflare Worker): сервер "
-                L"подписки видит адрес Cloudflare, а ссылку на подписку — тот, кто держит пересыльщик.\n\n"
-                L"«Через сервер Sovereign» — пересыльщик автора, ничего не настраивать. Хочешь, чтобы ссылки видел "
-                L"только ты, — задай свой: адрес https://….workers.dev/ и ключ из relay.json, который пишет "
-                L"tools/relay/deploy.ps1. Свой главнее.\n\nБез пересыльщика новую подписку предложат скачать "
-                L"напрямую, остальные ждут подключения.");
-      float top = y + kRow;
-      if (fold > 0) {
-        const std::size_t first = l.items.size();
-        const float bodyTop = top;
-        line(top);
-        Item shared = CommandItem(Kind::Switch, {x0 + 4, top + 2, x1 - 4, top + 56 - 2}, L"Через сервер Sovereign", nullptr,
-                                  UiCommand::ToggleSharedRelay);
-        shared.detail = c.relayHost.empty() ? std::wstring(L"сервер видит ссылку на подписку")
-                                            : std::wstring(L"пока задан свой — он главнее");
-        shared.checked = c.sharedRelay;
-        l.items.push_back(std::move(shared));
-        top += 56;
-        line(top);
-        Item url = CommandItem(Kind::ValueRow, row(top), L"Свой адрес", nullptr, UiCommand::EditRelayUrl);
-        url.detail = c.relayHost.empty() ? std::wstring(L"не задан") : c.relayHost;
-        l.items.push_back(std::move(url));
-        top += kRow;
-        line(top);
-        Item key = CommandItem(Kind::ValueRow, row(top), L"Свой ключ", nullptr, UiCommand::EditRelayKey);
+      HintAfter(l, kTitle, body_.get(), x0 + 20, x1 - 80, y + kRow / 2,
+                own ? L"Когда VPN выключен, подписки скачиваются через твой сервер-посредник: сервер подписки не видит "
+                      L"твой IP, а ссылку на подписку видишь только ты."
+                    : L"Когда VPN выключен, подписки скачиваются через сервер Sovereign: сервер подписки не видит твой IP. "
+                      L"Но ссылку на подписку может увидеть автор Sovereign.\n\n"
+                      L"Выключено — подписки ждут, пока включишь VPN.");
+      y += kRow;
+      if (own) {
+        l.items.push_back(Make(Kind::Divider, {x0 + 20, y, x1 - 20, y + 1}));
+        Item key = CommandItem(Kind::ValueRow, row(y), L"Ключ этого сервера", nullptr, UiCommand::EditRelayKey);
         key.detail = c.relaySet ? L"задан" : L"не задан";
-        key.enabled = !c.relayHost.empty();
         l.items.push_back(std::move(key));
-        top = FoldBody(l, first, bodyTop, top + kRow, fold);
+        y += kRow;
       }
-      l.items[card].rect.bottom = top;
-      y = top;
     }
     // Adding one is the main screen's: its "+" (the clipboard, a file, a QR code).
     return y;
   }
 
-  // One configuration: its name, on/off, its subscription's refreshing, a
-  // waiting version, and its servers - each can be switched off.
+  // One configuration: what's known of it in a line, "Обновить" and the rest under "Ещё", its settings,
+  // and its servers - each can be switched off. A screen and a half of switches, fields and keys stood
+  // over the servers till 22.12.2026 (his: "слишком много места ... глаза разбегаются").
   // `nameWhole`: the title bar has its name (Caption); else the page starts with it, wrapped.
   float ProfilePage(Layout& l, const UiContent& c, const std::string& id, float x0, float x1, float y,
                     bool nameWhole) const {
@@ -5419,152 +5410,126 @@ class Painter {
     if (!nameWhole) {
       y = Paragraph(l, Kind::Wrap, p.name, x0, x1, y) + kGap;
     }
-    const float mid = (x0 + x1) / 2;
     // Its own server: where getting in and putting the VPN on it stand - first, it's what the page is for then.
     if (!p.ownHost.empty()) {
       y = OwnSection(l, p, index, x0, x1, y) + 4;
     }
 
-    // The switches: on, refreshing by itself (a subscription), and which tab it is on - a server
-    // of one's own goes to "Мои серверы" (12.11.2026), a subscription from it too.
-    const bool ownable = p.subscription || !p.ownHost.empty() || !p.servers.empty();
-    const float cardHeight = 64.0f * static_cast<float>(1 + (p.subscription ? 1 : 0) + (ownable ? 1 : 0));
-    l.items.push_back(Make(Kind::Card, {x0, y, x1, y + cardHeight}));
-    // Whether VPN takes its servers, said so: "Включена" / "не участвует в подключении" read as a mark on the
-    // configuration, not a switch for what it's for (09.12.2026: "че за включена ... это конфигурация так
-    // обозначена типо"). An own server with nothing on it yet has nothing to take: it comes on by itself
-    // with the install (main.cpp), the switch greyed till then.
-    const bool bare = !p.ownHost.empty() && p.servers.empty() && !p.enabled;
-    Item on = CommandItem(Kind::Switch, {x0 + 4, y + 4, x1 - 4, y + 60}, L"Использовать в VPN", nullptr,
-                          UiCommand::ToggleProfile, index);
-    on.detail = bare ? L"включится сам после установки"
-                : p.enabled ? L"VPN выбирает и из этих серверов"
-                            : L"VPN эти серверы не берёт";
-    on.checked = p.enabled;
-    on.enabled = !bare;
-    l.items.push_back(std::move(on));
-    float switchTop = y + 64;
+    // How fresh, where from, what its panel said: a line of facts, each whole.
     if (p.subscription) {
-      l.items.push_back(Make(Kind::Divider, {x0 + 20, switchTop, x1 - 20, switchTop + 1}));
-      Item autoUpdate = CommandItem(Kind::Switch, {x0 + 4, switchTop + 4, x1 - 4, switchTop + 60}, L"Автообновление",
-                                    nullptr, UiCommand::ToggleAutoUpdate, index);
-      autoUpdate.detail = p.autoUpdate ? p.period : L"только кнопкой «Обновить»";
-      autoUpdate.checked = p.autoUpdate;
-      l.items.push_back(std::move(autoUpdate));
-      switchTop += 64;
-    }
-    if (ownable) {
-      l.items.push_back(Make(Kind::Divider, {x0 + 20, switchTop, x1 - 20, switchTop + 1}));
-      Item own = CommandItem(Kind::Switch, {x0 + 4, switchTop + 4, x1 - 4, switchTop + 60}, L"Мой сервер", nullptr,
-                             UiCommand::ToggleOwnServer, index);
-      own.detail = !p.ownHost.empty() ? L"в «Моих серверах» · " + p.ownHost : std::wstring(L"включи, если сервер твой");
-      own.tip = p.ownHost.empty()
-                    ? L"Включи, если это твой VPS: запись переедет в «Мои серверы», клиент зайдёт на него по ssh и поставит VPN. "
-                      L"Адрес берётся из конфига"
-                    : L"Выключи — запись вернётся в «Подписки». Сам сервер не меняется";
-      own.checked = !p.ownHost.empty();
-      l.items.push_back(std::move(own));
-    }
-    y += cardHeight + kGap;
-
-    if (p.subscription) {
-      const std::vector<std::pair<const wchar_t*, std::wstring>> fields = {
-          {L"Обновлена", p.failed ? std::wstring(L"не удалась") : p.updated},
-          {L"Откуда", p.host.empty() ? std::wstring(L"—") : p.host},
-      };
-      const float h = static_cast<float>(fields.size()) * kRow;
-      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
-      for (std::size_t i = 0; i < fields.size(); ++i) {
-        const float top = y + static_cast<float>(i) * kRow;
-        if (i > 0) {
-          l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 1}));
+      UiRuns facts;
+      const auto add = [&](std::wstring_view fact) {
+        if (!fact.empty()) {
+          AddFact(facts, Unbroken({{.text = std::wstring(fact)}}, x1 - x0 - 4));
         }
-        Item field = Make(Kind::Field, {x0 + 20, top, x1 - 20, top + kRow}, fields[i].first);
-        field.detail = fields[i].second;
-        l.items.push_back(std::move(field));
+      };
+      add(p.failed                           ? std::wstring(L"Обновить не удалось")
+          : p.updated.starts_with(L"ещё") ? std::wstring(L"Ещё не загружена")
+                                          : L"Обновлена " + p.updated);
+      add(p.host);
+      constexpr std::wstring_view kDot = L" · ";
+      for (std::wstring_view rest = p.usage; !rest.empty();) {
+        const std::size_t end = rest.find(kDot);
+        add(rest.substr(0, end));
+        rest = end == std::wstring_view::npos ? std::wstring_view() : rest.substr(end + kDot.size());
       }
-      y += h + kGap;
+      y = Paragraph(l, Kind::Caption, RunsText(facts), x0 + 4, x1, y) + kGap;
       if (!p.error.empty()) {
         y = Paragraph(l, Kind::ErrorText, p.error, x0, x1, y) + kGap;
       }
-      if (p.waiting) {
-        y = Waiting(l, p, index, x0, x1, y) + kGap;
-      }
-      if (!p.mergeNotes.empty()) {
-        std::wstring where;
-        for (std::size_t i = 0; i < p.mergeNotes.size() && i < 5; ++i) {
-          where += (i > 0 ? L", " : L"") + p.mergeNotes[i];
-        }
-        if (p.mergeNotes.size() > 5) {
-          where += std::format(L" и ещё {}", p.mergeNotes.size() - 5);
-        }
-        y = Paragraph(l, Kind::Wrap,
-                      L"Правки перенесены. Там, где вы с подпиской изменили одно и то же, осталось твоё — проверь: " + where,
-                      x0, x1, y) + kGap;
-      }
-      if (!p.usage.empty()) {
-        y = Paragraph(l, Kind::Caption, p.usage, x0 + 4, x1, y) + kGap;
-      }
-      Item refresh =
-          CommandItem(Kind::Button, {x0, y, mid - 4, y + kButton}, L"Обновить", kGlyphRefresh, UiCommand::RefreshProfile, index);
-      refresh.tip = L"Скачать подписку заново сейчас";
-      l.items.push_back(std::move(refresh));
-      l.items.push_back(CommandItem(Kind::Button, {mid + 4, y, x1, y + kButton}, L"Копировать ссылку", kGlyphCopy,
-                                    UiCommand::CopyProfileLink, index));
-      y += kButton + 8;
-      // What's wrong with which server, for the provider's support: a file,
-      // a short version on the clipboard, their link opened if the panel gave one.
-      l.items.push_back(ReportButton(c, p.support, {x0, y, x1, y + kButton}, index));
-      y += kButton + 8;
-      if (p.edited || p.waiting) {
-        Item revert =
-            CommandItem(Kind::Button, {x0, y, x1, y + kButton}, L"Как в подписке", kGlyphUndo, UiCommand::RevertConfig, index);
-        revert.tip = L"Вернуть конфиг из подписки; твой останется в «Прошлых версиях» конфига";
-        l.items.push_back(std::move(revert));
-        y += kButton + 8;
-      }
     }
-    // Marking it one's own is the switch's above (12.11.2026): renaming has the row whole then.
-    Item rename = Make(Kind::Button, {x0, y, p.subscription ? mid - 4 : x1, y + kButton}, L"Переименовать",
-                       kGlyphRename);
-    rename.action = ItemAction::EditName;
-    rename.index = index;
-    l.items.push_back(std::move(rename));
-    if (p.subscription) {
-      Item period =
-          CommandItem(Kind::Button, {mid + 4, y, x1, y + kButton}, L"Период…", kGlyphClock, UiCommand::ChooseRefreshPeriod, index);
-      period.tip = L"Как часто обновлять подписку";
-      l.items.push_back(std::move(period));
-    }
-    y += kButton + kGap + 4;
 
-    // A chain (combine.h): its servers connect through another configuration's; under it, the config's
-    // text (the Config page).
+    // What's done often, and by it "Ещё": the link, support, the name, whose server it is, removing it
+    // (ProfileMoreMenu).
     {
-      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + 2 * kRow}));
-      Item via = CommandItem(Kind::ValueRow, {x0 + 4, y + 2, x1 - 4, y + kRow - 2}, L"Подключаться через", nullptr,
-                             UiCommand::ChooseVia, index);
+      constexpr float kMoreWidth = 104;
+      const D2D1_RECT_F first{x0, y, x1 - kMoreWidth - 8, y + kButton};
+      if (p.subscription) {
+        Item refresh = CommandItem(Kind::Button, first, L"Обновить", kGlyphRefresh, UiCommand::RefreshProfile, index);
+        refresh.tip = L"Скачать подписку заново сейчас";
+        l.items.push_back(std::move(refresh));
+      } else {
+        Item rename = Make(Kind::Button, first, L"Переименовать", kGlyphRename);
+        rename.action = ItemAction::EditName;
+        rename.index = index;
+        l.items.push_back(std::move(rename));
+      }
+      Item more = Make(Kind::Button, {x1 - kMoreWidth, y, x1, y + kButton}, L"Ещё", kGlyphMore);
+      more.action = ItemAction::ProfileMore;
+      more.index = index;
+      more.tip = p.subscription ? L"Ссылка, поддержка, имя, удаление" : L"Чей это сервер, удаление";
+      l.items.push_back(std::move(more));
+      y += kButton + kGap;
+      if (p.subscription && c.reportPending) {  // the report asked for in "Ещё" waits for its test of the servers
+        y = Paragraph(l, Kind::Caption, L"Проверяю серверы для отчёта…", x0 + 4, x1, y) + kGap;
+      }
+    }
+
+    if (p.subscription && p.waiting) {
+      y = Waiting(l, p, index, x0, x1, y) + kGap;
+    }
+    if (p.subscription && !p.mergeNotes.empty()) {
+      std::wstring where;
+      for (std::size_t i = 0; i < p.mergeNotes.size() && i < 5; ++i) {
+        where += (i > 0 ? L", " : L"") + p.mergeNotes[i];
+      }
+      if (p.mergeNotes.size() > 5) {
+        where += std::format(L" и ещё {}", p.mergeNotes.size() - 5);
+      }
+      y = Paragraph(l, Kind::Wrap,
+                    L"Правки перенесены. Там, где вы с подпиской изменили одно и то же, осталось твоё — проверь: " + where,
+                    x0, x1, y) + kGap;
+    }
+
+    // Its settings, rows of the settings' height: whether VPN takes its servers, how often it refreshes, a
+    // chain (combine.h: its servers connect through another configuration's), the config's text (the Config page).
+    {
+      const float h = static_cast<float>(p.subscription ? 4 : 3) * kSettingsRow;
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
+      const auto put = [&](Item row) {
+        if (row.command != UiCommand::ToggleProfile) {
+          l.items.push_back(Make(Kind::Divider, {x0 + 20, y, x1 - 20, y + 1}));
+        }
+        row.rect = {x0 + 4, y + 2, x1 - 4, y + kSettingsRow - 2};
+        l.items.push_back(std::move(row));
+        y += kSettingsRow;
+      };
+      // An own server with nothing on it yet has nothing to take: it comes on by itself with the install
+      // (main.cpp), the switch greyed till then.
+      const bool bare = !p.ownHost.empty() && p.servers.empty() && !p.enabled;
+      Item on = CommandItem(Kind::Switch, {}, L"Использовать в VPN", nullptr, UiCommand::ToggleProfile, index);
+      on.tip = bare        ? L"Включится сам после установки"
+               : p.enabled ? L"VPN выбирает и из этих серверов"
+                           : L"VPN эти серверы не берёт";
+      on.checked = p.enabled;
+      on.enabled = !bare;
+      put(std::move(on));
+      if (p.subscription) {
+        Item period = CommandItem(Kind::ValueRow, {}, L"Автообновление", nullptr, UiCommand::ChooseRefreshPeriod, index);
+        period.detail = p.autoUpdate ? p.period : L"выключено";
+        put(std::move(period));
+      }
+      Item via = CommandItem(Kind::ValueRow, {}, L"Подключаться через", nullptr, UiCommand::ChooseVia, index);
       via.detail = p.via.empty() ? std::wstring(L"напрямую") : p.via;
-      l.items.push_back(std::move(via));
-      HintAfter(l, L"Подключаться через", body_.get(), x0 + 20, x1 - 120, y + kRow / 2,
+      via.hinted = true;
+      put(std::move(via));
+      HintAfter(l, L"Подключаться через", body_.get(), x0 + 20, x1 - 120, y - kSettingsRow / 2,
                 L"Напрямую — серверы этой конфигурации видят твой настоящий IP. Через другую твою конфигурацию — "
                 L"они видят адрес её сервера, а не твой: для сервисов, которым не хочется показывать себя.\n\n"
                 L"Если та конфигурация выключена или удалена, серверы этой не подключаются вовсе — не напрямую.");
-      l.items.push_back(Make(Kind::Divider, {x0 + 20, y + kRow, x1 - 20, y + kRow + 1}));
-      Item text = CommandItem(Kind::ValueRow, {x0 + 4, y + kRow + 2, x1 - 4, y + 2 * kRow - 2}, L"Конфиг", nullptr,
-                              UiCommand::OpenConfig, index);
+      Item text = CommandItem(Kind::ValueRow, {}, L"Конфиг", nullptr, UiCommand::OpenConfig, index);
       text.detail = !p.subscription ? std::wstring(L"JSON") : p.edited ? L"с твоими правками" : L"как в подписке";
       text.tip = L"Текст конфига: поправить, вернуть прошлую версию, сохранить копию";
-      l.items.push_back(std::move(text));
-      y += 2 * kRow + 6;
+      put(std::move(text));
+      y += kGap;
       if (p.viaBroken) {
         y = Paragraph(l, Kind::ErrorText, L"«" + p.via + L"» выключена или удалена — серверы этой конфигурации не работают.",
-                      x0, x1, y) + 6;
+                      x0, x1, y) + kGap;
       }
-      y += kGap;
     }
 
-    // Its servers: a switch each.
+    // Its servers: a switch each. The protocol by the name where that fits for every one of them, else
+    // under each name: one height down the card.
     const auto off = std::count_if(p.servers.begin(), p.servers.end(), [](const UiServer& s) { return !s.enabled; });
     y = Heading(l,
                 off > 0 ? std::format(L"Серверы: {}, выключено {}", p.servers.size(), off)
@@ -5572,38 +5537,28 @@ class Painter {
                 x0, x1, y,
                 L"Выключенный сервер не попадает в общий список и в авто. Правый клик — копировать его имя.");
     if (p.servers.empty()) {
-      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + 56}));
-      l.items.push_back(Make(Kind::Muted, {x0 + 16, y, x1 - 16, y + 56}, L"В конфиге нет серверов."));
-      y += 56;
-    } else {
-      const float h = static_cast<float>(p.servers.size()) * kServerRow;
-      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + h}));
-      for (std::size_t i = 0; i < p.servers.size(); ++i) {
-        const float top = y + static_cast<float>(i) * kServerRow;
-        if (i > 0) {
-          l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 1}));
-        }
-        Item server = CommandItem(Kind::Switch, {x0 + 4, top + 2, x1 - 4, top + kServerRow - 2}, p.servers[i].name,
-                                  nullptr, UiCommand::ToggleServer, index);
-        server.sub = static_cast<int>(i);
-        server.detail = p.servers[i].label;
-        server.checked = p.servers[i].enabled;
-        l.items.push_back(std::move(server));
+      l.items.push_back(Make(Kind::Card, {x0, y, x1, y + kRow}));
+      l.items.push_back(Make(Kind::Muted, {x0 + 20, y, x1 - 20, y + kRow}, L"В конфиге нет серверов."));
+      return y + kRow;
+    }
+    const bool inLine = std::ranges::all_of(p.servers, [&](const UiServer& s) {
+      return TextWidth(s.name, body_.get()) + 12 + TextWidth(s.label, trailing_.get()) <= x1 - x0 - 8 - kSwitchSides;
+    });
+    const float rowHeight = inLine ? kSettingsRow : kRow;
+    l.items.push_back(Make(Kind::Card, {x0, y, x1, y + static_cast<float>(p.servers.size()) * rowHeight}));
+    for (std::size_t i = 0; i < p.servers.size(); ++i) {
+      if (i > 0) {
+        l.items.push_back(Make(Kind::Divider, {x0 + 20, y, x1 - 20, y + 1}));
       }
-      y += h;
+      Item server = CommandItem(Kind::Switch, {x0 + 4, y + 2, x1 - 4, y + rowHeight - 2}, p.servers[i].name, nullptr,
+                                UiCommand::ToggleServer, index);
+      server.sub = static_cast<int>(i);
+      server.detail = p.servers[i].label;
+      server.checked = p.servers[i].enabled;
+      l.items.push_back(std::move(server));
+      y += rowHeight;
     }
-    y += kGap;
-    // Said as what it is: a server of one's own only leaves the list, the server and its VPN stay.
-    Item remove = CommandItem(Kind::DangerButton, {x0, y, x1, y + kButton},
-                              !p.ownHost.empty() ? L"Убрать из списка"
-                              : p.subscription   ? L"Удалить подписку"
-                                                 : L"Удалить конфиг",
-                              kGlyphDelete, UiCommand::RemoveProfile, index);
-    if (!p.ownHost.empty()) {
-      remove.tip = L"Убрать запись из клиента. Сам сервер и VPN на нём останутся";
-    }
-    l.items.push_back(std::move(remove));
-    return y + kButton;
+    return y;
   }
 
   // A newer subscription met the user's edits: the three ways on.
@@ -7515,6 +7470,13 @@ class Painter {
         const float textLeft = r.left + 16 + it.indent;
         if (it.detail.empty()) {
           k.Text(it.text, body_.get(), {textLeft, r.top, right - 60, r.bottom}, ink);
+        } else if (r.bottom - r.top < kSettingsRow) {  // a compact row: what it is on the title's line, by the switch
+          const float detailLeft = right - 60 - std::ceil(TextWidth(it.detail, trailing_.get())) - 2;
+          k.Text(it.text, body_.get(), {textLeft, r.top, detailLeft - 8, r.bottom}, ink);
+          k.Text(it.detail, trailing_.get(), {detailLeft, r.top, right - 60, r.bottom}, secondary);
+        } else if (r.bottom - r.top < kRow) {  // a list row: two lines close together
+          k.Text(it.text, body_.get(), {textLeft, r.top + 1, right - 60, r.top + 21}, ink);
+          k.Text(it.detail, caption_.get(), {textLeft, r.top + 20, right - 60, r.top + 38}, secondary);
         } else {
           k.Text(it.text, body_.get(), {textLeft, r.top + 10, right - 60, r.top + 34}, ink);
           k.Text(it.detail, caption_.get(), {textLeft, r.top + 34, right - 60, r.top + 56}, secondary);
@@ -9106,7 +9068,6 @@ struct MainWindow::Impl {
   std::wstring logNote;        // what was just done with the card's site ("теперь напрямую"), while its line is pinned
   int logNoteLine = -1;
   bool selecting = false;      // dragging a selection over the log
-  bool settingsMore = false;   // the configurations' relay fold open (UiContent::settingsMore)
   bool addOpen = false;        // the configurations' add keys rolled out (UiContent::addOpen)
   int profileTab = 0;          // the configurations' tab (UiContent::profileTab)
   int sharePick = 0;           // the Share page's link its code is of (UiContent::sharePick)
@@ -9266,7 +9227,7 @@ struct MainWindow::Impl {
     KickVitrine();
   }
 
-  // A fold opening or closing (the fine settings', the relay's): how open it is, eased over
+  // A fold opening or closing (the fine settings', the add keys'): how open it is, eased over
   // kFoldMs from where it was; its flag in the content says where it goes.
   struct FoldMove {
     bool known = false;
@@ -9282,7 +9243,6 @@ struct MainWindow::Impl {
     bool Moving() const { return known && from != to && Progress() < 1.0f; }
   };
   FoldMove routingMove;
-  FoldMove relayMove;
   FoldMove addMove;
 
   // The flag says where the fold goes; if that's new, it moves from where it is - at once with the
@@ -9300,22 +9260,20 @@ struct MainWindow::Impl {
   // The content's folds as they stand now: at rest -1, the flag says all.
   void SetFolds() {
     content.routingFold = routingMove.Moving() ? routingMove.Now() : -1.0f;
-    content.relayFold = relayMove.Moving() ? relayMove.Now() : -1.0f;
     content.addFold = addMove.Moving() ? addMove.Now() : -1.0f;
   }
 
   // New flags (from the host, or the window's own): the folds aimed anew.
   void NoteFolds() {
     Aim(routingMove, content.routingMore);
-    Aim(relayMove, settingsMore);
     Aim(addMove, addOpen);
     SetFolds();
   }
 
   // A frame of a fold moving: the page laid out again at its height of now; true while one still does.
   bool StepFold() {
-    if (!routingMove.Moving() && !relayMove.Moving() && !addMove.Moving()) {
-      if (content.routingFold >= 0 || content.relayFold >= 0 || content.addFold >= 0) {  // the last frame: at rest
+    if (!routingMove.Moving() && !addMove.Moving()) {
+      if (content.routingFold >= 0 || content.addFold >= 0) {  // the last frame: at rest
         SetFolds();
         Relayout();
       }
@@ -9683,7 +9641,6 @@ struct MainWindow::Impl {
 
   // The window's own of what the page shows, into the content it's built from.
   void StampContent() {
-    content.settingsMore = settingsMore;
     content.addOpen = addOpen;
     content.profileTab = profileTab;
     content.sharePick = sharePick;
@@ -10052,6 +10009,12 @@ struct MainWindow::Impl {
         separator();
         add(kMenuRemove, L"Удалить…");
         break;
+      case Kind::Switch:  // a server on its configuration's page
+        if (item.command != UiCommand::ToggleServer) {
+          return;
+        }
+        add(kMenuCopyName, L"Копировать имя");
+        break;
       case Kind::ServerGroup:  // a configuration over its servers: to it, and a subscription's fresh list
         if (!at(content.profiles, item.sub)) {
           return;
@@ -10285,11 +10248,7 @@ struct MainWindow::Impl {
         Relayout();
         return;
       case ItemAction::SaveLogs: SaveLogs(); return;
-      case ItemAction::ToggleMore:
-        settingsMore = !settingsMore;
-        NoteFolds();
-        Relayout();
-        return;
+      case ItemAction::ProfileMore: ProfileMoreMenu(item); return;
       case ItemAction::ToggleAdd:
         addOpen = !addOpen;
         NoteFolds();
@@ -10484,6 +10443,68 @@ struct MainWindow::Impl {
         break;
       }
       case kLogMenuClear: ClearLogs(); break;
+      default: break;
+    }
+  }
+
+  // A configuration's "Ещё", under the key: what's done with it now and then. Its words are the
+  // right-click menu's on the list (ItemMenu), its server's owner and support by them.
+  void ProfileMoreMenu(const Item& key) {
+    if (key.index < 0 || static_cast<std::size_t>(key.index) >= content.profiles.size()) {
+      return;
+    }
+    const UiProfile profile = content.profiles[static_cast<std::size_t>(key.index)];  // a copy: the menu pumps messages
+    wil::unique_hmenu menu(CreatePopupMenu());
+    if (!menu) {
+      return;
+    }
+    const auto add = [&](UINT id, const wchar_t* text, UINT state = MF_ENABLED) {
+      AppendMenuW(menu.get(), MF_STRING | state, id, text);
+    };
+    const bool own = !profile.ownHost.empty();
+    if (profile.subscription) {
+      add(kMenuCopyLink, L"Копировать ссылку");
+      add(kMenuSupport,
+          content.reportPending ? L"Проверяю серверы…"
+          : profile.support     ? L"Написать в поддержку"
+                                : L"Отчёт для поддержки",
+          content.reportPending ? MF_GRAYED : MF_ENABLED);
+      if (profile.heldBack) {
+        add(kMenuRefreshDirect, L"Скачать напрямую (сервер увидит IP)…");
+      }
+      if (profile.edited || profile.waiting) {
+        add(kMenuRevert, L"Вернуть конфиг как в подписке");
+      }
+      add(kMenuRename, L"Переименовать");
+    }
+    // Which tab it's on (12.11.2026): a server of one's own is on "Мои серверы", a subscription from it too.
+    if (profile.subscription || own || !profile.servers.empty()) {
+      add(kMenuOwnServer, L"Это мой сервер", own ? MF_CHECKED : MF_UNCHECKED);
+    }
+    AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    // Said as what it is: a server of one's own only leaves the list, the server and its VPN stay.
+    add(kMenuRemove, own                    ? L"Убрать из списка…"
+                     : profile.subscription ? L"Удалить подписку…"
+                                            : L"Удалить конфиг…");
+    const float scale = static_cast<float>(Dpi()) / 96.0f;
+    POINT at{static_cast<LONG>(key.rect.right * scale), static_cast<LONG>(key.rect.bottom * scale)};
+    ClientToScreen(hwnd, &at);
+    const auto command = static_cast<UINT>(
+        TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, nullptr));
+    UiArgs args;
+    args.index = key.index;
+    args.owner = hwnd;
+    args.anchor = at;
+    switch (command) {
+      case kMenuCopyLink: onCommand(UiCommand::CopyProfileLink, args); break;
+      case kMenuSupport: onCommand(UiCommand::SupportReport, args); break;
+      case kMenuRefreshDirect: onCommand(UiCommand::RefreshDirect, args); break;
+      case kMenuRevert: onCommand(UiCommand::RevertConfig, args); break;
+      case kMenuRename:
+        EditOver(UiCommand::RenameProfile, key.index, UiCommand::RenameProfile, profile.name, false);
+        break;
+      case kMenuOwnServer: onCommand(UiCommand::ToggleOwnServer, args); break;
+      case kMenuRemove: onCommand(UiCommand::RemoveProfile, args); break;
       default: break;
     }
   }

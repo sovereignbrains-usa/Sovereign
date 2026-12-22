@@ -234,7 +234,7 @@ std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::str
                                                                   const std::wstring& url, const std::wstring& userAgent,
                                                                   std::string_view hwid) {
   if (!IsRelayUrl(relayUrl) || !IsRelayKey(relayKey)) {
-    return std::unexpected(std::string("пересыльщик настроен неверно (Настройки)"));
+    return std::unexpected(std::string("пересыльщик настроен неверно (Подписки → «Обновлять без VPN»)"));
   }
   if (!IsHttpsUrl(url)) {
     return std::unexpected(std::string("ссылка должна быть https://"));
@@ -256,7 +256,7 @@ std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::str
   // the relay itself refused (a wrong key or address: a bare 404).
   if (header(0).empty()) {
     return std::unexpected(response->status == 404
-                               ? std::string("пересыльщик не принял запрос — проверь адрес и ключ (Настройки)")
+                               ? std::string("пересыльщик не принял запрос — проверь адрес и ключ (Подписки → «Обновлять без VPN»)")
                                : std::format("пересыльщик не смог скачать подписку ({})", response->status));
   }
   if (response->status != 200) {

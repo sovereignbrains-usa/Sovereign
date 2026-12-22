@@ -65,6 +65,31 @@ std::optional<RelayTarget> ChooseRelay(std::string_view ownUrl, std::string_view
   return std::nullopt;
 }
 
+std::optional<RelayTarget> ParseRelayFile(std::string_view text) {
+  constexpr std::size_t kMost = 4096;  // an address, a key and the braces: a config is not looked into
+  if (text.size() > kMost) {
+    return std::nullopt;
+  }
+  if (text.starts_with("\xEF\xBB\xBF")) {  // PowerShell's
+    text.remove_prefix(3);
+  }
+  const auto json = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+  if (!json.is_object()) {
+    return std::nullopt;
+  }
+  const auto url = json.find("url");
+  const auto key = json.find("key");
+  if (url == json.end() || key == json.end() || !url->is_string() || !key->is_string()) {
+    return std::nullopt;
+  }
+  RelayTarget relay{url->get<std::string>(), key->get<std::string>()};
+  if (!IsRelayUrl(relay.url) || !IsRelayKey(relay.key)) {
+    return std::nullopt;
+  }
+  relay.url = RelayBase(relay.url);
+  return relay;
+}
+
 std::string RelayBase(std::string_view url) {
   std::string base(url);
   while (base.ends_with('/')) {

@@ -4,8 +4,8 @@
 #   .\deploy.ps1 [-Script fetch] [-Out relay.json]
 #
 # Writes the relay's address and a new random key to -Out (keep it private;
-# re-running keeps the key that's there). Paste both into Sovereign:
-# Настройки -> Подписки без подключения. The address is
+# re-running keeps the key that's there). Open that file in Sovereign:
+# Подписки -> Из файла. The address is
 # https://<script>.<your workers.dev subdomain>.workers.dev/ - that subdomain is
 # what a subscription's server sees in the CF-Worker header, so pick a neutral
 # one (dash.cloudflare.com -> Workers -> your subdomain).

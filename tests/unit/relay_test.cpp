@@ -52,6 +52,25 @@ void TestChoice() {
   CHECK(half && half->url == kSovereignRelayUrl);
 }
 
+// relay.json, as deploy.ps1 writes it and a user pastes it; nothing else is taken for one.
+void TestFile() {
+  const std::string key = "abcdefghijkmnpqrstuvwxyz23456789abcdefgh";
+  const auto file = [](const std::string& url, const std::string& secret) {
+    return json{{"url", url}, {"key", secret}}.dump();
+  };
+  const auto relay = ParseRelayFile(file("https://fetch.example.workers.dev", key) + "\r\n");
+  CHECK(relay && relay->url == "https://fetch.example.workers.dev/" && relay->key == key);
+  CHECK(ParseRelayFile("\xEF\xBB\xBF" + file("https://x.workers.dev/", key)).has_value());  // PowerShell's BOM
+  CHECK(!ParseRelayFile(file("http://x.workers.dev/", key)));
+  CHECK(!ParseRelayFile(file("https://x.workers.dev/", "short")));
+  CHECK(!ParseRelayFile(json{{"url", "https://x.workers.dev/"}}.dump()));
+  CHECK(!ParseRelayFile(json{{"url", 1}, {"key", 2}}.dump()));
+  CHECK(!ParseRelayFile(json{{"outbounds", json::array()}}.dump()));
+  CHECK(!ParseRelayFile("https://panel.example/sub/abc"));
+  CHECK(!ParseRelayFile("[]"));
+  CHECK(!ParseRelayFile(""));
+}
+
 void TestRequestBody() {
   const json body = json::parse(
       RelayRequestBody("https://panel.example/sub/abc", "sing-box 1.14.2", "0123456789abcdef0123456789abcdef"));
@@ -93,6 +112,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestUrlAndKey();
     TestChoice();
+    TestFile();
     TestRequestBody();
     TestPlan();
   } catch (const std::exception& e) {

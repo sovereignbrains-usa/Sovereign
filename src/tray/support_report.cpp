@@ -477,7 +477,7 @@ std::string UsageLine(std::uint64_t used, std::uint64_t total, std::int64_t expi
                       int utcOffsetMinutes) {
   std::string line;
   if (used > 0 || total > 0) {
-    line = "Трафик: " + Bytes(used) + (total > 0 ? " из " + Bytes(total) : std::string(" (без лимита)"));
+    line = "трафик " + Bytes(used) + (total > 0 ? " из " + Bytes(total) : std::string(" (без лимита)"));
   }
   if (expire > 0) {
     const std::string day = DateText(expire, utcOffsetMinutes);

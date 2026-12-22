@@ -40,9 +40,10 @@ big answer's pieces, for five minutes.
 2. Create an API token with **Account -> Workers Scripts: Edit** and
    **Account -> Account Settings: Read**.
 3. `$env:CLOUDFLARE_API_TOKEN = '...'; .\deploy.ps1`
-4. In Sovereign: Настройки -> Скачивать без подключения -> "Свой адрес" and "Свой ключ":
-   the address and the key from `relay.json`. The tray keeps the key encrypted for your Windows
-   user (DPAPI).
+4. In Sovereign: Подписки -> "Из файла" -> `relay.json` (or copy its text and "Из буфера"); it
+   asks whether the server is yours. "Обновлять без VPN" then goes through it: the address and the
+   key can be typed over their rows there, an empty address goes back to Sovereign's switch. The
+   tray keeps the key encrypted for your Windows user (DPAPI).
 
 ## Sovereign's relay (opt-in)
 
@@ -50,7 +51,7 @@ The same Worker runs in the author's Cloudflare account as `sub`; its address an
 key are in `src/tray/relay.h` (`kSovereignRelayUrl`/`kSovereignRelayKey`) - in the
 open, so the key only keeps scanners out. The tray never uses it unasked: the
 first subscription added with no connection offers three ways - through it,
-directly, or not at all - and Settings has a switch. A relay of your own, if
+directly, or not at all - and "Обновлять без VPN" on the subscriptions' page is its switch. A relay of your own, if
 set, wins. What the author could see in it: the subscription links, and your
 address to Cloudflare. Redeploying it (e.g. a new key, then a release):
 `.\deploy.ps1 -Script sub -Out relay-shared.json` (git-ignored).

@@ -246,7 +246,7 @@ UiContent SampleContent() {
   packetlab.detail = L"2 сервера, 1 выкл. · обновлена сегодня в 19:20";
   packetlab.subscription = true;
   packetlab.host = L"packetlab.tech";
-  packetlab.usage = L"Трафик: 3,2 ГБ из 100,0 ГБ · оплачено до 01.01.2027 (ещё 87 дн.)";
+  packetlab.usage = L"трафик 3,2 ГБ из 100,0 ГБ · оплачено до 01.01.2027 (ещё 87 дн.)";
   packetlab.trafficUsed = L"3,2 ГБ";
   packetlab.trafficTotal = L"100,0 ГБ";
   packetlab.trafficShare = 0.032f;
@@ -255,7 +255,7 @@ UiContent SampleContent() {
   packetlab.serverCount = 3;
   packetlab.support = true;
   packetlab.updated = L"сегодня в 19:20";
-  packetlab.period = L"каждые 12 ч (как советует сервер)";
+  packetlab.period = L"каждые 12 ч";
   packetlab.servers = {UiServer{L"AnyTLS · Нидерланды", L"AnyTLS · REALITY", true},
                        UiServer{L"AnyTLS · Финляндия", L"AnyTLS", true},
                        UiServer{L"REALITY · Германия", L"VLESS · REALITY", false}};
@@ -1352,7 +1352,7 @@ int Snapshots(const std::wstring& dir) {
                                 .text = L"Подключения нет. Напрямую сервер подписки увидит твой настоящий IP-адрес. Через "
                                         L"сервер Sovereign (Cloudflare) он увидит адрес Cloudflare, но ссылку на подписку "
                                         L"увидит тот, кто держит этот сервер, — автор Sovereign. Выбор запомнится: "
-                                        L"Настройки → «Скачивать без подключения».",
+                                        L"Подписки → «Обновлять без VPN».",
                                 .yes = L"Через сервер Sovereign",
                                 .no = L"Не добавлять",
                                 .other = L"Напрямую",
@@ -1371,10 +1371,34 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Profile, logs, 360, 440, 96,
                                               dir + L"\\question-date.png");
     asked.question.reset();
-    asked.settingsMore = true;
     asked.sharedRelay = true;
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Subscription, logs, 400, 620, 96,
-                                              dir + L"\\relay-open.png");
+                                              dir + L"\\relay-shared.png");
+    // A server of the user's own for it (relay.json dropped on the window): its two rows in the switch's place.
+    asked.sharedRelay = false;
+    asked.relayHost = L"fetch.example.workers.dev";
+    asked.relaySet = true;
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Subscription, logs, 400, 620, 96,
+                                              dir + L"\\relay-own.png");
+  });
+  // A subscription of many servers: a line each, and - with a name the protocol has no room beside - two.
+  variant([&](UiContent& many) {
+    auto& profile = many.profiles[0];
+    profile.servers.clear();
+    const std::vector<std::wstring> names = {
+          L"\U0001F1F3\U0001F1F1 Нидерланды", L"\U0001F1E9\U0001F1EA Германия", L"\U0001F1EB\U0001F1EE Финляндия",
+          L"\U0001F1F8\U0001F1EA Швеция", L"\U0001F1F5\U0001F1F1 Польша", L"\U0001F1EB\U0001F1F7 Франция",
+          L"\U0001F1EC\U0001F1E7 Великобритания", L"\U0001F1FA\U0001F1F8 США", L"\U0001F1F9\U0001F1F7 Турция",
+          L"\U0001F1F0\U0001F1FF Казахстан", L"\U0001F1EF\U0001F1F5 Япония", L"\U0001F1F8\U0001F1EC Сингапур",
+          L"\U0001F1EA\U0001F1EA Эстония"};
+    for (const std::wstring& name : names) {
+      profile.servers.push_back(sovereign::tray::UiServer{name, L"VLESS · REALITY", true});
+    }
+    profile.serverCount = profile.servers.size();
+    sovereign::tray::RenderMainWindowSnapshot(many, UiPage::Profile, logs, 400, 860, 96, dir + L"\\profile-many.png");
+    profile.servers[3].name = L"\U0001F1F8\U0001F1EA Швеция, Стокгольм · для YouTube";
+    sovereign::tray::RenderMainWindowSnapshot(many, UiPage::Profile, logs, 400, 860, 96,
+                                              dir + L"\\profile-many-long.png");
   });
   // The exit's address hidden: the flag and the country.
   variant([&](UiContent& hidden) {
@@ -2178,8 +2202,8 @@ int LayoutTest(const std::wstring& dir) {
   asked.question = UiQuestion{.title = L"Как скачать подписку?",
                               .text = L"Подключения нет. Напрямую сервер подписки увидит твой настоящий IP-адрес. Через сервер "
                                       L"Sovereign (Cloudflare) он увидит адрес Cloudflare, но ссылку на подписку увидит тот, "
-                                      L"кто держит этот сервер, — автор Sovereign. Выбор запомнится: Настройки → "
-                                      L"«Скачивать без подключения».",
+                                      L"кто держит этот сервер, — автор Sovereign. Выбор запомнится: Подписки → "
+                                      L"«Обновлять без VPN».",
                               .yes = L"Через сервер Sovereign",
                               .no = L"Не добавлять",
                               .other = L"Напрямую",
@@ -2188,6 +2212,7 @@ int LayoutTest(const std::wstring& dir) {
   // A date asked on a calendar (MainWindow::AskDate), a month of 31 days that
   // starts late in the week, the three buttons in one row.
   UiContent& dated = variants[2];
+  dated.reportPending = true;  // and the report for support on its way, said under the page's buttons
   dated.question = UiQuestion{.title = L"Оплачено до",
                               .text = {},
                               .yes = L"Готово",
@@ -2195,10 +2220,9 @@ int LayoutTest(const std::wstring& dir) {
                               .calendar = UiCalendar{.year = 2026, .month = 12, .day = 15,
                                                      .todayYear = 2026, .todayMonth = 12, .todayDay = 3},
                               .glyph = L"\xE787"};
-  // The relay fold open, Sovereign's own chosen.
-  UiContent& relayOpen = variants[3];
-  relayOpen.settingsMore = true;
-  relayOpen.sharedRelay = true;
+  // Subscriptions with the VPN off through Sovereign's relay: the switch on.
+  UiContent& relayShared = variants[3];
+  relayShared.sharedRelay = true;
   // Updates installed unasked, the longest of the row's values, one waiting
   // for a quiet moment; and only by the button, the longest idle status.
   UiContent& installing = variants[4];
@@ -2218,14 +2242,15 @@ int LayoutTest(const std::wstring& dir) {
   troubled.killSwitch = true;
   troubled.killSwitchError = L"не удалось добавить фильтр WFP";
   troubled.localNetwork = L"Тормозит твоя сеть, а не VPN: напрямую до интернета 900 мс.";
-  // Both folds on their way, half open (the window eases them over 240 ms): the cut rows stay inside their
+  // The fold on its way, half open (the window eases it over 240 ms): the cut rows stay inside their
   // card and clear of what is under it.
   UiContent& foldingSettings = variants[7];
   foldingSettings.routingMore = true;
   foldingSettings.routingFold = 0.5f;
-  UiContent& foldingRelay = variants[8];
-  foldingRelay.settingsMore = true;
-  foldingRelay.relayFold = 0.5f;
+  // A relay of one's own: its address and key in place of the switch.
+  UiContent& relayOwn = variants[8];
+  relayOwn.relayHost = L"fetch.example.workers.dev";
+  relayOwn.relaySet = true;
   // The add keys rolled out (a failed refresh hides while they are), and half way.
   UiContent& addOpened = variants[11];
   addOpened.addOpen = true;
@@ -2344,11 +2369,11 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Routing, L"routing-off", &routedOff},
                                       {UiPage::Overview, L"question", &asked},
                                       {UiPage::Profile, L"question-date", &dated},
-                                      {UiPage::Subscription, L"relay-open", &relayOpen},
+                                      {UiPage::Subscription, L"relay-shared", &relayShared},
                                       {UiPage::Settings, L"settings-install", &installing},
                                       {UiPage::Settings, L"settings-idle", &idle},
                                       {UiPage::Settings, L"settings-folding", &foldingSettings},
-                                      {UiPage::Subscription, L"relay-folding", &foldingRelay},
+                                      {UiPage::Subscription, L"relay-own", &relayOwn},
                                       {UiPage::Subscription, L"subscription-own", &owned},
                                       {UiPage::Profile, L"profile-own", &owned},
                                       {UiPage::Overview, L"overview-own", &owned},

@@ -205,7 +205,7 @@ struct UiProfile {
   std::wstring host;       // the subscription server's name only - the URL's path is a secret
   std::wstring updated;    // "30.09 14:20" / "ещё не загружена"
   bool autoUpdate = true;
-  std::wstring period;     // "каждые 12 ч (как советует сервер)"
+  std::wstring period;     // "каждые 12 ч"
   std::wstring error;      // why the last refresh failed
   bool edited = false;     // config.json has edits of the user's own (config_sync.h)
   std::wstring configError;  // why the Config page's text wasn't written
@@ -217,7 +217,7 @@ struct UiProfile {
   bool heldBack = false;   // not fetched so its server doesn't see the user's IP: "download directly" offered
   std::wstring via;        // the configuration its servers connect through (its name); empty: directly
   bool viaBroken = false;  // that one is off, gone or chained itself: these servers don't run
-  std::wstring usage;      // what its panel said: "Трафик: 3 ГБ из 100,0 ГБ · оплачено до 01.01.2027"; empty: nothing
+  std::wstring usage;      // what its panel said: "трафик 3 ГБ из 100,0 ГБ · оплачено до 01.01.2027"; empty: nothing
   // The same, apart - the main screen's card shows each in its place.
   std::wstring trafficUsed;   // "3,2 ГБ"; empty: the panel didn't say
   std::wstring trafficTotal;  // "100,0 ГБ"; empty: no limit (or not said)
@@ -518,7 +518,6 @@ struct UiContent {
   bool autostart = false;               // the tray starts when the user signs in
   bool connectAtStartup = true;         // and connects (if it was on), else starts turned off
   bool routingMore = false;             // the settings' fine settings (QUIC, IPv4, DNS) unfolded
-  bool settingsMore = false;            // the configurations' relay fold open (the window's own)
   int profileTab = 0;                   // the configurations' tab: 0 subscriptions, 1 own servers (the window's own)
   int sharePick = 0;                    // UiPage::Share: the link its QR code is of (the window's own)
   bool shareShown = false;              // ...and the code shown, not under its cover (the window's own)
@@ -533,7 +532,6 @@ struct UiContent {
   // How open each fold is while it moves (0 folded .. 1 open; the window's own, law.md --d-fold); -1: at rest,
   // as the flag above says.
   float routingFold = -1;               // the fine settings'
-  float relayFold = -1;                 // the relay's
   float addFold = -1;                   // the add keys' (their "+" turns into a cross by it)
   std::optional<UiQuestion> question;   // asked over the page (the window's own, MainWindow::Ask)
   bool lockedOut = false;               // on, the kill switch holding the internet shut, nothing getting through
@@ -569,8 +567,7 @@ enum class UiCommand : std::uint8_t {
   ToggleProfile,     // on or off
   RenameProfile,     // text: the name typed in place
   RefreshProfile,
-  ToggleAutoUpdate,
-  ChooseRefreshPeriod,  // anchor: where to open the menu of intervals
+  ChooseRefreshPeriod,  // anchor: where to open the menu of intervals, "off" among them
   SetRefreshHours,   // text: the hours typed in place
   CopyProfileLink,   // the subscription link onto the clipboard
   SupportReport,     // the report for its support saved, a short one copied, support's link opened (support_report.h)

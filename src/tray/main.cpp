@@ -147,8 +147,8 @@ constexpr wchar_t kUserAgent[] = L"sing-box " SOVEREIGN_SINGBOX_VERSION_W;
 
 // A subscription not fetched so its server doesn't learn the user's address.
 constexpr const char* kHeldBack =
-    "не скачана: подключения нет, а напрямую её сервер увидел бы твой IP. Включи подключение, задай "
-    "пересыльщик в настройках или выбери «Скачать напрямую» в меню конфигурации";
+    "не скачана: подключения нет, а напрямую её сервер увидел бы твой IP. Включи VPN или «Обновлять без VPN» "
+    "в «Подписках» — либо выбери «Скачать напрямую» под «Ещё»";
 
 // After a failed refresh, when to try again (the old config keeps working).
 constexpr std::chrono::minutes kRefreshRetry{30};
@@ -2274,8 +2274,8 @@ class Worker {
         // directly, if the user says so from its menu).
         Save();
         Notify(L"Sovereign: подписка добавлена, но не скачана",
-               L"Подключения нет, а напрямую её сервер увидел бы твой IP. Скачается, как только будет подключение или "
-               L"пересыльщик (Настройки); или «Скачать напрямую» в её меню.",
+               L"Подключения нет, а напрямую её сервер увидел бы твой IP. Скачается, как только включишь VPN или "
+               L"«Обновлять без VPN» в «Подписках»; или открой её: «Ещё» → «Скачать напрямую».",
                true, UiPage::Subscription);
         return;
       }
@@ -2419,6 +2419,10 @@ class Worker {
         break;
       case ProfileChange::What::Hours:
         profile->userHours = std::clamp(change.hours, 0, sovereign::tray::kMaxRefreshHours);
+        if (!profile->autoUpdate) {  // a period picked is refreshing by itself on: one menu has both
+          profile->autoUpdate = true;
+          runtime_[change.id].lastFailure.reset();
+        }
         break;
       case ProfileChange::What::Server:
         sovereign::tray::SetServerEnabled(*profile, change.text, change.on);
@@ -4453,6 +4457,19 @@ bool ImportText(const std::string& text, bool quiet = false, const std::string& 
     ImportBalloon(L"Слишком большой текст: больше 4 МБ.");
     return true;
   }
+  // A relay of one's own, its relay.json (tools/relay): asked, never just taken - whoever holds it sees
+  // the subscriptions' links, and a text to paste may come from anybody.
+  if (const auto relay = sovereign::tray::ParseRelayFile(text)) {
+    Ask(nullptr,
+        {.title = L"Обновлять подписки через этот сервер?",
+         .text = L"Когда VPN выключен, подписки будут скачиваться через " + sovereign::tray::UrlHost(Widen(relay->url)) +
+                 L". Тот, кто его держит, увидит ссылки на них: соглашайся, только если сервер твой.",
+         .yes = L"Сервер мой, обновлять",
+         .tone = sovereign::tray::UiQuestion::Tone::Warning,
+         .glyph = L"\xE896"},  // Download
+        [relay = *relay] { RequestRelay({.url = relay.url, .key = relay.key, .shared = std::nullopt}); });
+    return true;
+  }
   const auto items = sovereign::tray::RecognizeImport(text);
   if (items.json) {
     // The worker checks it, and says why not.
@@ -5728,6 +5745,7 @@ void RequestChoice(std::string id, ConfigChoice choice) {
 // usual ones - the hours picked (0 = the server's) - or kCustomPeriod, for a
 // number typed in place; nullopt when the menu was dismissed.
 constexpr int kCustomPeriod = -1;
+constexpr int kNoPeriod = -2;  // "only by the button": refreshing by itself off
 std::optional<int> ChooseRefreshPeriod(HWND window, POINT at, const View::ProfileView& profile) {
   wil::unique_hmenu menu(CreatePopupMenu());
   if (!menu) {
@@ -5741,13 +5759,17 @@ std::optional<int> ChooseRefreshPeriod(HWND window, POINT at, const View::Profil
     const int hours = kHours[i];
     const std::wstring label = hours == 0 ? L"Как советует сервер (" + name(profile.serverHours) + L")"
                                           : L"Каждые " + name(hours);
-    AppendMenuW(menu.get(), MF_STRING | (profile.userHours == hours ? MF_CHECKED : MF_UNCHECKED),
+    AppendMenuW(menu.get(), MF_STRING | (profile.autoUpdate && profile.userHours == hours ? MF_CHECKED : MF_UNCHECKED),
                 static_cast<UINT>(i + 1), label.c_str());
   }
   const bool custom = std::find(kHours.begin(), kHours.end(), profile.userHours) == kHours.end();
   constexpr UINT kOther = 100;
   const std::wstring other = custom ? L"Свой: каждые " + name(profile.userHours) + L"…" : std::wstring(L"Свой период…");
-  AppendMenuW(menu.get(), MF_STRING | (custom ? MF_CHECKED : MF_UNCHECKED), kOther, other.c_str());
+  AppendMenuW(menu.get(), MF_STRING | (profile.autoUpdate && custom ? MF_CHECKED : MF_UNCHECKED), kOther, other.c_str());
+  constexpr UINT kOff = 101;
+  AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu.get(), MF_STRING | (profile.autoUpdate ? MF_UNCHECKED : MF_CHECKED), kOff,
+              L"Выключено: только кнопкой «Обновить»");
   SetForegroundWindow(window);
   const auto command = static_cast<UINT>(
       TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, window,
@@ -5757,6 +5779,9 @@ std::optional<int> ChooseRefreshPeriod(HWND window, POINT at, const View::Profil
   }
   if (command == kOther) {
     return kCustomPeriod;
+  }
+  if (command == kOff) {
+    return kNoPeriod;
   }
   return std::nullopt;
 }
@@ -6081,7 +6106,7 @@ UiContent ContentFrom(const View& v) {
     shown.autoUpdate = profile.autoUpdate;
     shown.period = profile.userHours > 0
                        ? L"каждые " + hours(profile.userHours)
-                       : L"каждые " + hours(profile.serverHours) + L" (как советует сервер)";
+                       : L"каждые " + hours(profile.serverHours);
     shown.error = Widen(profile.error);
     shown.edited = profile.edited;
     shown.waiting = profile.waiting;
@@ -7485,23 +7510,22 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       Ask(owner,
           {.title = L"Скачать подписку напрямую?",
            .text = L"Сервер этой подписки увидит твой настоящий IP-адрес. Без этого она скачается сама, как только "
-                   L"будет подключение или пересыльщик (Настройки).",
+                   L"включишь VPN или «Обновлять без VPN» в «Подписках».",
            .yes = L"Скачать напрямую",
            .tone = sovereign::tray::UiQuestion::Tone::Warning,
            .glyph = L"\xE896"},  // Download
           [id = profile.id] { RequestRefresh(id, /*direct=*/true); });
       break;
-    case UiCommand::ToggleAutoUpdate:
-      change(ProfileChange::What::AutoUpdate, !profile.autoUpdate);
-      break;
     case UiCommand::ChooseRefreshPeriod:
       if (const auto hours = ChooseRefreshPeriod(owner, args.anchor, profile); hours == kCustomPeriod) {
-        // Any number of hours, typed over the button.
+        // Any number of hours, typed over the row.
         if (g_mainWindow != nullptr) {
           const int shown = profile.userHours > 0 ? profile.userHours : profile.serverHours;
           g_mainWindow->EditInPlace(UiCommand::ChooseRefreshPeriod, args.index, UiCommand::SetRefreshHours,
                                     std::to_wstring(shown), /*digitsOnly=*/true);
         }
+      } else if (hours == kNoPeriod) {
+        change(ProfileChange::What::AutoUpdate, false);
       } else if (hours) {
         RequestProfileChange({.id = profile.id, .what = ProfileChange::What::Hours, .on = false, .text = {},
                               .hours = *hours});
@@ -8573,7 +8597,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::RefreshDirect:
     case UiCommand::SupportReport:
     case UiCommand::ChooseVia:
-    case UiCommand::ToggleAutoUpdate:
     case UiCommand::ChooseRefreshPeriod:
     case UiCommand::SetRefreshHours:
     case UiCommand::PaidMenu:

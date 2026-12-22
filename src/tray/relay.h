@@ -37,6 +37,9 @@ std::optional<RelayTarget> ChooseRelay(std::string_view ownUrl, std::string_view
 // the worker's KEY secret is - printable ASCII without spaces, 16..256 long.
 bool IsRelayUrl(std::string_view url);
 bool IsRelayKey(std::string_view key);
+// A relay of one's own as deploy.ps1 writes it, {"url": "...", "key": "..."}, pasted or opened as a
+// file: nullopt for any other text, or when either isn't one the client takes. The address by RelayBase.
+std::optional<RelayTarget> ParseRelayFile(std::string_view text);
 
 // The address with one trailing slash ("https://x.workers.dev/"), what the
 // POST goes to and the pieces' paths are relative to.

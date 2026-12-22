@@ -343,7 +343,15 @@ void HisBox(UiContent& box) {
   box.protocols = {L"auto", L"hy2", L"hy2-hop", L"tuic", L"anytls", L"reality", L"ss-stls", L"trojan"};
   box.protocolTitles = {L"",           L"Hysteria 2",    L"Hysteria 2", L"TUIC", L"AnyTLS",
                         L"VLESS REALITY", L"Shadowsocks + ShadowTLS", L"Trojan"};
-  box.protocolNotes = {L"", L"", L"порты 20000-20100", L"", L"", L"", L"", L""};
+  constexpr const wchar_t* kBox = L"203.0.113.40";
+  box.protocolAddresses = {sovereign::tray::UiWayAddress{},
+                           {.host = kBox, .port = L"443", .udp = true},
+                           {.host = kBox, .port = L"20000–20100", .udp = true},
+                           {.host = kBox, .port = L"8443", .udp = true},
+                           {.host = kBox, .port = L"2053", .udp = false},
+                           {.host = kBox, .port = L"443", .udp = false},
+                           {.host = kBox, .port = L"8388", .udp = false},
+                           {.host = kBox, .port = L"8444", .udp = false}};
   const sovereign::tray::UiLocation de{.country = L"DE",
                                        .isp = L"PFWeb Solutions",
                                        .ip = L"203.0.113.40",
@@ -405,7 +413,13 @@ void HisSubscription(UiContent& c) {
   c.profiles = {own, sub};
   c.protocols = {L"auto", L"hy2", L"tuic", L"anytls", L"reality"};
   c.protocolTitles = {L"", L"Hysteria 2", L"TUIC", L"AnyTLS", L"VLESS + REALITY"};
-  c.protocolNotes.assign(c.protocols.size(), L"");
+  constexpr const wchar_t* kOwn = L"203.0.113.7";
+  c.protocolOwnNotes.assign(c.protocols.size(), L"");
+  c.protocolAddresses = {sovereign::tray::UiWayAddress{},
+                         {.host = kOwn, .port = L"443", .udp = true},
+                         {.host = kOwn, .port = L"8443", .udp = true},
+                         {.host = kOwn, .port = L"2053", .udp = false},
+                         {.host = kOwn, .port = L"443", .udp = false}};
   c.protocolSources = {L"", L"own", L"own", L"own", L"own"};
   const UiLocation us{.country = L"US", .isp = L"Example Hosting", .ip = L"203.0.113.7", .countryName = L"США",
                       .city = L"New York", .cityName = L"Нью-Йорк", .hoster = {}};
@@ -440,7 +454,8 @@ void HisSubscription(UiContent& c) {
     const Placed& at = kPlaced.at(k);
     c.protocols.push_back(std::format(L"sub-{}", k));
     c.protocolTitles.emplace_back(at.title);
-    c.protocolNotes.push_back(std::format(L"{} #{}", at.countryName, k + 1));
+    c.protocolOwnNotes.push_back(std::format(L"{} #{}", at.countryName, k + 1));
+    c.protocolAddresses.push_back({.host = at.ip, .port = L"443", .udp = false});
     c.protocolSources.emplace_back(L"sub");
     c.locations.push_back({.country = at.country, .isp = L"Example Cloud", .ip = at.ip, .countryName = at.countryName,
                            .city = {}, .cityName = at.cityName, .hoster = {}});
@@ -452,7 +467,8 @@ void HisSubscription(UiContent& c) {
                                      std::pair{L"VLESS + WebSocket + TLS", L"remote error: tls: bad certificate"}}) {
     c.protocols.push_back(std::format(L"sub-dead-{}", c.protocols.size()));
     c.protocolTitles.emplace_back(title);
-    c.protocolNotes.push_back(std::format(L"Обход #{}", c.protocols.size()));
+    c.protocolOwnNotes.push_back(std::format(L"Обход #{}", c.protocols.size()));
+    c.protocolAddresses.push_back({.host = L"198.51.100.20", .port = L"443", .udp = false});
     c.protocolSources.emplace_back(L"sub");
     c.locations.emplace_back();
     c.delays.push_back({.state = State::Failed, .error = error});
@@ -481,7 +497,6 @@ void HisPorts(UiContent& c) {
   c.protocols = {L"auto", L"hy2-hop", L"anytls-2053", L"anytls", L"vision", L"hy2"};
   c.protocolTitles = {L"", L"Hysteria 2", L"AnyTLS + REALITY", L"AnyTLS + REALITY", L"VLESS + Vision + REALITY",
                       L"Hysteria 2"};
-  c.protocolNotes.assign(c.protocols.size(), L"");
   c.protocolSources = {L"", L"own", L"own", L"own", L"own", L"own"};
   constexpr const wchar_t* kHost = L"203.0.113.7";
   c.protocolAddresses = {UiWayAddress{},
@@ -523,7 +538,8 @@ void HisPorts(UiContent& c) {
 void HostAutoOver(UiContent& c) {
   c.protocols.emplace_back(L"sov-host:203.0.113.7");
   c.protocolTitles.emplace_back(L"Авто");  // a urltest's title (ServerTitles)
-  c.protocolNotes.emplace_back();
+  c.protocolOwnNotes.emplace_back();
+  c.protocolAddresses.emplace_back();
   c.protocolSources.emplace_back();
   c.locations.emplace_back();
   c.delays.emplace_back();
@@ -544,6 +560,47 @@ void HostAutoRunsOn(UiContent& c, const std::wstring& way) {
   if (at != c.protocols.end() && c.delays.size() == c.protocols.size()) {
     c.delays.back() = c.delays[static_cast<std::size_t>(at - c.protocols.begin())];
   }
+}
+
+// The facts line's rare words (S4): the subscription's lone servers with one pinned, one losing its
+// requests, one with sites that don't open, one failing with the next check planned; few days left; a
+// configuration that isn't one's own server's as a group.
+void TroubledServers(UiContent& c) {
+  using State = sovereign::tray::UiDelay::State;
+  using Site = sovereign::tray::SiteCheck::State;
+  HisSubscription(c);
+  constexpr std::int64_t kSince = 1'797'329'520;  // 2026-12-15 10:12 UTC
+  constexpr std::size_t kFirst = 5;               // the subscription's first way
+  c.profiles[0].ownHost.clear();
+  c.profiles[0].name = L"config.json";
+  c.profiles[1].daysLeft = 5;
+  c.delays[kFirst].loss = 12;
+  c.sites[kFirst + 2] = {{L"YT", Site::Blocked, L"YouTube", "youtube"},
+                         {L"TG", Site::Ok, L"Telegram", "telegram"},
+                         {L"IG", Site::Blocked, L"Instagram", "instagram"}};
+  c.delays[kFirst + 3] = {.state = State::Failed, .error = L"context deadline exceeded", .failedSince = kSince};
+  c.nextCheckAt = kSince + std::int64_t{57} * 60;
+  c.protocol = static_cast<int>(kFirst) + 1;
+}
+
+// One's own server that never answered: not placed, named by its configuration.
+void UnplacedServer(UiContent& c) {
+  HisPorts(c);
+  const sovereign::tray::UiDelay dead = c.delays[3];
+  for (std::size_t i = 1; i < c.protocols.size(); ++i) {
+    c.locations[i] = {};
+    c.delays[i] = dead;
+  }
+  c.autoServer.clear();
+}
+
+// His own server's card folded, and what's picked on it: its auto, or a way.
+void FoldedPick(UiContent& c, bool itsAuto) {
+  HisSubscription(c);
+  HostAutoOver(c);
+  HostAutoRunsOn(c, L"hy2");
+  c.protocol = itsAuto ? static_cast<int>(c.protocols.size() - 1) : 3;
+  c.serverFolds = {{L"own\n203.0.113.7", false}};
 }
 
 // What a click on the item of that tip picks (MainWindowClickOption): `option`, or it throws.
@@ -1148,6 +1205,25 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ports-off.png");
   });
+  // The facts line's rare words; a server never placed; the pick on a folded card.
+  variant([&](UiContent& rare) {
+    TroubledServers(rare);
+    sovereign::tray::RenderMainWindowSnapshot(rare, UiPage::Servers, logs, 400, 1000, 96,
+                                              dir + L"\\servers-rare.png");
+  });
+  variant([&](UiContent& unplaced) {
+    UnplacedServer(unplaced);
+    sovereign::tray::RenderMainWindowSnapshot(unplaced, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-unplaced.png");
+  });
+  for (const bool itsAuto : {true, false}) {
+    variant([&](UiContent& folded) {
+      FoldedPick(folded, itsAuto);
+      sovereign::tray::RenderMainWindowSnapshot(
+          folded, UiPage::Servers, logs, 400, 400, 96,
+          dir + (itsAuto ? L"\\servers-folded-auto.png" : L"\\servers-folded-way.png"));
+    });
+  }
   // The window's own questions (MainWindow::Ask): the cross's over the
   // overview; a configuration's removal, narrow, its long name wrapped; a note.
   variant([&](UiContent& asked) {
@@ -1987,7 +2063,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(33, content);
+  std::vector<UiContent> variants(37, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -2142,12 +2218,21 @@ int LayoutTest(const std::wstring& dir) {
   portsOff.display = sovereign::tray::Display::Off;
   portsOff.canTestDelays = false;
   portsOff.nextCheckAt = 0;
+  // The facts line's rare words; a server never placed; the pick on a folded card.
+  UiContent& rare = variants[33];
+  TroubledServers(rare);
+  UiContent& unplaced = variants[34];
+  UnplacedServer(unplaced);
+  UiContent& foldedAuto = variants[35];
+  FoldedPick(foldedAuto, true);
+  UiContent& foldedWay = variants[36];
+  FoldedPick(foldedWay, false);
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 44> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 48> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Share, L"share", &shared},
                                       {UiPage::Share, L"share-reading", &shareReading},
                                       {UiPage::Share, L"share-failed", &shareFailed},
@@ -2190,7 +2275,11 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Servers, L"servers-host-auto-off", &hostAutoOff},
                                       {UiPage::Servers, L"servers-ports", &ports},
                                       {UiPage::Servers, L"servers-ports-open", &portsOpen},
-                                      {UiPage::Servers, L"servers-ports-off", &portsOff}}};
+                                      {UiPage::Servers, L"servers-ports-off", &portsOff},
+                                       {UiPage::Servers, L"servers-rare", &rare},
+                                       {UiPage::Servers, L"servers-unplaced", &unplaced},
+                                       {UiPage::Servers, L"servers-folded-auto", &foldedAuto},
+                                       {UiPage::Servers, L"servers-folded-way", &foldedWay}}};
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;

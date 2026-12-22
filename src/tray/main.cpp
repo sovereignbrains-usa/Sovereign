@@ -6284,8 +6284,7 @@ UiContent ContentFrom(const View& v) {
   for (const std::string& p : v.protocols) {
     const sovereign::tray::ServerTitle* title = titleOf(p);
     c.protocolTitles.push_back(title != nullptr ? Widen(title->title) : std::wstring());
-    std::string note = noteOf(p);
-    c.protocolOwnNotes.push_back(Widen(note));
+    c.protocolOwnNotes.push_back(Widen(noteOf(p)));
     sovereign::tray::UiWayAddress address;
     if (title != nullptr) {
       address.host = Widen(title->host);
@@ -6295,23 +6294,6 @@ UiContent ContentFrom(const View& v) {
       address.udp = title->udp;
     }
     c.protocolAddresses.push_back(std::move(address));
-    // The host, the port too, for ways of one configuration still not told from another; another
-    // configuration's are on a card of their own.
-    const std::string source = originOf(p).first;
-    const auto alike = [&](bool port) {
-      return std::count_if(v.protocols.begin(), v.protocols.end(), [&](const std::string& other) {
-        const sovereign::tray::ServerTitle* o = titleOf(other);
-        return o != nullptr && o->title == title->title && noteOf(other) == note && originOf(other).first == source &&
-               (!port || o->host == title->host);
-      });
-    };
-    if (title != nullptr && !title->host.empty() && alike(false) > 1) {
-      note += (note.empty() ? "" : " · ") + title->host;
-      if (alike(true) > 1 && title->port > 0) {
-        note += std::format(":{}", title->port);
-      }
-    }
-    c.protocolNotes.push_back(Widen(note));
   }
   for (const std::string& p : v.protocols) {
     c.protocolSources.push_back(Widen(originOf(p).first));

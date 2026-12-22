@@ -452,13 +452,11 @@ struct UiContent {
   std::vector<std::wstring> appPaths;   // per app: its exe's full path for the icon; empty if unknown
   std::vector<std::wstring> protocols;  // the selector's options; empty = no choice
   // What each option is, by its config (protocol_choice.h ServerTitles):
-  // shown instead of its name ("" - unknown: the name). Under it its note:
-  // the name, when it says more than the title ("4G | Whitelist №2" - not
-  // "AnyTLS-REALITY"), and the host for one still not told from another.
+  // shown instead of its name ("" - unknown: the name). By it its note: the name, when it says more
+  // than the title ("4G | Whitelist №2" - not "AnyTLS-REALITY").
   std::vector<std::wstring> protocolTitles;
-  std::vector<std::wstring> protocolNotes;
-  // The redesigned page's (WayFacts), one per protocol: where each goes in, and its note's own words
-  // alone - "4G", no host or port, which the address says.
+  // Where each goes in, and its note's own words alone - "4G", no host or port, which the address says
+  // (WayFacts).
   std::vector<UiWayAddress> protocolAddresses;
   std::vector<std::wstring> protocolOwnNotes;
   // Which configuration each came from (its id; empty: not told): a way whose exit isn't known goes
@@ -977,65 +975,6 @@ inline const wchar_t* WaysWord(std::size_t n) {
   return last >= 2 && last <= 4 && (lastTwo < 12 || lastTwo > 14) ? L"способа" : L"способов";
 }
 
-// A folded server in one line: "2 способа, оба работают · открытие от 350 мс", "3 способа,
-// работает 2 из 3, 1 с перебоями · …", "проверяю…" while ways still wait for a first answer; one
-// that answers on none - "не отвечает ни один" (a single way: why, "сервер не принимает соединение").
-// A way with trouble (WayToneOf Warn) isn't "работают" with the rest (04.12.2026).
-inline std::wstring ServerSummary(const UiContent& c, const std::vector<std::size_t>& ways) {
-  std::size_t ok = 0;
-  std::size_t pending = 0;
-  std::size_t warn = 0;
-  int fastest = 0;
-  const UiDelay* firstFailed = nullptr;
-  for (const std::size_t i : ways) {
-    if (i >= c.delays.size()) {
-      continue;
-    }
-    const UiDelay& delay = c.delays[i];
-    switch (delay.state) {
-      case UiDelay::State::Ok:
-        ++ok;
-        warn += WayToneOf(delay) == WayTone::Warn ? 1 : 0;
-        if (delay.connect > 0 && (fastest == 0 || delay.connect < fastest)) {
-          fastest = delay.connect;
-        }
-        break;
-      case UiDelay::State::Failed:
-        firstFailed = firstFailed != nullptr ? firstFailed : &delay;
-        break;
-      case UiDelay::State::Pending: ++pending; break;
-      case UiDelay::State::None: break;
-    }
-  }
-  const std::size_t n = ways.size();
-  std::wstring text = n > 1 ? std::format(L"{} {}", n, WaysWord(n)) : std::wstring();
-  const auto add = [&text](const std::wstring& part) { text += (text.empty() ? L"" : L", ") + part; };
-  if (pending > 0) {
-    add(L"проверяю…");
-    return text;
-  }
-  if (ok == 0) {
-    if (firstFailed != nullptr) {
-      add(n == 1 ? ShortDelayError(firstFailed->error) : std::wstring(L"не отвечает ни один"));
-    }
-    return text;
-  }
-  if (n > 1) {
-    if (ok == n && warn == 0) {
-      add(n == 2 ? L"оба работают" : L"все работают");
-    } else if (ok < n) {  // all answer, some with trouble: "работают 2 из 2" says nothing - the trouble follows
-      add(std::format(L"{} {} из {}", ok % 10 == 1 && ok % 100 != 11 ? L"работает" : L"работают", ok, n));
-    }
-  }
-  if (warn > 0) {
-    add(n > 1 ? std::format(L"{} с перебоями", warn) : std::wstring(L"с перебоями"));
-  }
-  if (fastest > 0) {
-    text += (text.empty() ? L"открытие " : (n > 1 ? L" · открытие от " : L" · открытие ")) + WaitText(fastest);
-  }
-  return text;
-}
-
 // "день", "дня" or "дней" after the number `n`.
 inline const wchar_t* DaysWord(std::int64_t n) {
   const std::int64_t last = n % 10;
@@ -1070,8 +1009,9 @@ inline std::wstring DaysLeftText(std::int64_t n) {
 // ---- The servers page redesigned (A:\work\sovereign-servers, wf-spec 11-27): its words, built
 // here before the page draws them.
 
-// A piece of a line in its colour: the page's grey, a trouble's yellow, a failure's red.
-enum class UiInk : std::uint8_t { Plain, Warn, Bad };
+// A piece of a line in its colour: the page's grey, a trouble's yellow, a failure's red; a figure in
+// the words ("отклик 127 мс", wf-spec 38) - its digits white and heavy, its unit the line's grey.
+enum class UiInk : std::uint8_t { Plain, Warn, Bad, Value };
 struct UiRun {
   std::wstring text;
   UiInk ink = UiInk::Plain;
@@ -1085,6 +1025,17 @@ inline std::wstring RunsText(const UiRuns& runs) {
     text += run.text;
   }
   return text;
+}
+
+// One more fact on a line: " · " before it when there's one already, the dot kept with the word before.
+inline void AddFact(UiRuns& to, const UiRuns& fact) {
+  if (fact.empty()) {
+    return;
+  }
+  if (!to.empty()) {
+    to.push_back({.text = std::wstring{kNbsp} + L"· "});
+  }
+  to.insert(to.end(), fact.begin(), fact.end());
 }
 
 // A clock time as the page says it, local: "09:47"; 0: empty.
@@ -1352,7 +1303,14 @@ inline UiRuns CardSummary(const UiContent& c, const std::vector<std::size_t>& wa
     return {{.text = L"проверяю…", .ink = UiInk::Plain}};
   }
   if (failed == n) {
-    return {{.text = FailedSinceText(false, since, c.nextCheckAt), .ink = UiInk::Bad}};
+    // The verdict red, since when and the next check the line's grey.
+    const std::wstring said = FailedSinceText(false, since, c.nextCheckAt);
+    const std::wstring verdict = L"не отвечает";
+    UiRuns runs{{.text = verdict, .ink = UiInk::Bad}};
+    if (said.size() > verdict.size()) {
+      runs.push_back({.text = said.substr(verdict.size())});
+    }
+    return runs;
   }
   if (n == 1) {
     const UiDelay delay = ways.front() < c.delays.size() ? c.delays[ways.front()] : UiDelay{};
@@ -1379,8 +1337,8 @@ inline UiRuns CardSummary(const UiContent& c, const std::vector<std::size_t>& wa
 }
 
 // The sites that don't open through a server, in words (wf-spec 18): "не открываются YouTube и
-// Instagram", "не открывается YouTube"; empty when all open or none was checked.
-inline std::wstring SitesText(const std::vector<UiSite>& sites) {
+// Instagram", "не открывается YouTube", the verdict red; empty when all open or none was checked.
+inline UiRuns SitesText(const std::vector<UiSite>& sites) {
   std::vector<std::wstring> names;
   for (const UiSite& site : sites) {
     if (site.state != SiteCheck::State::Ok) {
@@ -1390,7 +1348,8 @@ inline std::wstring SitesText(const std::vector<UiSite>& sites) {
   if (names.empty()) {
     return {};
   }
-  return (names.size() == 1 ? L"не открывается " : L"не открываются ") + JoinAnd(names);
+  return {{.text = names.size() == 1 ? L"не открывается" : L"не открываются", .ink = UiInk::Bad},
+          {.text = L" " + JoinAnd(names)}};
 }
 
 // A subscription's group head (wf-spec 21): "подписка · 6 серверов · осталось 27 дней" - the days

@@ -387,8 +387,14 @@ struct Item {
   bool lid = false;     // an Instrument's switch under a lid: a click lifts it first
   bool lifted = false;  // the lid up: a click turns the switch now (its hinge drawn over the switch)
   bool loud = false;    // an Instrument's detail in white: it tells what's wrong
-  bool figureInline = false;  // a server's open head (Choice): its latency ends the detail's line, not at the right
-  bool fewSites = false;  // a server's head (Choice): only the marks of sites that don't open (HeadSites)
+  UiRuns runs;            // `detail` in its inks (Say): a server's head, its group's, a way's; empty: all grey
+  std::wstring figure;    // a server's folded head (Choice): its fastest way's opening, at the right (wf-spec 41)
+  std::wstring figureNote;  // what's news of the figure, a label under it
+  UiInk figureInk = UiInk::Value;  // the figure's verdict: white, yellow, red
+  bool figureOld = false;  // the figure is a round before's, or the VPN is off: grey
+  bool logos = false;     // a server's head (Choice): the checked sites' marks after the name ("Подробно")
+  int profile = -1;       // a server's head (Choice): its configuration, no head over it - for its menu
+  bool noteBelow = false;  // a Way: its port on a line under its name, as every one of its card (wf-spec 45)
   bool lone = false;      // a server's head (Choice) of one way: its menu is the way's (Hysteria 2's bandwidth)
   bool grouped = false;   // a server's head (Choice) in a configuration's group: its name a step down (14/400, wf-spec 37)
   int flag = -1;          // a server's head (Choice): its country's flag in the sprite (flags.h FlagIndex), drawn
@@ -1822,7 +1828,7 @@ class Painter {
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
         case Kind::Choice:
           room = PlaceHead(it, content, r).nameRight - (r.left + kHeadName);
-          need = TextWidth(it.text, it.grouped ? body_.get() : heading_.get());
+          need = HeadNameWidth(it);
           break;
         case Kind::ServerGroup: room = w - kGroupText - kGroupFold; need = TextWidth(it.text, heading_.get()); break;
         case Kind::Diagnosis: room = w - kWayLeft - kGroupFold; need = TextWidth(it.text, body_.get()); break;
@@ -1887,7 +1893,7 @@ class Painter {
                                (o.kind == Kind::IconButton &&
                                 (it.kind == Kind::Title || it.kind == Kind::Card || it.kind == Kind::Instrument)) ||
                                (o.action == ItemAction::ToggleServer && it.kind == Kind::Choice) ||  // a server's chevron
-                               (o.kind == Kind::Link && it.kind == Kind::Way) ||
+                               (o.kind == Kind::Link && (it.kind == Kind::Way || it.kind == Kind::Choice)) ||
                                ((o.kind == Kind::Muted || o.kind == Kind::Button || o.kind == Kind::Chip ||
                                  o.kind == Kind::Days) &&
                                 it.kind == Kind::Card);
@@ -2370,27 +2376,25 @@ class Painter {
       case UiPage::Overview: return {};
       case UiPage::Servers:
         return {L"Серверы",
-                L"Флаг и страна — где сервер на самом деле (с «Подробно» — и провайдер): его выход, узнанный "
-                L"через него самого, а не то, что написано в названии. Значки сайтов у сервера: в цвете — "
-                L"открывается, бледный — не ответил, перечёркнут красным — не пускает с этого сервера; без "
-                L"«Подробно» (и когда имени не хватает места) — только те, что не открываются.\n\nВ карточке сервера — способы до него. "
-                L"Точка: зелёная — работает, жёлтая — с перебоями, красная — не проходит, серая — ещё не "
-                L"проверен. «сейчас» в рамке — трафик идёт через него, его выбрало Авто; «закреплён» — выбран "
-                L"тобой, Авто выключено. Щелчок по способу закрепляет его. Щелчок по строке сервера (где у него "
-                L"несколько способов) закрепляет сервер, а способ выбирает Авто: перестанет работать — возьмёт "
-                L"другой способ этого же сервера, не другой сервер.\n\nСтолбцы: «Открытие» — сколько новый "
-                L"сайт ждёт первого ответа, по нему и порядок способов. С «Подробно» ещё два: «Игры» — насколько "
-                L"ровно идут UDP-пакеты, «нет UDP» — способ его не возит; «Скорость» — замер загрузки, его "
-                L"запускает «замерить». Бледные цифры — прошлый замер: идёт новый или VPN выключен.\n\nЗадержка у "
-                L"сервера — медиана нескольких запросов через уже открытое соединение, округлённая до 5 мс; с "
-                L"«Подробно» — точная, с разбросом (±), когда он от 5 мс.\n\n"
-                L"Ключи в заголовке: «Проверить задержку» — замерить все заново; «Подробно» — показать всё: адрес, "
-                L"хостинг и провайдера сервера, все значки сайтов, «Игры» и «Скорость», разброс задержки (±) — "
-                L"цифры, в которых замер не уверен, бледнее, — и внизу «Без VPN»: твою линию напрямую, для "
-                L"сравнения (это не режим); «Авто» — берёт сервер с лучшей задержкой и стабильностью: с "
-                L"переставшего отвечать уходит сразу, а на просто более быстрый — когда тот заметно быстрее два "
-                L"замера подряд; нажать его, когда он включён, — остаться на нынешнем сервере, способ "
-                L"по-прежнему выберет Авто.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
+                L"Флаг и страна — где сервер на самом деле: его выход, узнанный через него самого, а не то, что "
+                L"написано в названии. Синяя черта слева — трафик идёт через него.\n\nЩелчок по строке сервера берёт "
+                L"его, а способ выбирает Авто: перестанет работать — возьмёт другой способ этого же сервера, не "
+                L"другой сервер. Стрелка справа показывает способы, не переключаясь. Щелчок по способу закрепляет "
+                L"его: при сбое клиент сам не переключится. «вернуть Авто» под способом отдаёт выбор обратно.\n\n"
+                L"Точка у способа: зелёная — работает, жёлтая — с перебоями, красная — не проходит; без точки — ещё "
+                L"не проверен. «Порт 443 не проходит» — несколько способов на одном порту не отвечают, а другие "
+                L"порты того же сервера отвечают: скорее всего, порт режут по пути. Разверни — какие способы и с "
+                L"каких пор.\n\nЦифра справа — открытие: сколько новый сайт ждёт первого ответа; у свёрнутого "
+                L"сервера — самого быстрого способа. По нему и порядок способов. «Отклик» — время одного запроса по "
+                L"уже открытому соединению, по нему выбирает Авто. Он округлён до 5 мс, с «Подробно» — точнее, с "
+                L"разбросом (±), когда тот от 5 мс. Серая цифра — прошлый замер: идёт новый или VPN выключен. "
+                L"Когда мерили, написано над способами.\n\nКлючи в заголовке: «Замерить заново» — все серверы сразу; "
+                L"«Подробно» — ещё адрес, хостинг и провайдер, значки сайтов, скорость способов (её запускает "
+                L"«замерить») и внизу «Без VPN»: твоя линия напрямую, для сравнения (это не режим); «Авто» — "
+                L"берёт сервер с лучшим откликом и стабильностью: с переставшего отвечать уходит сразу, а на просто "
+                L"более быстрый — когда тот заметно быстрее два замера подряд. Нажать его, когда он горит, — "
+                L"остаться на нынешнем сервере, способ по-прежнему выберет Авто; нажать ещё раз — Авто снова "
+                L"выберет и сервер.\n\nПравый клик по способу Hysteria 2 — её полоса: подбирать самой или держать "
                 L"постоянную."};
       case UiPage::Subscription:
         // Two tabs (12.11.2026): what services gave, and VPS of one's own.
@@ -3008,16 +3012,16 @@ class Painter {
       // The test is the title's key, never a line on the page (one pushed the list down and back each
       // round): while a round runs it stays lit and only says so; with nothing to test by - the VPN
       // off - it says why. Neither is pressable then: a press changed nothing and said nothing.
-      Item test = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Проверить задержку",
+      Item test = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Замерить заново",
                                      kGlyphStopwatch, UiCommand::TestDelays));
-      test.tip = L"Проверить задержку до всех серверов";
+      test.tip = L"Замерить заново все серверы: отклик, открытие, сайты";
       if (c.delaysTesting) {
         test.checked = true;
         test.action = ItemAction::Hint;
-        test.tip = L"Проверяю задержку…";
+        test.tip = L"Идёт замер…";
       } else if (!c.canTestDelays) {
         test.action = ItemAction::Hint;
-        test.tip = L"Проверить задержку — сначала включи VPN";
+        test.tip = L"Замерить заново — сначала включи VPN";
       }
       keys.push_back(std::move(test));
       right -= kKey;
@@ -3028,10 +3032,10 @@ class Painter {
                                         kGlyphDiagnostic, UiCommand::ToggleDelayDetails));
       details.checked = c.delaysDetailed;
       details.tip = c.delaysDetailed
-                        ? L"Скрыть подробности: у сервера оставить страну, задержку и сайты, что не "
-                          L"открываются; у способов — открытие"
-                        : L"Показать подробно: адрес, хостинг и провайдера сервера, все значки сайтов, игры "
-                          L"и скорость способов, разброс задержки и линию без VPN";
+                        ? L"Скрыть подробности: у сервера оставить страну, отклик и что с ним не так; "
+                          L"у способов — открытие"
+                        : L"Показать подробно: адрес, хостинг и провайдера сервера, значки сайтов, скорость "
+                          L"способов, разброс отклика и линию без VPN";
       keys.push_back(std::move(details));
       right -= kKey;
       if (c.autoOption >= 0 && static_cast<std::size_t>(c.autoOption) < c.protocols.size()) {
@@ -3048,7 +3052,7 @@ class Painter {
           // What it does, not "самый быстрый": it weighs the latency and how steady a server is. One
           // server alone: only its way is Auto's, and there's no server to keep.
           const wchar_t* const picks = c.autoOneHost ? L"Авто выбирает способ" : L"Авто выбирает сервер и способ";
-          autoKey.tip = std::wstring(picks) + L": лучший по задержке и стабильности, и сменит его, если он "
+          autoKey.tip = std::wstring(picks) + L": лучший по отклику и стабильности, и сменит его, если он "
                                               L"перестанет работать";
           if (at == c.protocols.end()) {
             autoKey.action = ItemAction::Hint;  // nothing to keep yet
@@ -3057,7 +3061,7 @@ class Painter {
             autoKey.action = ItemAction::Hint;
             autoKey.tip = std::wstring(picks) + (idle ? L" — в прошлый раз " : L" — сейчас ") +
                           WithoutFlagEmoji(OptionTitle(c, way)) +
-                          L": лучший по задержке и стабильности, и сменит его, если он перестанет работать";
+                          L": лучший по отклику и стабильности, и сменит его, если он перестанет работать";
           } else {
             const int own = HostAutoOf(c, way);
             autoKey.index = own >= 0 ? own : static_cast<int>(way);
@@ -3070,13 +3074,13 @@ class Painter {
           }
         } else {
           const bool server = c.protocol >= 0 && IsHostAutoOption(c, static_cast<std::size_t>(c.protocol));
-          autoKey.tip = c.protocol < 0 ? L"Нажми — выбирать будет Авто: лучший по задержке и стабильности, и "
+          autoKey.tip = c.protocol < 0 ? L"Нажми — выбирать будет Авто: лучший по отклику и стабильности, и "
                                          L"сменит, если перестанет работать"
                         : server ? L"Сервер выбрал ты, способ выбирает Авто.\nНажми — Авто снова выберет и сервер"
                         : c.autoOneHost
-                            ? L"Способ выбрал ты.\nНажми — Авто снова выберет его сам: лучший по задержке и "
+                            ? L"Способ выбрал ты.\nНажми — Авто снова выберет его сам: лучший по отклику и "
                               L"стабильности, и сменит, если перестанет работать"
-                            : L"Сервер и способ выбрал ты.\nНажми — Авто снова выберет их сам: лучший по задержке и "
+                            : L"Сервер и способ выбрал ты.\nНажми — Авто снова выберет их сам: лучший по отклику и "
                               L"стабильности, и сменит, если перестанет работать";
         }
         keys.push_back(std::move(autoKey));
@@ -3590,7 +3594,7 @@ class Painter {
     if (idle && isAuto) {
       card.text = L"Авто";
       card.detail = L"при включении выберет лучший";
-      card.tip = L"Выбрать сервер; Авто само берёт лучший по задержке и стабильности";
+      card.tip = L"Выбрать сервер; Авто само берёт лучший по отклику и стабильности";
       if (!c.autoServer.empty()) {
         card.tip += L"\n\nВ прошлый раз выбрал: " + WithoutFlagEmoji(name);
       }
@@ -3600,7 +3604,7 @@ class Painter {
     if (idle && serverAuto) {
       card.text = name;
       card.detail = L"способ выберет Авто при включении VPN";
-      card.tip = L"Выбрать сервер; на этом способ берёт Авто — лучший по задержке и стабильности";
+      card.tip = L"Выбрать сервер; на этом способ берёт Авто — лучший по отклику и стабильности";
       if (const auto last = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
           last != c.protocols.end()) {
         card.tip += L"\n\nВ прошлый раз выбрал: " +
@@ -3637,7 +3641,7 @@ class Painter {
     }
     card.text = std::move(name);
     card.detail = detail.empty() ? std::wstring(L"нажми, чтобы выбрать сервер") : std::move(detail);
-    card.tip = L"Выбрать сервер; Авто само берёт лучший по задержке и стабильности";
+    card.tip = L"Выбрать сервер; Авто само берёт лучший по отклику и стабильности";
     // What the quiet check found (main.cpp ScheduleProtectionCheck) and how long ago: the place
     // where the checks' page said it, the exit known here anyway.
     if (c.display == Display::On && c.checks.size() > kCheckLeaks) {
@@ -3715,19 +3719,6 @@ class Painter {
            : !loc->countryName.empty() ? loc->countryName
            : !loc->country.empty()     ? loc->country
                                        : loc->isp;
-  }
-
-  static std::wstring WayPlaceName(const UiContent& c, const std::wstring& tag) {
-    const auto at = std::find(c.protocols.begin(), c.protocols.end(), tag);
-    if (at == c.protocols.end()) {
-      return WithoutFlagEmoji(tag);
-    }
-    const auto i = static_cast<std::size_t>(at - c.protocols.begin());
-    const std::wstring place = ServerPlace(c, i);
-    const std::wstring wayNote = i < c.protocolNotes.size() ? WithoutFlagEmoji(c.protocolNotes[i]) : std::wstring();
-    const auto noteAt = wayNote.find_first_not_of(L' ');
-    return (place.empty() ? L"" : place + L" · ") + WithoutFlagEmoji(OptionTitle(c, i)) +
-           (noteAt == std::wstring::npos ? L"" : L", " + wayNote.substr(noteAt));
   }
 
   // A lamp and what's wrong, its tip the why; `link` (its text, command or page set; may be null)
@@ -3838,12 +3829,12 @@ class Painter {
       l.items.push_back(std::move(banner));
     } else if (!c.canTestDelays && !c.protocols.empty()) {
       y = Paragraph(l, Kind::Caption,
-                    c.display == Display::Error ? L"VPN не запустился — задержку не проверить"
-                                                : L"VPN включается — задержку проверю, как поднимется",
+                    c.display == Display::Error ? L"VPN не запустился — отклик не проверить"
+                                                : L"VPN включается — отклик проверю, как поднимется",
                     x0, x1, y) +
           kGap;
     } else if (!c.delayError.empty() && !c.delaysTesting) {
-      y = LampLine(l, L"Не удалось начать проверку задержки", L"Как ответила служба: " + c.delayError, 2, nullptr, x0,
+      y = LampLine(l, L"Не удалось начать замер", L"Как ответила служба: " + c.delayError, 2, nullptr, x0,
                    x1, y) +
           kGap;
     }
@@ -3871,52 +3862,8 @@ class Painter {
       const auto at = std::find(c.protocols.begin(), c.protocols.end(), c.autoServer);
       now = at == c.protocols.end() ? -1 : static_cast<int>(at - c.protocols.begin());
     }
-    // Auto is a key in the title bar; here what it took and why, in words (WayPlaceName). "Лучший" is
-    // of the server: auto picks by host. Off, it picks nothing: its last pick is only what it took
-    // then (20.11.2026: "сейчас" on a VPN that's off read as running).
-    // The VPN off: the banner says where Auto went last (BannerFacts) - not twice.
-    const bool bannered = c.display == Display::Off;
-    if (onAuto) {
-      std::wstring line = idle ? std::wstring(L"Авто: при включении выберет лучший")
-                               : std::wstring(L"Авто: выберет лучший после первого замера");
-      if (!c.autoServer.empty()) {
-        const std::wstring where = WayPlaceName(c, c.autoServer);
-        line = idle ? L"Авто: при включении выберет лучший (в прошлый раз — " + where + L")"
-                    : L"Авто: сейчас " + where +
-                          (c.autoIsBest ? L" — сервер лучший по замерам"
-                                        : L" — другой сервер чуть быстрее, но разница мала");
-      }
-      if (!bannered) {
-        y = Paragraph(l, Kind::Caption, line, x0, x1, y) + kGap;
-      }
-    } else if (serverAuto) {
-      // The server by hand, its way Auto's: a way that fails gives way to the next of the same server,
-      // never to another server - said, with the way back to Auto over all of them.
-      std::size_t way = 0;
-      while (way < c.protocols.size() && (HostAutoOf(c, way) != c.protocol || IsHostAutoOption(c, way))) {
-        ++way;
-      }
-      const std::wstring place = now >= 0 ? ServerPlace(c, static_cast<std::size_t>(now)) : ServerPlace(c, way);
-      std::wstring line = L"Сервер закреплён" + (place.empty() ? L"" : L": " + place);
-      if (now >= 0) {
-        line += (idle ? L" — способ выбирает Авто, в прошлый раз " : L" — способ выбирает Авто, сейчас ") +
-                WithoutFlagEmoji(OptionTitle(c, static_cast<std::size_t>(now)));
-      } else {
-        line += idle ? L" — способ Авто выберет при включении VPN" : L" — способ Авто выберет после первого замера";
-      }
-      Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
-      back.tip = L"Авто снова выберет и сервер: возьмёт лучший и сменит его, если тот перестанет работать";
-      y = NoteWithLink(l, line, std::move(back), x0, x1, y) + kGap;
-    } else if (c.autoOption >= 0 && c.protocol >= 0 && static_cast<std::size_t>(c.protocol) < c.protocols.size()) {
-      // Pinned by hand: Auto is off and won't step in when the way fails - said, with the way back.
-      Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
-      back.tip = L"Отдать выбор Авто: возьмёт лучший сервер и сменит его, если тот перестанет работать";
-      y = NoteWithLink(l,
-                       L"Закреплён: " + WayPlaceName(c, c.protocols[static_cast<std::size_t>(c.protocol)]) +
-                           L" — Авто выключено, при сбое сам не переключится",
-                       std::move(back), x0, x1, y) +
-          kGap;
-    }
+    // What Auto took and what is pinned, with "вернуть Авто": on the server's card, where the traffic goes
+    // (serverRow, Way; wf-spec 47) - not a line over the cards. The VPN off: the banner (BannerFacts).
     const std::vector<std::size_t> order = c.serverOrder.empty() ? ServerOrder(c) : c.serverOrder;
     // One physical server is one row: the exit's address tells them apart; without it, network and
     // country. A way with neither (it doesn't connect, so its exit is never seen) goes with its
@@ -3983,6 +3930,13 @@ class Painter {
       }
     }
     for (Section& section : sections) {
+      // One's own configuration is one server, placed or not: none of its ways ever answered - it's still
+      // that server under its name, not a row of ways that don't connect.
+      const std::wstring own =
+          section.profile >= 0 ? c.profiles[static_cast<std::size_t>(section.profile)].ownHost : std::wstring();
+      if (section.servers.empty() && !section.unplaced.empty() && !own.empty()) {
+        section.servers.push_back({section.source + L"\n" + own, {}, false});
+      }
       const bool oneServer = section.servers.size() == 1 && !section.source.empty();
       std::vector<std::size_t> failing;
       for (const std::size_t i : section.unplaced) {
@@ -4069,7 +4023,9 @@ class Painter {
     // it goes by, then the one games and calls take when that's another (udpWay); the rest by opening as
     // they come. `carried`: the last of them's bottom, for the rail (0: none).
     float carried = 0;
-    const auto waysUnder = [&](const std::vector<std::size_t>& ways, bool heads, float top) {
+    // `card`: every way of the server, for its host (CardHost).
+    const auto waysUnder = [&](const std::vector<std::size_t>& ways, const std::vector<std::size_t>& card, bool heads,
+                               float top) {
       l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
       top += 2;
       const std::wstring when = SeamText(c, ways);
@@ -4114,8 +4070,14 @@ class Painter {
       std::vector<std::size_t> sorted = ways;
       std::stable_sort(sorted.begin(), sorted.end(), [&](std::size_t a, std::size_t b) { return rank(a) < rank(b); });
       carried = 0;
+      const std::wstring host = CardHost(c, card);
+      const bool below = std::ranges::any_of(sorted, [&](std::size_t i) {
+        const Item way = WayRow(c, i, host);
+        const WayWords words = PlaceWay(way, (x1 - 4) - (x0 + 4), detailed);
+        return !way.text2.empty() && (words.stacked || words.noteLine != 0);
+      });
       for (const std::size_t i : sorted) {
-        top = Way(l, c, i, now, wayAuto, x0 + 4, x1 - 4, top);
+        top = Way(l, c, i, now, wayAuto, host, below, x0 + 4, x1 - 4, top);
         if (now >= 0 && rank(i) < 2) {
           carried = top;
         }
@@ -4159,7 +4121,7 @@ class Painter {
       const float cy = head.rect.top + 19;  // on the name's line (PlaceHead: 9 to 29)
       l.items.push_back(std::move(head));
       chevron(server.key, expanded, cy, L"Показать способы, которые не подключаются");
-      const float bottom = expanded ? waysUnder(server.ways, false, headBottom) : headBottom;
+      const float bottom = expanded ? waysUnder(server.ways, server.ways, false, headBottom) : headBottom;
       if (holds(server)) {
         rail(top, headBottom, expanded);
       }
@@ -4224,7 +4186,8 @@ class Painter {
     // A server: its head - where it is, its latency, the sites' marks - and, open, its ways. `room`: a
     // lone way's head keeps the chevrons' column where another server of its card has one, its
     // figure in one column with theirs. `mine`: a server of the user's own - a diagnosis guesses why.
-    const auto serverRow = [&](const Server& server, bool room, bool mine, float top) {
+    const auto serverRow = [&](const Server& server, bool room, int profile, float top) {
+      const bool mine = profile >= 0 && !c.profiles[static_cast<std::size_t>(profile)].ownHost.empty();
       const std::vector<std::size_t>& ways = server.ways;
       std::size_t first = ways.front();
       if (const auto best = std::find_if(liveOrder.begin(), liveOrder.end(),
@@ -4253,6 +4216,10 @@ class Painter {
         if (!loc->cityName.empty()) {
           name += L" " + loc->cityName;
         }
+      } else if (mine && std::ranges::any_of(sections, [&](const Section& s) {
+                   return s.profile == profile && s.servers.size() == 1;
+                 })) {
+        name = c.profiles[static_cast<std::size_t>(profile)].name;  // one's own: as it was named
       } else {
         name = ways.size() > 1 && loc != nullptr && !loc->ip.empty() ? loc->ip : WithoutFlagEmoji(OptionTitle(c, first));
       }
@@ -4265,38 +4232,72 @@ class Painter {
                                   : std::wstring();
       // The hoster said once: "hetzner.com" over "Hetzner Online" is the same company twice.
       const bool hosterShown = loc != nullptr && !loc->hoster.empty() && !SameCompany(loc->hoster, loc->isp);
-      std::vector<std::wstring> facts;
-      if (!ip.empty()) {
-        facts.push_back(ip);
-      }
-      if (hosterShown) {
-        facts.push_back(loc->hoster);
-      }
-      if (loc != nullptr && !loc->isp.empty()) {
-        facts.push_back(loc->isp);
-      }
-      // The facts in "Подробно" only (the head's tip has them always). Each whole on its line where it
-      // fits, the line broken after a "·": at 342 "PFWeb Solutions" broke in two (05.12.2026).
-      // A fact but the last carries its " ·" unbroken: measured with it.
-      std::wstring detail;
-      for (std::size_t i = 0; i < (detailed ? facts.size() : 0); ++i) {
-        std::wstring fact = facts[i];
-        const std::wstring whole = i + 1 < facts.size() ? fact + kNbsp + L"·" : fact;
-        if (TextWidth(whole, caption_.get()) <= detailWidth) {
-          std::replace(fact.begin(), fact.end(), L' ', kNbsp);
-        }
-        detail += (detail.empty() ? std::wstring() : std::wstring{kNbsp} + L"· ") + fact;
-      }
       // The way of a lone one by its protocol ("VLESS + REALITY"), where its name isn't that already.
       const std::wstring title = WithoutFlagEmoji(OptionTitle(c, first));
-      if (!expanded) {  // folded: how its ways do, on a line of its own; a lone one's way and its opening
-        std::wstring summary = ServerSummary(c, ways);
+      const bool inUse = holds(server);
+      const std::size_t shown = inUse && now >= 0 ? static_cast<std::size_t>(now) : first;
+      const UiDelay headDelay = shown < c.delays.size() ? c.delays[shown] : UiDelay{};
+      const bool dead = std::ranges::all_of(ways, [&](std::size_t i) {
+        return i < c.delays.size() && c.delays[i].state == UiDelay::State::Failed;
+      });
+      // Picked by hand - the way, or the server with its way left to Auto: said under the traffic's way
+      // (Way), folded - in the head's facts, with the way back to Auto (wf-spec 47).
+      const bool pinned = inUse && !onAuto && c.autoOption >= 0;
+      const bool pinHere = pinned && (!expanded || now < 0);
+      // The figure at the right: folded, how fast sites open - by the way in use on the server in use
+      // ("закреплён AnyTLS" with Hysteria's 265 beside it was another way's), by the fastest on the rest;
+      // the ways' own column stands there once it's open (wf-spec 41); open, none: its rows have theirs.
+      const int best = expanded ? -1 : FastestWay(c, inUse && now >= 0 ? std::vector<std::size_t>{shown} : ways);
+      const UiDelay bestDelay = best >= 0 ? c.delays[static_cast<std::size_t>(best)] : UiDelay{};
+      const bool trouble = best >= 0 && WayToneOf(bestDelay) == WayTone::Warn;
+      // Its facts, a line under the name (wf-spec 38, 39): one's own server said so; open - where it is
+      // (in "Подробно"; the tip has it always) and the latency Auto picks by; folded - how its ways do, a
+      // lone one's way and port. Each whole on its line where it fits, the line broken after a "·": at
+      // 342 "PFWeb Solutions" broke in two (05.12.2026).
+      UiRuns facts;
+      const auto add = [&](const UiRuns& fact) { AddFact(facts, Unbroken(fact, detailWidth)); };
+      const auto addLatency = [&] {
+        if (headDelay.state == UiDelay::State::Ok) {
+          add({{.text = L"отклик "}, {.text = DelayLabel(headDelay, detailed), .ink = UiInk::Value}});
+        }
+      };
+      if (mine && !(pinned && !expanded)) {
+        add({{.text = L"свой сервер"}});
+      }
+      if (expanded) {
+        for (const std::wstring& fact : {ip, hosterShown ? loc->hoster : std::wstring(),
+                                         loc != nullptr ? loc->isp : std::wstring()}) {
+          if (detailed && !fact.empty()) {
+            add({{.text = fact}});
+          }
+        }
+        if (dead) {
+          add(CardSummary(c, ways));
+        } else {
+          addLatency();
+        }
+      } else {
         if (lone && title != name) {
-          summary = summary.empty() ? title : title + L" · " + summary;
+          add({{.text = title}});
         }
-        if (!summary.empty()) {
-          detail += (detail.empty() ? L"" : L"\n") + summary;
+        if (pinned) {  // the pin's words take the count's place; that nothing answers stays said
+          if (dead || headDelay.state == UiDelay::State::Failed) {
+            add({{.text = L"не отвечает", .ink = UiInk::Bad}});
+          }
+        } else {
+          if (lone && first < c.protocolAddresses.size() && !c.protocolAddresses[first].port.empty()) {
+            add({{.text = WayPortText(c.protocolAddresses[first])}});
+          }
+          if (!lone || !trouble) {  // a lone way's trouble is its yellow figure's label
+            add(CardSummary(c, ways));
+          }
+          if (best < 0) {  // it answers, its opening isn't known
+            addLatency();
+          }
         }
+      }
+      if (!dead && shown < c.sites.size()) {
+        add(SitesText(c.sites[shown]));
       }
       // The server in use: its head's latency and sites are its way's - "50 мс" on it was the first
       // way's, not the one the traffic took - and it takes no click. A click took the first way and
@@ -4327,13 +4328,12 @@ class Painter {
       if (ownPicked) {
         own = c.protocol;
       }
-      const bool inUse = holds(server);
-      const std::size_t shown = inUse && now >= 0 ? static_cast<std::size_t>(now) : first;
       Item head = CommandItem(Kind::Choice, {x0 + 4, top, x1 - 4, top + kLatencyRow}, name, nullptr,
                               UiCommand::SetProtocol, static_cast<int>(shown));
       head.flag = flag;
       head.text2 = placed ? loc->cityName : std::wstring();
-      head.grouped = sections.size() > 1;
+      head.grouped = sections.size() > 1 && !mine;  // one's own has no group's head over it
+      head.profile = mine ? profile : -1;
       // Taken but not where Auto's way stands (a way of it among the failing): a click keeps it so, it
       // never pins the first way.
       head.target = ownPicked && inUse ? -1 : own;
@@ -4343,26 +4343,49 @@ class Painter {
       if (inUse && !pins && head.target < 0) {
         head.action = ItemAction::Hint;  // its tip and menu stay; its command too: DrawItem knows a server's head by it
       }
-      head.detail = std::move(detail);
-      // Open, its latency ends the facts' line - over the ways' columns at the right it read as the
-      // speed's (his screenshot, 03.12.2026); folded, nothing is under it and it stays at the right.
-      const UiDelay noDelay{};
-      const UiDelay& headDelay = shown < c.delays.size() ? c.delays[shown] : noDelay;
-      // A server that doesn't answer and isn't placed (its lookup goes through it): no figure at the
-      // right - "нет ответа" there over "не отвечает" under the name said it twice and cut the name
-      // at 360 ("REALITY · Германия", 05.12.2026); why it fails stays under the name in the verdict's
-      // colour (DrawItem), open - its ways say it.
-      head.warn = facts.empty() && headDelay.state == UiDelay::State::Failed;
-      // The sites' marks: off "Подробно", only the sites that don't open - the news; all opening is the rule.
-      head.fewSites = !detailed;
-      if (expanded && !head.detail.empty()) {
-        if (const std::wstring label = HeadFigure(headDelay, c.delaysDetailed);
-            !label.empty() && TextWidth(head.detail + L" · ", caption_.get()) + TextWidthNumbers(label, pill_.get()) + 2 <=
-                                  detailWidth) {
-          head.figureInline = true;
+      head.logos = detailed && !dead;
+      if (best >= 0) {
+        head.figure = OpenText(bestDelay);
+        const COLORREF verdict = ui::ConnectColor(bestDelay);
+        head.figureInk = verdict == ui::kDanger ? UiInk::Bad : trouble || verdict == ui::kWarning ? UiInk::Warn : UiInk::Value;
+        head.figureOld = bestDelay.stale || !c.canTestDelays;
+      }
+      // Under the figure, only when it's news (wf-spec 26, 41): what trouble the way has, or that Auto holds
+      // on to it though another is a little faster. No room there, or no figure (open): one of the facts.
+      std::wstring news = trouble ? WayNote(bestDelay, false) : std::wstring();
+      if (news.empty() && !idle) {
+        news = HoldNews(c, onAuto && inUse);
+      }
+      if (!news.empty()) {
+        const float line = (x1 - 4) - (x0 + 4) - kHeadName - kWayRight;
+        if (best >= 0 && !pinHere &&
+            TextWidth(RunsText(facts), caption_.get()) + 16 + TextWidth(news, caption_.get()) + 2 <= line) {
+          head.figureNote = news;
+        } else {
+          add({{.text = news}});
         }
       }
+      Item toAuto;
+      float backAt = 0;
+      if (pinHere) {
+        toAuto = BackToAuto(c, serverAuto);
+        // The whole of it, else what's pinned alone: a narrow window has no room for the way's words too.
+        const std::vector<std::wstring> forms =
+            serverAuto || now < 0 ? std::vector<std::wstring>{L"закреплён · способ выбирает Авто", L"сервер закреплён"}
+            : lone                ? std::vector<std::wstring>{L"закреплён"}
+                   : std::vector<std::wstring>{L"закреплён " + WithoutFlagEmoji(OptionTitle(c, shown)), L"способ закреплён"};
+        backAt = AddPin(facts, forms, toAuto.rect.right, detailWidth);
+      }
+      Say(head, std::move(facts));
       grow(head);
+      if (pinHere) {  // on the facts' last line, after them
+        const float line = TextHeight(L"0", captionWrap_.get(), detailWidth);
+        const float last = head.stacked ? head.rect.top + 29 + TextHeight(head.detail, captionWrap_.get(), detailWidth) - line
+                                        : head.rect.top + 29;
+        const float left = head.rect.left + kHeadName + backAt;
+        toAuto.rect = {left, last - (head.stacked ? 2.0f : 0.0f), left + toAuto.rect.right,
+                     head.stacked ? last + line + 2 : head.rect.bottom - 4};
+      }
       const std::wstring autoKey = c.autoOption >= 0 ? L" Отдать выбор Авто — кнопка ⚡ вверху" : L"";
       if (lone && !expanded) {
         head.tip = !inUse           ? std::wstring(L"Взять этот сервер") + (wayAuto ? L" (Авто выключится)" : L"")
@@ -4409,15 +4432,22 @@ class Painter {
                                        L"по нему ниже." + autoKey;
       }
       if (lone) {
-        std::wstring note = first < c.protocolNotes.size() ? WithoutFlagEmoji(c.protocolNotes[first]) : std::wstring();
-        note.erase(0, std::min(note.find_first_not_of(L' '), note.size()));
+        const std::wstring note = WayRow(c, first, std::wstring()).text2;
         head.tip += L"\n\nСпособ: " + title + (note.empty() ? L"" : L", " + note);
+        if (headDelay.state == UiDelay::State::Failed) {  // no row under it folded: why, and the core's words
+          head.tip += L"\nНе отвечает: " + ShortDelayError(headDelay.error);
+          if (!headDelay.error.empty()) {
+            head.tip += L"\n\nЯдро: ";
+            head.tip += headDelay.error;
+          }
+        }
       }
       if (const std::wstring label = DelayLabel(headDelay, false); headDelay.state == UiDelay::State::Ok) {
         const std::wstring when = ClockAt(headDelay.measuredAt);
-        head.tip += (lone ? L"\n" : L"\n\n") + (L"Отклик " + label) +
-                    (lone && !expanded ? L" — по нему выбирает Авто; открытие сайтов — под названием"
-                                       : L" — по нему выбирает Авто; «Открытие» способов — в строках ниже") +
+        head.tip += (lone ? L"\n" : L"\n\n") + (L"Отклик " + label) + L" — по нему выбирает Авто" +
+                    (best >= 0 ? lone ? L"; справа — открытие: сколько новый сайт ждёт первого ответа"
+                                      : L"; справа — открытие самого быстрого способа"
+                               : L"") +
                     (when.empty() || (!headDelay.stale && c.canTestDelays) ? L""
                      : c.canTestDelays                                      ? L"\nЗамер в " + when + L", идёт новый"
                                                                             : L"\nЗамер в " + when + L", VPN выключен");
@@ -4434,6 +4464,9 @@ class Painter {
       }
       if (loc != nullptr && !loc->isp.empty()) {
         head.tip += L"\nПровайдер: " + loc->isp;
+      }
+      if (mine) {
+        head.tip += L"\n\nКонфигурация «" + c.profiles[static_cast<std::size_t>(profile)].name + L"»: правый клик — открыть";
       }
       if (shown < c.sites.size() && !c.sites[shown].empty()) {
         // By what they do, not one by one: "открываются: …", then the ones that don't.
@@ -4476,11 +4509,14 @@ class Painter {
         head.text = loc->countryName.empty() ? loc->country : loc->countryName;
         head.text2.clear();
       }
-      // Still no room: the marks of sites that open give way - "Ger…" by four of them (05.12.2026, 342 wide).
+      // Still no room: the sites' marks give way - "Ger…" by four of them (05.12.2026, 342 wide).
       if (!nameFits()) {
-        head.fewSites = true;
+        head.logos = false;
       }
       l.items.push_back(std::move(head));
+      if (pinHere) {
+        l.items.push_back(std::move(toAuto));
+      }
       if (!lone) {
         chevron(server.key, expanded, chevronY, L"Показать способы до этого сервера, не переключаясь на него");
       }
@@ -4496,7 +4532,7 @@ class Painter {
           listed.push_back(i);
         }
       }
-      float bottom = expanded ? waysUnder(listed, columns, headBottom) : headBottom;
+      float bottom = expanded ? waysUnder(listed, ways, columns, headBottom) : headBottom;
       for (const UiPortDiagnosis& d : diagnoses) {
         bottom = diagnosis(server.key, d, bottom);
       }
@@ -4505,48 +4541,33 @@ class Painter {
       }
       return bottom;
     };
-    const bool sectioned = sections.size() > 1;
     for (std::size_t s = 0; s < sections.size(); ++s) {
       const Section& section = sections[s];
       const std::size_t card = l.items.size();
       l.items.push_back(Make(Kind::Card, {x0, y, x1, y + kLatencyRow}));
       float top = y;
       bool shown = true;
-      if (sectioned) {
-        // The configuration's head: its name, what it is and how many servers; a click folds it, its
-        // menu opens the configuration (and refreshes a subscription).
-        const UiProfile* profile =
-            section.profile >= 0 ? &c.profiles[static_cast<std::size_t>(section.profile)] : nullptr;
+      const UiProfile* profile = section.profile >= 0 ? &c.profiles[static_cast<std::size_t>(section.profile)] : nullptr;
+      // One's own server has no configuration's head over it (wf-spec 20): it is the card - its facts say
+      // "свой сервер", its chevron folds it, its menu opens the configuration.
+      const bool headed = sections.size() > 1 && (profile == nullptr || profile->ownHost.empty());
+      if (headed) {
+        // The configuration's head: its name, what it is, how many servers and how long it's paid for
+        // (GroupFacts); a click folds it, its menu opens the configuration (and refreshes a subscription).
         shown = opened(L"config:" + section.source, true);
         std::size_t servers = 0;
-        std::size_t ways = 0;
-        std::size_t failing = 0;
         for (const Server& server : section.servers) {
-          servers += server.dead ? 0 : 1;
-          ways += server.ways.size();
-          for (const std::size_t i : server.ways) {
-            failing += i < c.delays.size() && c.delays[i].state == UiDelay::State::Failed ? 1 : 0;
-          }
-        }
-        std::wstring detail = profile == nullptr          ? std::wstring()
-                              : !profile->ownHost.empty() ? std::wstring(L"свой сервер")
-                              : profile->subscription     ? std::wstring(L"подписка")
-                                                          : std::wstring(L"конфигурация");
-        // Open, its one server's row says how many ways and the failing ones' row how many fail:
-        // the head counts them only folded, not twice (and on one line at 400 px).
-        if (servers > 1 || !shown || detail.empty()) {
-          detail += (detail.empty() ? L"" : L" · ") +
-                    (servers > 1 ? std::format(L"{} {}", servers, ServersWord(static_cast<std::int64_t>(servers)))
-                                 : std::format(L"{} {}", ways, WaysWord(ways)));
-        }
-        if (failing > 0 && !shown) {
-          detail += std::format(L" · {} {} {}", failing, WaysWord(failing),
-                                failing % 10 == 1 && failing % 100 != 11 ? L"не подключается" : L"не подключаются");
+          servers += server.dead ? server.ways.size() : 1;  // the ones that don't connect are servers too, a row of them
         }
         Item group = Make(Kind::ServerGroup, {x0 + 4, y, x1 - 4, y + kLatencyRow},
                           profile != nullptr ? profile->name : std::wstring(L"Другие"));
-        group.detail = std::move(detail);
         const float textWidth = (x1 - 4) - (x0 + 4) - kGroupText - kGroupFold;
+        if (profile != nullptr && profile->subscription) {
+          Say(group, GroupFacts(servers, profile->daysLeft));
+        } else {
+          Say(group, {{.text = (profile == nullptr ? std::wstring() : std::wstring(L"конфигурация · ")) +
+                               std::format(L"{} {}", servers, ServersWord(static_cast<std::int64_t>(servers)))}});
+        }
         if (const float lines = TextHeight(group.detail, captionWrap_.get(), textWidth);
             lines > TextHeight(L"0", captionWrap_.get(), textWidth) + 1) {
           group.rect.bottom = std::ceil(group.rect.top + 29 + lines + 9);  // as a server's head (grow)
@@ -4565,14 +4586,13 @@ class Painter {
       }
       const bool room = std::any_of(section.servers.begin(), section.servers.end(),
                                     [](const Server& server) { return !server.dead && server.ways.size() > 1; });
-      const bool mine = section.profile >= 0 && !c.profiles[static_cast<std::size_t>(section.profile)].ownHost.empty();
       for (std::size_t v = 0; shown && v < section.servers.size(); ++v) {
-        if (sectioned || v > 0) {  // the servers apart by the seam, the head from them too
+        if (headed || v > 0) {  // the servers apart by the seam, the head from them too
           l.items.push_back(Make(Kind::Divider, {x0 + 20, top, x1 - 20, top + 2}));
           top += 2;
         }
         const Server& server = section.servers[v];
-        top = server.dead ? deadRow(server, top) : serverRow(server, room, mine, top);
+        top = server.dead ? deadRow(server, top) : serverRow(server, room, section.profile, top);
       }
       l.items[card].rect.bottom = top;
       y = top + (s + 1 < sections.size() ? kGap : 0.0f);
@@ -4705,7 +4725,7 @@ class Painter {
     const float head = p.nameWidth;
     const float tail = p.noteWidth > 0 ? 8 + p.noteWidth : 0.0f;
     const float beside = width - kWayLeft - WayColumnsWidth(all) - 8;  // left of the figures
-    if (head + tail <= beside) {
+    if (!it.noteBelow && head + tail <= beside) {
       return p;
     }
     // The name by the figures, the note on a line of its own under it: "185 мс"
@@ -4715,7 +4735,7 @@ class Painter {
       return p;
     }
     p.stacked = true;
-    if (head + tail <= width - kWayLeft - kWayText) {
+    if (!it.noteBelow && head + tail <= width - kWayLeft - kWayText) {
       return p;
     }
     p.noteLine = p.noteWidth <= beside ? 1 : 2;
@@ -4732,9 +4752,13 @@ class Painter {
     float detail = 0;
     float bottom = 0;
   };
-  static WayLines WayLinesOf(const WayWords& p, bool detail, float top) {
+  // The lines of what's said under a way's name: a "\n" where the pin's words had no room (AddPin).
+  static int DetailLines(const Item& it) {
+    return it.detail.empty() ? 0 : 1 + static_cast<int>(std::ranges::count(it.detail, L'\n'));
+  }
+  static WayLines WayLinesOf(const WayWords& p, int details, float top) {
     const float content = kWayLine + (p.noteLine == 2 ? kWayNote : 0.0f) + (p.stacked ? kWayLine : 0.0f) +
-                          (detail ? kWayNote : 0.0f);
+                          static_cast<float>(details) * kWayNote;
     const float height = std::max(kWayRow, content + 6);
     WayLines lines;
     float y = top + std::floor((height - content) / 2);
@@ -4752,91 +4776,196 @@ class Painter {
   }
 
   // A server's head (Choice) laid out - DrawItem draws by it, Describe checks by it: the line of its
-  // name, its flag before it, the latency's cell at the right (empty when the figure ends the facts'
-  // line), the sites' marks right to left from sitesRight, the name up to nameRight.
+  // name, its flag before it, the figure's cell at the right (empty: none) and its label's under it, the
+  // sites' marks left to right from sitesLeft, the name up to nameRight.
   struct ServerHead {
     D2D1_RECT_F line{};
     D2D1_RECT_F flag{};
     D2D1_RECT_F delay{};
-    float sitesRight = 0;
+    D2D1_RECT_F note{};
+    float sitesLeft = 0;
     float nameRight = 0;
   };
-  // A server's head's figure: its way's latency (DelayLabel) - none while it's being measured, its
-  // line says "проверяю…" (no "…" or "—" for a figure, wf-spec 49).
-  static std::wstring HeadFigure(const UiDelay& delay, bool detailed) {
-    return delay.state == UiDelay::State::Pending ? std::wstring() : DelayLabel(delay, detailed);
-  }
   ServerHead PlaceHead(const Item& it, const UiContent& c, D2D1_RECT_F r) const {
     ServerHead h;
     // The mockup's head, 56 high: with a detail the name's line 20 9 under its top, the detail's lines
     // of 18 under it (a detail that wrapped makes the head taller, the first line stays); without one
     // the name's line in the middle.
-    const bool two = !it.detail.empty();
+    const bool two = !it.detail.empty() || !it.figureNote.empty();
     const float mid = std::floor((r.top + r.bottom) / 2);
     h.line = two ? D2D1_RECT_F{r.left, r.top + 9, r.right, r.top + 29} : D2D1_RECT_F{r.left, mid - 10, r.right, mid + 10};
     // The flag on the card's line 20, 16 x 12 on the name's capitals (the mockup's 13 and 21 from the top).
     const float flagTop = h.line.top + (two ? 4.0f : 3.0f);
     h.flag = {r.left + kHeadFlag, flagTop, r.left + kHeadFlag + 16, flagTop + 12};
-    // The figure ends where the ways' figures end, a chevron or not (its place is kept).
-    const float delayRight = r.right - kWayRight;
-    // The figure's own width, right-aligned at one edge: a column of 80 for "310 мс" cut the names
-    // of the 360-wide window ("AnyTLS · Финлянд…", 04.12.2026).
-    float figure = 0;
-    if (!it.figureInline && !it.warn && it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size()) {
-      const std::wstring label = HeadFigure(c.delays[static_cast<std::size_t>(it.index)], c.delaysDetailed);
-      figure = label.empty() ? 0.0f : std::ceil(TextWidthNumbers(label, delay_.get())) + 2;
-    }
-    const float delayLeft = delayRight - figure;
-    h.delay = {delayLeft, h.line.top, delayRight, h.line.bottom};
-    h.sitesRight = figure > 0 ? delayLeft - 16 : delayRight;
+    // The figure ends where the ways' figures end, a chevron or not (its place is kept). Its own width,
+    // right-aligned at one edge: a column of 80 for "310 мс" cut the names of the 360-wide window
+    // ("AnyTLS · Финлянд…", 04.12.2026).
+    const float right = r.right - kWayRight;
+    const float figure = it.figure.empty() ? 0.0f : std::ceil(TextWidthNumbers(it.figure, delay_.get())) + 2;
+    h.delay = {right - figure, h.line.top, right, h.line.bottom};
+    const float note = it.figureNote.empty() ? 0.0f : std::ceil(TextWidth(it.figureNote, caption_.get())) + 2;
+    h.note = {right - note, h.line.bottom, right, r.bottom - 4};
+    // The sites' marks 12 after the name, left to right (wf-spec 40); 16 before the figure.
     const auto sites = static_cast<float>(HeadSites(it, c).size());
-    h.nameRight = sites > 0 ? h.sitesRight - sites * kSiteIcon - (sites - 1) * 6 - 12 : h.sitesRight;
+    h.nameRight = (figure > 0 ? right - figure - 16 : right) - (sites > 0 ? sites * (kSiteIcon + 6) - 6 + 12 : 0.0f);
+    h.sitesLeft = std::min(r.left + kHeadName + std::ceil(HeadNameWidth(it)), h.nameRight) + 12;
     return h;
   }
-  // The sites a server's head marks: all, or with `fewSites` the ones that don't open.
+  // A server's name as it's drawn: its city lighter after the country.
+  float HeadNameWidth(const Item& it) const {
+    if (it.grouped || it.text2.empty() || !it.text.ends_with(it.text2)) {
+      return TextWidth(it.text, it.grouped ? body_.get() : heading_.get());
+    }
+    return TextWidth(std::wstring_view(it.text).substr(0, it.text.size() - it.text2.size()), heading_.get()) +
+           TextWidth(it.text2, body_.get()) * (15.75f / 14);
+  }
+  // The sites a server's head marks ("Подробно"): every one checked, in its own colours; which of them
+  // don't open the facts say in words (SitesText, wf-spec 18).
   static std::vector<const UiSite*> HeadSites(const Item& it, const UiContent& c) {
     std::vector<const UiSite*> shown;
-    if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
+    if (it.logos && it.index >= 0 && static_cast<std::size_t>(it.index) < c.sites.size()) {
       for (const UiSite& site : c.sites[static_cast<std::size_t>(it.index)]) {
-        if (!it.fewSites || site.state != SiteCheck::State::Ok) {
-          shown.push_back(&site);
-        }
+        shown.push_back(&site);
       }
     }
     return shown;
   }
 
-  // A way to the open server: its row (a click pins it), and "замерить" where its speed is unknown.
-  float Way(Layout& l, const UiContent& c, std::size_t i, int now, bool onAuto, float left, float right, float top) const {
+  // An item's words under its name in their inks (its `runs`), and as one text (`detail`).
+  static void Say(Item& it, UiRuns runs) {
+    it.detail = RunsText(runs);
+    it.runs = std::move(runs);
+  }
+  // A fact that fits a line of `width` with its " ·" doesn't break within.
+  UiRuns Unbroken(UiRuns fact, float width) const {
+    if (TextWidth(RunsText(fact) + kNbsp + L"·", caption_.get()) <= width) {
+      for (UiRun& run : fact) {
+        std::replace(run.text.begin(), run.text.end(), L' ', kNbsp);
+      }
+    }
+    return fact;
+  }
+  // "вернуть Авто" after a pin's words (wf-spec 47): the only white there, and the only click. Its rect is
+  // its width until it's placed.
+  Item BackToAuto(const UiContent& c, bool server) const {
+    Item back = CommandItem(Kind::Link, {}, L"вернуть Авто", nullptr, UiCommand::SetProtocol, c.autoOption);
+    back.tip = server ? L"Авто снова выберет и сервер: возьмёт лучший и сменит его, если тот перестанет работать"
+                      : L"Отдать выбор Авто: возьмёт лучший сервер и сменит его, если тот перестанет работать";
+    back.rect.right = std::ceil(TextWidthNumbers(back.text, trailing_.get())) + 2;
+    return back;
+  }
+  // A pin's words after what's `said` already, the first of its `forms` that fits a line of `width` with
+  // "вернуть Авто" (`link` wide) after it; none does - on a line of their own. Where that starts, from
+  // the line's left.
+  float AddPin(UiRuns& said, const std::vector<std::wstring>& forms, float link, float width) const {
+    const std::wstring dot = std::wstring{kNbsp} + L"· ";
+    const std::wstring before = said.empty() ? std::wstring() : RunsText(said) + dot;
+    const auto fits = [&](const std::wstring& line) { return TextWidth(line + dot, caption_.get()) + link <= width; };
+    std::wstring lead = before;
+    auto form = std::ranges::find_if(forms, [&](const std::wstring& f) { return fits(before + f); });
+    if (form == forms.end()) {
+      lead.clear();
+      form = std::ranges::find_if(forms, fits);
+      if (form == forms.end()) {
+        form = std::prev(forms.end());
+      }
+    }
+    if (!before.empty()) {
+      said.push_back({.text = lead.empty() ? std::wstring(L"\n") : dot});
+    }
+    said.push_back({.text = *form + dot});
+    return TextWidth(lead + *form + dot, caption_.get());
+  }
+  // The runs as the canvas draws them over the line's grey: a trouble yellow, a failure red, a figure's
+  // digits in `value` and heavy, its unit the grey.
+  static std::vector<Canvas::InkRun> InkRuns(const UiRuns& runs, D2D1_COLOR_F value) {
+    std::vector<Canvas::InkRun> inks;
+    UINT32 from = 0;
+    for (const UiRun& run : runs) {
+      const auto count = static_cast<UINT32>(run.text.size());
+      if (run.ink == UiInk::Value) {
+        const std::size_t unit = run.text.find_first_of(std::wstring{L' ', kNbsp});
+        inks.push_back({.from = from, .count = unit == std::wstring::npos ? count : static_cast<UINT32>(unit), .ink = value,
+                        .weight = DWRITE_FONT_WEIGHT_SEMI_BOLD});
+      } else if (run.ink != UiInk::Plain) {
+        inks.push_back({.from = from, .count = count,
+                        .ink = FromColorRef(run.ink == UiInk::Bad ? ui::kDanger : ui::kWarning), .weight = {}});
+      }
+      from += count;
+    }
+    return inks;
+  }
+
+  // A way's name, and beside it its port and its note's own words (WayFacts), its host when not the
+  // card's - that one not while the addresses are hidden.
+  Item WayRow(const UiContent& c, std::size_t i, const std::wstring& cardHost) const {
+    Item way = CommandItem(Kind::Way, {}, WithoutFlagEmoji(OptionTitle(c, i)), nullptr, UiCommand::SetProtocol,
+                           static_cast<int>(i));
+    const bool known = i < c.protocolAddresses.size();
+    way.text2 = WithoutFlagEmoji(WayFacts(c, i, c.hideExitIp && known ? c.protocolAddresses[i].host : cardHost));
+    way.text2.erase(0, std::min(way.text2.find_first_not_of(L' '), way.text2.size()));
+    return way;
+  }
+
+  // A way to the open server: its row (a click pins it), and "замерить" where its speed is unknown. `below`:
+  // a way of its card has no room for its port by its name - every port of the card goes under (wf-spec 45).
+  float Way(Layout& l, const UiContent& c, std::size_t i, int now, bool onAuto, const std::wstring& cardHost, bool below,
+            float left, float right, float top) const {
     const UiDelay none{};
     const UiDelay& delay = i < c.delays.size() ? c.delays[i] : none;
-    Item way = CommandItem(Kind::Way, {left, top, right, top + kWayLine}, WithoutFlagEmoji(OptionTitle(c, i)), nullptr,
-                           UiCommand::SetProtocol, static_cast<int>(i));
-    if (i < c.protocolNotes.size() && !c.protocolNotes[i].empty()) {
-      way.text2 = WithoutFlagEmoji(c.protocolNotes[i]);
-      way.text2.erase(0, way.text2.find_first_not_of(L' '));
-    }
+    Item way = WayRow(c, i, cardHost);
+    way.rect = {left, top, right, top + kWayLine};
+    way.noteBelow = below;
     way.checked = static_cast<int>(i) == now;
     way.sub = way.checked && !onAuto ? 1 : 0;  // picked by hand: pinned
     const WayWords words = PlaceWay(way, right - left, c.delaysDetailed);
     way.stacked = words.stacked;
-    way.detail = WayNote(delay, c.delaysDetailed);
-    // The games' column went (S3a): what it warned of is said under the way, as and when it's news.
-    if (const std::wstring games = RunsText(GamesNews(delay));
-        !games.empty() && way.detail.find(L"игры и звонки") == std::wstring::npos) {
-      way.detail += (way.detail.empty() ? L"" : L" · ") + games;
+    // What's wrong in its tone - a way that fails red, one with trouble yellow; the games' column went
+    // (S3a): what it warned of is said here, as and when it's news, its verdict yellow, its figure grey.
+    UiRuns said;
+    const WayTone tone = WayToneOf(delay);
+    const std::wstring note = WayNote(delay, c.delaysDetailed);
+    if (!note.empty()) {
+      said.push_back({.text = note, .ink = tone == WayTone::Bad    ? UiInk::Bad
+                                           : tone == WayTone::Warn ? UiInk::Warn
+                                                                   : UiInk::Plain});
     }
-    // Pinned to a way with no UDP, its games all go nowhere: said without "Подробно" too
-    // (05.12.2026, review).
+    if (note.find(L"игры и звонки") == std::wstring::npos) {
+      AddFact(said, GamesNews(delay));
+    }
+    // Pinned to a way with no UDP, its games all go nowhere (05.12.2026, review).
     const bool noUdp = GamesText(delay) == L"нет UDP";
-    if (way.sub == 1 && noUdp && !c.delaysDetailed && way.detail.empty()) {
-      way.detail = L"не возит UDP: игры и звонки не идут";
+    if (way.sub == 1 && noUdp && said.empty()) {
+      said.push_back({.text = L"не возит UDP: игры и звонки не идут"});
     }
-    const WayLines lines = WayLinesOf(words, !way.detail.empty(), top);
+    // Picked by hand, said where the traffic's way ends, trouble first (wf-spec 47, 48): Auto is off and
+    // won't step in, or it is the server that is pinned and its way is Auto's. Left of the figures where
+    // it can be: under ОТКРЫТИЕ "вернуть Авто" read as the figure's label.
+    const bool serverPinned = way.checked && c.protocol >= 0 && IsHostAutoOption(c, static_cast<std::size_t>(c.protocol));
+    const bool pin = c.autoOption >= 0 && (way.sub == 1 || serverPinned);
+    Item back;
+    float backAt = 0;
+    if (pin) {
+      back = BackToAuto(c, serverPinned);
+      const std::vector<std::wstring> forms =
+          serverPinned ? std::vector<std::wstring>{L"сервер закреплён · способ выбирает Авто", L"способ выбирает Авто"}
+                       : std::vector<std::wstring>{L"закреплён · при сбое не переключится", L"закреплён"};
+      const float whole = right - left - kWayLeft - kWayText;
+      const float column = WayCells(right, 0, 0, c.delaysDetailed)[0].left - 8 - left - kWayLeft;
+      const float shortest = TextWidth(forms.back() + L" · ", caption_.get()) + back.rect.right;
+      backAt = !said.empty()        ? AddPin(said, forms, back.rect.right, whole)
+               : shortest <= column ? AddPin(said, forms, back.rect.right, column)
+                                    : AddPin(said, {forms.back()}, back.rect.right, whole);
+    }
+    Say(way, std::move(said));
+    const WayLines lines = WayLinesOf(words, DetailLines(way), top);
     way.rect.bottom = lines.bottom;
+    if (pin) {
+      const float line = lines.detail + (static_cast<float>(DetailLines(way)) - 1) * kWayNote;
+      back.rect = {left + kWayLeft + backAt, line, left + kWayLeft + backAt + back.rect.right, line + kWayNote};
+    }
     way.tip = way.sub == 1 ? std::wstring(L"Закреплён: Авто выключено — если способ перестанет работать, клиент сам "
                                           L"не переключится") +
-                                 (c.autoOption >= 0 ? L". Вернуть Авто — кнопка ⚡ вверху" : L"") +
                                  (HostAutoOf(c, i) >= 0 ? L"; только способ — щелчок по строке сервера" : L"")
               : onAuto     ? L"Закрепить этот способ (Авто выключится)"
                            : L"Закрепить этот способ";
@@ -4851,6 +4980,9 @@ class Painter {
       way.tip += delay.error;
     }
     l.items.push_back(std::move(way));
+    if (pin) {
+      l.items.push_back(std::move(back));
+    }
     if (c.delaysDetailed && CanMeasure(c, delay)) {
       // The key a row's height round the figures' line (MeasureKey takes 4 off it top and bottom):
       // 26 to click on, not the line's 20.
@@ -4918,12 +5050,10 @@ class Painter {
     const bool pale = delay.stale || !c.canTestDelays;
     const D2D1_COLOR_F primary = FromColorRef(ui::kPrimaryText);
     const D2D1_COLOR_F secondary = FromColorRef(ui::kSecondaryText);
-    const D2D1_COLOR_F warning = FromColorRef(ui::kWarning);
-    const D2D1_COLOR_F danger = FromColorRef(ui::kDanger);
     const WayTone tone = WayToneOf(delay);
     const bool all = c.delaysDetailed;
     const WayWords words = PlaceWay(it, r.right - r.left, all);
-    const WayLines lines = WayLinesOf(words, !it.detail.empty(), r.top);
+    const WayLines lines = WayLinesOf(words, DetailLines(it), r.top);
     const D2D1_RECT_F first{r.left, lines.first, r.right, lines.first + kWayLine};
     const float cy = (first.top + first.bottom) / 2;
     if (tone != WayTone::Idle) {
@@ -4962,26 +5092,27 @@ class Painter {
     if (all && !CanMeasure(c, delay)) {  // off "Подробно" the opening alone; else its key (MeasureKey) says it
       figure(SpeedText(delay), cells[1], delay.measuring || pale ? secondary : primary);
     }
+    // Each line in the middle of its 18; a second one only where the pin's words had no room by the trouble.
     if (!it.detail.empty()) {
-      // What's wrong in its tone - a way that fails red, one with trouble yellow - the rest grey; the
-      // games' news (Way) at its end, their verdict yellow and their figure grey (wf-spec 48).
-      const D2D1_COLOR_F noteInk = tone == WayTone::Bad ? danger : tone == WayTone::Warn ? warning : secondary;
-      const UiRuns games = GamesNews(delay);
-      const std::wstring news = RunsText(games);
-      const bool told = !news.empty() && it.detail.ends_with(news);
-      const std::size_t at = told ? it.detail.size() - news.size() : it.detail.size();
-      const std::size_t said = told && at >= 3 ? at - 3 : at;  // the note before its " · "
-      std::vector<Canvas::InkRun> runs{{.from = 0, .count = static_cast<UINT32>(said), .ink = noteInk, .weight = {}}};
-      auto from = static_cast<UINT32>(at);
-      for (std::size_t n = 0; told && n < games.size(); ++n) {
-        const auto count = static_cast<UINT32>(games[n].text.size());
-        if (games[n].ink != UiInk::Plain) {
-          runs.push_back({.from = from, .count = count, .ink = games[n].ink == UiInk::Bad ? danger : warning, .weight = {}});
+      const std::vector<Canvas::InkRun> inks = InkRuns(it.runs, primary);
+      std::size_t from = 0;
+      for (int n = 0; n < DetailLines(it); ++n) {
+        const std::size_t end = std::min(it.detail.find(L'\n', from), it.detail.size());
+        std::vector<Canvas::InkRun> runs;
+        for (Canvas::InkRun run : inks) {
+          const std::size_t a = std::max<std::size_t>(run.from, from);
+          const std::size_t b = std::min<std::size_t>(static_cast<std::size_t>(run.from) + run.count, end);
+          if (a < b) {
+            run.from = static_cast<UINT32>(a - from);
+            run.count = static_cast<UINT32>(b - a);
+            runs.push_back(run);
+          }
         }
-        from += count;
+        const float y = lines.detail + static_cast<float>(n) * kWayNote;
+        k.TextRuns(std::wstring_view(it.detail).substr(from, end - from), caption_.get(),
+                   {r.left + kWayLeft, y, r.right - kWayText, y + kWayNote}, secondary, runs);
+        from = end + 1;
       }
-      k.TextRuns(it.detail, caption_.get(), {r.left + kWayLeft, lines.detail, r.right - kWayText, lines.detail + kWayNote},
-                 secondary, runs);
     }
   }
 
@@ -7278,16 +7409,12 @@ class Painter {
         } else if (it.flag >= 0 && k.sprite != nullptr) {
           DrawFlagSprite(k.t, k.sprite, static_cast<std::size_t>(it.flag), head.flag);
         }
-        // Which sites open through the server, their marks right to left before the latency:
-        // the logo in its own colours opens, faded and struck out in red answers "not from here", faded
-        // doesn't answer (the head's tip says it in words).
+        // The services' logos after the name ("Подробно"): what doesn't open is said in the facts.
         {
-          float siteRight = head.sitesRight;
-          const std::vector<const UiSite*> sites = HeadSites(it, c);
-          const float iconY = lineMid + 0.5f;
-          for (auto site = sites.rbegin(); site != sites.rend(); ++site) {
-            DrawSiteIcon(k, **site, std::floor(siteRight - kSiteIcon / 2), iconY, secondary);
-            siteRight -= kSiteIcon + 6;
+          float siteLeft = head.sitesLeft;
+          for (const UiSite* site : HeadSites(it, c)) {
+            DrawSiteIcon(k, *site, std::floor(siteLeft + kSiteIcon / 2), lineMid + 0.5f);
+            siteLeft += kSiteIcon + 6;
           }
         }
         // The server's name a step over its ways' (heading_ over body_): the card's head, not a row; in a
@@ -7305,41 +7432,31 @@ class Painter {
             k.Text(it.text, format, at, primary);
           }
         }
-        const D2D1_RECT_F under{r.left + kHeadName, head.line.bottom, r.right - 16, r.bottom - 4};
-        // `warn`: it doesn't answer and isn't placed - why, under the name in the figure's colour, no figure.
-        const UiDelay* headDelay =
-            it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size() ? &c.delays[static_cast<std::size_t>(it.index)] : nullptr;
-        if (!it.detail.empty()) {
-          const D2D1_COLOR_F detailInk = it.warn && headDelay != nullptr && !headDelay->stale && c.canTestDelays
-                                             ? FromColorRef(ui::DelayColor(*headDelay))
-                                             : secondary;
-          k.Text(it.figureInline ? it.detail + L" · " : it.detail, it.stacked ? captionWrap_.get() : caption_.get(),
-                 under, detailInk);
-        }
-        if (headDelay != nullptr && !it.warn) {
-          const UiDelay& delay = *headDelay;
-          const std::wstring label = HeadFigure(delay, c.delaysDetailed);
-          // Its digits white - amber or red where slow or losing, never green (wf-spec 31, 41); a round
-          // before's or with the VPN off: what it was - grey, not a verdict, the one meaning of grey.
-          const COLORREF verdict = ui::DelayColor(delay);
-          const D2D1_COLOR_F ink = delay.stale || !c.canTestDelays ? secondary
-                                   : verdict == ui::kUpload          ? primary
-                                                                     : FromColorRef(verdict);
-          IDWriteTextFormat* format = it.figureInline ? pill_.get() : delay_.get();
-          D2D1_RECT_F cell = head.delay;
-          if (it.figureInline) {  // after the facts: a box its own width, from where they end
-            const float from = under.left + TextWidth(it.detail + L" · ", caption_.get());
-            cell = {from, under.top, from + TextWidthNumbers(label, format) + 2, under.bottom};
-          }
-          // "80 ±11 мс": the digits in the figure's ink and weight, the spread and "мс" grey and light (the
-          // mockup's .ro .n .u); an unproven digit rounded off (DelayLabel), not dimmed - no third grey.
+        // The facts, up to the figure's label where there's one. A latency's digits white - yellow or red
+        // where slow, never green (wf-spec 31, 38); a round before's or with the VPN off grey, the one
+        // meaning of grey.
+        const D2D1_RECT_F under{r.left + kHeadName, head.line.bottom,
+                                it.figureNote.empty() ? r.right - 16 : head.note.left - 16, r.bottom - 4};
+        const UiDelay delay =
+            it.index >= 0 && static_cast<std::size_t>(it.index) < c.delays.size() ? c.delays[static_cast<std::size_t>(it.index)] : UiDelay{};
+        const COLORREF slow = ui::DelayColor(delay);
+        const D2D1_COLOR_F value = delay.stale || !c.canTestDelays ? secondary
+                                   : slow == ui::kUpload            ? primary
+                                                                    : FromColorRef(slow);
+        k.TextRuns(it.detail, it.stacked ? captionWrap_.get() : caption_.get(), under, secondary, InkRuns(it.runs, value));
+        // Folded, its fastest way's opening at the right (wf-spec 41), "мс" grey and light; what's news of it under it.
+        if (!it.figure.empty()) {
+          const D2D1_COLOR_F ink = it.figureOld                    ? secondary
+                                   : it.figureInk == UiInk::Bad  ? FromColorRef(ui::kDanger)
+                                   : it.figureInk == UiInk::Warn ? FromColorRef(ui::kWarning)
+                                                                 : primary;
           std::vector<Canvas::InkRun> runs;
-          if (const std::size_t unit = label.find_first_of(std::wstring{L' ', kNbsp});
-              delay.state == UiDelay::State::Ok && unit != std::wstring::npos) {
-            runs.push_back({.from = static_cast<UINT32>(unit), .count = static_cast<UINT32>(label.size() - unit),
+          if (const std::size_t unit = it.figure.find_last_of(std::wstring{L' ', kNbsp}); unit != std::wstring::npos) {
+            runs.push_back({.from = static_cast<UINT32>(unit), .count = static_cast<UINT32>(it.figure.size() - unit),
                             .ink = secondary, .weight = DWRITE_FONT_WEIGHT_NORMAL});
           }
-          k.TextRuns(label, format, cell, ink, runs, true);
+          k.TextRuns(it.figure, delay_.get(), head.delay, ink, runs, true);
+          k.Text(it.figureNote, caption_.get(), head.note, secondary);
         }
         break;
       }
@@ -7353,7 +7470,8 @@ class Painter {
         // As a server's head (PlaceHead): the name's line 9 under its top, what it is from 29.
         k.Text(it.text, heading_.get(), {r.left + kGroupText, r.top + 9, textRight, r.top + 29}, primary);
         if (!it.detail.empty()) {
-          k.Text(it.detail, captionWrap_.get(), {r.left + kGroupText, r.top + 29, textRight, r.bottom - 4}, secondary);
+          k.TextRuns(it.detail, captionWrap_.get(), {r.left + kGroupText, r.top + 29, textRight, r.bottom - 4}, secondary,
+                     InkRuns(it.runs, primary));
         }
         const float cy = r.top + 19;
         DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
@@ -8227,21 +8345,15 @@ class Painter {
 
   // A site's mark on a server's head, 16 px round (cx, cy): the service's own logo in its own
   // colours (icons.h ServiceLogo) - green outlines were hard to tell apart (12.11.2026, his: "реальные
-  // цвета а то слабо узнаются"). Opens: as it is. Doesn't answer: faded. Answers "not from here":
-  // faded and struck out in red. No logo: its label in `ink`.
-  void DrawSiteIcon(const Canvas& k, const UiSite& site, float cx, float cy, D2D1_COLOR_F ink) const {
+  // цвета а то слабо узнаются"). Always as it is (wf-spec 40): faded and struck out in red it had to be
+  // learnt, the facts say what doesn't open in words. No logo: its label.
+  void DrawSiteIcon(const Canvas& k, const UiSite& site, float cx, float cy) const {
     const float x = std::round(cx);
     const float y = std::round(cy);
-    const bool ok = site.state == SiteCheck::State::Ok;
-    const bool blocked = site.state == SiteCheck::State::Blocked;
     if (ID2D1Bitmap* logo = site.logo.empty() ? nullptr : Logo(k.t, site.logo); logo != nullptr) {
-      k.t->DrawBitmap(logo, {x - 8, y - 8, x + 8, y + 8}, ok ? 1.0f : 0.3f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+      k.t->DrawBitmap(logo, {x - 8, y - 8, x + 8, y + 8}, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
-      k.Text(site.label, caption_.get(), {x - 12, y - 9, x + 12, y + 9}, ok ? FromColorRef(ui::kPrimaryText) : ink);
-    }
-    if (blocked) {  // the slash, on a dark edge so it reads over any logo
-      k.Line({x - 7, y + 7}, {x + 7, y - 7}, D2D1::ColorF(0, 0, 0, 0.6f), 3.4f);
-      k.Line({x - 7, y + 7}, {x + 7, y - 7}, FromColorRef(ui::kDanger), 1.8f);
+      k.Text(site.label, caption_.get(), {x - 12, y - 9, x + 12, y + 9}, FromColorRef(ui::kPrimaryText));
     }
   }
 
@@ -9707,7 +9819,7 @@ struct MainWindow::Impl {
       const bool rowKind = it.kind == Kind::Way || it.kind == Kind::ProfileRow || it.kind == Kind::CheckRow ||
                            it.kind == Kind::Switch || it.kind == Kind::AppRow ||
                            it.kind == Kind::Field || it.kind == Kind::ServerCard || it.kind == Kind::Power ||
-                           it.kind == Kind::ServerGroup || (it.kind == Kind::Choice && it.lone);
+                           it.kind == Kind::ServerGroup || (it.kind == Kind::Choice && (it.lone || it.profile >= 0));
       if (rowKind && Contains(it.rect, x, y) && (!it.scrolls || (y >= layout.viewTop && y < layout.viewBottom))) {
         found = &it;
         break;
@@ -9748,10 +9860,26 @@ struct MainWindow::Impl {
         // (03.12.2026) - but a lone way's head (`lone`) is that way's row, with
         // none under it. The rest went (17.10.2026, he saw no use): picking is
         // the row's click, the latency the stopwatch's.
+        // One's own server has no configuration's head over it (wf-spec 20): the way to it is here.
+        const bool headed = item.kind == Kind::Choice && at(content.profiles, item.profile);
+        if (headed) {
+          profile = &content.profiles[static_cast<std::size_t>(item.profile)];
+          args.index = item.profile;
+          add(kMenuOpen, L"Открыть конфигурацию");
+          if (profile->subscription) {
+            add(kMenuRefresh, L"Обновить подписку");
+          }
+        }
         const auto i = static_cast<std::size_t>(item.index);
         if (item.command != UiCommand::SetProtocol || item.index < 0 || i >= content.protocolTitles.size() ||
-            !content.protocolTitles[i].starts_with(L"Hysteria 2")) {
-          return;
+            !content.protocolTitles[i].starts_with(L"Hysteria 2") || (item.kind == Kind::Choice && !item.lone)) {
+          if (!headed) {
+            return;
+          }
+          break;
+        }
+        if (headed) {
+          separator();
         }
         AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, L"Полоса Hysteria 2 (на все её серверы)");
         separator();
@@ -9810,7 +9938,7 @@ struct MainWindow::Impl {
         break;
       case Kind::ServerCard:
         add(kMenuOpen, L"Выбрать сервер…", item.enabled);
-        add(kMenuTestDelays, L"Проверить задержку", true);
+        add(kMenuTestDelays, L"Замерить заново", true);
         add(kMenuCheckProtection, L"Проверить защиту от утечек", content.on && !content.checksRunning);
         separator();
         add(kMenuCopyIp, content.exitIp.empty() ? std::wstring(L"Копировать IP выхода")

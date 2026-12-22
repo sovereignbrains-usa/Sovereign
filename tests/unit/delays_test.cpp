@@ -243,18 +243,6 @@ void TestWays() {
   UiContent c;
   c.delays = {UiDelay{.state = UiDelay::State::Ok, .ms = 185, .connect = 412},
               UiDelay{.state = UiDelay::State::Ok, .ms = 186, .connect = 350}, dead};
-  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, оба работают · открытие от 350 мс");
-  CHECK(ServerSummary(c, {0, 1, 2}) == L"3 способа, работают 2 из 3 · открытие от 350 мс");
-  CHECK(ServerSummary(c, {2}) == L"сервер не принимает соединение");
-  CHECK(ServerSummary(c, {0}) == L"открытие 410 мс");
-  // A way with trouble isn't "работает" with the rest.
-  c.delays[0].loss = 20;
-  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, 1 с перебоями · открытие от 350 мс");
-  CHECK(ServerSummary(c, {0, 1, 2}) == L"3 способа, работают 2 из 3, 1 с перебоями · открытие от 350 мс");
-  c.delays[0].loss = 0;
-  c.delays[1].state = UiDelay::State::Pending;
-  CHECK(ServerSummary(c, {0, 1}) == L"2 способа, проверяю…");
-  c.delays[1].state = UiDelay::State::Ok;
   // Listed by what ОТКРЫТИЕ says, not by the latency the page doesn't show; then the ones known by the
   // latency alone, the not measured, the failed (20.11.2026).
   c.protocols = {L"a", L"b", L"dead", L"new", L"old"};
@@ -388,7 +376,8 @@ void TestCardSummary() {
   CHECK(CardSummary(c, {4}).empty());  // one way that works: the head's figures say it
   // None answers: since when, and the next check.
   runs = CardSummary(c, {1, 2});
-  CHECK(RunsText(runs) == FailedSinceText(false, 1'797'000'000, 1'797'004'000) && runs.front().ink == UiInk::Bad);
+  CHECK(RunsText(runs) == FailedSinceText(false, 1'797'000'000, 1'797'004'000));
+  CHECK(runs.size() == 2 && runs[0].text == L"не отвечает" && runs[0].ink == UiInk::Bad && runs[1].ink == UiInk::Plain);
   c.delays[4].state = UiDelay::State::Pending;
   CHECK(RunsText(CardSummary(c, {3, 4})) == L"проверяю…");
   CHECK(CardSummary(c, {}).empty());
@@ -405,14 +394,26 @@ void TestClockAndSince() {
   CHECK(JoinAnd({}).empty() && JoinAnd({L"a"}) == L"a" && JoinAnd({L"a", L"b", L"c"}) == L"a, b и c");
 }
 
+void TestAddFact() {
+  UiRuns facts;
+  AddFact(facts, {});
+  CHECK(facts.empty());
+  AddFact(facts, {{.text = L"свой сервер"}});
+  AddFact(facts, {});
+  AddFact(facts, {{.text = L"не отвечает", .ink = UiInk::Bad}});
+  CHECK(RunsText(facts) == L"свой сервер" + std::wstring{kNbsp} + L"· не отвечает");
+  CHECK(facts.size() == 3 && facts[1].ink == UiInk::Plain && facts[2].ink == UiInk::Bad);
+}
+
 void TestSitesText() {
   using State = SiteCheck::State;
   std::vector<UiSite> sites = {{.label = L"YT", .state = State::Blocked, .name = L"YouTube", .logo = "youtube"},
                                {.label = L"TG", .state = State::Ok, .name = L"Telegram", .logo = "telegram"},
                                {.label = L"IG", .state = State::Fail, .name = L"Instagram", .logo = "instagram"}};
-  CHECK(SitesText(sites) == L"не открываются YouTube и Instagram");
+  CHECK(RunsText(SitesText(sites)) == L"не открываются YouTube и Instagram");
+  CHECK(SitesText(sites).front().ink == UiInk::Bad && SitesText(sites).back().ink == UiInk::Plain);
   sites[2].state = State::Ok;
-  CHECK(SitesText(sites) == L"не открывается YouTube");
+  CHECK(RunsText(SitesText(sites)) == L"не открывается YouTube");
   sites[0].state = State::Ok;
   CHECK(SitesText(sites).empty() && SitesText({}).empty());
 }
@@ -540,7 +541,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestPortDiagnoses();
     TestCardSummary();
     TestClockAndSince();
-    TestSitesText();
+    TestAddFact();
+  TestSitesText();
     TestGroupFacts();
     TestGamesNews();
     TestProvenMs();

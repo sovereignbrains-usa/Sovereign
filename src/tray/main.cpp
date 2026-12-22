@@ -354,6 +354,7 @@ struct View {
     std::string tag;
     std::string label;  // "VLESS · REALITY"
     bool enabled = true;
+    sovereign::tray::ServerLine line;  // as its page's row says it
   };
   struct ProfileView {
     std::string id;
@@ -1284,6 +1285,7 @@ class Worker {
     bool edited = false;   // config.json differs from the subscription it's based on
     bool waiting = false;  // a newer subscription waits for the user's choice
     std::vector<sovereign::tray::ServerInfo> servers;  // in config.json
+    std::vector<sovereign::tray::ServerLine> serverLines;  // theirs, one each
     std::string configError;  // why the Config page's last text didn't get written; cleared by one that did
     int configSaves = 0;      // the Config page's texts taken (written or not): the window's editor waits for it
   };
@@ -2652,6 +2654,13 @@ class Worker {
       }
       if (config != state.seenConfig) {
         state.servers = config ? sovereign::tray::ListServers(*config) : std::vector<sovereign::tray::ServerInfo>{};
+        std::vector<sovereign::tray::NamedServer> named;
+        named.reserve(state.servers.size());
+        for (const auto& server : state.servers) {
+          named.push_back({.tag = server.tag, .label = server.label});
+        }
+        state.serverLines = sovereign::tray::ServerLines(
+            named, config ? sovereign::tray::ServerTitles(*config) : std::map<std::string, sovereign::tray::ServerTitle>{});
       }
       if (original != state.seenOriginal || config != state.seenConfig) {
         state.edited = !profile.url.empty() && original && config && !sovereign::tray::SameConfig(*original, *config);
@@ -3960,9 +3969,12 @@ class Worker {
                                 .own = profile.own,
                                 .configError = state.configError,
                                 .configSaves = state.configSaves};
-        for (const auto& server : state.servers) {
-          shown.servers.push_back(
-              {.tag = server.tag, .label = server.label, .enabled = sovereign::tray::IsServerEnabled(profile, server.tag)});
+        for (std::size_t i = 0; i < state.servers.size(); ++i) {
+          const auto& server = state.servers[i];
+          shown.servers.push_back({.tag = server.tag,
+                                   .label = server.label,
+                                   .enabled = sovereign::tray::IsServerEnabled(profile, server.tag),
+                                   .line = state.serverLines[i]});
         }
         v.profiles.push_back(std::move(shown));
       }
@@ -6145,7 +6157,10 @@ UiContent ContentFrom(const View& v) {
     }
     std::size_t off = 0;
     for (const View::ServerView& server : profile.servers) {
-      shown.servers.push_back({.name = Widen(server.tag), .label = Widen(server.label), .enabled = server.enabled});
+      shown.servers.push_back({.name = Widen(server.line.name),
+                               .label = Widen(server.line.detail),
+                               .enabled = server.enabled,
+                               .tag = Widen(server.tag)});
       off += server.enabled ? 0 : 1;
     }
     // The list's line in plain words: the tab already says what it is (12.11.2026: "нихуя не

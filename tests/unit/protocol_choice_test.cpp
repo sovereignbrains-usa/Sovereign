@@ -152,6 +152,50 @@ void TestServerTitles() {
   CHECK(NoteWithoutTitle("Германия", "Hysteria 2") == "Германия" && NoteWithoutTitle("hy2", "Hysteria 2").empty());
 }
 
+// A server's row on its configuration's page: the protocol once, the port on every one (22.12.2026).
+void TestServerLines() {
+  using sovereign::tray::NamedServer;
+  using sovereign::tray::ServerLines;
+  const auto titles = ServerTitles(R"({"outbounds":[
+    {"type":"anytls","tag":"AnyTLS-REALITY","server_port":443,"tls":{"enabled":true,"reality":{"enabled":true}}},
+    {"type":"anytls","tag":"AnyTLS-REALITY · порт 2053","server_port":2053,
+     "tls":{"enabled":true,"reality":{"enabled":true}}},
+    {"type":"hysteria2","tag":"Hysteria2","server_port":443},
+    {"type":"hysteria2","tag":"Hysteria2 · порты 20000-20100","server_ports":["20000:20100"]},
+    {"type":"vless","tag":"REALITY","server_port":443,"flow":"xtls-rprx-vision",
+     "tls":{"enabled":true,"reality":{"enabled":true}}},
+    {"type":"vless","tag":"REALITY 2","server_port":2053,"tls":{"enabled":true,"reality":{"enabled":true}}},
+    {"type":"vless","tag":"REALITY · порт 8443","server_port":2053,"tls":{"enabled":true,"reality":{"enabled":true}}},
+    {"type":"naive","tag":"NL-Naive","server_port":443},
+    {"type":"tuic","tag":"🇳🇱 TUIC","server_port":443},
+    {"type":"vless","tag":"Германия TCP","server_port":443},
+    {"type":"trojan","tag":"trojan","server":"a.example.com","server_port":443},
+    {"type":"trojan","tag":"Trojan","server":"b.example.com","server_port":443},
+    {"type":"shadowtls","tag":"hop","server_port":8443,"version":3},
+    {"type":"shadowsocks","tag":"ShadowTLS","method":"2022-blake3-aes-128-gcm","detour":"hop"},
+    {"type":"tor","tag":"Tor"}]})");
+  const auto line = [&](const std::string& tag) {
+    const auto made = ServerLines({NamedServer{.tag = tag, .label = "label"}}, titles).front();
+    return made.name + " | " + made.detail;
+  };
+  CHECK(line("AnyTLS-REALITY") == "AnyTLS + REALITY | TCP\xC2\xA0" "443");
+  CHECK(line("AnyTLS-REALITY · порт 2053") == "AnyTLS + REALITY | TCP\xC2\xA0" "2053");
+  CHECK(line("Hysteria2") == "Hysteria 2 | UDP\xC2\xA0" "443");
+  CHECK(line("Hysteria2 · порты 20000-20100") == "Hysteria 2 | UDP\xC2\xA0" "20000\xE2\x80\x93" "20100");
+  CHECK(line("REALITY") == "VLESS + Vision + REALITY | TCP\xC2\xA0" "443");
+  CHECK(line("ShadowTLS") == "Shadowsocks 2022 + ShadowTLS | TCP\xC2\xA0" "8443");
+  const auto behind = ServerLines({{.tag = "REALITY", .label = "VLESS · REALITY · через WARP"}}, titles);
+  CHECK(behind.front().detail == "TCP\xC2\xA0" "443 · через WARP");
+  // More than the protocol and the port it really has: its name stays.
+  CHECK(line("REALITY 2") == "REALITY 2 | TCP\xC2\xA0" "2053");
+  CHECK(line("REALITY · порт 8443") == "REALITY · порт 8443 | TCP\xC2\xA0" "2053");
+  CHECK(line("NL-Naive") == "NL-Naive | TCP\xC2\xA0" "443" && line("🇳🇱 TUIC") == "🇳🇱 TUIC | UDP\xC2\xA0" "443");
+  // No protocol in the name, no port, no title: the label beside it.
+  CHECK(line("Германия TCP") == "Германия TCP | label" && line("Tor") == "Tor | label" && line("n") == "n | label");
+  const auto twins = ServerLines({{.tag = "trojan", .label = "x"}, {.tag = "Trojan", .label = "x"}}, titles);
+  CHECK(twins.size() == 2 && twins[0].name == "trojan" && twins[1].name == "Trojan");
+}
+
 // The core runs "auto" itself: the URL test becomes sov-auto over the same
 // servers, with the host of each for "the same host first".
 void TestCoreAuto() {
@@ -253,6 +297,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestSelectorByFinalAndFallbacks();
     TestHostileTypes();
     TestServerTitles();
+  TestServerLines();
     TestCoreAuto();
     TestHostAuto();
   } catch (const std::exception& e) {

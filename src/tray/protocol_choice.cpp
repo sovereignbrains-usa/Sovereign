@@ -342,6 +342,109 @@ std::string NoteWithoutTitle(std::string_view name, std::string_view title) {
   return std::string(name.substr(from));
 }
 
+namespace {
+
+// What a name says of its server, by its words.
+struct NameSays {
+  bool protocol = false;  // which protocol it is
+  bool more = false;      // something the title and the port don't
+};
+
+NameSays WhatNameSays(std::string_view name, const ServerTitle& title, std::string_view port) {
+  // Words that go with a protocol but don't name one: "Германия TCP" still needs it said.
+  static constexpr std::string_view kNotOne[] = {"vision", "tls",  "ws",   "grpc",  "ech", "tcp",
+                                                 "udp",    "quic", "http", "https", "hop"};
+  static constexpr std::string_view kPortWords[] = {"порт", "порты", "port", "ports"};
+  const auto among = [](const auto& list, std::string_view word) {
+    return std::find(std::begin(list), std::end(list), word) != std::end(list);
+  };
+  const std::string full = Letters(title.title);
+  NameSays says;
+  std::string word;
+  std::string run;  // the protocol's words so far: "hysteria", then "2" reads on with it
+  const auto endWord = [&] {
+    if (word.empty()) {
+      return;
+    }
+    const bool digits =
+        std::all_of(word.begin(), word.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
+    if (IsProtocolWord(word)) {
+      says.protocol = says.protocol || !among(kNotOne, word);
+      run += word;
+    } else if (digits && !run.empty() && full.find(run + word) != std::string::npos) {
+      run += word;
+    } else if (digits) {
+      // A number is the port's only if it is the port: "REALITY 2" is another REALITY.
+      const auto digitAt = [&](std::size_t i) {
+        return i < port.size() && std::isdigit(static_cast<unsigned char>(port[i])) != 0;
+      };
+      bool ofPort = false;
+      for (std::size_t at = port.find(word); at != std::string_view::npos; at = port.find(word, at + 1)) {
+        ofPort = ofPort || ((at == 0 || !digitAt(at - 1)) && !digitAt(at + word.size()));
+      }
+      says.more = says.more || !ofPort;
+    } else {
+      says.more = says.more || !among(kPortWords, word);
+    }
+    word.clear();
+  };
+  for (std::size_t i = 0; i < name.size();) {
+    const auto u = static_cast<unsigned char>(name[i]);
+    const std::size_t length = u < 0x80 ? 1 : u >= 0xF0 ? 4 : u >= 0xE0 ? 3 : 2;
+    const std::string_view point = name.substr(i, length);
+    i += length;
+    if (u >= 0xF0) {  // a flag, an emoji
+      endWord();
+      says.more = true;
+    } else if (u < 0x80 ? std::isalnum(u) == 0
+                        : point == "\xC2\xA0" || point == "\xC2\xB7" || point == "\xE2\x80\xA2" ||
+                              point == "\xE2\x80\x93" || point == "\xE2\x80\x94") {
+      endWord();
+    } else {
+      for (const char c : point) {
+        word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+    }
+  }
+  endWord();
+  return says;
+}
+
+}  // namespace
+
+std::vector<ServerLine> ServerLines(const std::vector<NamedServer>& servers,
+                                    const std::map<std::string, ServerTitle>& titles) {
+  std::vector<ServerLine> lines;
+  std::map<std::pair<std::string, std::string>, int> alike;
+  for (const NamedServer& server : servers) {
+    ServerLine line{.name = server.tag, .detail = server.label};
+    if (const auto it = titles.find(server.tag); it != titles.end()) {
+      const ServerTitle& title = it->second;
+      const std::string port = !title.ports.empty() ? title.ports
+                               : title.port > 0     ? std::to_string(title.port)
+                                                    : std::string();
+      const NameSays says = WhatNameSays(server.tag, title, port);
+      if (says.protocol && !port.empty()) {
+        line.detail = (title.udp ? "UDP\xC2\xA0" : "TCP\xC2\xA0") + port;
+        if (const auto through = server.label.find(" · через "); through != std::string::npos) {
+          line.detail += server.label.substr(through);  // a server behind another one: said nowhere else
+        }
+        if (!says.more) {
+          line.name = title.title;
+        }
+      }
+    }
+    ++alike[{line.name, line.detail}];
+    lines.push_back(std::move(line));
+  }
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (alike[{lines[i].name, lines[i].detail}] > 1) {
+      lines[i].name = servers[i].tag;
+    }
+  }
+  return lines;
+}
+
 std::map<std::string, ServerTitle> ServerTitles(std::string_view config) {
   std::map<std::string, ServerTitle> titles;
   const Json c = Json::parse(config, nullptr, /*allow_exceptions=*/false);
@@ -349,6 +452,7 @@ std::map<std::string, ServerTitle> ServerTitles(std::string_view config) {
     return titles;
   }
   std::map<std::string, std::string> types;  // tag -> type, to see what a "detour" goes through
+  std::map<std::string, int> ports;          // and the port it's on
   for (const char* list : {"outbounds", "endpoints"}) {
     if (!c.contains(list) || !c[list].is_array()) {
       continue;
@@ -356,6 +460,7 @@ std::map<std::string, ServerTitle> ServerTitles(std::string_view config) {
     for (const Json& o : c[list]) {
       if (const auto tag = o.is_object() ? Field<std::string>(o, "tag", {}) : std::string(); !tag.empty()) {
         types[tag] = Field<std::string>(o, "type", {});
+        ports[tag] = Port(Field<std::int64_t>(o, "server_port", 0));
       }
     }
   }
@@ -370,6 +475,9 @@ std::map<std::string, ServerTitle> ServerTitles(std::string_view config) {
       }
       const auto via = types.find(Field<std::string>(o, "detour", {}));
       if (auto title = TitleOf(o, via != types.end() ? std::string_view(via->second) : std::string_view())) {
+        if (title->port == 0 && title->ports.empty() && via != types.end() && via->second == "shadowtls") {
+          title->port = ports[via->first];  // the pair is one server, on its outer link's port
+        }
         titles[tag] = std::move(*title);
       }
     }

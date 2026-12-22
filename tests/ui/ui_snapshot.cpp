@@ -159,14 +159,17 @@ sovereign::tray::UiProfile OwnServerSample() {
   own.name = L"Мой VPS";
   own.ownHost = L"203.0.113.7";
   own.own = OwnFlowAt(sovereign::tray::OwnStage::Idle, false, false);
-  own.detail = L"203.0.113.7 · 3 сервера";
+  own.detail = L"203.0.113.7 · 6 серверов";
   own.paidTill = L"01.12.2026";
   own.daysLeft = 19;
   own.paidByHand = true;
-  own.serverCount = 3;
-  own.servers = {UiServer{L"Hysteria2 · Мой VPS", L"Hysteria2 · salamander", true},
-                 UiServer{L"REALITY · Мой VPS", L"VLESS · REALITY", true},
-                 UiServer{L"AnyTLS · Мой VPS", L"AnyTLS · REALITY", true}};
+  own.serverCount = 6;
+  own.servers = {UiServer{L"AnyTLS + REALITY", L"TCP\u00A0443", true, L"AnyTLS-REALITY"},
+                 UiServer{L"AnyTLS + REALITY", L"TCP\u00A02053", true, L"AnyTLS-REALITY · порт 2053"},
+                 UiServer{L"Hysteria 2", L"UDP\u00A0443", true, L"Hysteria2"},
+                 UiServer{L"Hysteria 2", L"UDP\u00A020000–20100", true, L"Hysteria2 · порты 20000-20100"},
+                 UiServer{L"VLESS + Vision + REALITY", L"TCP\u00A0443", true, L"REALITY"},
+                 UiServer{L"VLESS + Vision + REALITY", L"TCP\u00A02053", true, L"REALITY · порт 2053"}};
   return own;
 }
 
@@ -256,9 +259,9 @@ UiContent SampleContent() {
   packetlab.support = true;
   packetlab.updated = L"сегодня в 19:20";
   packetlab.period = L"каждые 12 ч";
-  packetlab.servers = {UiServer{L"AnyTLS · Нидерланды", L"AnyTLS · REALITY", true},
-                       UiServer{L"AnyTLS · Финляндия", L"AnyTLS", true},
-                       UiServer{L"REALITY · Германия", L"VLESS · REALITY", false}};
+  packetlab.servers = {UiServer{L"AnyTLS · Нидерланды", L"TCP\u00A0443", true},
+                       UiServer{L"AnyTLS · Финляндия", L"TCP\u00A02053", true},
+                       UiServer{L"REALITY · Германия", L"TCP\u00A0443", false}};
   sovereign::tray::UiProfile keys;
   keys.id = "p2";
   keys.name = L"NL-1 и ещё 2";

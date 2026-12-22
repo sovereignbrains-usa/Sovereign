@@ -100,4 +100,25 @@ bool NameIsTitle(std::string_view name, std::string_view title);
 // is as it is. Empty: nothing but them.
 std::string NoteWithoutTitle(std::string_view name, std::string_view title);
 
+// A server's row on its configuration's page: each thing said once
+// (22.12.2026, his screenshot: "AnyTLS-REALITY · порт 2053 | AnyTLS · REALITY").
+// - a name of the protocol and its port alone: the title, and the port beside
+//   it - "AnyTLS + REALITY | TCP 2053", as the servers page says them;
+// - a name with the protocol and words of its own ("NL-Naive", "AnyTLS ·
+//   Нидерланды", "REALITY 2"): as it is, the port beside it;
+// - any other ("Германия"): as it is, the protocol beside it - `label`.
+// One behind another server says so after the port, as `label` does.
+// Two rows that would read the same keep their names. `titles`: the
+// configuration's own (ServerTitles); a server without one is by its label.
+struct ServerLine {
+  std::string name;
+  std::string detail;
+};
+struct NamedServer {
+  std::string tag;
+  std::string label;  // combine.h ServerInfo's
+};
+std::vector<ServerLine> ServerLines(const std::vector<NamedServer>& servers,
+                                    const std::map<std::string, ServerTitle>& titles);
+
 }  // namespace sovereign::tray

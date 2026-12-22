@@ -5567,8 +5567,8 @@ class Painter {
       }
     }
 
-    // Its servers: a switch each. The protocol by the name where that fits for every one of them, else
-    // under each name: one height down the card.
+    // Its servers: a switch each. The port or the protocol (ServerLines) by the name where that fits for
+    // every one of them, else under each name: one height down the card.
     const auto off = std::count_if(p.servers.begin(), p.servers.end(), [](const UiServer& s) { return !s.enabled; });
     y = Heading(l,
                 off > 0 ? std::format(L"Серверы: {}, выключено {}", p.servers.size(), off)
@@ -5594,6 +5594,9 @@ class Painter {
       server.sub = static_cast<int>(i);
       server.detail = p.servers[i].label;
       server.checked = p.servers[i].enabled;
+      if (!p.servers[i].tag.empty() && p.servers[i].tag != p.servers[i].name) {
+        server.tip = L"В конфиге: " + p.servers[i].tag;
+      }
       l.items.push_back(std::move(server));
       y += rowHeight;
     }
@@ -10054,6 +10057,12 @@ struct MainWindow::Impl {
       case Kind::Switch:  // a server on its configuration's page
         if (item.command != UiCommand::ToggleServer) {
           return;
+        }
+        // The config's name for it, where the row says the protocol instead.
+        if (at(content.profiles, item.index) &&
+            at(content.profiles[static_cast<std::size_t>(item.index)].servers, item.sub)) {
+          const UiServer& server = content.profiles[static_cast<std::size_t>(item.index)].servers[static_cast<std::size_t>(item.sub)];
+          name = server.tag.empty() ? server.name : server.tag;
         }
         add(kMenuCopyName, L"Копировать имя");
         break;

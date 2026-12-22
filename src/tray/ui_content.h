@@ -127,9 +127,11 @@ struct UiLanHost {
 
 // A server of a configuration, as its page lists it.
 struct UiServer {
-  std::wstring name;   // its tag
-  std::wstring label;  // "VLESS · REALITY"
+  // protocol_choice.h ServerLines: "AnyTLS + REALITY" and "TCP 443", or "Германия" and "VLESS · REALITY".
+  std::wstring name;
+  std::wstring label;
   bool enabled = true;
+  std::wstring tag{};  // its name in the config: what a right click copies, a tip where the row says it otherwise
 };
 
 // "Свой сервер" on its page (own_flow.h ScreenOf): a row - a dot, a title, a line under it, a value.

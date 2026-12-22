@@ -208,7 +208,6 @@ constexpr const wchar_t* kGlyphLock = L"\xE72E";  // a password typed in (Intera
 constexpr const wchar_t* kGlyphQrCode = L"\xED14";
 constexpr const wchar_t* kGlyphRename = L"\xE8AC";
 constexpr const wchar_t* kGlyphClock = L"\xE917";
-constexpr const wchar_t* kGlyphRoute = L"\xE8F0";
 constexpr const wchar_t* kGlyphShield = L"\xEA18";
 constexpr const wchar_t* kGlyphLightning = L"\xE945";   // auto: the fastest server by itself
 constexpr const wchar_t* kGlyphDiagnostic = L"\xE9D9";  // the measurements in full
@@ -1155,7 +1154,7 @@ UiPage BackOf(UiPage page, UiPage logFrom = UiPage::Overview) {
     case UiPage::Config:  // the configuration it's the text of
     case UiPage::Share: return UiPage::Profile;  // ...whose server it hands on
     case UiPage::Logs: return logFrom;  // the board's "ещё N" opened it: back to the board, not round by the overview
-    default: return UiPage::Overview;  // the routing and the log too: the title bar's keys open them
+    default: return UiPage::Overview;  // the settings and the log too: the title bar's keys open them
   }
 }
 
@@ -1433,7 +1432,6 @@ class Painter {
       case UiPage::Logs: y = Logs(l, c, logState, x0, x1, y, height); break;
       case UiPage::Settings: y = Settings(l, c, x0, x1, y); break;
       case UiPage::Profile: y = ProfilePage(l, c, profile, x0, x1, y, nameWhole); break;
-      case UiPage::Routing: y = Routing(l, c, x0, x1, y); break;
       case UiPage::Config: y = ConfigPage(l, c, profile, config, x0, x1, y, height); break;
       case UiPage::Share: y = SharePage(l, c, profile, x0, x1, y); break;
     }
@@ -2453,15 +2451,6 @@ class Painter {
         }
         return {found->name, {}, static_cast<int>(found - c.profiles.begin())};
       }
-      case UiPage::Routing:
-        return {L"Маршруты",
-                L"Куда идёт трафик. Решает Sovereign: из подписок берутся только серверы, их правила и DNS не "
-                L"используются.\n\nРежим наверху — куда идёт всё, о чём списки молчат. Списки ниже — то, что идёт "
-                L"иначе: через VPN, напрямую, через WARP или никуда. У каждого режима свои списки: при смене они "
-                L"не теряются.\n\nЕсли сайт есть в двух списках, срабатывает более точный: сначала сайты, вписанные тобой, "
-                L"потом фильтры (реклама, трекеры и прочее — они в «Настройках»), потом сервисы (Яндекс, YouTube…), "
-                L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи "
-                L"на сайт или программу — подсветится её путь. Нажми — перенести или убрать."};
       case UiPage::Logs: return {L"Журнал", {}};
       case UiPage::Config: {
         // No "?": its tip would fall under the text's window; the line under the text says it instead.
@@ -2868,7 +2857,7 @@ class Painter {
         if (live && c.blockedByFilters > 0) {
           text += L" — " + Grouped(c.blockedByFilters) + L" с подключения";
         }
-        const std::wstring go = L"Настройки";
+        const std::wstring go = L"Фильтры";
         const float goWidth = std::ceil(TextWidth(go, trailing_.get())) + 2;
         const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
         const float ly = foot + 6;
@@ -2884,7 +2873,7 @@ class Painter {
         Item link = Make(Kind::Link, {at.x, at.y, at.x + goWidth, at.y + 22}, go);
         link.action = ItemAction::OpenStop;
         link.index = static_cast<int>(UiStop::Filters);
-        link.tip = L"Фильтры в «Настройках»: включить и выключить, что пропущено мимо них";
+        link.tip = L"Остановка «Фильтры» на дороге: включить и выключить, что пропущено мимо них";
         l.items.push_back(std::move(link));
         foot = at.y + 22;
       }
@@ -2986,7 +2975,7 @@ class Painter {
   // Our own title bar (the system's is gone - Impl's WM_NCCALCSIZE): the
   // name on the left, the report and a new version by it; on the right the
   // cross, hiding the window to the tray, and where they belong: on the main
-  // screen the routing, the log and the settings; on the configurations' list adding one (the
+  // screen the log and the settings; on the configurations' list adding one (the
   // clipboard, a QR code, a file) - the main screen has it on its
   // subscription card. Inside the settings they were in the way (he asked
   // them gone, 16.10.2026). A new version found, its key on every page (it
@@ -3016,8 +3005,8 @@ class Painter {
     hide.action = ItemAction::Hide;
     hide.tip = L"Убрать окно в трей. VPN работает дальше";
     right -= 40;
-    // The keys between them a step closer (36): on the main screen five of
-    // them, the name, the report and a new version's pill fit into 360.
+    // The keys between them a step closer (36): on the main screen they,
+    // the name, the report and a new version's pill fit into 360.
     constexpr float kKey = 36;
     std::vector<Item> keys;
     const auto page_key = [&](const wchar_t* text, const wchar_t* glyph, UiPage to, const wchar_t* tip) {
@@ -3031,23 +3020,11 @@ class Painter {
     // On the main screen what is opened now and then a click away (the
     // wrench's menu of 17.10 gone, 30.10.2026, his: "журнал и маршруты рядом
     // с шестиренкой"). The log moved to the left, by the report (18.11.2026, his: "журнал на лево"): both
-    // are about what went wrong.
+    // are about what went wrong. The routing went into the settings, the last stop of their road (22.12.2026,
+    // his: "маршруты в настройки можно перенести опять теперь они вписаться хорошо должны").
     if (page == UiPage::Overview) {
-      page_key(L"Настройки", kGlyphSettings, UiPage::Settings, L"Настройки: Kill switch, автозапуск, локальная сеть, фильтры");
-      page_key(L"Маршруты", kGlyphRoute, UiPage::Routing, L"Маршруты: что идёт через VPN, а что напрямую");
-    }
-    // The routing board: the scheme alone, or with what goes each way just now and the blocked counts
-    // (15.11.2026, his: "может 2 режима сделать тут подробный и обычный"). The Servers' "подробные
-    // замеры" key's way: one key by the cross, lit while the detail is on. Its glyph the scheme in small
-    // (20.11.2026, his "1"), the traffic running on it while it's on; the pulse it had was the Servers'.
-    if (page == UiPage::Routing) {
-      Item details = chrome(CommandItem(Kind::IconButton, {right - kKey, 0, right, kCaption}, L"Подробно",
-                                        kGlyphScheme, UiCommand::ToggleRouteDetails));
-      details.checked = c.routeDetailed;
-      details.tip = c.routeDetailed ? L"Скрыть, что идёт сейчас"
-                                    : L"Показать, что идёт сейчас: сайты по каждому пути и счётчики блока";
-      keys.push_back(std::move(details));
-      right -= kKey;
+      page_key(L"Настройки", kGlyphSettings, UiPage::Settings,
+               L"Настройки: маршруты, фильтры, Kill switch, локальная сеть, обновления");
     }
     // The configurations' ways to add are their tabs' own keys, words beside the icons (12.11.2026:
     // three bare icons in the title said nothing), not the title's.
@@ -5672,7 +5649,35 @@ class Painter {
     return y + h;
   }
 
-  // Where traffic goes (routing.h): the metro scheme (Board), the lists' state under it, the listed
+  // Where traffic goes, on the settings' last stop (a page of its own till 22.12.2026): its name with the
+  // "?", "Подробно" on the right, then the scheme - on the page itself, not on a card: the road above goes on
+  // as its branches.
+  float Routes(Layout& l, const UiContent& c, float x0, float x1, float y) const {
+    // The scheme alone, or with what goes each way just now and the blocked counts (15.11.2026, his:
+    // "может 2 режима сделать тут подробный и обычный"): a title bar's key in its look, lit while the detail
+    // is on. Its glyph the scheme in small (20.11.2026, his "1"), the traffic running on it while it's on.
+    constexpr float kKey = 36;
+    const float bottom = Heading(
+        l, L"Маршруты", x0, x1 - kKey, y,
+        L"Куда идёт трафик. Решает Sovereign: из подписок берутся только серверы, их правила и DNS не "
+        L"используются.\n\nРежим наверху — куда идёт всё, о чём списки молчат. Списки ниже — то, что идёт "
+        L"иначе: через VPN, напрямую, через WARP или никуда. У каждого режима свои списки: при смене они "
+        L"не теряются.\n\nЕсли сайт есть в двух списках, срабатывает более точный: сначала сайты, вписанные тобой, "
+        L"потом фильтры (реклама, трекеры и прочее — они на остановке «Фильтры»), потом сервисы (Яндекс, YouTube…), "
+        L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи "
+        L"на сайт или программу — подсветится её путь. Нажми — перенести или убрать.");
+    // Its pill (32 of the 36) ends on the scheme's right edge.
+    Item details = CommandItem(Kind::IconButton, {x1 + 2 - kKey, y, x1 + 2, y + 28}, L"Подробно", kGlyphScheme,
+                               UiCommand::ToggleRouteDetails);
+    details.chrome = true;
+    details.checked = c.routeDetailed;
+    details.tip = c.routeDetailed ? L"Скрыть, что идёт сейчас"
+                                  : L"Показать, что идёт сейчас: сайты по каждому пути и счётчики блока";
+    l.items.push_back(std::move(details));
+    return Routing(l, c, x0, x1, bottom);
+  }
+
+  // Routes' body: the metro scheme (Board), the lists' state under it, the listed
   // programs' mode. The route check is a line under the
   // lists again since the checks' page went (11.11.2026): one compact row, its "Проверить" the
   // only key (03.11.2026, his: "ни разу не пригодилась кнопка" - the tiles' one went).
@@ -6100,10 +6105,6 @@ class Painter {
   // What the page offers for a failed check (UiCheck::Fix). The kill switch
   // already on, a leak is the connection's: it's restarted.
   static FixAction FixWay(UiCheck::Fix fix, const UiContent& c) {
-    const auto page = [](const wchar_t* label, UiPage to) {
-      return FixAction{
-          .label = label, .action = ItemAction::Page, .command = {}, .index = static_cast<int>(to), .titles = {}};
-    };
     const auto stop = [](const wchar_t* label, UiStop to) {
       return FixAction{
           .label = label, .action = ItemAction::OpenStop, .command = {}, .index = static_cast<int>(to), .titles = {}};
@@ -6122,7 +6123,7 @@ class Painter {
                      .titles = {}};
         }
         return reconnect();
-      case UiCheck::Fix::Routing: return page(L"открыть маршруты", UiPage::Routing);
+      case UiCheck::Fix::Routing: return stop(L"открыть маршруты", UiStop::Internet);
       case UiCheck::Fix::Dns: return stop(L"сменить DNS", UiStop::Dns);
       case UiCheck::Fix::LocalNetwork: return stop(L"открыть настройки локальной сети", UiStop::Network);
       case UiCheck::Fix::Reconnect:
@@ -6574,7 +6575,7 @@ class Painter {
       action(s.only ? std::wstring(L"Все записи") : std::wstring(L"Только такие"), nullptr, ItemAction::LogOnly,
              s.only ? L"Снова все записи" : L"Только такие записи, каждая отдельно: когда и с чем");
       if (s.site) {
-        action(L"Направить…", nullptr, ItemAction::LogSite, L"Этот сайт напрямую, через VPN или в блок: правило на «Маршрутах»");
+        action(L"Направить…", nullptr, ItemAction::LogSite, L"Этот сайт напрямую, через VPN или в блок: правило ляжет в «Настройки» → «Интернет»");
       }
       if (s.server) {
         action(L"Показать сервер", nullptr, ItemAction::LogServer, L"Открыть страницу серверов");
@@ -6796,12 +6797,12 @@ class Painter {
                                                                                   : 0,
          L"Sovereign на этом компьютере: версия и обновления, автозапуск, папка данных"},
         {UiStop::Network, L"Сеть",
-         !c.lanClosed ? Words{L"открыта"} : connected ? Words{L"закрыта"} : Words{L"ждёт VPN"},
+         !c.lanClosed ? Words{L"открыта"} : connected ? Words{L"закрыта"} : Words{L"ждёт VPN", L"ждёт"},
          NetworkTrouble(c) ? 2 : 0,
          L"Локальная сеть: кто рядом может подключиться к этому компьютеру"},
         {UiStop::Filters, L"Фильтры",
          !FiltersOn(r)         ? Words{L"выключены", L"выкл."}
-         : !connected          ? Words{L"ждут VPN"}
+         : !connected          ? Words{L"ждут VPN", L"ждут"}
          : c.blockedTotal == 0 ? Words{L"включены", L"вкл."}
                                : Words{L"закрыто " + Grouped(c.blockedTotal), Grouped(c.blockedTotal)},
          0, L"Реклама, трекеры, окна cookie, опасные сайты: что отсеивается по пути"},
@@ -6809,18 +6810,18 @@ class Painter {
          L"У кого спрашиваются адреса сайтов; QUIC и IPv6"},
         {UiStop::Drop, L"Обрыв",
          c.lockedOut                                   ? Words{L"закрыл"}
-         : !c.killSwitch                               ? Words{L"пропустит"}
+         : !c.killSwitch                               ? Words{L"пропустит", L"выкл."}
          : !c.killSwitchError.empty()                  ? Words{L"не включился", L"сбой"}
          : connected || c.killSwitchActive             ? Words{L"закроет"}
-                                                       : Words{L"ждёт VPN"},
+                                                       : Words{L"ждёт VPN", L"ждёт"},
          c.lockedOut ? 3 : (c.killSwitch && !c.killSwitchError.empty()) || (connected && !c.killSwitch) ? 2 : 0,
          L"Kill switch: что будет с интернетом, если VPN оборвётся"},
         {UiStop::Internet, L"Интернет",
          c.lockedOut                ? Words{L"закрыт"}
-         : !connected               ? Words{L"напрямую"}
+         : !connected               ? Words{L"напрямую", L"мимо"}
          : r.smart                  ? Words{L"VPN и напрямую", L"по-разному", L"VPN"}
                                     : Words{L"через VPN", L"VPN"},
-         leaking ? 2 : 0, L"Каким путём сайты и программы выходят в интернет"},
+         leaking ? 2 : 0, L"Маршруты: какие сайты и программы идут через VPN, а какие напрямую"},
     }};
     const float cell = (x1 - x0) / static_cast<float>(kUiStops);
     const auto fits = [&](int step) {
@@ -6842,7 +6843,7 @@ class Painter {
       Item stop = Make(Kind::Stop, {left, y, right, y + height},
                        TextWidth(s.name, StopName(step)) <= right - left ? s.name : std::wstring(L"ПК"));
       const auto state = std::ranges::find_if(
-          s.states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 4; });
+          s.states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 8; });
       stop.detail = state != s.states.end() ? *state : s.states.back();
       stop.action = ItemAction::PickStop;
       stop.index = static_cast<int>(s.stop);
@@ -7257,7 +7258,7 @@ class Painter {
                    L"нажми имя, и оно пойдёт дальше, или «Пропустить последние» — покажет, что закрыто за "
                    L"последние 2 минуты: пропусти одно или всё сразу. Закрыты «Российские сайты» — их имена "
                    L"там же, отдельной строкой: пойдут напрямую.\n\nЧто пропущено — в «Не закрывать»: нажми "
-                   L"имя, и оно снова закроется.\n\nСвои сайты и программы закрывают в «Маршрутах», в «Блоке».");
+                   L"имя, и оно снова закроется.\n\nСвои сайты и программы закрывают на остановке «Интернет», в «Блоке».");
       if (counting) {
         Item count = CommandItem(Kind::Readout, {x1 - 20 - kReadoutWidth, headTop + 6, x1 - 20, headTop + 48},
                                  Grouped(c.blockedTotal), nullptr, UiCommand::BlockedMenu);
@@ -7431,24 +7432,9 @@ class Painter {
       y = close(card, DnsRows(l, c, x0, x1, foot(at)));
     }
 
-    // Where the road ends: how the traffic gets out, and the page where that's set.
+    // Where the road ends: which way each site and program gets out.
     if (picked == UiStop::Internet) {
-      const std::size_t card = open(y);
-      const std::size_t at =
-          head(y, L"Интернет",
-               c.lockedOut         ? L"Закрыт, пока VPN не подключится: так велит Kill switch"
-               : !connected        ? L"VPN не подключён: всё идёт напрямую, сайты видят твой адрес"
-               : c.routing.smart ? L"Заблокированное идёт через VPN, остальное напрямую"
-                                   : L"Всё идёт через VPN, кроме того, что ты отправил другим путём",
-               0, 0);
-      const float top = foot(at);
-      line(top);
-      Item ways = Make(Kind::ValueRow, row(top), L"Маршруты");
-      ways.detail = L"что идёт каким путём";
-      ways.action = ItemAction::Page;
-      ways.index = static_cast<int>(UiPage::Routing);
-      ways.tip = L"Открыть «Маршруты»: какие сайты и программы идут через VPN, а какие напрямую";
-      y = close(card, top + kSettingsRow + put(std::move(ways)));
+      y = Routes(l, c, x0, x1, y) + kSettingsGap;
     }
 
     // The app: its version and the sing-box inside, whether there's newer; how it starts and updates,
@@ -9081,13 +9067,6 @@ class Painter {
       line(-2.5f, -2.5f, 2.5f, -2.5f);
       line(-2.5f, 0.5f, 2.5f, 0.5f);
       line(-2.5f, 3.5f, 0.5f, 3.5f);
-    } else if (glyph == kGlyphRoute) {
-      // A way from one point to another: a step up, with a ring at its start and a dot at its end.
-      ring(-5, 5, 1.8f, 1.8f);
-      line(-5, 3.2f, -5, -0.5f);
-      line(-5, -0.5f, 5, -0.5f);
-      line(5, -0.5f, 5, -3.2f);
-      k.t->FillEllipse(D2D1::Ellipse({cx + 5, cy - 5}, 1.8f, 1.8f), k.Color(ink));
     } else if (glyph == kGlyphReport) {
       // A speech bubble with a "!" in it: to say what's wrong (11.11.2026 - the bug read as "debug", not as
       // "tell us"). Its body a rounded rectangle, the tail down left, one figure.
@@ -9699,9 +9678,12 @@ struct MainWindow::Impl {
     KickVitrine();
   }
 
+  // The routing scheme is on the page: the settings' last stop open.
+  bool RoutesShown() const { return page == UiPage::Settings && stop == UiStop::Internet; }
+
   // The routing scheme's traffic runs while it's shown in full ("Подробно") on screen, animations on, the VPN on.
   bool Flowing() const {
-    return Motion() && page == UiPage::Routing && content.routeDetailed && content.on && hwnd != nullptr &&
+    return Motion() && RoutesShown() && content.routeDetailed && content.on && hwnd != nullptr &&
            IsWindowVisible(hwnd) != FALSE && IsIconic(hwnd) == FALSE;
   }
   void KickFlow() {
@@ -10180,7 +10162,7 @@ struct MainWindow::Impl {
                   : log.route == LogRoute::Block ? L"заблокированные сайты"
                   : log.route == LogRoute::Warp  ? L"сайты через WARP"
                                                  : L"";
-    if (page == UiPage::Routing) {
+    if (RoutesShown()) {
       NoteRouteNow();
     }
     if (const int line = log.Pin(); line >= 0) {
@@ -10256,7 +10238,7 @@ struct MainWindow::Impl {
                            (question && layout.items[static_cast<std::size_t>(in.focus)].action != ItemAction::Answer)))) {
       in.focus = -1;
     }
-    KickFlow();  // the scheme's traffic on the routing page in full, or stopped
+    KickFlow();  // the routing scheme's traffic in full, or stopped
     PlaceCode();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
@@ -10685,6 +10667,9 @@ struct MainWindow::Impl {
     }
     if (p != page) {
       if (page == UiPage::Logs) {
+        if (p == UiPage::Settings && logFrom == UiPage::Settings) {
+          SetStop(UiStop::Internet, true);  // back to the board it was opened from
+        }
         logFrom = UiPage::Overview;  // left; the next way in is the board's "ещё N" only if it says so
       }
       if (page == UiPage::Share || p == UiPage::Share) {  // the code under its cover again, the first link
@@ -10719,6 +10704,18 @@ struct MainWindow::Impl {
     }
     StampContent();
     NoteFolds();
+  }
+
+  // The settings with this stop's card open, from any page - or from another stop's card, the road in sight again.
+  void GoStop(UiStop to) {
+    logFrom = UiPage::Overview;  // from the board's log too: to this stop, not back to the board
+    if (page != UiPage::Settings) {
+      SetStop(to, true);
+    } else if (to != stop) {
+      SetStop(to, false);
+      scroll = 0;
+    }
+    Go(UiPage::Settings);
   }
 
   void Activate(const Item& item) {
@@ -10776,7 +10773,7 @@ struct MainWindow::Impl {
         log.follow = true;
         log.Rebuild();
         ClampLog();
-        logFrom = page == UiPage::Routing ? UiPage::Routing : UiPage::Overview;
+        logFrom = page == UiPage::Settings ? UiPage::Settings : UiPage::Overview;
         Go(UiPage::Logs);
         return;
       case ItemAction::LogOnly: ToggleLogOnly(item.index == 1); return;
@@ -10838,16 +10835,7 @@ struct MainWindow::Impl {
         Relayout();
         return;
       }
-      case ItemAction::OpenStop: {
-        const auto to = static_cast<UiStop>(std::clamp(item.index, 0, kUiStops));
-        if (page != UiPage::Settings) {
-          SetStop(to, true);
-        } else if (to != stop) {
-          SetStop(to, false);
-        }
-        Go(UiPage::Settings);
-        return;
-      }
+      case ItemAction::OpenStop: GoStop(static_cast<UiStop>(std::clamp(item.index, 0, kUiStops))); return;
       case ItemAction::Command: break;
     }
     // "Поделиться" on a configuration's page: its links read (main.cpp), the page they'll be on opened.
@@ -11170,7 +11158,7 @@ struct MainWindow::Impl {
     const int bucket = static_cast<int>(command - kLogMenuWay);
     static constexpr std::array<const wchar_t*, 4> kNow = {L"напрямую", L"через VPN", L"в блоке", L"через WARP"};
     const std::wstring name = *site;  // (the command may rebuild the log)
-    logNote = std::format(L"Правило добавлено: {} теперь {} (на «Маршрутах»)", name,
+    logNote = std::format(L"Правило добавлено: {} теперь {} («Настройки» → «Интернет»)", name,
                           kNow.at(static_cast<std::size_t>(bucket)));
     logNoteLine = log.Pin();
     UiArgs args;
@@ -12760,14 +12748,18 @@ MainWindow::MainWindow(HINSTANCE instance, CommandHandler onCommand)
 
 MainWindow::~MainWindow() = default;
 
-void MainWindow::Show(UiPage page) {
+void MainWindow::Show(UiPlace place) {
   Impl& m = *impl_;
   if (!m.placed) {
     m.placed = true;
     m.Place();
   }
   const bool hidden = !IsVisible();
-  m.Go(page);
+  if (place.stop != UiStop::None) {
+    m.GoStop(place.stop);
+  } else {
+    m.Go(place.page);
+  }
   if (hidden) {
     m.Fit();  // the page measured anew: the log's new rows, another screen
   }

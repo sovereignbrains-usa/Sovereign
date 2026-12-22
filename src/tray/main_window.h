@@ -38,8 +38,8 @@ class MainWindow {
   MainWindow(MainWindow&&) = delete;
   MainWindow& operator=(MainWindow&&) = delete;
 
-  // Shows the window on `page` and brings it to the front.
-  void Show(UiPage page);
+  // Shows the window on `place` - a page, or a stop of the settings' road - and brings it to the front.
+  void Show(UiPlace place);
   // The same with the page of the configuration `id` (UiProfile::id).
   void ShowProfile(const std::string& id);
   void Hide();

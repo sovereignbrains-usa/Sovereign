@@ -827,8 +827,9 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(troubled, UiPage::Overview, logs, 400, 760, 96,
                                               dir + L"\\overview-trouble.png");
   });
-  // The routing: own, with rules; and a configuration's.
+  // The routing: the settings' Internet stop.
   variant([&](UiContent& routed) {
+    routed.settingsStop = UiStop::Internet;
     routed.routing.remoteDns = L"Cloudflare (DoH)";
     routed.routing.localDns = L"Cloudflare (DoH)";
     routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -847,44 +848,46 @@ int Snapshots(const std::wstring& dir) {
     routed.routing.board = SampleBoard();
     routed.routing.lists = L"Списки правил на месте, обновлены 01.10 14:00; обновляются раз в сутки.";
     // The plain view (one scheme) first, then the detailed one every snapshot below is of.
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 1000, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1240, 96,
                                               dir + L"\\routing-plain.png");
     routed.routeDetailed = true;
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 1400, 96, dir + L"\\routing.png");
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1640, 96, dir + L"\\routing.png");
     routed.routing.lists = L"Списки правил не скачались: сервер ответил 503. Пока работают зоны .ru/.рф/.su.";
     routed.routing.listsFailed = true;
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 1100, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1340, 96,
                                               dir + L"\\routing-lists-failed.png");
     // Nothing blocked by hand: the block is a quiet line, not a card.
     routed.routing.lists.clear();
     routed.routing.board = SampleBoard();
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 2; });
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
                                               dir + L"\\routing-block-empty.png");
     // His narrow window (350, 31.10.2026): WARP's note - a long server's name - on a line under the
     // name, not cut to "…".
     routed.routing.warpState = L"напрямую: через VPN не прошёл, пробуем «AnyTLS-Reality | Frankfurt №1»";
     routed.routing.warpTone = -1;
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
                                               dir + L"\\routing-narrow.png");
     // WARP off (in the JSON) with things on it (20.11.2026): an amber "выключен" and a key to turn it
     // on beside the name, its things quiet (their tips: they go as the rest does).
     routed.routing.warp = false;
     routed.routing.warpState = L"выключен";
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
                                               dir + L"\\routing-warp-off.png");
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
                                               dir + L"\\routing-warp-off-narrow.png");
     routed.routing.warp = true;
     routed.routing.warpState = L"напрямую: через VPN не прошёл, пробуем «AnyTLS-Reality | Frankfurt №1»";
     // The VPN off (20.11.2026): an amber line over the scheme and a key to turn it on, the lines faint,
     // the node an empty ring, nothing "сейчас:" and no counts though "Подробно" is on.
     routed.on = false;
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96,
+    routed.display = sovereign::tray::Display::Off;
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
                                               dir + L"\\routing-off.png");
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
                                               dir + L"\\routing-off-narrow.png");
     routed.on = true;
+    routed.display = sovereign::tray::Display::On;
     // "В обход блокировок" (the only one with «напрямую» since 0.6.19): its key on in the mode's switch,
     // the caption under it says so; the line's end says the blocked go through the VPN. Nothing named «Напрямую» is
     // hidden - it goes there without the race; the services the client sends through the VPN by
@@ -898,20 +901,20 @@ int Snapshots(const std::wstring& dir) {
                        std::vector<std::wstring>{L"github.com", L"rutracker.org"},
                        std::vector<std::wstring>{L"adservice.google.com", L"mc.yandex.ru"}, std::vector<std::wstring>{}};
     routed.routeNowMore = {7, 0, 12, 0};
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 1200, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1440, 96,
                                               dir + L"\\routing-smart.png");
     // Nothing named on the way the rest goes to: it is the line's end, a name and "всё
     // остальное", no list and no "+" (his: 'нижняя ветка не нужна').
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 0; });
     routed.routeNow = {};
     routed.routeNowMore = {};
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
                                               dir + L"\\routing-rest-bare.png");
     // What the client worked out itself: a line each under the board.
     routed.routing.learned = {L"linkedin.com — через VPN (молчание)", L"rutracker.org — через VPN (сброс соединения)",
                               L"адрес 5.9.10.11 — через VPN (обрыв после рукопожатия)"};
     routed.routing.learnedMore = 2;
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 1100, 96,
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1340, 96,
                                               dir + L"\\routing-smart-learned.png");
     routed.routing.learned.clear();
     routed.routing.learnedMore = 0;
@@ -924,11 +927,13 @@ int Snapshots(const std::wstring& dir) {
     checked.protectionMinutes = 12;
     sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Overview, logs, 400, 760, 96,
                                               dir + L"\\overview-leak.png");
-    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Routing, logs, 400, 1300, 96,
+    checked.settingsStop = UiStop::Internet;
+    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Settings, logs, 400, 1540, 96,
                                               dir + L"\\routing-checks.png");
     // Its address typed in, and the log's search: the whole well a plate of the box's colour, its ring whole.
-    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Routing, logs, 400, 1300, 96,
+    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Settings, logs, 400, 1540, 96,
                                               dir + L"\\routing-checks-typing.png", L"find:");
+    checked.settingsStop = UiStop::None;
     sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Logs, logs, 400, 620, 96,
                                               dir + L"\\logs-find-typing.png", L"find:");
     checked.checksRunning = true;
@@ -1039,6 +1044,9 @@ int Snapshots(const std::wstring& dir) {
     calm.settingsFold = 0.5f;
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-folding.png");
+    calm.settingsStop = UiStop::Internet;
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-folding-internet.png");
     calm.settingsFold = -1;
     calm.settingsStop = UiStop::None;
     calm.routing.smart = true;
@@ -1547,6 +1555,7 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(failed, UiPage::Overview, logs, 400, 620, 96, dir + L"\\failed-two.png");
   });
   variant([&](UiContent& routed) {
+    routed.settingsStop = UiStop::Internet;
     routed.routing.warp = true;
     routed.routing.warpRegistered = true;
     routed.routing.warpState = L"не отвечает";
@@ -1554,19 +1563,19 @@ int Snapshots(const std::wstring& dir) {
     routed.routing.board = SampleBoard();
     // A way's name pointed at: its paragraphs, its route lit and the others back; a chip: what it
     // does, its way lit.
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96, dir + L"\\tip-hint.png",
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96, dir + L"\\tip-hint.png",
                                               L"Через Cloudflare WARP");
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96, dir + L"\\tip-chip.png",
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96, dir + L"\\tip-chip.png",
                                               L"Steam — напрямую");
     // The rest's square "+" pointed at: in this mode an exception through the VPN.
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 400, 900, 96, dir + L"\\tip-rest-add.png",
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96, dir + L"\\tip-rest-add.png",
                                               L"Добавить исключение");
     // An empty way's "+" pointed at: its route lit (no tip of its own: its words say it).
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 2; });
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96, dir + L"\\hover-block.png",
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96, dir + L"\\hover-block.png",
                                               L"+ отрезать");
     // The same typed over: a rounded plate in the way's colour, the "+" gone under it.
-    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Routing, logs, 350, 900, 96, dir + L"\\edit-block.png",
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96, dir + L"\\edit-block.png",
                                               L"edit:+ отрезать");
   });
 
@@ -2350,6 +2359,7 @@ int LayoutTest(const std::wstring& dir) {
   routed.routing.warpRegistered = true;
   routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
   routed.routing.board = SampleBoard();
+  routed.settingsStop = UiStop::Internet;
   routed.routing.remoteDns = L"авто · Cloudflare";
   routed.routing.localDns = L"свой · dns.adguard-dns.com";
   // A question open over the overview (MainWindow::Ask), its title long enough to wrap.
@@ -2447,10 +2457,11 @@ int LayoutTest(const std::wstring& dir) {
   lanNarrow.blockedJustNow = 3;
   lanNarrow.blockedLately = {L"mobile.events.data.microsoft.com"};
   lanNarrow.settingsStop = UiStop::Network;
-  // The routing page with the VPN off: the amber line and its key over the scheme.
+  // The routing scheme with the VPN off: the amber line and its key over it.
   UiContent& routedOff = variants[16];
   routedOff = routed;
   routedOff.on = false;
+  routedOff.display = sovereign::tray::Display::Off;
   // His server's ways (HisBox): on Auto, one pinned, the VPN off.
   UiContent& box = variants[17];
   HisBox(box);
@@ -2522,8 +2533,8 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Logs, L"logs", &content},
                                       {UiPage::Settings, L"settings", &content},
                                       {UiPage::Profile, L"profile", &content},
-                                      {UiPage::Routing, L"routing", &routed},
-                                      {UiPage::Routing, L"routing-off", &routedOff},
+                                      {UiPage::Settings, L"routing", &routed},
+                                      {UiPage::Settings, L"routing-off", &routedOff},
                                       {UiPage::Overview, L"question", &asked},
                                       {UiPage::Profile, L"question-date", &dated},
                                       {UiPage::Subscription, L"relay-shared", &relayShared},

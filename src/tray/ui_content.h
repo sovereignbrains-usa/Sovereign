@@ -314,7 +314,7 @@ struct UiRouting {
 
 // A check's line (diagnostics.h): no page of its own since 11.11.2026 (his: "в этой вкладке нихуя толком не
 // останется") - the protection runs by itself and is said on the overview, where an address goes is the
-// routing page's, whether the computer is seen in the network the settings'.
+// routing's (the settings' Internet stop), whether the computer is seen in the network the Network stop's.
 struct UiCheck {
   enum class Status : std::uint8_t { NotRun, Running, Ok, Warn, Fail };
   // A failed one's way out (diagnostics.h CheckFix): the overview's banner offers it.
@@ -334,7 +334,7 @@ struct UiCheck {
 // UiContent::checks, always all four (main.cpp ContentFrom), by place.
 inline constexpr std::size_t kCheckExit = 0;      // what the internet sees: the overview
 inline constexpr std::size_t kCheckLeaks = 1;     // DNS, WebRTC, IPv6 as one: the overview
-inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт?": the routing page
+inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт?": under the routing scheme
 inline constexpr std::size_t kCheckExposure = 3;  // seen in the network: the settings
 
 // The date a calendar on a question's card holds (UiQuestion::calendar).
@@ -366,12 +366,12 @@ struct UiQuestion {
 
 // The window's pages: the overview, and the ones it opens (back with Esc).
 // Profile: one configuration's page, opened from the list on Subscription.
-// Routing: where traffic goes and DNS - the per-app list too. Config: a
+// Settings: the traffic's road, where it goes on its last stop (UiStop). Config: a
 // configuration's config.json, edited (MainWindow::EditConfig). Share: the
 // own server's links as QR codes, from its Profile page.
-enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Routing, Config, Share };
+enum class UiPage : std::uint8_t { Overview, Servers, Subscription, Logs, Settings, Profile, Config, Share };
 inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to Settings
-inline constexpr std::size_t kUiPages = 9;  // all of them
+inline constexpr std::size_t kUiPages = 8;  // all of them
 static_assert(static_cast<std::size_t>(UiPage::Share) + 1 == kUiPages);
 
 // The settings are the traffic's road (law.md, the road): its stops from this computer to the internet,
@@ -379,6 +379,15 @@ static_assert(static_cast<std::size_t>(UiPage::Share) + 1 == kUiPages);
 enum class UiStop : std::uint8_t { None, Computer, Network, Filters, Dns, Drop, Internet };
 inline constexpr int kUiStops = 6;  // without None
 static_assert(static_cast<int>(UiStop::Internet) == kUiStops);
+
+// Where a click elsewhere (a balloon) leads: a page, or a stop on the settings' road.
+struct UiPlace {
+  UiPage page = UiPage::Overview;
+  UiStop stop = UiStop::None;
+  constexpr UiPlace(UiPage to) : page(to) {}  // a page is a place: Show(UiPage::Logs)
+  constexpr explicit UiPlace(UiStop to) : page(UiPage::Settings), stop(to) {}
+};
+inline constexpr UiPlace kRoutesPlace{UiStop::Internet};  // which way each site and program goes
 
 // The window's size on a page, as the user set it by dragging its border, in DIPs of
 // the client area; 0: the page's own (MainWindow fits the window to the page - the
@@ -393,7 +402,7 @@ using UiPageSizes = std::array<UiPageSize, kUiPages>;
 
 // A page's name in tray.json's "pageSizes" (settings.h), and back; nullopt: no page.
 inline constexpr std::array<std::string_view, kUiPages> kUiPageNames = {
-    "overview", "servers", "subscription", "logs", "settings", "profile", "routing", "config", "share"};
+    "overview", "servers", "subscription", "logs", "settings", "profile", "config", "share"};
 inline std::optional<UiPage> UiPageNamed(std::string_view name) {
   for (std::size_t i = 0; i < kUiPages; ++i) {
     if (kUiPageNames[i] == name) {

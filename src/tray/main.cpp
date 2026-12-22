@@ -110,6 +110,7 @@ using sovereign::tray::FormatRate;
 using sovereign::tray::UiCommand;
 using sovereign::tray::UiContent;
 using sovereign::tray::UiPage;
+using sovereign::tray::UiPlace;
 using sovereign::tray::TraySettings;
 using sovereign::tray::TrayModel;
 
@@ -389,7 +390,7 @@ struct View {
   std::wstring noticeTitle;
   std::wstring noticeText;
   bool noticeIsError = false;
-  std::optional<UiPage> noticePage;  // what a click on the balloon opens
+  std::optional<UiPlace> noticePage;  // what a click on the balloon opens
   std::string noticeProfile;         // the configuration it's about: its page opened, if the window is
   AppsMode appsMode = AppsMode::Exclude;
   std::vector<std::string> apps;
@@ -1537,7 +1538,7 @@ class Worker {
       if (r.warpAccount || !sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
         return false;
       }
-      Notify(L"Sovereign: WARP не включился", Widen(std::string(kSealedWait)), true, UiPage::Routing);
+      Notify(L"Sovereign: WARP не включился", Widen(std::string(kSealedWait)), true, sovereign::tray::kRoutesPlace);
       return true;
     };
     const auto warpOn = [&] {
@@ -1547,7 +1548,7 @@ class Worker {
       if (!r.warpAccount) {
         auto account = RegisterWarp();
         if (!account) {
-          Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, UiPage::Routing);
+          Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, sovereign::tray::kRoutesPlace);
           return false;
         }
         r.warpAccount = std::move(*account);
@@ -1590,7 +1591,7 @@ class Worker {
           // The first time: a device of its own at Cloudflare.
           auto account = RegisterWarp();
           if (!account) {
-            Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, UiPage::Routing);
+            Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, sovereign::tray::kRoutesPlace);
             break;
           }
           r.warpAccount = std::move(*account);
@@ -1782,13 +1783,13 @@ class Worker {
           try {
             config = sovereign::tray::LoadConfig(*dir);
           } catch (const sovereign::tray::SealedLocked&) {
-            Notify(L"Sovereign: правила не взяты", Widen(std::string(kSealedWait)), true, UiPage::Routing);
+            Notify(L"Sovereign: правила не взяты", Widen(std::string(kSealedWait)), true, sovereign::tray::kRoutesPlace);
           }
           if (config) {
             const std::size_t before = r.rules.size();
             sovereign::tray::MergeRules(r.rules, sovereign::tray::ImportRules(*config));
             Notify(L"Sovereign: правила взяты", std::format(L"новых правил: {}", r.rules.size() - before), false,
-                   UiPage::Routing);
+                   sovereign::tray::kRoutesPlace);
           }
         }
         break;
@@ -1988,7 +1989,7 @@ class Worker {
   }
 
   // `profile`: the configuration it's about - with the window open, its page opened instead of the balloon.
-  void Notify(std::wstring title, std::wstring text, bool isError, std::optional<UiPage> page = std::nullopt,
+  void Notify(std::wstring title, std::wstring text, bool isError, std::optional<UiPlace> page = std::nullopt,
               std::string profile = {}) {
     ++noticeId_;
     noticeTitle_ = std::move(title);
@@ -3588,8 +3589,8 @@ class Worker {
     }
     warpDirect_ = true;  // the config changes: the model restarts the box
     Notify(L"Sovereign: WARP не проходит через VPN",
-           L"Ни один сервер не пропустил WARP - теперь он идёт напрямую. Вернуть: «Маршруты» → WARP.", false,
-           UiPage::Routing);
+           L"Ни один сервер не пропустил WARP - теперь он идёт напрямую. Вернуть: «Настройки» → «Интернет» → WARP.", false,
+           sovereign::tray::kRoutesPlace);
   }
 
   // The core's log says WARP stalls: checked at once, unless just checked.
@@ -3692,9 +3693,9 @@ class Worker {
     Notify(std::format(L"Sovereign: DNS {} не отвечает",
                        now == RoutingSettings::LocalDns::Custom ? Widen(settings_.routing.localDnsCustom)
                                                                 : Widen(std::string(sovereign::tray::LocalDnsName(now)))),
-           std::format(L"Переключился на {}. Выбор в «Маршрутах» не менялся.",
+           std::format(L"Переключился на {}. Выбор в «Настройках» не менялся.",
                        Widen(std::string(sovereign::tray::LocalDnsName(next)))),
-           false, UiPage::Routing);
+           false, sovereign::tray::kRoutesPlace);
   }
 
   void CollectLogs() {
@@ -4122,7 +4123,7 @@ class Worker {
   std::wstring noticeTitle_;
   std::wstring noticeText_;
   bool noticeIsError_ = false;
-  std::optional<UiPage> noticePage_;
+  std::optional<UiPlace> noticePage_;
   std::string noticeProfile_;
   std::optional<TrayModel::Clock::time_point> lastPathLookup_;
   std::optional<std::string> combined_;  // the configurations that are on, together, with the routing
@@ -6623,7 +6624,7 @@ UiContent ContentFrom(const View& v) {
 sovereign::tray::MainWindow* g_mainWindow = nullptr;
 std::string g_announcedUpdate;       // the version the balloon already told about
 std::string g_autoInstalled;         // the version installing unasked went for (UpdateMode::Install)
-std::optional<UiPage> g_balloonPage;  // what a click on the last balloon opens
+std::optional<UiPlace> g_balloonPage;  // what a click on the last balloon opens
 bool g_installerLaunched = false;
 unsigned g_lastNotice = 0;
 std::uint64_t g_logsShown = 0;  // Shared::logsAdded as of the main window's last log update
@@ -6667,10 +6668,10 @@ void UpdateWindows() {
   }
 }
 
-void ShowMainWindow(UiPage page) {
+void ShowMainWindow(UiPlace place) {
   if (g_mainWindow != nullptr) {
     g_mainWindow->Update(ContentFrom(CurrentView()));
-    g_mainWindow->Show(page);
+    g_mainWindow->Show(place);
   }
 }
 
@@ -7766,7 +7767,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       sovereign::tray::CheckResult now;
       now.status = sovereign::tray::CheckResult::Status::Ok;
       now.summary = checked.site + ": теперь " + Narrow(kWay.at(static_cast<std::size_t>(args.index)));
-      now.detail = "Правило добавлено на доске «Маршруты». Проверь ещё раз, чтобы увидеть, как сайт пошёл.";
+      now.detail = "Правило добавлено в «Маршруты». Проверь ещё раз, чтобы увидеть, как сайт пошёл.";
       auto& s = State();
       const std::scoped_lock lock(s.mutex);
       s.view.checks[static_cast<std::size_t>(CheckId::Route)] = std::move(now);

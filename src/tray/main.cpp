@@ -413,6 +413,7 @@ struct View {
   std::vector<sovereign::tray::SiteChecks> sites;  // per protocol: which sites open through it, once known
   std::vector<sovereign::tray::SpeedRun> speeds;   // per protocol: the user's speed run through it, if any
   sovereign::tray::SpeedRun directSpeed;           // ...and through the line itself, without the VPN
+  std::vector<sovereign::tray::WayTrace> traces;   // per protocol: where its road is cut, if the user asked
   std::optional<sovereign::tray::Delay> directDelay;  // the line itself in the latency round; nullopt: not in it
   bool hideExitIp = false;
   bool delaysDetailed = false;
@@ -558,6 +559,14 @@ std::wstring StatusLine(const View& v) {
   return {};
 }
 
+// A road to walk ("где режут?"): to which way, and by way of which working one to look at it from aside.
+struct TraceAsk {
+  std::string tag;
+  std::string via = {};      // empty: none works
+  bool viaSameHost = false;  // it ends on the same server
+  bool started = false;      // the core was asked
+};
+
 // Requests from the UI thread to the worker, and the view back.
 struct Shared {
   std::mutex mutex;
@@ -574,6 +583,7 @@ struct Shared {
   std::optional<RelayChange> pendingRelay;
   bool pendingUrlTest = false;
   std::optional<std::string> pendingSpeed;  // a way to run a speed test through ("замерить")
+  std::vector<TraceAsk> pendingTraces;      // ways to find where their roads are cut ("где режут?"), in order
   bool pendingToggleExitIp = false;
   bool pendingToggleDelayDetails = false;
   bool pendingToggleRouteDetails = false;
@@ -606,7 +616,7 @@ struct Shared {
     return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
+           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice;
   }
@@ -969,6 +979,7 @@ class Worker {
       std::optional<RelayChange> relay;
       bool urlTest = false;
       std::optional<std::string> speed;
+      std::vector<TraceAsk> traces;
       bool toggleExitIp = false;
       bool toggleDelayDetails = false;
       bool toggleRouteDetails = false;
@@ -1001,6 +1012,7 @@ class Worker {
         relay = std::exchange(shared.pendingRelay, std::nullopt);
         urlTest = std::exchange(shared.pendingUrlTest, false);
         speed = std::exchange(shared.pendingSpeed, std::nullopt);
+        traces = std::exchange(shared.pendingTraces, {});
         toggleExitIp = std::exchange(shared.pendingToggleExitIp, false);
         toggleDelayDetails = std::exchange(shared.pendingToggleDelayDetails, false);
         toggleRouteDetails = std::exchange(shared.pendingToggleRouteDetails, false);
@@ -1157,6 +1169,7 @@ class Worker {
       UpdateServerExits(stats);
       UpdateServerSites(stats);
       UpdateServerSpeeds(stats, speed);
+      UpdateTraces(stats, traces);
       if (toggleExitIp) {
         settings_.hideExitIp = !settings_.hideExitIp;
         Save();
@@ -3060,6 +3073,57 @@ class Worker {
     }
   }
 
+  // The roads the user asked about ("где режут?"): the core walks one at a time, the rest wait in
+  // `traceAsks_`, shown as going. A walk is asked for with "start" once and read without it after - its
+  // steps as they come. A new box or the VPN off drops what waits; what was found stays till a new box.
+  void UpdateTraces(const std::optional<sovereign::tray::Stats>& stats, const std::vector<TraceAsk>& asked) {
+    const bool running = stats && stats->running;
+    if (!running || stats->generation != tracesGeneration_) {
+      traceAsks_.clear();
+      if (running) {
+        tracesGeneration_ = stats->generation;
+        traces_.clear();
+      } else {
+        std::erase_if(traces_, [](const auto& entry) { return entry.second.pending; });
+        return;
+      }
+    }
+    for (const TraceAsk& ask : asked) {
+      if (std::ranges::find(traceAsks_, ask.tag, &TraceAsk::tag) == traceAsks_.end()) {
+        traceAsks_.push_back(ask);
+        traces_[ask.tag] = {};
+        traces_[ask.tag].pending = true;
+      }
+    }
+    if (traceAsks_.empty()) {
+      return;
+    }
+    TraceAsk& ask = traceAsks_.front();
+    nlohmann::json request{{"cmd", "box_trace"}, {"tag", ask.tag}, {"start", !ask.started}};
+    if (!ask.via.empty()) {
+      request["via"] = ask.via;
+    }
+    const auto response = sovereign::tray::RequestService(request.dump());
+    auto parsed = response ? sovereign::tray::ParseTraceResponse(*response) : std::nullopt;
+    if (parsed && parsed->error == "another run is going") {
+      return;  // an earlier one not over in the core yet: asked again at the next look
+    }
+    if (!parsed) {
+      parsed.emplace();
+      parsed->error = "the service did not answer";
+    }
+    ask.started = true;
+    parsed->viaSameHost = ask.viaSameHost;
+    const bool over = !parsed->pending;
+    if (over) {
+      parsed->at = std::time(nullptr);
+    }
+    traces_[ask.tag] = std::move(*parsed);
+    if (over) {
+      traceAsks_.pop_front();
+    }
+  }
+
   // The running box's selector switched to what it should be on (Wanted) -
   // after every start of a box too: sing-box starts it on what its cache
   // file kept, not necessarily what is wanted now.
@@ -3966,6 +4030,11 @@ class Worker {
         const auto it = serverSpeeds_.find(option);
         v.speeds.push_back(it == serverSpeeds_.end() ? sovereign::tray::SpeedRun{} : it->second);
       }
+      v.traces.clear();
+      for (const std::string& option : v.protocols) {
+        const auto it = traces_.find(option);
+        v.traces.push_back(it == traces_.end() ? sovereign::tray::WayTrace{} : it->second);
+      }
       {
         const auto it = serverSpeeds_.find(kDirectSpeedTag);
         v.directSpeed = it == serverSpeeds_.end() ? sovereign::tray::SpeedRun{} : it->second;
@@ -4157,6 +4226,9 @@ class Worker {
   std::map<std::string, sovereign::tray::SpeedRun> serverSpeeds_;  // the user's speed runs, by tag
   std::int64_t serverSpeedsGeneration_ = -1;                       // which box
   std::optional<TrayModel::Clock::time_point> serverSpeedsPolled_;
+  std::deque<TraceAsk> traceAsks_;  // roads to walk, the first one going
+  std::map<std::string, sovereign::tray::WayTrace> traces_;  // what the walks found, by tag
+  std::int64_t tracesGeneration_ = -1;                       // which box
   bool killSwitchActive_ = false;
   std::string killSwitchError_;
   std::optional<TrayModel::Clock::time_point> lockedSince_;  // UpdateLockout's
@@ -5625,6 +5697,15 @@ void RequestSpeed(std::string tag) {
   Wake();
 }
 
+void RequestTraces(std::vector<TraceAsk> asks) {
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    std::ranges::move(asks, std::back_inserter(shared.pendingTraces));
+  }
+  Wake();
+}
+
 void RequestProtocol(std::string tag) {
   {
     auto& shared = State();
@@ -5874,6 +5955,52 @@ sovereign::tray::UiCheck LeaksLine(const View& v) {
     line.summary = L"нет";
   }
   return line;
+}
+
+// Which configuration a tag came from (its id; empty: not told), and the tag it had there.
+std::pair<std::string, std::string> OriginOf(const View& v, const std::string& tag) {
+  const View::ProfileView* plain = nullptr;
+  for (const View::ProfileView& profile : v.profiles) {
+    if (!profile.enabled) {
+      continue;
+    }
+    for (const View::ServerView& server : profile.servers) {
+      if (server.tag == tag) {
+        plain = plain != nullptr ? plain : &profile;
+      } else if (sovereign::tray::IsRenamedTag(tag, server.tag, profile.name)) {
+        return {profile.id, server.tag};
+      }
+    }
+  }
+  return {plain != nullptr ? plain->id : std::string(), tag};
+}
+
+// How to ask where the road to a way is cut: by way of one that works, to tell a cut on the road from a
+// server that is down - one of the same server first (it answers there), then of the same configuration;
+// another provider's is never asked to connect to this one's.
+TraceAsk TraceAskOf(const View& v, std::size_t way) {
+  TraceAsk ask{.tag = v.protocols[way]};
+  const auto hostOf = [&v](const std::string& tag) {
+    const auto it = v.serverTitles.find(tag);
+    return it == v.serverTitles.end() ? std::string() : it->second.host;
+  };
+  const std::string host = hostOf(ask.tag);
+  const std::string origin = OriginOf(v, ask.tag).first;
+  for (std::size_t i = 0; i < v.protocols.size() && i < v.delays.size(); ++i) {
+    const std::string& tag = v.protocols[i];
+    if (i == way || !v.delays[i] || v.delays[i]->state != sovereign::tray::Delay::State::Ok || hostOf(tag).empty()) {
+      continue;  // a group has no host of its own
+    }
+    if (hostOf(tag) == host) {
+      ask.via = tag;
+      ask.viaSameHost = true;
+      break;
+    }
+    if (ask.via.empty() && !origin.empty() && OriginOf(v, tag).first == origin) {
+      ask.via = tag;
+    }
+  }
+  return ask;
 }
 
 // What the window shows, from the worker's view.
@@ -6254,22 +6381,7 @@ UiContent ContentFrom(const View& v) {
   };
   // Where each came from: "<tag> · <name>" is the configuration combine renamed it for; a tag as it
   // is, the first one on that has it (a later one's clash was renamed). And its tag there.
-  const auto originOf = [&](const std::string& tag) -> std::pair<std::string, std::string> {
-    const View::ProfileView* plain = nullptr;
-    for (const View::ProfileView& profile : v.profiles) {
-      if (!profile.enabled) {
-        continue;
-      }
-      for (const View::ServerView& server : profile.servers) {
-        if (server.tag == tag) {
-          plain = plain != nullptr ? plain : &profile;
-        } else if (sovereign::tray::IsRenamedTag(tag, server.tag, profile.name)) {
-          return {profile.id, server.tag};
-        }
-      }
-    }
-    return {plain != nullptr ? plain->id : std::string(), tag};
-  };
+  const auto originOf = [&](const std::string& tag) { return OriginOf(v, tag); };
   // The note goes by the tag its configuration gave it: "REALITY · example.net" is only
   // combine's rename, and the server's card already says which server (12.11.2026, his screenshot:
   // "REALI…", "AnyTLS-REALITY · ewkerebos…" under one card, nothing under the other).
@@ -6369,6 +6481,7 @@ UiContent ContentFrom(const View& v) {
     c.directSpeed.stale = direct.stale;
   }
   speedOf(v.directSpeed, c.directSpeed);
+  c.traces = v.traces;
   c.delaysTesting = v.delaysTesting;
   c.nextCheckAt = v.nextCheckAt;
   c.canTestDelays = v.display == Display::On && !v.protocols.empty();
@@ -8729,6 +8842,16 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
         RequestSpeed(view.protocols[static_cast<std::size_t>(args.index)]);
       }
       break;
+    case UiCommand::TraceWay: {
+      std::vector<TraceAsk> asks;
+      for (const int way : {args.index, args.sub > 0 ? args.sub : -1}) {
+        if (way >= 0 && static_cast<std::size_t>(way) < view.protocols.size()) {
+          asks.push_back(TraceAskOf(view, static_cast<std::size_t>(way)));
+        }
+      }
+      RequestTraces(std::move(asks));
+      break;
+    }
     case UiCommand::CheckUpdate:
       if (g_updater != nullptr) {
         g_updater->Check();

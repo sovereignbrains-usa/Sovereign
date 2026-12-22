@@ -83,6 +83,14 @@ class FakeCore final : public ICore {
     return result;
   }
 
+  sovereign::service::TraceResult LookupTrace(const std::string& tag, const std::string& via, bool start) override {
+    traceAsked = {tag, via};
+    traceStart = start;
+    sovereign::service::TraceResult result = trace;
+    result.tag = tag;
+    return result;
+  }
+
   sovereign::service::SiteResults LookupSites(const std::string& tag, bool refresh) override {
     sitesAsked = {tag, refresh};
     sovereign::service::SiteResults result = sites;
@@ -124,6 +132,9 @@ class FakeCore final : public ICore {
   sovereign::service::SpeedResult speed;
   std::optional<std::string> speedAsked;
   bool speedStart = false;
+  sovereign::service::TraceResult trace;
+  std::optional<std::pair<std::string, std::string>> traceAsked;
+  bool traceStart = false;
   std::optional<std::pair<std::string, bool>> sitesAsked;
   std::string startError;
   std::string stopError;
@@ -389,6 +400,38 @@ void TestExitIp() {
   core.speed = {.tag = {}, .pending = false, .kbps = 0, .error = "another run is going"};
   answer = Send(handler, R"({"cmd":"box_speed","tag":"nl"})");
   CHECK(answer == json::parse(R"({"cmd":"box_speed","tag":"nl","error":"another run is going"})"));
+
+  // box_trace: a tag, a way to ask the server by, a walk started only with "start".
+  for (const char* bad : {R"({"cmd":"box_trace"})", R"({"cmd":"box_trace","tag":""})", R"({"cmd":"box_trace","tag":"nl","via":1})",
+                          R"({"cmd":"box_trace","tag":"nl","start":1})"}) {
+    CHECK(Send(handler, bad).value("cmd", "") == "error" && !core.traceAsked);
+  }
+  core.trace.pending = true;
+  core.trace.network = "tcp";
+  answer = Send(handler, R"({"cmd":"box_trace","tag":"nl","via":"fi","start":true})");
+  CHECK((core.traceAsked == std::pair<std::string, std::string>("nl", "fi")) && core.traceStart);
+  CHECK(answer == json::parse(R"({"cmd":"box_trace","tag":"nl","pending":true,"net":"tcp"})"));
+  core.trace = {.tag = {},
+                .pending = false,
+                .network = "udp",
+                .port = 443,
+                .tls = true,
+                .hidden = true,
+                .steps = {{.id = "line", .ok = true, .kind = {}, .ms = 12, .port = 0, .bytes = 0, .tries = 1, .error = {}},
+                          {.id = "port", .ok = false, .kind = "silent", .ms = 0, .port = 8443, .bytes = 0, .tries = 2,
+                           .error = "i/o timeout"},
+                          {.id = "way", .ok = false, .kind = "stalled", .ms = 0, .port = 0, .bytes = 16384, .tries = 0, .error = {}}},
+                .error = {}};
+  answer = Send(handler, R"({"cmd":"box_trace","tag":"nl"})");
+  CHECK((core.traceAsked == std::pair<std::string, std::string>("nl", "")) && !core.traceStart);  // a poll
+  CHECK(answer == json::parse(R"({"cmd":"box_trace","tag":"nl","net":"udp","port":443,"tls":true,"hidden":true,"steps":[)"
+                              R"({"id":"line","ok":true,"ms":12},)"
+                              R"({"id":"port","kind":"silent","port":8443,"tries":2,"error":"i/o timeout"},)"
+                              R"({"id":"way","kind":"stalled","bytes":16384}]})"));
+  core.trace = {};
+  core.trace.error = "no such outbound";
+  answer = Send(handler, R"({"cmd":"box_trace","tag":"nl"})");
+  CHECK(answer == json::parse(R"({"cmd":"box_trace","tag":"nl","error":"no such outbound"})"));
 
   // box_sites: checked like box_exitip, answered with what the core knows.
   const auto sitesRejected = [&](const std::string& request) {

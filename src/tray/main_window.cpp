@@ -394,6 +394,7 @@ struct Item {
   bool figureOld = false;  // the figure is a round before's, or the VPN is off: grey
   bool logos = false;     // a server's head (Choice): the checked sites' marks after the name ("Подробно")
   int profile = -1;       // a server's head (Choice): its configuration, no head over it - for its menu
+  float keyRoom = 0;      // a server's head (Choice) with no figure: a word-button in its place, this wide ("где режут?")
   bool noteBelow = false;  // a Way: its port on a line under its name, as every one of its card (wf-spec 45)
   bool lone = false;      // a server's head (Choice) of one way: its menu is the way's (Hysteria 2's bandwidth)
   bool grouped = false;   // a server's head (Choice) in a configuration's group: its name a step down (14/400, wf-spec 37)
@@ -2384,7 +2385,8 @@ class Painter {
                 L"Точка у способа: зелёная — работает, жёлтая — с перебоями, красная — не проходит; без точки — ещё "
                 L"не проверен. «Порт 443 не проходит» — несколько способов на одном порту не отвечают, а другие "
                 L"порты того же сервера отвечают: скорее всего, порт режут по пути. Разверни — какие способы и с "
-                L"каких пор.\n\nЦифра справа — открытие: сколько новый сайт ждёт первого ответа; у свёрнутого "
+                L"каких пор. «где режут?» у способа, который не отвечает, проходит дорогу до сервера по шагам — "
+                L"интернет без VPN, порт, TLS или QUIC, сам VPN — и говорит, на каком она обрывается.\n\nЦифра справа — открытие: сколько новый сайт ждёт первого ответа; у свёрнутого "
                 L"сервера — самого быстрого способа. По нему и порядок способов. «Отклик» — время одного запроса по "
                 L"уже открытому соединению, по нему выбирает Авто. Он округлён до 5 мс, с «Подробно» — точнее, с "
                 L"разбросом (±), когда тот от 5 мс. Серая цифра — прошлый замер: идёт новый или VPN выключен. "
@@ -4171,7 +4173,14 @@ class Painter {
       }
       const float width = (x1 - 20) - (x0 + 44);
       bool first = true;
-      for (const std::wstring& paragraph : {DiagnosisGuess(d), ways, FailedSinceText(true, d.since, c.nextCheckAt)}) {
+      // Once a road was walked, what it showed takes the guess's place.
+      const std::vector<std::size_t> traced = TracedWays(c, d);
+      const bool found = std::ranges::any_of(d.ways, [&](std::size_t i) {
+        const WayTrace* trace = ShownTrace(c, i);
+        return trace != nullptr && !trace->pending && trace->error.empty();
+      });
+      for (const std::wstring& paragraph :
+           {found ? std::wstring() : DiagnosisGuess(d), ways, FailedSinceText(true, d.since, c.nextCheckAt)}) {
         if (paragraph.empty()) {
           continue;
         }
@@ -4180,6 +4189,19 @@ class Painter {
         const float h = TextHeight(paragraph, captionWrap_.get(), width);
         l.items.push_back(Make(Kind::Caption, {x0 + 44, top, x1 - 20, top + h}, paragraph));
         top += h;
+      }
+      for (const std::size_t i : d.ways) {
+        const std::wstring whose = traced.size() > 1 ? DiagnosisWayText(c, i) + L":" : std::wstring();
+        if (const float bottom = TraceBlock(l, c, i, whose, x0 + 44, x1 - 20, top + 12); bottom > top + 12) {
+          top = bottom;
+        }
+      }
+      if (c.canTestDelays && !traced.empty()) {
+        Item walk = TraceKey(c, traced.front(), L"проверить, где режут", traced.size() > 1 ? traced[1] : 0);
+        // Its words end at its right edge, 2 of slack before them: on the texts' line.
+        walk.rect = {x0 + 42, top + 6, x0 + 42 + walk.rect.right, top + 6 + 26};
+        top = walk.rect.bottom - 4;
+        l.items.push_back(std::move(walk));
       }
       return top + 12;
     };
@@ -4376,6 +4398,13 @@ class Painter {
                    : std::vector<std::wstring>{L"закреплён " + WithoutFlagEmoji(OptionTitle(c, shown)), L"способ закреплён"};
         backAt = AddPin(facts, forms, toAuto.rect.right, detailWidth);
       }
+      // A lone way that fails has no row under it folded: "где режут?" where its figure would be.
+      const bool traced = lone && !expanded && dead && c.canTestDelays;
+      Item trace;
+      if (traced) {
+        trace = TraceKey(c, first, L"где режут?");
+        head.keyRoom = trace.rect.right;
+      }
       Say(head, std::move(facts));
       grow(head);
       if (pinHere) {  // on the facts' last line, after them
@@ -4494,7 +4523,7 @@ class Painter {
         }
         head.tip += L"\n" + sites;
       }
-      const float headBottom = head.rect.bottom;
+      float headBottom = head.rect.bottom;
       const float chevronY = head.detail.empty() ? std::floor((head.rect.top + head.rect.bottom) / 2) : head.rect.top + 19;
       // A lone one has no chevron; its figure keeps their column (PlaceHead reserves it by `fold`).
       head.fold = !lone ? (expanded ? 1.0f : 0.0f) : room ? 0.0f : -1.0f;
@@ -4513,9 +4542,16 @@ class Painter {
       if (!nameFits()) {
         head.logos = false;
       }
+      const D2D1_RECT_F keyAt = PlaceHead(head, c, head.rect).delay;
       l.items.push_back(std::move(head));
       if (pinHere) {
         l.items.push_back(std::move(toAuto));
+      }
+      if (traced) {
+        trace.rect = keyAt;
+        l.items.push_back(std::move(trace));
+        const float found = TraceBlock(l, c, first, {}, x0 + 44, x1 - 20, headBottom + 2);
+        headBottom = found > headBottom + 2 ? found + 10 : headBottom;
       }
       if (!lone) {
         chevron(server.key, expanded, chevronY, L"Показать способы до этого сервера, не переключаясь на него");
@@ -4801,7 +4837,7 @@ class Painter {
     // right-aligned at one edge: a column of 80 for "310 мс" cut the names of the 360-wide window
     // ("AnyTLS · Финлянд…", 04.12.2026).
     const float right = r.right - kWayRight;
-    const float figure = it.figure.empty() ? 0.0f : std::ceil(TextWidthNumbers(it.figure, delay_.get())) + 2;
+    const float figure = it.figure.empty() ? it.keyRoom : std::ceil(TextWidthNumbers(it.figure, delay_.get())) + 2;
     h.delay = {right - figure, h.line.top, right, h.line.bottom};
     const float note = it.figureNote.empty() ? 0.0f : std::ceil(TextWidth(it.figureNote, caption_.get())) + 2;
     h.note = {right - note, h.line.bottom, right, r.bottom - 4};
@@ -4876,6 +4912,61 @@ class Painter {
     said.push_back({.text = *form + dot});
     return TextWidth(lead + *form + dot, caption_.get());
   }
+  // "где режут?" for a way that fails: the road to its server walked a step at a time (way_trace.h). Its
+  // rect is its width until it's placed. `also`: another way walked after it, 0 - none.
+  Item TraceKey(const UiContent& c, std::size_t i, const wchar_t* words, std::size_t also = 0) const {
+    const auto known = [&](std::size_t way) { return ShownTrace(c, way); };
+    const WayTrace* trace = known(i);
+    const WayTrace* second = also > 0 ? known(also) : nullptr;
+    const bool going = (trace != nullptr && trace->pending) || (second != nullptr && second->pending);
+    Item key = CommandItem(Kind::Link, {}, going ? L"проверяю…" : trace != nullptr ? L"проверить ещё раз" : words, nullptr,
+                           UiCommand::TraceWay, static_cast<int>(i));
+    key.sub = static_cast<int>(also);
+    key.tip = L"Пройти дорогу до сервера по шагам — интернет без VPN, порт, TLS или QUIC, сам VPN — и сказать, на каком "
+              L"она обрывается. До 40 секунд, трафик не прерывается";
+    if (going || TraceGoing(c)) {
+      key.action = ItemAction::Hint;  // its tip stays
+      key.quiet = true;
+      key.sub = 0;
+      key.tip = going ? L"Иду по дороге до сервера шаг за шагом: до 40 секунд" : L"Идёт другая проверка — подожди";
+    }
+    key.rect.right = std::ceil(TextWidthNumbers(key.text, trailing_.get())) + 2;
+    return key;
+  }
+  // What it found, under the way: the verdict white, what was tried grey, what failed red, when. From
+  // `top`; its bottom, or `top` when there's nothing. `whose`: over it, where two are shown.
+  float TraceBlock(Layout& l, const UiContent& c, std::size_t i, const std::wstring& whose, float left, float right,
+                   float top) const {
+    const WayTrace* trace = ShownTrace(c, i);
+    if (trace == nullptr) {
+      return top;
+    }
+    float y = top;
+    const auto say = [&](const UiRuns& runs, bool loud) {
+      const std::wstring text = RunsText(runs);
+      if (text.empty()) {
+        return;
+      }
+      y += y > top ? 4.0f : 0.0f;
+      const float h = std::ceil(TextHeight(text, captionWrap_.get(), right - left));
+      Item line = Make(Kind::Caption, {left, y, right, y + h}, text);
+      line.runs = runs;
+      line.loud = loud;
+      l.items.push_back(std::move(line));
+      y += h;
+    };
+    say({{.text = whose}}, false);
+    say({{.text = TraceVerdict(*trace)}}, !trace->pending);
+    UiRuns facts;
+    for (const TraceFact& fact : TraceFacts(*trace)) {
+      AddFact(facts, Unbroken({{.text = fact.text, .ink = fact.bad ? UiInk::Bad : UiInk::Plain}}, right - left));
+    }
+    say(facts, false);
+    if (const std::wstring at = ClockText(trace->at); !trace->pending && !at.empty()) {
+      say({{.text = L"проверено в " + at}}, false);
+    }
+    return y;
+  }
   // The runs as the canvas draws them over the line's grey: a trouble yellow, a failure red, a figure's
   // digits in `value` and heavy, its unit the grey.
   static std::vector<Canvas::InkRun> InkRuns(const UiRuns& runs, D2D1_COLOR_F value) {
@@ -4945,7 +5036,29 @@ class Painter {
     const bool pin = c.autoOption >= 0 && (way.sub == 1 || serverPinned);
     Item back;
     float backAt = 0;
-    if (pin) {
+    // "где режут?" after what's wrong, on its line where it fits; the pin's words on the next one then.
+    const bool traced = c.canTestDelays && delay.state == UiDelay::State::Failed && !said.empty();
+    Item trace;
+    float traceAt = 0;
+    int traceLine = 0;
+    if (traced) {
+      trace = TraceKey(c, i, L"где режут?");
+      const std::wstring dot = std::wstring{kNbsp} + L"· ";
+      traceAt = std::ceil(TextWidth(RunsText(said) + dot, caption_.get()));
+      if (traceAt + trace.rect.right > right - left - kWayLeft - kWayText) {
+        traceAt = 0;
+        traceLine = 1;
+      }
+      said.push_back({.text = traceLine == 0 ? dot : std::wstring(L"\n")});
+    }
+    if (pin && traced) {
+      back = BackToAuto(c, serverPinned);
+      UiRuns pinned;
+      backAt = AddPin(pinned, {serverPinned ? L"способ выбирает Авто" : L"закреплён"}, back.rect.right,
+                      right - left - kWayLeft - kWayText);
+      said.push_back({.text = L"\n"});
+      std::ranges::move(pinned, std::back_inserter(said));
+    } else if (pin) {
       back = BackToAuto(c, serverPinned);
       const std::vector<std::wstring> forms =
           serverPinned ? std::vector<std::wstring>{L"сервер закреплён · способ выбирает Авто", L"способ выбирает Авто"}
@@ -4983,6 +5096,11 @@ class Painter {
     if (pin) {
       l.items.push_back(std::move(back));
     }
+    if (traced) {
+      const float line = lines.detail + static_cast<float>(traceLine) * kWayNote;
+      trace.rect = {left + kWayLeft + traceAt, line, left + kWayLeft + traceAt + trace.rect.right, line + kWayNote};
+      l.items.push_back(std::move(trace));
+    }
     if (c.delaysDetailed && CanMeasure(c, delay)) {
       // The key a row's height round the figures' line (MeasureKey takes 4 off it top and bottom):
       // 26 to click on, not the line's 20.
@@ -4990,7 +5108,8 @@ class Painter {
       const D2D1_RECT_F cell = WayCells(right, mid - kWayRow / 2, mid + kWayRow / 2, true)[1];
       l.items.push_back(MeasureKey(c, delay, cell, static_cast<int>(i), L"через этот способ"));
     }
-    return lines.bottom;
+    const float found = TraceBlock(l, c, i, {}, left + kWayLeft, right - kWayText, lines.bottom + 2);
+    return found > lines.bottom + 2 ? found + 10 : lines.bottom;
   }
 
   // The speed cell takes a click whenever a run can start: "замерить" where nothing is known, the
@@ -7240,7 +7359,12 @@ class Painter {
       }
       case Kind::Wrap: k.Text(it.text, wrap_.get(), r, secondary); break;
       case Kind::Caption:  // `warn`: a caution, amber (the routing's "nothing goes through the VPN yet")
-        k.Text(it.text, captionWrap_.get(), r, it.warn ? FromColorRef(ui::kWarning) : secondary);
+        // `loud`: what a check found, white; `runs`: its red ones (TraceBlock)
+        if (it.runs.empty() || it.loud) {
+          k.Text(it.text, captionWrap_.get(), r, it.warn ? FromColorRef(ui::kWarning) : it.loud ? primary : secondary);
+        } else {
+          k.TextRuns(it.text, captionWrap_.get(), r, secondary, InkRuns(it.runs, primary));
+        }
         break;
       case Kind::ErrorText: {
         const D2D1_COLOR_F danger = FromColorRef(ui::kDanger);

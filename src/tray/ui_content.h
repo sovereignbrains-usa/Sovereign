@@ -23,6 +23,7 @@
 #include "delays.h"
 #include "tray_model.h"
 #include "update.h"
+#include "way_trace.h"
 
 namespace sovereign::tray {
 
@@ -464,6 +465,7 @@ struct UiContent {
   std::vector<std::wstring> protocolSources;
   int protocol = -1;                    // index of the one in use
   std::vector<UiDelay> delays;          // one per protocol (may be shorter: untested)
+  std::vector<WayTrace> traces;         // one per protocol (may be shorter): what "где режут?" found, if asked
   // The line without the VPN, for comparison (Servers' last line): its opening and UDP from the
   // latency round, its speed run.
   UiDelay directSpeed;
@@ -667,6 +669,7 @@ enum class UiCommand : std::uint8_t {
   OpenWithoutVpn,      // off: the kill switch's filters go with it
   TestDelays,
   MeasureSpeed,  // index into protocols, or kDirectWay: a speed run through it, by the click on "замерить"
+  TraceWay,      // index into protocols: where the road to its server is cut (way_trace.h); sub: another after it (> 0)
   CheckUpdate,
   InstallUpdate,
   ChooseUpdateQuiet,   // anchor: where to open the menu - the minutes without input before installing unasked
@@ -1243,6 +1246,33 @@ inline UiRuns DiagnosisTitle(const UiPortDiagnosis& d, bool past) {
 // Under the handle.
 inline std::wstring DiagnosisSummary(bool past) {
   return past ? L"на других портах сервер отвечал" : L"на других портах сервер отвечает";
+}
+
+// What "где режут?" found for a way, if it was asked and the way still fails: one that answers again
+// needs no diagnosis. nullptr: nothing to show.
+inline const WayTrace* ShownTrace(const UiContent& c, std::size_t i) {
+  return i < c.traces.size() && i < c.delays.size() && c.delays[i].state == UiDelay::State::Failed && TraceKnown(c.traces[i])
+             ? &c.traces[i]
+             : nullptr;
+}
+// One walk at a time (the core's rule): the others' keys wait.
+inline bool TraceGoing(const UiContent& c) {
+  return std::ranges::any_of(c.traces, [](const WayTrace& t) { return t.pending; });
+}
+// The ways of a diagnosis whose roads are walked by one click: the first over TCP and the first over
+// UDP - the same port, but cut by different means.
+inline std::vector<std::size_t> TracedWays(const UiContent& c, const UiPortDiagnosis& d) {
+  std::vector<std::size_t> asked;
+  for (const bool udp : {false, true}) {
+    const auto way = std::ranges::find_if(d.ways, [&](std::size_t i) {
+      return i < c.protocolAddresses.size() && c.protocolAddresses[i].udp == udp;
+    });
+    if (way != d.ways.end()) {
+      asked.push_back(*way);
+    }
+  }
+  std::ranges::sort(asked);
+  return asked;
 }
 
 // The guess, the user's own server only (a subscription's could be its provider's doing):

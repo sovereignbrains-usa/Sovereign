@@ -161,6 +161,29 @@ struct SpeedResult {
   std::string error;      // why there is none
 };
 
+// Where a way that doesn't connect is cut, on the user's click (gocore/trace.go):
+// one thing tried on the road to its server.
+struct TraceStep {
+  std::string id;          // "line", "abroad", "dns", "tcp", "tls", "sni", "version", "quic", "quicany", "udp", "port", "through", "way"
+  bool ok = false;
+  std::string kind;        // how it failed: "silent", "refused", "reset", "closed", "unreachable", "answered", "stalled", "error"
+  std::int64_t ms = 0;
+  int port = 0;            // "port": which
+  std::int64_t bytes = 0;  // "way": the data that came
+  int tries = 0;           // over one: the first failed
+  std::string error;
+};
+struct TraceResult {
+  std::string tag;
+  bool pending = false;  // the walk goes; `steps` are what's been seen so far
+  std::string network;   // what the line sees to the server: "tcp" or "udp"; empty: not walked
+  int port = 0;
+  bool tls = false;      // a TLS or QUIC hello is part of it
+  bool hidden = false;   // obfuscated: a plain hello gets no answer by design
+  std::vector<TraceStep> steps;
+  std::string error;     // why there is nothing
+};
+
 struct SiteResults {
   std::string tag;
   bool pending = false;  // a check runs; `results` may be partial
@@ -253,6 +276,16 @@ class ICore {
   // `error`.
   virtual SpeedResult LookupSpeed(const std::string& tag, bool /*start*/) {
     return {.tag = tag, .pending = false, .kbps = 0, .error = "not supported by this engine"};
+  }
+
+  // Where the way `tag` is cut: with `start` (the user's click) a walk along its
+  // road (up to 40 s) starts when none goes; without, only what's known. `via`:
+  // a way that works, to ask the server by; empty: none.
+  virtual TraceResult LookupTrace(const std::string& tag, const std::string& /*via*/, bool /*start*/) {
+    TraceResult result;
+    result.tag = tag;
+    result.error = "not supported by this engine";
+    return result;
   }
 
   // Switches the selector outbound `selector` to its option `outbound`, for

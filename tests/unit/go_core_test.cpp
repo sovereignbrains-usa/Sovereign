@@ -191,6 +191,16 @@ void TestBridge(const std::wstring& stubPath) {
     CHECK(speed.tag == "nl" && speed.kbps == 91234 && !speed.pending && speed.error.empty());
     CHECK(core->LookupSpeed("fi", false).pending);
     CHECK(core->LookupSpeed("nl", true).pending);  // "start" crossed to the core
+    const auto trace = core->LookupTrace("nl", "fi", false);
+    CHECK(trace.tag == "nl" && !trace.pending && trace.error.empty() && trace.network == "tcp" && trace.port == 443 &&
+          trace.tls && !trace.hidden && trace.steps.size() == 2);
+    CHECK(trace.steps.size() == 2 && trace.steps[0].id == "tcp" && trace.steps[0].ok && trace.steps[0].ms == 48 &&
+          trace.steps[1].id == "tls" && !trace.steps[1].ok && trace.steps[1].kind == "silent" && trace.steps[1].tries == 2);
+    CHECK(core->LookupTrace("nl", "fi", true).pending);  // "via" and "start" crossed to the core
+    CHECK(core->LookupTrace("nl", "", true).error == "no via");
+    const auto junkTrace = core->LookupTrace("junk", "", false);
+    CHECK(!junkTrace.pending && junkTrace.port == 0 && junkTrace.steps.size() == 1 && junkTrace.steps[0].id == "x" &&
+          !junkTrace.steps[0].ok && junkTrace.steps[0].ms == 0);
     const auto junkSites = core->LookupSites("junk", false);
     CHECK(!junkSites.pending && junkSites.results.size() == 1 && junkSites.results[0].site == "x" &&
           junkSites.results[0].state.empty());

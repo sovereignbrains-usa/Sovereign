@@ -136,6 +136,7 @@ func box_start(configJSON *C.char) (reply *C.char) {
 	resetExitIP()
 	resetSites()
 	resetSpeed()
+	resetTrace(options.Outbounds)
 	startSeen()
 	boxGeneration++
 	return C.CString("")

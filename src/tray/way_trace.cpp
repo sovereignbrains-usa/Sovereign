@@ -1,0 +1,284 @@
+#include "way_trace.h"
+
+#include <algorithm>
+#include <format>
+#include <utility>
+
+#include <nlohmann/json.hpp>
+
+#include "json_field.h"
+
+namespace sovereign::tray {
+
+namespace {
+
+constexpr std::size_t kMaxSteps = 32;  // the core says about a dozen
+
+const TraceStep* StepOf(const WayTrace& t, std::string_view id) {
+  const auto it = std::ranges::find(t.steps, id, &TraceStep::id);
+  return it == t.steps.end() ? nullptr : &*it;
+}
+bool Passed(const WayTrace& t, std::string_view id) {
+  const TraceStep* step = StepOf(t, id);
+  return step != nullptr && step->ok;
+}
+bool Failed(const WayTrace& t, std::string_view id) {
+  const TraceStep* step = StepOf(t, id);
+  return step != nullptr && !step->ok;
+}
+bool FailedAs(const WayTrace& t, std::string_view id, std::string_view kind) {
+  const TraceStep* step = StepOf(t, id);
+  return step != nullptr && !step->ok && step->kind == kind;
+}
+// One of the server's other ports takes a connection: 0 - none.
+int OpenPort(const WayTrace& t) {
+  const auto it = std::ranges::find_if(t.steps, [](const TraceStep& s) { return s.id == "port" && s.ok; });
+  return it == t.steps.end() ? 0 : it->port;
+}
+// The server itself was heard from, however it went on: the line reaches it.
+bool Heard(const WayTrace& t) {
+  return std::ranges::any_of(t.steps, [](const TraceStep& s) {
+    const bool server = s.id == "tcp" || s.id == "tls" || s.id == "sni" || s.id == "version" || s.id == "quic" || s.id == "port";
+    return server && (s.ok || s.kind == "answered" || s.kind == "stalled");
+  });
+}
+
+TraceFinding JudgeTcp(const WayTrace& t) {
+  const bool through = Passed(t, "through");
+  if (Failed(t, "tcp")) {
+    return through                       ? TraceFinding::PortCut
+           : FailedAs(t, "tcp", "refused") ? TraceFinding::PortClosed
+           : FailedAs(t, "tcp", "error")   ? TraceFinding::Unknown
+           : OpenPort(t) > 0             ? TraceFinding::PortElsewhere
+                                         : TraceFinding::ServerSilent;
+  }
+  if (!Passed(t, "tcp")) {
+    return TraceFinding::Unknown;
+  }
+  if (!t.tls) {
+    return Failed(t, "way") ? TraceFinding::ProtocolSilent : TraceFinding::Unknown;
+  }
+  if (Passed(t, "tls")) {
+    return Failed(t, "way") ? TraceFinding::Beyond : TraceFinding::Unknown;
+  }
+  if (!Failed(t, "tls") || FailedAs(t, "tls", "error")) {
+    return TraceFinding::Unknown;
+  }
+  return FailedAs(t, "tls", "answered") ? TraceFinding::Refused
+         : Passed(t, "sni")             ? TraceFinding::NameCut
+         : through                      ? TraceFinding::TlsCut
+                                        : TraceFinding::TlsSilent;
+}
+
+TraceFinding JudgeUdp(const WayTrace& t) {
+  if (Passed(t, "quic")) {
+    return Failed(t, "way") ? TraceFinding::Beyond : TraceFinding::Unknown;
+  }
+  if (FailedAs(t, "quic", "answered")) {
+    return TraceFinding::Refused;
+  }
+  if (FailedAs(t, "quic", "error")) {
+    return TraceFinding::Unknown;
+  }
+  if (Passed(t, "version")) {
+    return Failed(t, "quic") ? TraceFinding::QuicCut : TraceFinding::Unknown;
+  }
+  if (Failed(t, "quicany")) {
+    return Passed(t, "udp") ? TraceFinding::QuicLineCut : TraceFinding::UdpLineCut;
+  }
+  if (!Passed(t, "quicany")) {
+    return TraceFinding::Unknown;
+  }
+  return Passed(t, "through") ? TraceFinding::PortCut
+         : t.hidden           ? TraceFinding::HiddenSilent
+         : OpenPort(t) > 0    ? TraceFinding::PortElsewhere
+                              : TraceFinding::ServerSilent;
+}
+
+// How a step failed, one word after its name.
+std::wstring KindText(const TraceStep& s) {
+  return s.kind == "refused"       ? L"отклоняет"
+         : s.kind == "reset"       ? L"сбрасывают"
+         : s.kind == "closed"      ? L"обрывается"
+         : s.kind == "unreachable" ? L"не достать"
+         : s.kind == "answered"    ? L"отвечает отказом"
+         : s.kind == "stalled"     ? L"встаёт на полпути"
+         : s.kind == "error"       ? L"не проверить"
+                                   : L"молчит";
+}
+
+std::wstring KbText(std::int64_t bytes) { return std::format(L"{} КБ", std::max<std::int64_t>(1, bytes / 1024)); }
+
+std::wstring ErrorText(const std::string& error) {
+  return error == "no server of its own"           ? L"У этого способа нет своего сервера — проверять нечего"
+         : error == "box not running"              ? L"VPN выключен — включи, чтобы проверить"
+         : error == "the service did not answer"   ? L"Служба не ответила"
+         : error.starts_with("not supported by")   ? L"Служба старше приложения и этого не умеет"
+                                                   : L"Проверка не вышла: ошибка ядра";
+}
+
+}  // namespace
+
+std::optional<WayTrace> ParseTraceResponse(std::string_view response) {
+  const auto json = nlohmann::json::parse(response, nullptr, /*allow_exceptions=*/false);
+  if (Field<std::string>(json, "cmd", {}) != "box_trace") {
+    return std::nullopt;
+  }
+  const auto number = [](const nlohmann::json& object, const char* key, std::int64_t most) {
+    return std::clamp<std::int64_t>(Field<std::int64_t>(object, key, 0), 0, most);
+  };
+  WayTrace t;
+  t.pending = Field<bool>(json, "pending", false);
+  t.udp = Field<std::string>(json, "net", {}) == "udp";
+  t.port = static_cast<int>(number(json, "port", 65535));
+  t.tls = Field<bool>(json, "tls", false);
+  t.hidden = Field<bool>(json, "hidden", false);
+  t.error = Field<std::string>(json, "error", {});
+  if (const auto steps = json.find("steps"); steps != json.end() && steps->is_array()) {
+    for (const auto& item : *steps) {
+      TraceStep step{.id = Field<std::string>(item, "id", {}),
+                     .ok = Field<bool>(item, "ok", false),
+                     .kind = Field<std::string>(item, "kind", {}),
+                     .ms = static_cast<int>(number(item, "ms", 600'000)),
+                     .port = static_cast<int>(number(item, "port", 65535)),
+                     .bytes = number(item, "bytes", 1'000'000'000),
+                     .tries = static_cast<int>(number(item, "tries", 100)),
+                     .error = Field<std::string>(item, "error", {})};
+      if (!step.id.empty() && t.steps.size() < kMaxSteps) {
+        t.steps.push_back(std::move(step));
+      }
+    }
+  }
+  return t;
+}
+
+TraceFinding JudgeTrace(const WayTrace& t) {
+  if (const TraceStep* way = StepOf(t, "way")) {
+    if (way->ok) {
+      return way->tries > 1 ? TraceFinding::WorksAgain : TraceFinding::Works;
+    }
+    if (way->bytes > 0) {
+      return TraceFinding::DataStops;
+    }
+  }
+  // The line's own trouble only when the server wasn't heard: an address of the check may be down itself.
+  if (!Heard(t) && Failed(t, "abroad")) {
+    if (Failed(t, "line")) {
+      return TraceFinding::NoInternet;
+    }
+    if (Passed(t, "line")) {
+      return TraceFinding::HomeOnly;
+    }
+  }
+  if (Failed(t, "dns")) {
+    return TraceFinding::NoName;
+  }
+  return t.udp ? JudgeUdp(t) : JudgeTcp(t);
+}
+
+std::wstring TraceVerdict(const WayTrace& t) {
+  if (t.pending) {
+    return L"Проверяю, где режут…";
+  }
+  if (!t.error.empty()) {
+    return ErrorText(t.error);
+  }
+  const std::wstring net = t.udp ? L"UDP" : L"TCP";
+  const std::wstring port = std::format(L"{}\u00A0{}", net, t.port);
+  switch (JudgeTrace(t)) {
+    case TraceFinding::Works: return L"Сейчас подключается — обрыва нет";
+    case TraceFinding::WorksAgain: return L"Подключается со второго раза: связь с сервером рвётся";
+    case TraceFinding::DataStops: {
+      const TraceStep* way = StepOf(t, "way");
+      return L"Подключается, но данные встают после " + KbText(way == nullptr ? 0 : way->bytes) +
+             L": похоже, соединение душат по дороге";
+    }
+    case TraceFinding::NoInternet: return L"Интернета нет и без VPN — дело не в сервере";
+    case TraceFinding::HomeOnly:
+      return L"Без VPN отвечают только российские адреса: похоже, включён белый список";
+    case TraceFinding::NoName: return L"Имя сервера не находится: такого имени нет или DNS не отвечает";
+    case TraceFinding::PortClosed: return L"Порт закрыт: " + port + L" сразу отклоняет соединение";
+    case TraceFinding::PortCut:
+      // Asked by a way that ends on the same server, the server's own firewall is not on that road.
+      return t.viaSameHost ? port + L" напрямую не достать, хотя сервер на нём отвечает: режут по дороге или закрыто "
+                                    L"в файрволе сервера"
+                           : port + L" режут по дороге: через другой сервер он отвечает, напрямую — нет";
+    case TraceFinding::PortElsewhere:
+      return port + std::format(L" не достать, а TCP\u00A0{} этого же сервера отвечает: порт режут по дороге или он закрыт",
+                                OpenPort(t));
+    case TraceFinding::ServerSilent:
+      return t.udp ? port + L" молчит, до других серверов QUIC доходит: порт закрыт или режут именно его"
+                   : std::wstring(L"Сервер молчит: выключен или его адрес режут — отсюда не отличить");
+    case TraceFinding::NameCut:
+      return L"Режут по имени сайта (SNI): с другим именем сервер отвечает. Поможет другое имя в настройках сервера";
+    case TraceFinding::TlsCut:
+      return L"Режут TLS по дороге: соединение открывается, но ответ на TLS приходит только через другой способ";
+    case TraceFinding::TlsSilent:
+      return L"TCP проходит, а на TLS ответа нет: похоже, режут по содержимому";
+    case TraceFinding::ProtocolSilent:
+      return L"TCP проходит, а протокол не отвечает: неверный пароль или режут по содержимому";
+    case TraceFinding::Refused:
+      return L"Не режут: сервер отвечает, но не принимает — проверь ключ, имя сайта и сертификат";
+    case TraceFinding::Beyond:
+      return std::wstring(t.udp ? L"QUIC" : L"TLS") +
+             L" проходит, а VPN не отвечает: похоже, дело в ключе или в самом сервере, не в дороге";
+    case TraceFinding::QuicCut: return L"Режут QUIC: сам " + port + L" отвечает, а на подключение ответа нет";
+    case TraceFinding::QuicLineCut:
+      return L"Режут QUIC целиком: он не доходит и до других серверов, хотя UDP проходит";
+    case TraceFinding::UdpLineCut: return L"UDP не проходит совсем, и до других серверов: режут на твоей линии";
+    case TraceFinding::HiddenSilent:
+      return port + L" молчит, до других серверов QUIC доходит. Точнее не узнать: Hysteria с маскировкой (obfs) не "
+                    L"отвечает на чужие пакеты";
+    case TraceFinding::Unknown: break;
+  }
+  return L"Где режут, не видно: проверки не сошлись. Попробуй ещё раз";
+}
+
+
+std::vector<TraceFact> TraceFacts(const WayTrace& t) {
+  std::vector<TraceFact> facts;
+  const auto add = [&](const TraceStep* step, const std::wstring& name, const std::wstring& good) {
+    if (step != nullptr) {
+      facts.push_back({.text = name + L" " + (step->ok ? good : KindText(*step)), .bad = !step->ok});
+    }
+  };
+  // The line in one: both answer, neither, or the home alone.
+  const TraceStep* home = StepOf(t, "line");
+  const TraceStep* abroad = StepOf(t, "abroad");
+  if (home != nullptr && abroad != nullptr) {
+    facts.push_back(home->ok == abroad->ok
+                        ? TraceFact{.text = home->ok ? L"интернет без VPN есть" : L"интернета без VPN нет", .bad = !home->ok}
+                        : TraceFact{.text = home->ok ? L"без VPN зарубежные адреса молчат" : L"без VPN российские адреса молчат",
+                                    .bad = true});
+  }
+  if (Failed(t, "dns")) {
+    facts.push_back({.text = L"имя сервера не находится", .bad = true});
+  }
+  const std::wstring port = std::format(L"{}", t.port);
+  add(StepOf(t, "tcp"), L"TCP " + port, L"проходит");
+  add(StepOf(t, "tls"), L"TLS", L"проходит");
+  add(StepOf(t, "sni"), L"TLS с другим именем", L"проходит");
+  // The server named its versions: its UDP port is reached. A silent one is said by "QUIC" when it is, too.
+  if (Passed(t, "version") || (Failed(t, "version") && !Passed(t, "quic"))) {
+    add(StepOf(t, "version"), L"UDP " + port, L"проходит");
+  }
+  add(StepOf(t, "quic"), L"QUIC", L"проходит");
+  add(StepOf(t, "quicany"), L"QUIC до других серверов", L"проходит");
+  add(StepOf(t, "udp"), L"UDP до других серверов", L"проходит");
+  for (const TraceStep& step : t.steps) {
+    if (step.id == "port") {
+      add(&step, std::format(L"TCP {}", step.port), L"проходит");
+    }
+  }
+  if (Passed(t, "through")) {  // only an answer counts: by way of another it may fail for reasons of its own
+    facts.push_back({.text = L"через другой способ отвечает", .bad = false});
+  }
+  // That the VPN itself fails is what was asked about: only its other ends are news.
+  if (const TraceStep* way = StepOf(t, "way"); way != nullptr && (way->ok || way->bytes > 0)) {
+    facts.push_back(way->ok ? TraceFact{.text = L"VPN подключается", .bad = false}
+                            : TraceFact{.text = L"данные встают после " + KbText(way->bytes), .bad = true});
+  }
+  return facts;
+}
+
+}  // namespace sovereign::tray

@@ -532,6 +532,22 @@ void HisPorts(UiContent& c) {
   c.delaysDetailed = false;
 }
 
+// What "где режут?" found (way_trace.h): TCP 443 silent directly, answering by way of another; and QUIC
+// that gets no answer where the same UDP port does.
+sovereign::tray::WayTrace PortCutTrace() {
+  return {.port = 443, .tls = true,
+          .steps = {{.id = "line", .ok = true}, {.id = "abroad", .ok = true}, {.id = "tcp", .kind = "silent"},
+                    {.id = "port", .ok = true, .port = 2053}, {.id = "through", .ok = true},
+                    {.id = "way", .kind = "silent"}},
+          .viaSameHost = true, .at = 1'797'332'940};
+}
+sovereign::tray::WayTrace QuicCutTrace() {
+  return {.udp = true, .port = 443, .tls = true,
+          .steps = {{.id = "line", .ok = true}, {.id = "abroad", .ok = true}, {.id = "version", .ok = true},
+                    {.id = "quic", .kind = "silent"}, {.id = "quicany", .ok = true}, {.id = "way", .kind = "silent"}},
+          .at = 1'797'332'980};
+}
+
 // Auto on one server (17.12.2026, his: "а если я хочу только на 1 сервере авто режим, а не из всех"):
 // his own server's auto over its four ways (AddHostAuto), not listed itself; the subscription's
 // servers of a way each have none.
@@ -1177,6 +1193,19 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1000, 96,
                                               dir + L"\\servers-groups-dead-tip.png",
                                               L"Закрепить этот способ (Авто выключится)\n\nЯдро: remote error");
+    // Each failing way walked: what was found under its row; and one that couldn't be.
+    groups.traces.assign(groups.protocols.size(), {});
+    for (std::size_t i = 0, n = 0; i < groups.delays.size(); ++i) {
+      if (groups.delays[i].state == sovereign::tray::UiDelay::State::Failed) {
+        groups.traces[i] = n == 0 ? PortCutTrace() : n == 1 ? QuicCutTrace() : sovereign::tray::WayTrace{.error = "x"};
+        ++n;
+      }
+    }
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 1200, 96,
+                                              dir + L"\\servers-groups-trace.png");
+    sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 342, 1200, 96,
+                                              dir + L"\\servers-groups-trace-342.png");
+    groups.traces.clear();
     groups.serverFolds = {{L"config:sub", false}};
     sovereign::tray::RenderMainWindowSnapshot(groups, UiPage::Servers, logs, 400, 620, 96,
                                               dir + L"\\servers-groups-folded.png");
@@ -1199,11 +1228,58 @@ int Snapshots(const std::wstring& dir) {
                                               dir + L"\\servers-ports-open.png");
     sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 360, 760, 96,
                                               dir + L"\\servers-ports-open-360.png");
+    // "проверить, где режут": the first way over TCP and the first over UDP walked - the one going, the
+    // other found; then both found, at both widths.
+    ports.traces.assign(ports.protocols.size(), {});
+    ports.traces[3] = PortCutTrace();
+    ports.traces[5] = {.pending = true, .udp = true, .port = 443, .tls = true,
+                       .steps = {{.id = "line", .ok = true}, {.id = "abroad", .ok = true}}};
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 860, 96,
+                                              dir + L"\\servers-ports-trace-going.png");
+    ports.traces[5] = QuicCutTrace();
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 860, 96,
+                                              dir + L"\\servers-ports-trace.png");
+    sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 342, 960, 96,
+                                              dir + L"\\servers-ports-trace-342.png");
+    ports.traces.clear();
     ports.display = sovereign::tray::Display::Off;
     ports.canTestDelays = false;
     ports.nextCheckAt = 0;  // none planned with the VPN off (main.cpp: held)
     sovereign::tray::RenderMainWindowSnapshot(ports, UiPage::Servers, logs, 400, 760, 96,
                                               dir + L"\\servers-ports-off.png");
+  });
+  // Pinned to a way that fails: "где режут?" by the reason, the pin's words under it; what was found below.
+  variant([&](UiContent& pinned) {
+    HisPorts(pinned);
+    pinned.protocol = 4;
+    pinned.delays[3] = pinned.delays[2];
+    pinned.delays[5] = pinned.delays[1];
+    pinned.serverFolds = {{L"own\n203.0.113.7", true}};
+    sovereign::tray::RenderMainWindowSnapshot(pinned, UiPage::Servers, logs, 400, 760, 96,
+                                              dir + L"\\servers-trace-pinned.png");
+    pinned.traces.assign(pinned.protocols.size(), {});
+    pinned.traces[4] = PortCutTrace();
+    sovereign::tray::RenderMainWindowSnapshot(pinned, UiPage::Servers, logs, 342, 760, 96,
+                                              dir + L"\\servers-trace-pinned-342.png");
+  });
+  // The only server, of one way, dead: the word-button where its figure would be, the find under its head.
+  variant([&](UiContent& lone) {
+    HisPorts(lone);
+    lone.protocols = {L"anytls"};
+    lone.protocolTitles = {L"AnyTLS + REALITY"};
+    lone.protocolSources = {L"own"};
+    lone.protocolAddresses = {lone.protocolAddresses[3]};
+    lone.locations = {lone.locations[1]};
+    lone.delays = {lone.delays[3]};
+    lone.sites.assign(1, {});
+    lone.protocol = 0;
+    lone.autoOption = -1;
+    lone.autoServer.clear();
+    sovereign::tray::RenderMainWindowSnapshot(lone, UiPage::Servers, logs, 400, 460, 96,
+                                              dir + L"\\servers-trace-lone.png");
+    lone.traces = {PortCutTrace()};
+    sovereign::tray::RenderMainWindowSnapshot(lone, UiPage::Servers, logs, 342, 460, 96,
+                                              dir + L"\\servers-trace-lone-342.png");
   });
   // The facts line's rare words; a server never placed; the pick on a folded card.
   variant([&](UiContent& rare) {

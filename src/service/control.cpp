@@ -329,8 +329,8 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
   const std::string cmd = parsed.value("cmd", "");
   for (const std::string_view known :
        {"box_ping", "box_start", "box_stop", "box_stats", "box_logs", "box_urltest", "box_delays", "box_exitip",
-        "box_sites", "box_speed", "box_select", "box_route", "box_smart", "box_blocked", "box_boot", "kill_switch", "update_install",
-        "seal", "unseal"}) {
+        "box_sites", "box_speed", "box_trace", "box_select", "box_route", "box_smart", "box_blocked", "box_boot",
+        "kill_switch", "update_install", "seal", "unseal"}) {
     if (cmd == known) {
       outcome.cmd = known;
     }
@@ -341,8 +341,8 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
 
   const bool isCoreCommand = cmd == "box_ping" || cmd == "box_start" || cmd == "box_stop" ||
                              cmd == "box_stats" || cmd == "box_urltest" || cmd == "box_delays" ||
-                             cmd == "box_exitip" || cmd == "box_sites" || cmd == "box_speed" || cmd == "box_select" || cmd == "box_route" ||
-                             cmd == "box_smart" || cmd == "box_blocked";
+                             cmd == "box_exitip" || cmd == "box_sites" || cmd == "box_speed" || cmd == "box_trace" ||
+                             cmd == "box_select" || cmd == "box_route" || cmd == "box_smart" || cmd == "box_blocked";
   if (isCoreCommand && core_ == nullptr) {
     return fail("gocore not loaded");
   }
@@ -704,6 +704,70 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     }
     if (!speed.error.empty()) {
       response["error"] = speed.error;
+    }
+    return Dump(response);
+  }
+
+  if (cmd == "box_trace") {
+    const Json tag = parsed.value("tag", Json());
+    if (!tag.is_string() || tag.get<std::string>().empty() || tag.get<std::string>().size() > kMaxTagBytes) {
+      return fail("tag must be a non-empty string");
+    }
+    const Json via = parsed.value("via", Json(""));
+    if (!via.is_string() || via.get<std::string>().size() > kMaxTagBytes) {
+      return fail("via must be a string");
+    }
+    const Json start = parsed.value("start", Json(false));
+    if (!start.is_boolean()) {
+      return fail("start must be a boolean");
+    }
+    const TraceResult trace = core_->LookupTrace(tag.get<std::string>(), via.get<std::string>(), start.get<bool>());
+    Json response;
+    response["cmd"] = "box_trace";
+    response["tag"] = trace.tag;
+    if (trace.pending) {
+      response["pending"] = true;
+    }
+    if (!trace.network.empty()) {
+      response["net"] = trace.network;
+    }
+    if (trace.port > 0) {
+      response["port"] = trace.port;
+    }
+    if (trace.tls) {
+      response["tls"] = true;
+    }
+    if (trace.hidden) {
+      response["hidden"] = true;
+    }
+    for (const TraceStep& step : trace.steps) {  // what's zero or empty is left out
+      Json item;
+      item["id"] = step.id;
+      if (step.ok) {
+        item["ok"] = true;
+      }
+      if (!step.kind.empty()) {
+        item["kind"] = step.kind;
+      }
+      if (step.ms > 0) {
+        item["ms"] = step.ms;
+      }
+      if (step.port > 0) {
+        item["port"] = step.port;
+      }
+      if (step.bytes > 0) {
+        item["bytes"] = step.bytes;
+      }
+      if (step.tries > 1) {
+        item["tries"] = step.tries;
+      }
+      if (!step.error.empty()) {
+        item["error"] = step.error;
+      }
+      response["steps"].push_back(std::move(item));
+    }
+    if (!trace.error.empty()) {
+      response["error"] = trace.error;
     }
     return Dump(response);
   }

@@ -101,6 +101,10 @@ GoCore::GoCore(const std::wstring& dllPath) {
     boxSpeed_ = reinterpret_cast<BoxSpeedFn>(  // NOLINT(performance-no-int-to-ptr)
         reinterpret_cast<std::uintptr_t>(speed));
   }
+  if (const FARPROC trace = GetProcAddress(module_.get(), "box_trace")) {
+    boxTrace_ = reinterpret_cast<BoxTraceFn>(  // NOLINT(performance-no-int-to-ptr)
+        reinterpret_cast<std::uintptr_t>(trace));
+  }
   boxSelect_ = ResolveExport<BoxSelectFn>(module_.get(), "box_select");
   boxSetLogCallback_ = ResolveExport<BoxSetLogCallbackFn>(module_.get(), "box_set_log_callback");
   boxFree_ = ResolveExport<BoxFreeFn>(module_.get(), "box_free");
@@ -471,6 +475,61 @@ SpeedResult GoCore::LookupSpeed(const std::string& tag, bool start) {
   const auto kbps = json.find("kbps");
   if (kbps != json.end() && kbps->is_number_unsigned()) {
     result.kbps = static_cast<std::int64_t>(std::min<std::uint64_t>(kbps->get<std::uint64_t>(), 100'000'000));
+  }
+  return result;
+}
+
+TraceResult GoCore::LookupTrace(const std::string& tag, const std::string& via, bool start) {
+  TraceResult result;
+  result.tag = tag;
+  if (boxTrace_ == nullptr) {
+    result.error = "not supported by this core";
+    return result;
+  }
+  nlohmann::json request;
+  request["tag"] = tag;
+  request["via"] = via;
+  request["start"] = start;
+  // gocore/trace.go writes it; whatever is of the wrong shape or type is left out.
+  const auto json =
+      nlohmann::json::parse(TakeOwnedString(boxTrace_(request.dump().c_str())), nullptr, /*allow_exceptions=*/false);
+  if (!json.is_object()) {
+    result.error = "unexpected answer from the core";
+    return result;
+  }
+  const auto text = [](const nlohmann::json& object, const char* key) {
+    const auto it = object.find(key);
+    return it != object.end() && it->is_string() ? it->get<std::string>().substr(0, 200) : std::string();
+  };
+  const auto flag = [](const nlohmann::json& object, const char* key) {
+    const auto it = object.find(key);
+    return it != object.end() && it->is_boolean() && it->get<bool>();
+  };
+  const auto number = [](const nlohmann::json& object, const char* key, std::uint64_t most) {
+    const auto it = object.find(key);
+    return it != object.end() && it->is_number_unsigned() ? std::min(it->get<std::uint64_t>(), most) : std::uint64_t{0};
+  };
+  result.error = text(json, "error");
+  result.pending = flag(json, "pending");
+  result.network = text(json, "net");
+  result.port = static_cast<int>(number(json, "port", 65535));
+  result.tls = flag(json, "tls");
+  result.hidden = flag(json, "hidden");
+  const auto steps = json.find("steps");
+  if (steps != json.end() && steps->is_array()) {
+    for (const auto& item : *steps) {
+      if (!item.is_object() || text(item, "id").empty()) {
+        continue;
+      }
+      result.steps.push_back({.id = text(item, "id"),
+                              .ok = flag(item, "ok"),
+                              .kind = text(item, "kind"),
+                              .ms = static_cast<std::int64_t>(number(item, "ms", 600'000)),
+                              .port = static_cast<int>(number(item, "port", 65535)),
+                              .bytes = static_cast<std::int64_t>(number(item, "bytes", 1'000'000'000)),
+                              .tries = static_cast<int>(number(item, "tries", 100)),
+                              .error = text(item, "error")});
+    }
   }
   return result;
 }

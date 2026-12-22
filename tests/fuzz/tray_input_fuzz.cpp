@@ -29,6 +29,7 @@
 #include "share_links.h"
 #include "subscription.h"
 #include "update.h"
+#include "way_trace.h"
 
 namespace {
 
@@ -73,6 +74,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ApplyCoreAuto(AddHostAuto(text));
   (void)ParseLogsResponse(text);
   (void)ParseDelaysResponse(text);
+  if (const auto trace = ParseTraceResponse(text)) {
+    (void)TraceVerdict(*trace);
+    (void)TraceFacts(*trace);
+  }
   if (const auto exit = ParseExitIpResponse(text)) {
     (void)HosterOf(exit->host, exit->ip);
   }

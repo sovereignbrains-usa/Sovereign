@@ -139,6 +139,21 @@ __declspec(dllexport) char* __cdecl box_speed(const char* request) {
   return Allocate(R"({"tag":"nl","kbps":91234})");
 }
 
+// A fixed answer: a finished walk, a running one for a request that starts it by way of fi;
+// "junk" gets steps of the wrong shapes.
+__declspec(dllexport) char* __cdecl box_trace(const char* request) {
+  const std::string text = request != nullptr ? request : "";
+  if (text.find("\"start\":true") != std::string::npos) {
+    return Allocate(text.find("\"via\":\"fi\"") != std::string::npos ? R"({"tag":"nl","pending":true})"
+                                                                      : R"({"tag":"nl","error":"no via"})");
+  }
+  if (text.find("\"tag\":\"junk\"") != std::string::npos) {
+    return Allocate(R"({"tag":"junk","pending":1,"port":"443","steps":[5,{"ok":true},{"id":"x","ok":"yes","ms":-4}]})");
+  }
+  return Allocate(R"({"tag":"nl","net":"tcp","port":443,"tls":true,"steps":[{"id":"tcp","ok":true,"ms":48},)"
+                  R"({"id":"tls","kind":"silent","tries":2,"error":"i/o timeout"}]})");
+}
+
 // A fixed answer, like box_exitip's; "junk" gets entries of the wrong shapes.
 __declspec(dllexport) char* __cdecl box_sites(const char* request) {
   const std::string text = request != nullptr ? request : "";

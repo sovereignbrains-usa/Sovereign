@@ -54,6 +54,16 @@ class FakeCore final : public ICore {
     // What comes back from the core is as unchecked as a tag: any bytes.
     return {tag, false, "185.12.34.56", "N\xFF", "isp \xFD", "city \xFC", "host \xFB", "err \xFE"};
   }
+  TraceResult LookupTrace(const std::string& tag, const std::string& via, bool start) override {
+    TraceResult result;
+    result.tag = tag;
+    result.pending = start;
+    result.network = "net \xFF";
+    result.steps.push_back({.id = "id \xFE", .ok = false, .kind = via, .ms = -1, .port = 70000, .bytes = 5, .tries = 2,
+                            .error = "err \xFD"});
+    result.error = "err \xFC";
+    return result;
+  }
   std::string Select(const std::string& /*selector*/, const std::string& outbound) override {
     // The core's refusal names what the request asked for: any bytes.
     return outbound.size() % 2 == 0 ? std::string{} : "no such option " + outbound;

@@ -8912,7 +8912,10 @@ class Painter {
       return;
     }
     if (fate == kRoadShut) {
-      for (float x = x0 + 2; x + 4 <= x1; x += 8) {
+      // Dashes of 4 with 4 between them, the first one 2 in.
+      const int dashes = static_cast<int>(std::floor((x1 - x0 + 2) / 8));
+      for (int i = 0; i < dashes; ++i) {
+        const float x = x0 + 2 + 8 * static_cast<float>(i);
         k.t->DrawLine({x, y}, {x + 4, y}, k.Color(FromColorRef(ui::kDanger)), 3);
       }
       return;

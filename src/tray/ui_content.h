@@ -374,6 +374,12 @@ inline constexpr int kUiPageCount = 5;  // the ones Ctrl+1..5 open: Overview to 
 inline constexpr std::size_t kUiPages = 9;  // all of them
 static_assert(static_cast<std::size_t>(UiPage::Share) + 1 == kUiPages);
 
+// The settings are the traffic's road (law.md, the road): its stops from this computer to the internet,
+// each with a card of its own that opens under the road, one at a time. None: no card.
+enum class UiStop : std::uint8_t { None, Computer, Network, Filters, Dns, Drop, Internet };
+inline constexpr int kUiStops = 6;  // without None
+static_assert(static_cast<int>(UiStop::Internet) == kUiStops);
+
 // The window's size on a page, as the user set it by dragging its border, in DIPs of
 // the client area; 0: the page's own (MainWindow fits the window to the page - the
 // log as wide as its lines, the settings as tall as they are). A width and a height
@@ -520,7 +526,8 @@ struct UiContent {
   std::wstring killSwitchError;         // why the service couldn't apply it
   bool autostart = false;               // the tray starts when the user signs in
   bool connectAtStartup = true;         // and connects (if it was on), else starts turned off
-  bool routingMore = false;             // the settings' fine settings (QUIC, IPv4, DNS) unfolded
+  UiStop settingsStop = UiStop::None;   // the settings' stop whose card is open (the window's own)
+  UiStop settingsLast = UiStop::None;   // ...and the one whose card is still folding away, none being open
   int profileTab = 0;                   // the configurations' tab: 0 subscriptions, 1 own servers (the window's own)
   int sharePick = 0;                    // UiPage::Share: the link its QR code is of (the window's own)
   bool shareShown = false;              // ...and the code shown, not under its cover (the window's own)
@@ -534,7 +541,7 @@ struct UiContent {
   std::array<std::size_t, 4> routeNowMore{};
   // How open each fold is while it moves (0 folded .. 1 open; the window's own, law.md --d-fold); -1: at rest,
   // as the flag above says.
-  float routingFold = -1;               // the fine settings'
+  float settingsFold = -1;              // the settings' stop's card
   float addFold = -1;                   // the add keys' (their "+" turns into a cross by it)
   std::optional<UiQuestion> question;   // asked over the page (the window's own, MainWindow::Ask)
   bool lockedOut = false;               // on, the kill switch holding the internet shut, nothing getting through
@@ -580,7 +587,6 @@ enum class UiCommand : std::uint8_t {
   ChooseQuic,         // anchor: where to open the menu
   SetHysteriaMbps,      // index: Hysteria 2's speed, Mbit/s (kHysteriaSpeeds); 0: auto (BBR)
   SetRouteMode,        // index: 0 everything through the VPN but what's sent elsewhere, 2 «в обход блокировок» (1, only what's sent through it, is gone)
-  ToggleRoutingMore,   // the fine settings and DNS, unfolded or not
   ToggleIpv4Only,
   ToggleBlockAds,     // the ads lists, on or off (the settings')
   ToggleCookieWindows,  // the cookie windows' list, on or off

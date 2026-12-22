@@ -281,7 +281,7 @@ enum class Kind : std::uint8_t {
   Way,           // a way to a server (index: protocols; checked: the traffic goes by it, sub 1: pinned by hand): dot, name, figures
   Link,          // a word that is a button, white as the text (a way's "замерить", "вернуть Авто")
   Instrument,    // a Settings card's head: a lamp (lamp), the name, what it does now under it (detail; `loud`: in white),
-                 // on the right a switch (sub 1; `lid`: under a lid) or a fold's chevron (sub 2) - circle = state
+                 // on the right a switch (sub 1; `lid`: under a lid), a count (sub 3) or a button (sub 4) - circle = state
   Dot,           // an on/off filter as a thing: a hairline rectangle, a dot in it that's lit when on (`checked`)
   Trace,         // the last hour of blocks, a bar a minute (text2: one wchar per minute, its height in 0..1000)
   Readout,       // a big number with its unit under it, right-aligned (text: the number, detail: the unit)
@@ -306,7 +306,29 @@ enum class Kind : std::uint8_t {
   Diagnosis,     // the servers' page: a server's ways that fail together on a port (wf-spec 50) - a red dot, the
                  // title "Порт 443 не проходит" (text; sub: where its red starts), what the rest of the server does
                  // under it (detail), a fold's chevron (fold); the whole row folds it (ToggleServer)
+  Verdict,       // the settings' first words: a dot (lamp), how it all is (text), what to do about it wrapped under
+                 // it (detail)
+  Stop,          // the settings' road: a stop on it (index: UiStop) - its icon on a tile, its name in the largest of
+                 // three sizes the six fit in (step), how it is now (detail); the line through it (rail: the fate left
+                 // of the tile, sub: right of it), a dot at its corner (lamp), `checked`: its card is open
 };
+
+// The road's line on either side of a stop (Kind::Stop's rail and sub): a way's (kBucketDirect, kBucketProxy),
+// nothing getting through, both ways at once, or none - past the road's ends.
+constexpr int kRoadNone = -1;
+constexpr int kRoadShut = kBucketBlock;
+constexpr int kRoadBoth = 16;
+
+// A dot of news, white: Item::lamp of a Verdict and a Stop, past the Instrument's.
+constexpr int kLampNews = 4;
+
+// A stop, from its top: its tile, its name, its state; the tile and the name smaller where the six are narrow.
+constexpr float kStopTop = 12;
+constexpr float kStopName = 18;
+constexpr float kStopState = 15;
+constexpr float kStopWide = 72;  // from this wide on the tile is the full one
+constexpr float StopTile(float width) { return width >= kStopWide ? 40.0f : 34.0f; }
+constexpr float kVerdictText = 20;  // the verdict's words, right of its dot
 
 // The routing scheme's lines (Kind::Route's sub). The trunk, all the traffic, runs from the mode
 // down to the last way; each way branches off it in its colour, an arrow at its end, the block's a
@@ -346,7 +368,9 @@ enum class ItemAction : std::uint8_t {
   Answer,      // a question's button (index: 1 yes, 0 no); while one is open, the only ones that take a click
   LiftLid,     // the kill switch's lid: lifted for 5 s, the next click turns the switch (the window's own)
   SharePick,   // the Share page's link whose code is shown (index: the link; the window's own)
-  ShareReveal  // the Share page's code: its cover lifted, or put back (the window's own)
+  ShareReveal,  // the Share page's code: its cover lifted, or put back (the window's own)
+  PickStop,    // the settings' road: a stop's card opened, or put away (index: UiStop; the window's own)
+  OpenStop     // the settings opened at a stop (index: UiStop), from anywhere
 };
 
 struct Item {
@@ -382,6 +406,7 @@ struct Item {
   float clip = -1;      // a fold's row while the fold moves: seen and clicked above this line only; -1: whole
   float linkTop = -1;   // a Card that is a link: lit and clicked below this line only, the head above has keys of its own; -1: whole
   float indent = 0;     // a row (ValueRow, Switch, Divider) in an instrument's card: in by this, under its name
+  int step = 0;         // a Stop's name: 0 body, 1 caption, 2 micro - one size for the six
   int lamp = 0;         // an Instrument's lamp: 0 none (nothing to check), 1 works, 2 worth fixing, 3 triggered
   int verdict = 0;      // a Card's outline: 0 none, 2 amber (worth fixing), 3 red (triggered)
   bool shy = false;     // drawn only while pointed at (it or what it sits on) or focused: a ↻, a "?"
@@ -472,12 +497,11 @@ constexpr float kTraceHeight = 42;
 
 constexpr float kReadoutWidth = 110;   // a count read off on an instrument's right: "12 345" over "закрыто с 9:12"
 
-// What an Instrument's right keeps for its control: a switch, a fold's chevron, a count (sub 3: a Readout laid over it).
+// What an Instrument's right keeps for its control: a switch, a count (sub 3: a Readout laid over it), a button (sub 4).
 constexpr float kHeadButtonWidth = 112;  // a button on an instrument's right: "Проверить", "Проверяю…", "Обновить"
 constexpr float InstrumentControl(const Item& it) {
   switch (it.sub) {
     case 1: return 16 + 40 + 12;
-    case 2: return 16 + 14 + 8;
     case 3: return 16 + kReadoutWidth + 10;
     case 4: return 16 + kHeadButtonWidth + 10;
     default: return 16;
@@ -1346,6 +1370,8 @@ class Painter {
     chip_ = MakeFormat(Text(), 12.5f);
     chip_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     micro_ = MakeFormat(Text(), ui::kTMicro);
+    microCenter_ = MakeFormat(Text(), ui::kTMicro);
+    microCenter_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     center_ = MakeFormat(Text(), 14, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     center_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     wrap_ = MakeFormat(Text(), 14, DWRITE_FONT_WEIGHT_NORMAL, true);
@@ -1791,7 +1817,7 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 56> kNames = {
+    static constexpr std::array<const wchar_t*, 58> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
@@ -1799,9 +1825,9 @@ class Painter {
         L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
         L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code",
-        L"LinkRow",  L"QrCode",   L"Rail",     L"Group",    L"Diagnosis"};
+        L"LinkRow",  L"QrCode",   L"Rail",     L"Group",    L"Diagnosis", L"Verdict", L"Stop"};
     // One per Kind, in its order: a kind added or gone shifts every name after it.
-    static_assert(kNames.size() == static_cast<std::size_t>(Kind::Diagnosis) + 1);
+    static_assert(kNames.size() == static_cast<std::size_t>(Kind::Stop) + 1);
     std::wstring out;
     for (std::size_t i = 0; i < l.items.size(); ++i) {
       const Item& it = l.items[i];
@@ -1836,6 +1862,11 @@ class Painter {
           break;
         case Kind::Instrument: room = w - kInstrumentText - InstrumentControl(it); need = TextWidth(it.text, heading_.get()); break;
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
+        case Kind::Verdict: room = w - kVerdictText; need = TextWidth(it.text, state_.get()); break;
+        case Kind::Stop:
+          room = w;
+          need = std::max(TextWidth(it.text, StopName(it.step)), TextWidth(it.detail, microCenter_.get()));
+          break;
         case Kind::Choice:
           room = PlaceHead(it, content, r).nameRight - (r.left + kHeadName);
           need = HeadNameWidth(it);
@@ -2451,9 +2482,10 @@ class Painter {
                 L"скриншот или стрим."};
       case UiPage::Settings:
         return {L"Настройки",
-                L"Крестик закрывает клиент совсем, чёрточка прячет окно в трей. Подключение остаётся и после "
-                L"крестика: им управляет служба.\n\nВсё настроенное здесь, конфиги и их история лежат в «Папке "
-                L"данных» внизу — %LOCALAPPDATA%\\Sovereign."};
+                L"Дорога твоего трафика: от этого компьютера до интернета. Нажми на место — под дорогой откроется "
+                L"то, что там настраивается; ещё раз — закроется.\n\nКрестик закрывает клиент совсем, чёрточка "
+                L"прячет окно в трей. Подключение остаётся и после крестика: им управляет служба.\n\nВсё "
+                L"настроенное здесь, конфиги и их история лежат в «Папке данных» — она в «Компьютере»."};
     }
     return {};
   }
@@ -2850,8 +2882,8 @@ class Painter {
           at.y = ly + h;
         }
         Item link = Make(Kind::Link, {at.x, at.y, at.x + goWidth, at.y + 22}, go);
-        link.action = ItemAction::Page;
-        link.index = static_cast<int>(UiPage::Settings);
+        link.action = ItemAction::OpenStop;
+        link.index = static_cast<int>(UiStop::Filters);
         link.tip = L"Фильтры в «Настройках»: включить и выключить, что пропущено мимо них";
         l.items.push_back(std::move(link));
         foot = at.y + 22;
@@ -3146,7 +3178,7 @@ class Painter {
     // (DrawChrome). Downloading, a click opens the settings, where the
     // update's state is told in full. Waiting for a quiet moment, a click
     // installs it now.
-    // Not on the settings: the Sovereign card there says it and has its button - two buttons for one
+    // Not on the settings: their first words there say it and have its button - two buttons for one
     // update were one too many (11.11.2026).
     std::optional<Item> update;
     if (page != UiPage::Settings &&
@@ -3165,8 +3197,8 @@ class Painter {
         update->detail = c.updateVersion;
       }
       if (c.update == UiUpdate::Downloading) {
-        update->action = ItemAction::Page;
-        update->index = static_cast<int>(UiPage::Settings);
+        update->action = ItemAction::OpenStop;
+        update->index = static_cast<int>(UiStop::Computer);
         update->tip = DownloadingText(c);
       } else if (c.update == UiUpdate::Waiting) {
         update->tip = L"Версия " + c.updateVersion +
@@ -6072,6 +6104,10 @@ class Painter {
       return FixAction{
           .label = label, .action = ItemAction::Page, .command = {}, .index = static_cast<int>(to), .titles = {}};
     };
+    const auto stop = [](const wchar_t* label, UiStop to) {
+      return FixAction{
+          .label = label, .action = ItemAction::OpenStop, .command = {}, .index = static_cast<int>(to), .titles = {}};
+    };
     const auto reconnect = [] {
       return FixAction{
           .label = L"переподключить", .action = ItemAction::Command, .command = UiCommand::Reconnect, .index = 0, .titles = {}};
@@ -6087,12 +6123,18 @@ class Painter {
         }
         return reconnect();
       case UiCheck::Fix::Routing: return page(L"открыть маршруты", UiPage::Routing);
-      case UiCheck::Fix::Dns: return page(L"сменить DNS в маршрутах", UiPage::Routing);
-      case UiCheck::Fix::LocalNetwork: return page(L"открыть настройки локальной сети", UiPage::Settings);
+      case UiCheck::Fix::Dns: return stop(L"сменить DNS", UiStop::Dns);
+      case UiCheck::Fix::LocalNetwork: return stop(L"открыть настройки локальной сети", UiStop::Network);
       case UiCheck::Fix::Reconnect:
       case UiCheck::Fix::None: break;
     }
     return reconnect();
+  }
+
+  // What leaks, off the leak check's words: "есть: DNS, IPv6" - "DNS, IPv6".
+  static std::wstring LeakNames(const UiCheck& check) {
+    constexpr std::wstring_view kHas = L"есть: ";
+    return check.summary.starts_with(kHas) ? check.summary.substr(kHas.size()) : check.summary;
   }
 
   // The protection on the overview (11.11.2026, the checks' page gone, his: "надо думать не как
@@ -6111,11 +6153,7 @@ class Painter {
       if (i == kCheckExit) {
         what = check.fix == UiCheck::Fix::KillSwitch ? L"Сайты видят не адрес VPN" : L"Через VPN сайты не открываются";
       } else {
-        constexpr std::wstring_view kHas = L"есть: ";
-        const std::wstring_view names = std::wstring_view(check.summary).starts_with(kHas)
-                                            ? std::wstring_view(check.summary).substr(kHas.size())
-                                            : std::wstring_view(check.summary);
-        what = L"Утечка мимо VPN: " + std::wstring(names);
+        what = L"Утечка мимо VPN: " + LeakNames(check);
       }
       FixAction way = FixWay(check.fix, c);
       const auto same =
@@ -6546,13 +6584,284 @@ class Painter {
     return bottom - kPad + 1;  // exactly the view: nothing to scroll
   }
 
-  // The fine settings, the fold's body under its instrument's head: QUIC, IPv4 and DNS, a row each, in
-  // the head's own card - the fold opens in place, not in a card under it (31.10.2026); in under the
-  // head's name since 11.11.2026. `top` is where the head ends; returns where the last row does.
-  // (The DNS had a heading and a card of its own till 30.10.2026, his: the
-  // settings didn't fit a screen. Hysteria 2's speed is its servers' menu's
+  // The first letter made a capital: a label said in the middle of a banner, as a button's or a line's own.
+  static std::wstring Capital(std::wstring text) {
+    if (!text.empty()) {
+      CharUpperBuffW(text.data(), 1);
+    }
+    return text;
+  }
+
+  // The name of the DNS through the VPN: "авто · Cloudflare", "Google (DoH)", "свой · …" - the server's alone.
+  static std::wstring DnsName(const UiRouting& r) {
+    std::wstring dns = r.remoteDns;
+    constexpr std::wstring_view kAuto = L"авто · ";
+    if (dns.starts_with(kAuto)) {
+      dns.erase(0, kAuto.size());
+    } else if (dns.starts_with(L"свой")) {
+      return L"свой";
+    }
+    if (const std::size_t paren = dns.find(L" ("); paren != std::wstring::npos) {
+      dns.erase(paren);
+    }
+    return dns.empty() ? std::wstring(L"авто") : dns;
+  }
+
+  // Whether anything is cut on the way: the Russian sites' block too, its sites come in "Сайт сломался
+  // только что?".
+  static bool FiltersOn(const UiRouting& r) {
+    return r.blockAds || r.trackers || r.cookieWindows || r.malware || r.russia == kBucketBlock;
+  }
+
+  // The check of what the local network sees of this computer; null before the checks are there.
+  static const UiCheck* SeenOnNetwork(const UiContent& c) {
+    return c.checks.size() > kCheckExposure ? &c.checks[kCheckExposure] : nullptr;
+  }
+  // ...and whether it found something to fix: the firewall off or letting in, or a service open to a
+  // network that isn't closed here.
+  static bool NetworkTrouble(const UiContent& c) {
+    const UiCheck* seen = SeenOnNetwork(c);
+    return seen != nullptr && (seen->status == UiCheck::Status::Fail ||
+                               (seen->status == UiCheck::Status::Warn && !c.lanClosed));
+  }
+  // "работает: общий доступ к файлам" as what is open to the network: "Из сети открыт общий доступ к файлам".
+  static std::wstring OpenToNetwork(const UiCheck& seen) {
+    std::wstring what = seen.summary;
+    constexpr std::wstring_view kRuns = L"работает: ";
+    if (what.starts_with(kRuns)) {
+      what.erase(0, kRuns.size());
+    }
+    return (what.find(L',') != std::wstring::npos ? L"Из сети открыты: " : L"Из сети открыт ") + what;
+  }
+
+  // The settings' first words: how it all is, and the one thing to do about it, if there's any.
+  struct Verdict {
+    int lamp = 0;  // 0 grey, 1 green, 2 amber, 3 red, kLampNews
+    std::wstring title;
+    std::wstring detail;
+    std::wstring verb = {};  // its button; empty: none
+    const wchar_t* glyph = nullptr;
+    ItemAction action = ItemAction::Command;
+    UiCommand command{};
+    int index = 0;
+    UiStop stop = UiStop::None;  // where the same is on that stop's card: open, it needs no button here
+  };
+
+  // The worst first: nothing getting through, a protection that failed, a leak, a hole to the network, a VPN
+  // that won't connect, then the news of a version, the VPN's state, what's off by the user's own hand - and
+  // that all is well.
+  static Verdict SettingsVerdict(const UiContent& c) {
+    if (c.lockedOut) {
+      return {.lamp = 3,
+              .title = L"Интернет закрыт",
+              .detail = L"Подключиться не удаётся: " +
+                        (c.lockoutReason.empty() ? std::wstring(L"VPN не отвечает") : c.lockoutReason) +
+                        L". Kill switch держит интернет закрытым, чтобы ничего не ушло мимо VPN.",
+              .stop = UiStop::Drop};
+    }
+    if (c.killSwitch && !c.killSwitchError.empty()) {
+      return {.lamp = 2,
+              .title = L"Kill switch не включился",
+              .detail = L"Если VPN оборвётся, трафик пойдёт мимо него. Причина: " + c.killSwitchError,
+              .stop = UiStop::Drop};
+    }
+    for (const std::size_t i : {kCheckExit, kCheckLeaks}) {
+      if (c.display != Display::On || i >= c.checks.size() || c.checks[i].status != UiCheck::Status::Fail) {
+        continue;
+      }
+      const UiCheck& check = c.checks[i];
+      const FixAction way = FixWay(check.fix, c);
+      return {.lamp = 2,
+              .title = i == kCheckLeaks                         ? L"Есть утечка мимо VPN"
+                       : check.fix == UiCheck::Fix::KillSwitch ? L"Сайты видят не адрес VPN"
+                                                               : L"VPN не открывает сайты",
+              .detail = i == kCheckLeaks ? L"Мимо VPN уходит: " + LeakNames(check) + L"."
+                                         : Capital(check.summary) + L".",
+              .verb = Capital(way.label),
+              .action = way.action,
+              .command = way.command,
+              .index = way.index,
+              .stop = way.action == ItemAction::OpenStop ? static_cast<UiStop>(way.index) : UiStop::None};
+    }
+    if (NetworkTrouble(c)) {
+      const UiCheck& seen = *SeenOnNetwork(c);
+      if (seen.status == UiCheck::Status::Fail) {
+        return {.lamp = 2,
+                .title = L"Компьютер виден в сети",
+                .detail = L"Брандмауэр Windows: " + seen.summary + L".",
+                .verb = L"Открыть брандмауэр",
+                .command = UiCommand::OpenFirewall,
+                .stop = UiStop::Network};
+      }
+      return {.lamp = 2,
+              .title = L"Компьютер открыт для сети",
+              .detail = OpenToNetwork(seen) + L".",
+              .verb = L"Закрыть доступ",
+              .command = UiCommand::ToggleLanClosed,
+              .stop = UiStop::Network};
+    }
+    if (c.display == Display::ServiceDown) {
+      return {.lamp = 2, .title = L"Служба не отвечает", .detail = L"Без неё VPN не включить. Настройки можно менять."};
+    }
+    if (c.display == Display::Error) {
+      return {.lamp = 2,
+              .title = L"VPN не подключился",
+              .detail = c.error.empty() ? std::wstring(L"Попробую ещё раз сам.") : Capital(c.error)};
+    }
+    if (c.update == UiUpdate::Downloading) {
+      return {.lamp = kLampNews, .title = L"Обновляюсь", .detail = DownloadingText(c), .stop = UiStop::Computer};
+    }
+    if (c.update == UiUpdate::Available || c.update == UiUpdate::Waiting) {
+      const bool failed = c.update == UiUpdate::Available && !c.updateError.empty();
+      return {.lamp = failed ? 2 : kLampNews,
+              .title = failed ? L"Обновить не вышло" : L"Вышла версия " + c.updateVersion,
+              .detail = failed ? Capital(c.updateError) : std::wstring(L"Пока ставится, VPN пропадёт примерно на полминуты."),
+              .verb = failed ? L"Повторить" : L"Обновить",
+              .glyph = kGlyphDownload,
+              .command = UiCommand::InstallUpdate,
+              .stop = UiStop::Computer};
+    }
+    if (c.display != Display::On) {
+      return {.title = c.display == Display::Starting ? L"VPN подключается" : L"VPN выключен",
+              .detail = L"Защита ниже включится вместе с ним."};
+    }
+    if (!c.killSwitch) {
+      return {.lamp = 2,
+              .title = L"Kill switch выключен",
+              .detail = L"Если VPN оборвётся, трафик пойдёт мимо него.",
+              .verb = L"Включить",
+              .command = UiCommand::ToggleKillSwitch,
+              .stop = UiStop::Drop};
+    }
+    return {.lamp = 1,
+            .title = L"Всё в порядке",
+            .detail = FiltersOn(c.routing) ? L"Менять ничего не нужно."
+                                           : L"Менять ничего не нужно. Фильтры выключены: реклама проходит."};
+  }
+
+  // The settings' road (22.12.2026, his: "сразу все разбигаются глаза и хочеться ... скипнуть" of the page of
+  // five open cards; of the three mockups, "давай дорогу она интуитивнее понятнее и действительно хочеться
+  // прокликать ее"): how it all is in one line, then the way the traffic goes, six stops on it from this
+  // computer to the internet, each saying its own state; a click opens its card under the road.
+  float Road(Layout& l, const UiContent& c, UiStop shown, float x0, float x1, float y) const {
+    // The verdict, its button on the right - under the words where the title needs the room.
+    const Verdict v = SettingsVerdict(c);
+    Item said = Make(Kind::Verdict, {x0, y, x1, y}, v.title);
+    said.lamp = v.lamp;
+    said.detail = v.detail;
+    const bool offered = !v.verb.empty() && (v.stop == UiStop::None || v.stop != shown);
+    const float width = offered ? std::ceil(TextWidth(v.verb, body_.get())) + (v.glyph != nullptr ? 26.0f : 0.0f) + 32 : 0;
+    const bool beside = offered && x0 + kVerdictText + TextWidth(v.title, state_.get()) + 16 + width <= x1;
+    said.rect.right = beside ? x1 - width - 16 : x1;
+    const float lines = TextHeight(v.detail, captionWrap_.get(), said.rect.right - x0 - kVerdictText);
+    said.rect.bottom = y + 30 + lines;
+    float foot = said.rect.bottom;
+    l.items.push_back(std::move(said));
+    if (offered) {
+      const float left = beside ? x1 - width : x0 + kVerdictText;
+      const float top = beside ? y + 4 : foot + 10;
+      Item button = Make(Kind::AccentButton, {left, top, left + width, top + 32}, v.verb, v.glyph);
+      button.action = v.action;
+      button.command = v.command;
+      button.index = v.index;
+      foot = std::max(foot, top + 32);
+      l.items.push_back(std::move(button));
+    }
+    y = foot + 16;
+
+    // The stops. Each state in full, or in the shorter words that fit.
+    struct Station {
+      UiStop stop;
+      std::wstring name;
+      std::vector<std::wstring> states;
+      int lamp;
+      const wchar_t* tip;
+    };
+    const UiRouting& r = c.routing;
+    const bool connected = c.display == Display::On;
+    const bool leaking = connected && ((c.checks.size() > kCheckExit && c.checks[kCheckExit].status == UiCheck::Status::Fail) ||
+                                       (c.checks.size() > kCheckLeaks && c.checks[kCheckLeaks].status == UiCheck::Status::Fail));
+    using Words = std::vector<std::wstring>;
+    const std::wstring dns = DnsName(r);
+    const std::array<Station, kUiStops> stations{{
+        {UiStop::Computer, L"Компьютер",
+         c.update == UiUpdate::Downloading
+             ? (c.updateInstalling || c.updateProgress < 0 ? Words{L"обновляюсь", L"ставлю"}
+                                                           : Words{std::to_wstring(c.updateProgress) + L"%"})
+         : c.update == UiUpdate::Available || c.update == UiUpdate::Waiting
+             ? Words{L"вышла " + c.updateVersion, L"новая " + c.updateVersion, L"новая"}
+             : Words{L"версия " + c.version, c.version},
+         c.update == UiUpdate::Available && !c.updateError.empty()                ? 2
+         : c.update == UiUpdate::Available || c.update == UiUpdate::Waiting ? kLampNews
+                                                                                  : 0,
+         L"Sovereign на этом компьютере: версия и обновления, автозапуск, папка данных"},
+        {UiStop::Network, L"Сеть",
+         !c.lanClosed ? Words{L"открыта"} : connected ? Words{L"закрыта"} : Words{L"ждёт VPN"},
+         NetworkTrouble(c) ? 2 : 0,
+         L"Локальная сеть: кто рядом может подключиться к этому компьютеру"},
+        {UiStop::Filters, L"Фильтры",
+         !FiltersOn(r)         ? Words{L"выключены", L"выкл."}
+         : !connected          ? Words{L"ждут VPN"}
+         : c.blockedTotal == 0 ? Words{L"включены", L"вкл."}
+                               : Words{L"закрыто " + Grouped(c.blockedTotal), Grouped(c.blockedTotal)},
+         0, L"Реклама, трекеры, окна cookie, опасные сайты: что отсеивается по пути"},
+        {UiStop::Dns, L"DNS", Words{dns, r.remoteDns.starts_with(L"авто") ? L"авто" : L"выбран"}, 0,
+         L"У кого спрашиваются адреса сайтов; QUIC и IPv6"},
+        {UiStop::Drop, L"Обрыв",
+         c.lockedOut                                   ? Words{L"закрыл"}
+         : !c.killSwitch                               ? Words{L"пропустит"}
+         : !c.killSwitchError.empty()                  ? Words{L"не включился", L"сбой"}
+         : connected || c.killSwitchActive             ? Words{L"закроет"}
+                                                       : Words{L"ждёт VPN"},
+         c.lockedOut ? 3 : (c.killSwitch && !c.killSwitchError.empty()) || (connected && !c.killSwitch) ? 2 : 0,
+         L"Kill switch: что будет с интернетом, если VPN оборвётся"},
+        {UiStop::Internet, L"Интернет",
+         c.lockedOut                ? Words{L"закрыт"}
+         : !connected               ? Words{L"напрямую"}
+         : r.smart                  ? Words{L"VPN и напрямую", L"по-разному", L"VPN"}
+                                    : Words{L"через VPN", L"VPN"},
+         leaking ? 2 : 0, L"Каким путём сайты и программы выходят в интернет"},
+    }};
+    const float cell = (x1 - x0) / static_cast<float>(kUiStops);
+    const auto fits = [&](int step) {
+      return std::ranges::all_of(stations, [&](const Station& s) { return TextWidth(s.name, StopName(step)) <= cell - 2; });
+    };
+    const int step = fits(0) ? 0 : fits(1) ? 1 : 2;
+    const float height = kStopTop + StopTile(cell) + 8 + kStopName + kStopState + 9;
+    // What goes along each stretch, the first after the computer: as it is till it's put in the VPN past the
+    // DNS; what a drop holds shut is the last one.
+    const int out = !connected ? kBucketDirect : r.smart ? kRoadBoth : kBucketProxy;
+    const std::array<int, kUiStops + 1> stretch = {kRoadNone,     kBucketDirect,
+                                                   kBucketDirect, kBucketDirect,
+                                                   c.lockedOut ? kBucketDirect : out, c.lockedOut ? kRoadShut : out,
+                                                   kRoadNone};
+    for (std::size_t i = 0; i < stations.size(); ++i) {
+      const Station& s = stations.at(i);
+      const float left = x0 + cell * static_cast<float>(i);
+      const float right = i + 1 == stations.size() ? x1 : x0 + cell * static_cast<float>(i + 1);
+      Item stop = Make(Kind::Stop, {left, y, right, y + height},
+                       TextWidth(s.name, StopName(step)) <= right - left ? s.name : std::wstring(L"ПК"));
+      const auto state = std::ranges::find_if(
+          s.states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 4; });
+      stop.detail = state != s.states.end() ? *state : s.states.back();
+      stop.action = ItemAction::PickStop;
+      stop.index = static_cast<int>(s.stop);
+      stop.step = step;
+      stop.lamp = s.lamp;
+      stop.rail = stretch.at(i);
+      stop.sub = stretch.at(i + 1);
+      stop.checked = c.settingsStop == s.stop;
+      stop.tip = s.tip;
+      l.items.push_back(std::move(stop));
+    }
+    return y + height + 12;
+  }
+
+  // The DNS stop's rows under its instrument's head: who answers for the names of each kind, QUIC and
+  // IPv4. `top` is where the head ends; returns where the last row does. (Folded away as «Тонкая
+  // настройка» from 11.11.2026 till the road, 22.12.2026. Hysteria 2's speed is its servers' menu's
   // since 17.10.2026.)
-  float FineRows(Layout& l, const UiContent& c, float x0, float x1, float top) const {
+  float DnsRows(Layout& l, const UiContent& c, float x0, float x1, float top) const {
     const UiRouting& r = c.routing;
     const float in = x0 + 20 + kInstrumentIndent;
     const auto line = [&](float at) {
@@ -6565,6 +6874,7 @@ class Painter {
       it.indent = kInstrumentIndent;
       return it;
     };
+    top = DnsServerRows(l, r, x0, x1, top);
     line(top);
     Item quic = row(Kind::ValueRow, top, L"QUIC", UiCommand::ChooseQuic);
     quic.detail = r.quic == 1     ? L"выкл."
@@ -6585,35 +6895,55 @@ class Painter {
     HintAfter(l, L"Только IPv4", body_.get(), in, x1 - 80, top + kSettingsRow / 2,
               L"Сайты получают только IPv4-адреса. У многих серверов VPN нет IPv6: без этого браузер сначала "
               L"пробует IPv6, ждёт и лишь потом идёт по IPv4 — сайт открывается с задержкой или не открывается.");
-    top += kSettingsRow;
+    return top + kSettingsRow;
+  }
 
-    // DNS: who answers for the names of each kind - auto, a pick, or a
-    // server of the user's own (typed over its row).
+  // Who answers for the names of each kind - auto, a pick, or a server of the user's own (typed over its row).
+  float DnsServerRows(Layout& l, const UiRouting& r, float x0, float x1, float top) const {
+    const float in = x0 + 20 + kInstrumentIndent;
+    // A server's address with no room beside the name goes under it; what the row grew by.
+    const auto stacked = [&](Item& it) {
+      const float grown = StackExtra(it);
+      it.stacked = grown > 0;
+      it.rect.bottom += grown;
+      return grown;
+    };
+    const auto line = [&](float at) {
+      Item d = Make(Kind::Divider, {in, at, x1 - 20, at + 1});
+      d.indent = kInstrumentIndent;
+      l.items.push_back(std::move(d));
+    };
+    const auto row = [&](Kind kind, float at, const wchar_t* title, UiCommand command) {
+      Item it = CommandItem(kind, {x0 + 4, at + 2, x1 - 4, at + kSettingsRow - 2}, title, nullptr, command);
+      it.indent = kInstrumentIndent;
+      return it;
+    };
     line(top);
     Item remote = row(Kind::ValueRow, top, L"DNS через VPN", UiCommand::ChooseRemoteDns);
     remote.detail = r.remoteDns;
     remote.hinted = true;
     remote.tick = kBucketProxy;
     remote.tickAlways = true;
+    const float first = stacked(remote);
     l.items.push_back(std::move(remote));
     HintAfter(l, L"DNS через VPN", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
               L"Имена всех сайтов, кроме прямых: запрос идёт через VPN, провайдер его не видит.\n\n«Авто» "
               L"подходит почти всем: это Cloudflare. Свой адрес пишется так: 1.2.3.4, tls://dns.example, "
               L"https://dns.example/dns-query, quic://dns.example.");
-    top += kSettingsRow;
+    top += kSettingsRow + first;
     line(top);
     Item local = row(Kind::ValueRow, top, L"DNS напрямую", UiCommand::ChooseLocalDns);
     local.detail = r.localDns;
     local.hinted = true;
     local.tick = kBucketDirect;
     local.tickAlways = true;
+    const float second = stacked(local);
     l.items.push_back(std::move(local));
     HintAfter(l, L"DNS напрямую", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
               L"Российские сайты, твои прямые и адреса самих серверов.\n\nЕсли этот DNS перестанет отвечать, "
               L"Sovereign возьмёт следующий: Cloudflare, Google, Quad9, Яндекс, в конце DNS Windows. Яндекс — "
               L"только здесь: в России его не блокируют.");
-    top += kSettingsRow;
-    return top;
+    return top + kSettingsRow + second;
   }
 
   // 12345 as "12 345": a no-break space between the thousands.
@@ -6641,10 +6971,22 @@ class Painter {
 
   float Settings(Layout& l, const UiContent& c, float x0, float x1, float y) const {
 
+    // The road and, under it, the card of the stop picked on it - one at a time (Road); till 22.12.2026 all the
+    // cards stood open one under another.
+    const float fold = FoldOf(c.settingsStop != UiStop::None, c.settingsFold);
+    const UiStop picked = fold <= 0                         ? UiStop::None
+                       : c.settingsStop != UiStop::None ? c.settingsStop
+                                                        : c.settingsLast;
+    y = Road(l, c, picked, x0, x1, y);
+    if (picked == UiStop::None) {
+      return Paragraph(l, Kind::Caption, L"Это дорога твоего трафика. Нажми на место, которое хочешь настроить.", x0, x1, y);
+    }
+    const std::size_t opened = l.items.size();
+    const float from = y;
+
     // Instruments (docs/design/settings-instruments.html, 11.11.2026, his: "приборы больше понравились"):
-    // a card each - the kill switch, the local network, the blocks, the fine settings, the app - its
-    // head a lamp, the name and what it does right now, its switch or fold on the right; its rows in
-    // under the name. No headings: the head is the card's name. A card that went off or is worth fixing
+    // a card each - its head a lamp, the name and what it does right now, its switch on the right; its rows
+    // in under the name. No headings: the head is the card's name. A card that went off or is worth fixing
     // says so in its edge and its head's words, white. The head's "?" and a ↻ show while it's pointed at.
     // (Till 11.11.2026: headings over cards of switches - "Подключение", "Блокировка", "О Sovereign".)
     const auto open = [&](float top) {
@@ -6712,7 +7054,7 @@ class Painter {
     const bool connected = c.display == Display::On;
 
     // The kill switch: under a lid while on - a click lifts it, the next one (in 5 s) turns it off.
-    {
+    if (picked == UiStop::Drop) {
       const std::size_t card = open(y);
       int lamp = 0;
       bool loud = false;
@@ -6720,18 +7062,18 @@ class Painter {
       if (c.lockedOut) {
         lamp = 3;
         loud = true;
-        said = L"закрыл интернет: " + (c.lockoutReason.empty() ? std::wstring(L"VPN не отвечает") : c.lockoutReason);
+        said = L"Интернет закрыт: " + (c.lockoutReason.empty() ? std::wstring(L"VPN не отвечает") : c.lockoutReason);
       } else if (!c.killSwitch) {
-        said = L"выключен: если VPN оборвётся, трафик пойдёт мимо него";
+        said = L"Если VPN оборвётся, трафик пойдёт мимо него";
       } else if (!c.killSwitchError.empty()) {
         lamp = 2;
         loud = true;
-        said = L"не включился: " + c.killSwitchError;
+        said = L"Не включился: " + c.killSwitchError;
       } else if (c.killSwitchActive) {
         lamp = 1;
-        said = L"готов: закроет интернет, если VPN оборвётся";
+        said = L"Если VPN оборвётся, интернет закроется, и мимо VPN ничего не уйдёт";
       } else {
-        said = L"включится вместе с VPN";
+        said = L"Включится вместе с VPN и закроет интернет, если тот оборвётся";
       }
       const std::size_t at = head(y, L"Kill switch", std::move(said), lamp, 1);
       {
@@ -6761,8 +7103,8 @@ class Painter {
     // around, an address typed in. Closed, a row per device let in (a click: shut again, LanChipMenu)
     // and one for the rest around (LanAdd: let one in). What the network sees of this computer (the
     // checks' page's till 11.11.2026, then a line of the card) is said by the head; its ↻ looks again.
-    const UiCheck* seen = c.checks.size() > kCheckExposure ? &c.checks[kCheckExposure] : nullptr;
-    {
+    const UiCheck* seen = SeenOnNetwork(c);
+    if (picked == UiStop::Network) {
       const std::size_t card = open(y);
       std::size_t allowed = 0;
       std::size_t others = 0;
@@ -6779,24 +7121,18 @@ class Painter {
       if (seen != nullptr && seen->status == UiCheck::Status::Fail) {
         lamp = 2;
         loud = true;
-        said = seen->summary;  // the firewall off, or letting in; its way out under the card
-      } else if (seen != nullptr && seen->status == UiCheck::Status::Warn && !c.lanClosed) {
-        // "работает: общий доступ к файлам" - said as what is open to the network.
-        std::wstring what = seen->summary;
-        constexpr std::wstring_view kRuns = L"работает: ";
-        if (what.starts_with(kRuns)) {
-          what.erase(0, kRuns.size());
-        }
+        said = L"Брандмауэр Windows: " + seen->summary;  // off, or letting in; its way out under the card
+      } else if (NetworkTrouble(c)) {
         lamp = 2;
         loud = true;
-        said = (what.find(L',') != std::wstring::npos ? L"из сети открыты: " : L"из сети открыт ") + what;
+        said = OpenToNetwork(*seen);
       } else if (c.lanClosed) {
         lamp = connected ? 1 : 0;
-        said = !connected     ? L"закроется вместе с VPN"
-               : allowed > 0 ? L"из сети подключаются только разрешённые"
-                             : L"из сети к компьютеру не подключиться";
+        said = !connected     ? L"Закроется вместе с VPN"
+               : allowed > 0 ? L"Из локальной сети сюда подключатся только разрешённые ниже"
+                             : L"Из локальной сети сюда никто не подключится";
       } else {
-        said = L"из сети можно подключиться к компьютеру";
+        said = L"Из локальной сети можно подключиться к этому компьютеру";
       }
       const std::size_t at = head(y, L"Закрыть от локальной сети", std::move(said), lamp, 1);
       // The narrow window cut it to "Закрыть от локальной с…" (20.11.2026): the short name there.
@@ -6877,7 +7213,7 @@ class Painter {
       }
       y = close(card, top);
     }
-    if (seen != nullptr && seen->status == UiCheck::Status::Fail) {
+    if (picked == UiStop::Network && seen != nullptr && seen->status == UiCheck::Status::Fail) {
       l.items.push_back(CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Брандмауэр: " + seen->summary + L" — открыть его",
                                     kGlyphWarning, UiCommand::OpenFirewall));
       y += 40 + kSettingsGap;
@@ -6888,11 +7224,10 @@ class Painter {
     // (a click lets one through), all of the last two minutes at once, what's let through, and who asks
     // for it. "Блокировка" till 05.12.2026, the filters' chips in the routing's block too: one place now,
     // this card "Фильтры" (his: "давай A сделаем"), the block the user's own sites and programs.
-    {
+    if (picked == UiStop::Filters) {
       const std::size_t card = open(y);
       const UiRouting& r = c.routing;
-      // The Russian sites' block cuts off too (and its sites come in "Сайт сломался только что?"), so it is "any".
-      const bool any = r.blockAds || r.trackers || r.cookieWindows || r.malware || r.russia == kBucketBlock;
+      const bool any = FiltersOn(r);
       const bool counting = any && connected;
       // Only the minutes counted: the first hour, less of them - the trace starts where they do.
       const std::size_t known = std::clamp<std::size_t>(c.blockedKnown, 1, c.blockedMinutes.size());
@@ -6908,12 +7243,12 @@ class Painter {
       // long, not "7" twice (11.11.2026, review).
       const bool sameNumber = !wholeHour && !c.blockedSince.empty();
       const std::wstring minutes = std::to_wstring(known) + L" " + Plural(known, L"минуту", L"минуты", L"минут");
-      std::wstring said = !any         ? L"ничего не закрывается: включи нужное ниже"
-                          : !connected ? L"считает, пока подключение включено"
-                          : wholeHour  ? Grouped(hour) + L" за последний час"
-                          : sameNumber ? L"за " + minutes
-                          : known == 1 ? Grouped(hour) + L" за последнюю минуту"
-                                       : Grouped(hour) + L" за последние " + minutes;
+      std::wstring said = !any         ? L"По дороге ничего не отсеивается: включи нужное ниже"
+                          : !connected ? L"Отсеивают лишнее, пока VPN включён"
+                          : wholeHour  ? L"Отсеяно " + Grouped(hour) + L" за последний час"
+                          : sameNumber ? L"Отсеяно за " + minutes
+                          : known == 1 ? L"Отсеяно " + Grouped(hour) + L" за последнюю минуту"
+                                       : L"Отсеяно " + Grouped(hour) + L" за последние " + minutes;
       const std::size_t at = head(y, L"Фильтры", std::move(said), 0, counting ? 3 : 0);
       const float headTop = l.items[at].rect.top;
       float top = foot(at);
@@ -7087,43 +7422,40 @@ class Painter {
       y = close(card, top);
     }
 
-    // The fine settings, folded: QUIC, IPv4, DNS - auto by default, seldom touched (the routing page's
-    // till 17.10.2026). The head says what's set, to know one's own, not to read it all.
-    {
+    // The DNS, QUIC and IPv4: auto by default, seldom touched - and said so (the routing page's till
+    // 17.10.2026).
+    if (picked == UiStop::Dns) {
       const std::size_t card = open(y);
-      const float fold = FoldOf(c.routingMore, c.routingFold);
-      const UiRouting& r = c.routing;
-      std::wstring dns = r.remoteDns;  // "авто · Cloudflare", "Google (DoH)", "свой · …": the server's name
-      constexpr std::wstring_view kAuto = L"авто · ";
-      if (dns.starts_with(kAuto)) {
-        dns.erase(0, kAuto.size());
-      } else if (dns.starts_with(L"свой")) {
-        dns = L"свой";
-      }
-      if (const std::size_t paren = dns.find(L" ("); paren != std::wstring::npos) {
-        dns.erase(paren);
-      }
-      std::wstring said = L"DNS " + dns + L" · QUIC " + (r.quic == 1 ? L"выкл." : r.quic == 2 ? L"вкл." : L"авто");
-      if (r.ipv4Only) {
-        said += L" · только IPv4";
-      }
-      const std::size_t at = head(y, L"Тонкая настройка", std::move(said), 0, 2);
-      l.items[at].action = ItemAction::Command;
-      l.items[at].command = UiCommand::ToggleRoutingMore;
-      l.items[at].fold = fold;
-      float top = foot(at);
-      if (fold > 0) {
-        const std::size_t first = l.items.size();
-        top = FoldBody(l, first, top, FineRows(l, c, x0, x1, top), fold);
-      }
-      y = close(card, top);
+      const std::size_t at = head(y, L"DNS и протоколы",
+                                  L"У кого спрашивать адреса сайтов и чем с ними говорить. Обычно менять не нужно", 0, 0);
+      y = close(card, DnsRows(l, c, x0, x1, foot(at)));
+    }
+
+    // Where the road ends: how the traffic gets out, and the page where that's set.
+    if (picked == UiStop::Internet) {
+      const std::size_t card = open(y);
+      const std::size_t at =
+          head(y, L"Интернет",
+               c.lockedOut         ? L"Закрыт, пока VPN не подключится: так велит Kill switch"
+               : !connected        ? L"VPN не подключён: всё идёт напрямую, сайты видят твой адрес"
+               : c.routing.smart ? L"Заблокированное идёт через VPN, остальное напрямую"
+                                   : L"Всё идёт через VPN, кроме того, что ты отправил другим путём",
+               0, 0);
+      const float top = foot(at);
+      line(top);
+      Item ways = Make(Kind::ValueRow, row(top), L"Маршруты");
+      ways.detail = L"что идёт каким путём";
+      ways.action = ItemAction::Page;
+      ways.index = static_cast<int>(UiPage::Routing);
+      ways.tip = L"Открыть «Маршруты»: какие сайты и программы идут через VPN, а какие напрямую";
+      y = close(card, top + kSettingsRow + put(std::move(ways)));
     }
 
     // The app: its version and the sing-box inside, whether there's newer; how it starts and updates,
     // the data folder. A version out, its button in the head.
     // (A card of rows - the versions, "Проверить сейчас" - from 30.10.2026 till 11.11.2026: the check is
     // the head's ↻ now.)
-    {
+    if (picked == UiStop::Computer) {
       const std::size_t card = open(y);
       const bool checking = c.update == UiUpdate::Checking || c.update == UiUpdate::Downloading;
       const bool boxLatest = !c.boxIsLatest || *c.boxIsLatest;
@@ -7218,8 +7550,19 @@ class Painter {
       top += kSettingsRow + put(std::move(folder));
       y = close(card, top);
     }
-    if (c.update == UiUpdate::Failed || (c.update == UiUpdate::Available && !c.updateError.empty())) {
+    if (picked == UiStop::Computer &&
+        (c.update == UiUpdate::Failed || (c.update == UiUpdate::Available && !c.updateError.empty()))) {
       y = Paragraph(l, Kind::ErrorText, UpdateStatus(c), x0, x1, y) + kSettingsGap;
+    }
+    if (fold < 1) {  // unfolding, or folding away: cut at the foot, the cards ending there
+      const float cut = FoldBody(l, opened, from, y - kSettingsGap, fold);
+      for (std::size_t i = opened; i < l.items.size(); ++i) {
+        if (l.items[i].kind == Kind::Card) {
+          l.items[i].rect.bottom = std::min(l.items[i].rect.bottom, cut);
+          l.items[i].clip = -1;
+        }
+      }
+      y = cut + kSettingsGap;
     }
     return y;
   }
@@ -7821,11 +8164,21 @@ class Painter {
           } else if (it.lifted) {  // the lid up: only its hinge, over the switch
             k.Round({track.left - 2, track.top - 9, track.right + 2, track.top - 6}, 1.5f, secondary);
           }
-        } else if (it.sub == 2) {
-          DrawIcon(k, kGlyphChevronDown, {r.right - 36, cy - 10, r.right - 8, cy + 10}, secondary, std::max(it.fold, 0.0f));
         }
         break;
       }
+      case Kind::Verdict: {
+        const COLORREF tone = it.lamp == kLampNews ? ui::kLit
+                              : it.lamp >= 3       ? ui::kDanger
+                              : it.lamp == 2       ? ui::kWarning
+                              : it.lamp == 1       ? ui::kUpload
+                                                   : ui::kSecondaryText;
+        k.t->FillEllipse(D2D1::Ellipse({r.left + 5, r.top + 14}, 5, 5), k.Color(FromColorRef(tone)));
+        k.Text(it.text, state_.get(), {r.left + kVerdictText, r.top, r.right, r.top + 28}, primary);
+        k.Text(it.detail, captionWrap_.get(), {r.left + kVerdictText, r.top + 30, r.right, r.bottom}, secondary);
+        break;
+      }
+      case Kind::Stop: DrawStop(k, it, hoverAlpha); break;
       case Kind::Dot: {
         // A category as a thing with its state in it: a hairline rectangle, a dot - filled white when on.
         k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
@@ -8547,6 +8900,126 @@ class Painter {
       Polyline(k, {{end - 4, y - 4}, {end, y}, {end - 4, y + 4}}, ink, 2.0f);
     }
   }
+  // A stretch of the settings' road between `x0` and `x1`, in what goes along it: a way's colour, both of
+  // them one over the other, or red dashes where nothing gets through.
+  void DrawRoad(const Canvas& k, int fate, float x0, float x1, float y) const {
+    if (fate == kRoadNone || x1 <= x0) {
+      return;
+    }
+    if (fate == kRoadBoth) {
+      k.t->DrawLine({x0, y - 1.5f}, {x1, y - 1.5f}, k.Color(FromColorRef(ui::kVpn)), 2);
+      k.t->DrawLine({x0, y + 1.5f}, {x1, y + 1.5f}, k.Color(FromColorRef(ui::kDirect)), 2);
+      return;
+    }
+    if (fate == kRoadShut) {
+      for (float x = x0 + 2; x + 4 <= x1; x += 8) {
+        k.t->DrawLine({x, y}, {x + 4, y}, k.Color(FromColorRef(ui::kDanger)), 3);
+      }
+      return;
+    }
+    k.t->DrawLine({x0, y}, {x1, y}, k.Color(FromColorRef(BucketColor(fate))), 3);
+  }
+
+  // A stop of the settings' road (Kind::Stop): the line through it, its tile on the line, its name and state.
+  void DrawStop(const Canvas& k, const Item& it, float hoverAlpha) const {
+    const D2D1_RECT_F r = it.rect;
+    const D2D1_RECT_F plate{r.left + 1, r.top, r.right - 1, r.bottom};
+    if (it.checked) {
+      k.Round(plate, 8, FromColorRef(ui::kLit, 0.12f));
+      k.Outline(plate, 8, FromColorRef(ui::kLit, 0.40f));
+    } else if (hoverAlpha > 0) {
+      k.Round(plate, 8, Rgb(255, 255, 255, hoverAlpha));
+    }
+    const float side = StopTile(r.right - r.left);
+    const float cx = std::round((r.left + r.right) / 2);
+    const float cy = r.top + kStopTop + side / 2;
+    const D2D1_RECT_F tile{cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2};
+    // Each past its own edge by half: two that only met there left a paler seam between the pixels.
+    DrawRoad(k, it.rail, r.left - 0.5f, tile.left, cy);
+    DrawRoad(k, it.sub, tile.right, r.right + 0.5f, cy);
+    k.Round(tile, 8, FromColorRef(ui::kCardColor));
+    k.Outline(tile, 8, it.checked ? FromColorRef(ui::kLit, 0.40f) : Rgb(255, 255, 255, 0.16f));
+    DrawStopIcon(k, static_cast<UiStop>(it.index), std::floor(cx) + 0.5f, std::floor(cy) + 0.5f,
+                 FromColorRef(it.checked ? ui::kPrimaryText : ui::kLit));
+    if (it.lamp > 0) {  // on the tile's corner, a ring of the page round it
+      const COLORREF tone = it.lamp == kLampNews ? ui::kLit : it.lamp >= 3 ? ui::kDanger : ui::kWarning;
+      const D2D1_POINT_2F corner{tile.right - 2, tile.top + 2};
+      k.t->FillEllipse(D2D1::Ellipse(corner, 6, 6), k.Color(FromColorRef(ui::kWindowColor)));
+      k.t->FillEllipse(D2D1::Ellipse(corner, 4, 4), k.Color(FromColorRef(tone)));
+    }
+    const float name = tile.bottom + 8;
+    k.Text(it.text, StopName(it.step), {r.left, name, r.right, name + kStopName}, FromColorRef(ui::kPrimaryText));
+    k.Text(it.detail, microCenter_.get(), {r.left, name + kStopName, r.right, name + kStopName + kStopState},
+           FromColorRef(ui::kSecondaryText));
+  }
+
+  // The stops' own icons, 16 across, in the family's line.
+  void DrawStopIcon(const Canvas& k, UiStop stop, float cx, float cy, D2D1_COLOR_F ink) const {
+    const auto line = [&](float x0, float y0, float x1, float y1) {
+      k.t->DrawLine({cx + x0, cy + y0}, {cx + x1, cy + y1}, k.Color(ink), kIconStroke, roundCaps_.get());
+    };
+    const auto box = [&](float x0, float y0, float x1, float y1) {
+      k.t->DrawRoundedRectangle(D2D1::RoundedRect({cx + x0, cy + y0, cx + x1, cy + y1}, 1.5f, 1.5f), k.Color(ink),
+                                kIconStroke);
+    };
+    const auto ellipse = [&](float rx, float ry) {
+      k.t->DrawEllipse(D2D1::Ellipse({cx, cy}, rx, ry), k.Color(ink), kIconStroke);
+    };
+    switch (stop) {
+      case UiStop::None: break;
+      case UiStop::Computer:
+        box(-7, -6, 7, 3);
+        line(0, 3, 0, 6);
+        line(-3, 6, 3, 6);
+        break;
+      case UiStop::Network:  // a router with its aerials
+        box(-6, 1, 6, 6);
+        line(-3.5f, 1, -3.5f, -5);
+        line(3.5f, 1, 3.5f, -5);
+        line(-3, 3.5f, -2.9f, 3.5f);
+        line(0, 3.5f, 0.1f, 3.5f);
+        break;
+      case UiStop::Filters:  // a funnel
+        Polyline(k, {{cx - 6.5f, cy - 5.5f}, {cx + 6.5f, cy - 5.5f}, {cx + 1.6f, cy + 0.5f}, {cx + 1.6f, cy + 6},
+                     {cx - 1.6f, cy + 4.2f}, {cx - 1.6f, cy + 0.5f}, {cx - 6.5f, cy - 5.5f}}, ink, kIconStroke);
+        break;
+      case UiStop::Dns:  // a signpost: the names' two ways
+        line(0, -7, 0, 7);
+        Polyline(k, {{cx, cy - 5}, {cx + 5, cy - 5}, {cx + 7, cy - 3}, {cx + 5, cy - 1}, {cx, cy - 1}}, ink, kIconStroke);
+        Polyline(k, {{cx, cy + 0.5f}, {cx - 5, cy + 0.5f}, {cx - 7, cy + 2.5f}, {cx - 5, cy + 4.5f}, {cx, cy + 4.5f}}, ink,
+                 kIconStroke);
+        break;
+      case UiStop::Drop: {  // a shield
+        wil::com_ptr<ID2D1PathGeometry> shield;
+        wil::com_ptr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(d2d_->CreatePathGeometry(shield.put())) && SUCCEEDED(shield->Open(sink.put()))) {
+          const auto p = [&](float x, float y) { return D2D1_POINT_2F{cx + x, cy + y}; };
+          sink->BeginFigure(p(0, -7), D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddLine(p(5.5f, -4.8f));
+          sink->AddLine(p(5.5f, -0.5f));
+          sink->AddBezier(D2D1::BezierSegment(p(5.5f, 3.2f), p(3, 5.6f), p(0, 7)));
+          sink->AddBezier(D2D1::BezierSegment(p(-3, 5.6f), p(-5.5f, 3.2f), p(-5.5f, -0.5f)));
+          sink->AddLine(p(-5.5f, -4.8f));
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          if (SUCCEEDED(sink->Close())) {
+            k.t->DrawGeometry(shield.get(), k.Color(ink), kIconStroke, roundCaps_.get());
+          }
+        }
+        break;
+      }
+      case UiStop::Internet:  // a globe
+        ellipse(6.5f, 6.5f);
+        ellipse(2.8f, 6.5f);
+        line(-6.5f, 0, 6.5f, 0);
+        break;
+    }
+  }
+
+  // A stop's name in the size its page's six fit in (Item::step).
+  IDWriteTextFormat* StopName(int step) const {
+    return step == 0 ? button_.get() : step == 1 ? chip_.get() : microCenter_.get();
+  }
+
   // The traffic's dots on the scheme's lines at `flow` seconds: round dots 10.5 apart, a period each 1.1 s
   // down the line (the mockup's .flow). One stroke a frame, kept for the frame's other lines.
   static constexpr float kFlowWidth = 1.6f;
@@ -8945,6 +9418,7 @@ class Painter {
   wil::com_ptr<IDWriteTextFormat> center_;
   wil::com_ptr<IDWriteTextFormat> chip_;
   wil::com_ptr<IDWriteTextFormat> micro_;     // a word beside an icon on a small key (the add keys)
+  wil::com_ptr<IDWriteTextFormat> microCenter_;  // a stop's state on the settings' road
   wil::com_ptr<IDWriteTextFormat> wrap_;
   wil::com_ptr<IDWriteTextFormat> captionWrap_;
   wil::com_ptr<IDWriteTextFormat> mono_;
@@ -9105,6 +9579,8 @@ struct MainWindow::Impl {
   int sharePick = 0;           // the Share page's link its code is of (UiContent::sharePick)
   bool shareShown = false;     // ...and the code out from under its cover; both forgotten leaving the page
   bool lidUp = false;          // the kill switch's lid lifted, for kLidUpMs (UiContent::lidUp)
+  UiStop stop = UiStop::None;  // the settings' stop whose card is open (UiContent::settingsStop); forgotten leaving them
+  UiStop stopLast = UiStop::None;  // ...and the one opened last, its card folding away
   // The servers' order on their page (UiContent::serverOrder): kept through
   // a latency test - every figure "…" there, the list would fall back to the
   // subscription's order and jump again as the results came in.
@@ -9259,7 +9735,7 @@ struct MainWindow::Impl {
     KickVitrine();
   }
 
-  // A fold opening or closing (the fine settings', the add keys'): how open it is, eased over
+  // A fold opening or closing (the settings' stop's, the add keys'): how open it is, eased over
   // kFoldMs from where it was; its flag in the content says where it goes.
   struct FoldMove {
     bool known = false;
@@ -9274,7 +9750,7 @@ struct MainWindow::Impl {
     float Now() const { return from + (to - from) * EaseOut(Progress()); }
     bool Moving() const { return known && from != to && Progress() < 1.0f; }
   };
-  FoldMove routingMove;
+  FoldMove stopMove;
   FoldMove addMove;
 
   // The flag says where the fold goes; if that's new, it moves from where it is - at once with the
@@ -9291,21 +9767,21 @@ struct MainWindow::Impl {
 
   // The content's folds as they stand now: at rest -1, the flag says all.
   void SetFolds() {
-    content.routingFold = routingMove.Moving() ? routingMove.Now() : -1.0f;
+    content.settingsFold = stopMove.Moving() ? stopMove.Now() : -1.0f;
     content.addFold = addMove.Moving() ? addMove.Now() : -1.0f;
   }
 
   // New flags (from the host, or the window's own): the folds aimed anew.
   void NoteFolds() {
-    Aim(routingMove, content.routingMore);
+    Aim(stopMove, stop != UiStop::None);
     Aim(addMove, addOpen);
     SetFolds();
   }
 
   // A frame of a fold moving: the page laid out again at its height of now; true while one still does.
   bool StepFold() {
-    if (!routingMove.Moving() && !addMove.Moving()) {
-      if (content.routingFold >= 0 || content.addFold >= 0) {  // the last frame: at rest
+    if (!stopMove.Moving() && !addMove.Moving()) {
+      if (content.settingsFold >= 0 || content.addFold >= 0) {  // the last frame: at rest
         SetFolds();
         Relayout();
       }
@@ -9678,6 +10154,8 @@ struct MainWindow::Impl {
     content.sharePick = sharePick;
     content.shareShown = shareShown;
     content.lidUp = lidUp;
+    content.settingsStop = stop;
+    content.settingsLast = stopLast;
     content.serverOrder = serverOrder;
     content.serverFolds = serverFolds;
     content.question = question;
@@ -10210,6 +10688,9 @@ struct MainWindow::Impl {
         sharePick = 0;
         shareShown = false;
       }
+      if (page == UiPage::Settings) {  // their road again, no card of it
+        SetStop(UiStop::None, true);
+      }
       page = p;
       scroll = 0;
       in.focus = -1;
@@ -10218,6 +10699,23 @@ struct MainWindow::Impl {
     }
     Relayout();
     KickVitrine();  // back on the overview, the case's idle life starts again
+  }
+
+  // The settings' stop whose card is open, or none. Opened from the road alone, it unfolds and folds back; one
+  // stop after another its card takes the other's place at once, and so does one opened from elsewhere (`still`).
+  // The kill switch's lid is down again: its card was turned away from.
+  void SetStop(UiStop to, bool still) {
+    if (lidUp) {
+      lidUp = false;
+      KillTimer(hwnd, kLidTimer);
+    }
+    stopLast = to != UiStop::None ? to : stop;
+    stop = to;
+    if (still) {
+      stopMove.known = false;
+    }
+    StampContent();
+    NoteFolds();
   }
 
   void Activate(const Item& item) {
@@ -10331,6 +10829,22 @@ struct MainWindow::Impl {
         shareShown = !shareShown;
         Relayout();
         return;
+      case ItemAction::PickStop: {
+        const auto to = static_cast<UiStop>(std::clamp(item.index, 0, kUiStops));
+        SetStop(to == stop ? UiStop::None : to, false);
+        Relayout();
+        return;
+      }
+      case ItemAction::OpenStop: {
+        const auto to = static_cast<UiStop>(std::clamp(item.index, 0, kUiStops));
+        if (page != UiPage::Settings) {
+          SetStop(to, true);
+        } else if (to != stop) {
+          SetStop(to, false);
+        }
+        Go(UiPage::Settings);
+        return;
+      }
       case ItemAction::Command: break;
     }
     // "Поделиться" on a configuration's page: its links read (main.cpp), the page they'll be on opened.
@@ -11963,8 +12477,11 @@ struct MainWindow::Impl {
       return true;
     }
     if (key == VK_ESCAPE) {
-      // Back (BackOf); from the overview, away.
-      if (page != UiPage::Overview) {
+      // Back (BackOf); from the overview, away. The settings' open card goes first.
+      if (page == UiPage::Settings && stop != UiStop::None) {
+        SetStop(UiStop::None, false);
+        Relayout();
+      } else if (page != UiPage::Overview) {
         Go(BackOf(page, logFrom));
       } else {
         ShowWindow(hwnd, SW_HIDE);

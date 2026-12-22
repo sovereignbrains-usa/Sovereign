@@ -28,7 +28,7 @@ namespace sovereign::tray {
 //
 //   tray.json    {"wantOn", "profiles", "protocol", "routing", "appsMode", "apps",
 //                 "appPaths", "hideExitIp", "delaysDetailed", "routeDetailed", "serversByDelay", "connectAtStartup",
-//                 "routingMore", "pageSizes", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed",
+//                 "pageSizes", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed",
 //                 "lanAllowed", "updates"}
 //   profiles\<id>\         one configuration (profiles.h), each with:
 //     config.json            the sing-box config: the subscription's copy,
@@ -123,7 +123,6 @@ struct TraySettings {
   // Started at sign-in (--background): connects if it was on when the PC went
   // off. False: starts turned off whatever it was.
   bool connectAtStartup = true;
-  bool routingMore = false;  // the settings' fine settings (QUIC, IPv4, DNS) unfolded
   // The window's size the user gave a page by dragging its border, by the page's name
   // (ui_content.h kUiPageNames), in DIPs; a 0 width or height: the page's own. Pages
   // with none aren't listed. Not a std::map (appPaths).

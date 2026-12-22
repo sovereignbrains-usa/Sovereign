@@ -455,9 +455,6 @@ TraySettings LoadSettings() {
   if (const auto v = json.find("connectAtStartup"); v != json.end() && v->is_boolean()) {
     settings.connectAtStartup = v->get<bool>();
   }
-  if (const auto v = json.find("routingMore"); v != json.end() && v->is_boolean()) {
-    settings.routingMore = v->get<bool>();
-  }
   if (const auto v = json.find("pageSizes"); v != json.end() && v->is_object()) {
     for (const auto& [name, size] : v->items()) {
       if (!size.is_object()) {
@@ -619,7 +616,6 @@ void SaveSettings(const TraySettings& settings) {
   json["routeDetailed"] = settings.routeDetailed;
   json["serversByDelay"] = settings.serversByDelay;
   json["connectAtStartup"] = settings.connectAtStartup;
-  json["routingMore"] = settings.routingMore;
   if (!settings.pageSizes.empty()) {
     json["pageSizes"] = nlohmann::json::object();
     for (const auto& [name, size] : settings.pageSizes) {

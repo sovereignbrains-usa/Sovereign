@@ -47,6 +47,7 @@ using sovereign::tray::UiContent;
 using sovereign::tray::UiPage;
 using sovereign::tray::UiCalendar;
 using sovereign::tray::UiQuestion;
+using sovereign::tray::UiStop;
 
 // The routing board with a bit of everything, a long site among it.
 std::vector<sovereign::tray::UiChip> SampleBoard() {
@@ -336,6 +337,49 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
        Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Виден в сети", L"работает: общий доступ к файлам", L"Компьютер отвечает соседям по сети.",
        Check::Status::Warn, L"Что проверяет и как.", Check::Fix::LocalNetwork, {}, -1}};
+}
+
+// The settings' stops and their files' names.
+constexpr std::array<std::pair<UiStop, const wchar_t*>, sovereign::tray::kUiStops> kStopNames = {
+    {{UiStop::Computer, L"stop-computer"},
+     {UiStop::Network, L"stop-network"},
+     {UiStop::Filters, L"stop-filters"},
+     {UiStop::Dns, L"stop-dns"},
+     {UiStop::Drop, L"stop-drop"},
+     {UiStop::Internet, L"stop-internet"}}};
+
+// The settings with nothing to say: connected, every check passed, the kill switch and the filters on, the
+// newest version.
+void CalmSettings(UiContent& calm) {
+  calm.checks = SampleChecks();
+  for (sovereign::tray::UiCheck& check : calm.checks) {
+    check.status = sovereign::tray::UiCheck::Status::Ok;
+  }
+  calm.killSwitch = true;
+  calm.killSwitchActive = true;
+  calm.lanClosed = true;
+  calm.update = sovereign::tray::UiUpdate::UpToDate;
+  calm.routing.blockAds = true;
+  calm.routing.trackers = true;
+  calm.routing.remoteDns = L"авто · Cloudflare";
+  calm.routing.localDns = L"авто · Cloudflare";
+  calm.blockedTotal = 12847;
+}
+
+// The firewall off, as the check of what the network sees says it.
+void OpenFirewall(UiContent& content) {
+  sovereign::tray::UiCheck& seen = content.checks.at(sovereign::tray::kCheckExposure);
+  seen.status = sovereign::tray::UiCheck::Status::Fail;
+  seen.summary = L"выключен для общедоступных сетей";
+}
+
+// Locked out by the kill switch.
+void HeldShut(UiContent& content) {
+  content.display = sovereign::tray::Display::Error;
+  content.killSwitch = true;
+  content.killSwitchActive = true;
+  content.lockedOut = true;
+  content.lockoutReason = L"ни один сервер не отвечает";
 }
 
 // His server (20.11.2026, his screenshot): one German box, seven ways, on Auto - two Hysteria 2
@@ -891,7 +935,7 @@ int Snapshots(const std::wstring& dir) {
     // The narrowest window: values that do not fit beside their title go under it.
     sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Servers, logs, 360, 700, 96,
                                               dir + L"\\servers-360.png");
-    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Settings, logs, 360, 1100, 96,
+    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Settings, logs, 360, 440, 96,
                                               dir + L"\\settings-360.png");
   });
   // His narrow window (20.11.2026): only the router let in and nobody else seen, ads blocked, three cut
@@ -906,8 +950,12 @@ int Snapshots(const std::wstring& dir) {
     narrow.routing.board = SampleBoard();
     narrow.passedNames = {L"usage-ping.brave.com"};
     narrow.passedAt = L"9:40";
-    sovereign::tray::RenderMainWindowSnapshot(narrow, UiPage::Settings, logs, 360, 1400, 96,
+    narrow.settingsStop = UiStop::Network;
+    sovereign::tray::RenderMainWindowSnapshot(narrow, UiPage::Settings, logs, 360, 660, 96,
                                               dir + L"\\settings-360-lan.png");
+    narrow.settingsStop = UiStop::Filters;
+    sovereign::tray::RenderMainWindowSnapshot(narrow, UiPage::Settings, logs, 360, 900, 96,
+                                              dir + L"\\settings-360-filters.png");
   });
   // A configuration's page: the first one's.
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Profile, logs, 400, 620, 96, dir + L"\\profile.png");
@@ -972,16 +1020,52 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Profile, logs, 400, 800, 96,
                                               dir + L"\\profile-config-row.png");
   }
-  // The settings whole, one page: every group, the printer let in, an update waiting.
-  sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Settings, logs, 400, 860, 96,
-                                            dir + L"\\settings-full.png");
-  // ...and the fine settings unfolded under it: QUIC, IPv4, DNS.
-  variant([&](UiContent& fine) {
-    fine.routingMore = true;
-    fine.routing.remoteDns = L"авто · Cloudflare";
-    fine.routing.localDns = L"авто · Cloudflare";
-    sovereign::tray::RenderMainWindowSnapshot(fine, UiPage::Settings, logs, 400, 1000, 96,
-                                              dir + L"\\settings-fine.png");
+  // The settings' road with nothing picked, a new version out; then all well, at the window's own width and
+  // at a wide one.
+  sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Settings, logs, 420, 660, 96, dir + L"\\settings.png");
+  variant([&](UiContent& calm) {
+    CalmSettings(calm);
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-calm.png");
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 760, 660, 96,
+                                              dir + L"\\settings-calm-wide.png");
+    // Each stop's card, and one of them half way open.
+    for (const auto& [stop, name] : kStopNames) {
+      calm.settingsStop = stop;
+      sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                                dir + L"\\settings-" + name + L".png");
+    }
+    calm.settingsStop = UiStop::Computer;
+    calm.settingsFold = 0.5f;
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-folding.png");
+    calm.settingsFold = -1;
+    calm.settingsStop = UiStop::None;
+    calm.routing.smart = true;
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-smart.png");
+    calm.on = false;
+    calm.killSwitchActive = false;
+    calm.display = sovereign::tray::Display::Off;
+    sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-off.png");
+  });
+  // What's wrong said over the road: the firewall off, a leak, the internet held shut.
+  variant([&](UiContent& wrong) {
+    CalmSettings(wrong);
+    OpenFirewall(wrong);
+    sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-firewall.png");
+    wrong.settingsStop = UiStop::Network;
+    sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-firewall-open.png");
+    wrong.settingsStop = UiStop::None;
+    wrong.checks = SampleChecks();
+    sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-leak.png");
+    HeldShut(wrong);
+    sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-locked.png");
   });
   // Updates installed unasked, one downloaded and waiting for a quiet
   // moment: its key in the bar, "update now" under the foot, the row's "?"
@@ -989,11 +1073,12 @@ int Snapshots(const std::wstring& dir) {
   variant([&](UiContent& updating) {
     updating.updateMode = sovereign::tray::UpdateMode::Install;
     updating.update = sovereign::tray::UiUpdate::Waiting;
-    sovereign::tray::RenderMainWindowSnapshot(updating, UiPage::Settings, logs, 400, 860, 96,
+    updating.settingsStop = UiStop::Computer;
+    sovereign::tray::RenderMainWindowSnapshot(updating, UiPage::Settings, logs, 400, 660, 96,
                                               dir + L"\\settings-updates-install.png", L"«Только проверять»");
     updating.updateMode = sovereign::tray::UpdateMode::Off;
     updating.update = sovereign::tray::UiUpdate::Idle;
-    sovereign::tray::RenderMainWindowSnapshot(updating, UiPage::Settings, logs, 400, 860, 96,
+    sovereign::tray::RenderMainWindowSnapshot(updating, UiPage::Settings, logs, 400, 660, 96,
                                               dir + L"\\settings-updates-off.png");
     // A new version on the main screen: its pill with the number, and at
     // the narrowest window the arrow alone.
@@ -1031,6 +1116,7 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(held, UiPage::Overview, logs, 400, 620, 96,
                                               dir + L"\\overview-killswitch.png");
     held.killSwitchError = L"WFP: доступ запрещён";
+    held.settingsStop = UiStop::Drop;
     sovereign::tray::RenderMainWindowSnapshot(held, UiPage::Settings, logs, 400, 620, 96,
                                               dir + L"\\settings-killswitch.png");
   });
@@ -2011,11 +2097,45 @@ std::vector<std::uint8_t> WindowFrame(HWND hwnd) {
   return pixels;
 }
 
-// --fold-test: the fine settings' fold opened under a window that shows it
-// (the host's flag, as a click on its handle sets it): the frame meanwhile is
-// neither the folded one nor the open one, and a while later it is the open
-// one and stays - the frames stopped. With Windows' animations off it opens at
-// once, and only the end is checked. Needs a desktop.
+// The last item of `kind` with `label` (any, if empty) on the `page` a window shows, in the window's
+// pixels: a question's buttons come last.
+std::optional<RECT> BoxOf(HWND hwnd, const UiContent& c, UiPage page, std::wstring_view kind, std::wstring_view label) {
+  RECT client{};
+  GetClientRect(hwnd, &client);
+  const float scale = static_cast<float>(GetDpiForWindow(hwnd)) / 96.0f;
+  const std::wstring text = sovereign::tray::DescribeMainWindowLayout(
+      c, page, static_cast<float>(client.right) / scale, static_cast<float>(client.bottom) / scale);
+  std::optional<RECT> found;
+  for (std::size_t from = 0; from < text.size();) {
+    const std::size_t end = std::min(text.find(L'\n', from), text.size());
+    const std::wstring_view line(text.data() + from, end - from);
+    from = end + 1;
+    // "    Kind         [ left top right bottom] text  | detail" (four flags, a space)
+    const std::size_t open = line.find(L'[');
+    const std::size_t close = line.find(L"] ");
+    if (open == std::wstring_view::npos || close == std::wstring_view::npos || line.size() < 5 + kind.size() ||
+        line.substr(5, kind.size()) != kind || line[5 + kind.size()] != L' ') {
+      continue;
+    }
+    const std::wstring_view rest = line.substr(close + 2);
+    if (!label.empty() && rest != label && !rest.starts_with(std::wstring(label) + L"  |")) {
+      continue;
+    }
+    std::array<float, 4> r{};
+    if (swscanf_s(std::wstring(line.substr(open + 1, close - open - 1)).c_str(), L"%f %f %f %f", &r[0], &r[1], &r[2],
+                  &r[3]) == 4) {
+      found = RECT{std::lround(r[0] * scale), std::lround(r[1] * scale), std::lround(r[2] * scale),
+                   std::lround(r[3] * scale)};
+    }
+  }
+  return found;
+}
+
+// --fold-test: a stop of the settings' road clicked in a window that shows it:
+// the frame meanwhile is neither the shut one nor the open one, and a while
+// later it is the open one and stays - the frames stopped; Esc folds the card
+// away and stays in the settings. With Windows' animations off it opens at
+// once, and only the ends are checked. Needs a desktop.
 int FoldTest(HINSTANCE instance) {
   if (!OnDesktop("fold")) {
     return 0;
@@ -2030,12 +2150,20 @@ int FoldTest(HINSTANCE instance) {
     return 1;
   }
   Pump();
+  const std::optional<RECT> stop = BoxOf(hwnd, content, UiPage::Settings, L"Stop", L"Фильтры");
+  if (!stop) {
+    std::fputs("fold: no stop \"Фильтры\" on the settings' road\n", stderr);
+    return 1;
+  }
+  const LPARAM where = MAKELPARAM((stop->left + stop->right) / 2, (stop->top + stop->bottom) / 2);
+  SendMessageW(hwnd, WM_MOUSEMOVE, 0, where);
+  Pump();
   const std::vector<std::uint8_t> folded = WindowFrame(hwnd);
   BOOL animations = TRUE;
   SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
 
-  content.routingMore = true;
-  window.Update(content);
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, where);
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, where);
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
   while (std::chrono::steady_clock::now() < until) {  // a part of the 240 ms
     MSG msg;
@@ -2052,6 +2180,11 @@ int FoldTest(HINSTANCE instance) {
   const std::vector<std::uint8_t> open = WindowFrame(hwnd);
   Pump();
   const std::vector<std::uint8_t> later = WindowFrame(hwnd);
+  SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> away = WindowFrame(hwnd);
+  const bool stayed = IsWindowVisible(hwnd) != FALSE;
 
   std::printf("fold: animations %s, the frame meanwhile differs from the folded one: %s, from the open one: %s\n",
               animations != FALSE ? "on" : "off", meanwhile != folded ? "yes" : "no", meanwhile != open ? "yes" : "no");
@@ -2065,6 +2198,8 @@ int FoldTest(HINSTANCE instance) {
   check(!folded.empty() && folded.size() == open.size(), "no frames of the window");
   check(open != folded, "the fold didn't open");
   check(open == later, "the frames didn't stop after the fold opened");
+  check(away != open, "Esc didn't fold the card away");
+  check(stayed, "Esc closed the window with a card open");
   if (animations != FALSE) {
     check(meanwhile != folded && meanwhile != open, "no frame between the folded and the open one");
   }
@@ -2098,38 +2233,11 @@ int AskTest(HINSTANCE instance) {
                             .tone = UiQuestion::Tone::Danger};
   UiContent asked = content;
   asked.question = question;
-  // The centre of the last item of `kind` with `label` (any, if empty) in the
-  // window's pixels: a question's buttons come last.
   RECT client{};
   GetClientRect(hwnd, &client);
   const float scale = static_cast<float>(GetDpiForWindow(hwnd)) / 96.0f;
-  const auto boxOf = [&](const UiContent& c, std::wstring_view kind, std::wstring_view label) -> std::optional<RECT> {
-    const std::wstring text = sovereign::tray::DescribeMainWindowLayout(
-        c, UiPage::Overview, static_cast<float>(client.right) / scale, static_cast<float>(client.bottom) / scale);
-    std::optional<RECT> found;
-    for (std::size_t from = 0; from < text.size();) {
-      const std::size_t end = std::min(text.find(L'\n', from), text.size());
-      const std::wstring_view line(text.data() + from, end - from);
-      from = end + 1;
-      // "    Kind         [ left top right bottom] text  | detail" (four flags, a space)
-      const std::size_t open = line.find(L'[');
-      const std::size_t close = line.find(L"] ");
-      if (open == std::wstring_view::npos || close == std::wstring_view::npos || line.size() < 5 + kind.size() ||
-          line.substr(5, kind.size()) != kind || line[5 + kind.size()] != L' ') {
-        continue;
-      }
-      const std::wstring_view rest = line.substr(close + 2);
-      if (!label.empty() && rest != label && !rest.starts_with(std::wstring(label) + L"  |")) {
-        continue;
-      }
-      std::array<float, 4> r{};
-      if (swscanf_s(std::wstring(line.substr(open + 1, close - open - 1)).c_str(), L"%f %f %f %f", &r[0], &r[1], &r[2],
-                    &r[3]) == 4) {
-        found = RECT{std::lround(r[0] * scale), std::lround(r[1] * scale), std::lround(r[2] * scale),
-                     std::lround(r[3] * scale)};
-      }
-    }
-    return found;
+  const auto boxOf = [&](const UiContent& c, std::wstring_view kind, std::wstring_view label) {
+    return BoxOf(hwnd, c, UiPage::Overview, kind, label);
   };
   const auto at = [&](const UiContent& c, std::wstring_view kind, std::wstring_view label) -> std::optional<POINT> {
     const std::optional<RECT> r = boxOf(c, kind, label);
@@ -2242,8 +2350,6 @@ int LayoutTest(const std::wstring& dir) {
   routed.routing.warpRegistered = true;
   routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
   routed.routing.board = SampleBoard();
-  // The fine settings open.
-  routed.routingMore = true;
   routed.routing.remoteDns = L"авто · Cloudflare";
   routed.routing.localDns = L"свой · dns.adguard-dns.com";
   // A question open over the overview (MainWindow::Ask), its title long enough to wrap.
@@ -2278,10 +2384,12 @@ int LayoutTest(const std::wstring& dir) {
   installing.updateMode = sovereign::tray::UpdateMode::Install;
   installing.update = sovereign::tray::UiUpdate::Waiting;
   installing.updateVersion = L"0.12.41";
+  installing.settingsStop = UiStop::Computer;
   UiContent& idle = variants[5];
   idle.updateMode = sovereign::tray::UpdateMode::Off;
   idle.update = sovereign::tray::UiUpdate::Idle;
   idle.boxIsLatest = true;
+  idle.settingsStop = UiStop::Computer;
   // A new version in the bar with the longest number, and things wrong: the
   // main screen's one line, the log's red paragraphs.
   UiContent& troubled = variants[6];
@@ -2291,11 +2399,10 @@ int LayoutTest(const std::wstring& dir) {
   troubled.killSwitch = true;
   troubled.killSwitchError = L"не удалось добавить фильтр WFP";
   troubled.localNetwork = L"Тормозит твоя сеть, а не VPN: напрямую до интернета 900 мс.";
-  // The fold on its way, half open (the window eases it over 240 ms): the cut rows stay inside their
-  // card and clear of what is under it.
+  // A stop's card on its way, half open (the window eases it over 240 ms): the cut rows stay inside it.
   UiContent& foldingSettings = variants[7];
-  foldingSettings.routingMore = true;
-  foldingSettings.routingFold = 0.5f;
+  foldingSettings.settingsStop = UiStop::Filters;
+  foldingSettings.settingsFold = 0.5f;
   // A relay of one's own: its address and key in place of the switch.
   UiContent& relayOwn = variants[8];
   relayOwn.relayHost = L"fetch.example.workers.dev";
@@ -2339,6 +2446,7 @@ int LayoutTest(const std::wstring& dir) {
   lanNarrow.routing.blockAds = true;
   lanNarrow.blockedJustNow = 3;
   lanNarrow.blockedLately = {L"mobile.events.data.microsoft.com"};
+  lanNarrow.settingsStop = UiStop::Network;
   // The routing page with the VPN off: the amber line and its key over the scheme.
   UiContent& routedOff = variants[16];
   routedOff = routed;
@@ -2451,11 +2559,45 @@ int LayoutTest(const std::wstring& dir) {
                                        {UiPage::Servers, L"servers-unplaced", &unplaced},
                                        {UiPage::Servers, L"servers-folded-auto", &foldedAuto},
                                        {UiPage::Servers, L"servers-folded-way", &foldedWay}}};
+  // The settings' road: each stop's card open, and what its first words can say.
+  std::vector<Page> shown(pages.begin(), pages.end());
+  std::vector<UiContent> stops(kStopNames.size(), lanNarrow);
+  for (std::size_t i = 0; i < stops.size(); ++i) {
+    stops[i].routing.remoteDns = routed.routing.remoteDns;
+    stops[i].routing.localDns = routed.routing.localDns;
+    stops[i].settingsStop = kStopNames.at(i).first;
+    shown.push_back({UiPage::Settings, kStopNames.at(i).second, &stops[i]});
+  }
+  std::vector<UiContent> roads(7, content);
+  CalmSettings(roads[0]);
+  shown.push_back({UiPage::Settings, L"road-calm", &roads[0]});
+  roads[1] = roads[0];
+  roads[1].routing.smart = true;
+  roads[1].killSwitch = false;
+  shown.push_back({UiPage::Settings, L"road-smart", &roads[1]});
+  roads[2] = roads[0];
+  roads[2].on = false;
+  roads[2].killSwitchActive = false;
+  roads[2].display = sovereign::tray::Display::Off;
+  shown.push_back({UiPage::Settings, L"road-off", &roads[2]});
+  roads[3] = roads[0];
+  OpenFirewall(roads[3]);
+  shown.push_back({UiPage::Settings, L"road-firewall", &roads[3]});
+  HeldShut(roads[4]);
+  roads[4].settingsStop = UiStop::Drop;
+  shown.push_back({UiPage::Settings, L"road-locked", &roads[4]});
+  roads[5] = roads[0];
+  roads[5].update = sovereign::tray::UiUpdate::Available;
+  roads[5].updateVersion = L"0.12.41";
+  roads[5].updateError = L"сервер обновлений не отвечает";
+  shown.push_back({UiPage::Settings, L"road-update-failed", &roads[5]});
+  roads[6] = troubled;
+  shown.push_back({UiPage::Settings, L"road-troubled", &roads[6]});
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;
   for (const float width : {420.0f, 360.0f}) {
-    for (const auto& [page, name, sample] : pages) {
+    for (const auto& [page, name, sample] : shown) {
       const std::wstring text = sovereign::tray::DescribeMainWindowLayout(*sample, page, width, 660);
       std::string utf8(static_cast<std::size_t>(WideCharToMultiByte(CP_UTF8, 0, text.data(),
                                                                     static_cast<int>(text.size()), nullptr, 0,

@@ -421,7 +421,6 @@ struct View {
   bool routeDetailed = false;
   sovereign::tray::UiPageSizes pageSizes{};  // tray.json's, by page
   bool connectAtStartup = true;
-  bool routingMore = false;
   // Turned on, shut by the kill switch, nothing getting through for a while
   // (UpdateLockout): why, for the window's way out.
   bool lockedOut = false;
@@ -592,7 +591,6 @@ struct Shared {
   std::optional<bool> pendingConnectAtStartup;
   std::optional<sovereign::tray::UpdateMode> pendingUpdates;
   std::optional<int> pendingUpdateQuiet;
-  bool pendingToggleRoutingMore = false;
   std::optional<std::string> pendingLogLevel;  // "" = the config's
   bool pendingToggleKillSwitch = false;
   bool pendingReconnect = false;
@@ -617,7 +615,7 @@ struct Shared {
     return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingToggleRoutingMore || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
+           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice;
   }
@@ -988,7 +986,6 @@ class Worker {
       std::optional<bool> connectAtStartup;
       std::optional<sovereign::tray::UpdateMode> updates;
       std::optional<int> updateQuiet;
-      bool toggleRoutingMore = false;
       std::optional<std::string> logLevel;
       bool toggleKillSwitch = false;
       bool reconnect = false;
@@ -1021,7 +1018,6 @@ class Worker {
         connectAtStartup = std::exchange(shared.pendingConnectAtStartup, std::nullopt);
         updates = std::exchange(shared.pendingUpdates, std::nullopt);
         updateQuiet = std::exchange(shared.pendingUpdateQuiet, std::nullopt);
-        toggleRoutingMore = std::exchange(shared.pendingToggleRoutingMore, false);
         logLevel = std::exchange(shared.pendingLogLevel, std::nullopt);
         toggleKillSwitch = std::exchange(shared.pendingToggleKillSwitch, false);
         reconnect = std::exchange(shared.pendingReconnect, false);
@@ -1199,10 +1195,6 @@ class Worker {
       }
       if (updates && *updates != settings_.updates) {
         settings_.updates = *updates;
-        Save();
-      }
-      if (toggleRoutingMore) {
-        settings_.routingMore = !settings_.routingMore;
         Save();
       }
       if (toggleKillSwitch) {
@@ -4069,7 +4061,6 @@ class Worker {
       v.routeDetailed = settings_.routeDetailed;
       v.pageSizes = PageSizes(settings_);
       v.connectAtStartup = settings_.connectAtStartup;
-      v.routingMore = settings_.routingMore;
       v.lockedOut = LockedOut();
       v.lockoutReason = lockoutReason_;
       v.localNetwork = localNetwork_.forUser;
@@ -6572,7 +6563,6 @@ UiContent ContentFrom(const View& v) {
   c.routeDetailed = v.routeDetailed;
   c.pageSizes = v.pageSizes;
   c.connectAtStartup = v.connectAtStartup;
-  c.routingMore = v.routingMore;
   c.lockedOut = v.lockedOut;
   c.lockoutReason = Widen(v.lockoutReason);
   c.localNetwork = Widen(v.localNetwork);
@@ -8697,13 +8687,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       UpdateWindows();
       break;
     }
-    case UiCommand::ToggleRoutingMore:
-      {
-        const std::scoped_lock lock(State().mutex);
-        State().pendingToggleRoutingMore = true;
-      }
-      Wake();
-      break;
     case UiCommand::OpenWithoutVpn:
       {
         const std::scoped_lock lock(State().mutex);

@@ -9842,7 +9842,20 @@ struct MainWindow::Impl {
       const bool button = it.action == ItemAction::Command && it.command == anchor && it.index == index;
       if (title || button) {
         D2D1_RECT_F rect = it.rect;
-        if (anchor == UiCommand::BoardAdd) {
+        if (title) {
+          // On to the dash, over the report: the box has margins, so at the name's own width it cut any name
+          // ("ACE VPN" for "SPACE VPN", 22.12.2026), and there's room to type a longer one. A name too long for
+          // the title bar is on the page under it, whole.
+          in.focusVisible = false;  // the name's ring stuck out from under the box
+          InvalidateRect(hwnd, nullptr, FALSE);
+          rect.left -= 4;
+          rect.right = rect.left + 640;  // the 64 letters a name may have
+          for (const Item& key : layout.items) {
+            if (key.action == ItemAction::Hide) {
+              rect.right = std::min(rect.right, key.rect.left);
+            }
+          }
+        } else if (anchor == UiCommand::BoardAdd) {
           // A way's "+": a site is typed from it to the scheme's right, from the scheme's left
           // where that leaves too little for an address.
           constexpr float kRoom = 160;
@@ -10811,7 +10824,8 @@ struct MainWindow::Impl {
     in.editSecret = false;
     in.editScrolls = true;
     const UINT dpi = Dpi();
-    const int fontHeight = Scale(17, dpi);
+    // Over the page's name: of its size, so a name that fits the title bar fits the box.
+    const int fontHeight = Scale(onEnter == UiCommand::RenameProfile ? 15.75f : 17.0f, dpi);
     editFont.reset(CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
     if (!editBrush) {

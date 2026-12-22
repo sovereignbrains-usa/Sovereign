@@ -1796,7 +1796,8 @@ int ConfigTest(HINSTANCE instance, const wchar_t* shots) {
 // driven by keys as a user would - Tab to the first configuration, Enter
 // opens it, Tab to its title, Enter starts the edit box over it; Enter keeps
 // what was typed, Esc drops it, clicking away keeps it. Needs a desktop.
-int EditTest(HINSTANCE instance) {
+// With a folder after it, the box over a short and a long name there as BMPs.
+int EditTest(HINSTANCE instance, const wchar_t* shots) {
   if (!OnDesktop("edit in place")) {
     return 0;
   }
@@ -1880,6 +1881,35 @@ int EditTest(HINSTANCE instance) {
     Pump();
     check(commands == 2 && got.text == L"kept", "leaving the box didn't keep the name");
   }
+  // The whole name is seen in the box, all of it selected (22.12.2026: "ACE VPN" for "SPACE VPN").
+  const auto shownWhole = [&](const std::wstring& name, const wchar_t* shot) {
+    UiContent named = SampleContent();
+    named.profiles[0].name = name;
+    window.Update(named);
+    box = startEdit();
+    check(box != nullptr, "no edit box over a name");
+    if (box == nullptr) {
+      return;
+    }
+    RECT client{};
+    GetClientRect(box, &client);
+    const auto x = [&](std::size_t letter) {
+      return static_cast<int>(static_cast<short>(LOWORD(SendMessageW(box, EM_POSFROMCHAR, letter, 0))));
+    };
+    check(x(0) >= 0, "the name's start is out of the box");
+    check(x(name.size() - 1) + (x(1) - x(0)) <= client.right, "the name's end is out of the box");
+    DWORD from = 0;
+    DWORD to = 0;
+    SendMessageW(box, EM_GETSEL, reinterpret_cast<WPARAM>(&from), reinterpret_cast<LPARAM>(&to));
+    check(from == 0 && to == name.size(), "the name isn't selected");
+    if (shots != nullptr) {
+      check(SaveShown(hwnd, std::wstring(shots) + L"\\" + shot), "no frame");
+    }
+    SendMessageW(box, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump();
+  };
+  shownWhole(L"SPACE VPN", L"edit-live-name.bmp");
+  shownWhole(L"Моя подписка на год", L"edit-live-long.bmp");
   window.Hide();
   return failures == 0 ? 0 : 1;
 }
@@ -2454,7 +2484,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
   try {
     const std::wstring arg = argc > 1 ? argv[1] : L"ui-snapshots";
     result = arg == L"--window"      ? Window(GetModuleHandleW(nullptr), argc > 2 && std::wstring(argv[2]) == L"servers")
-             : arg == L"--edit-test" ? EditTest(GetModuleHandleW(nullptr))
+             : arg == L"--edit-test" ? EditTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))

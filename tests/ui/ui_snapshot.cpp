@@ -2036,7 +2036,8 @@ int ConfigTest(HINSTANCE instance, const wchar_t* shots) {
 // --edit-test: typing a configuration's name in place, in the real window,
 // driven by keys as a user would - Tab to the first configuration, Enter
 // opens it, Tab to its title, Enter starts the edit box over it; Enter keeps
-// what was typed, Esc drops it, clicking away keeps it. Needs a desktop.
+// what was typed, Esc drops it, clicking away keeps it. Then the settings'
+// well, a site typed in it. Needs a desktop.
 // With a folder after it, the box over a short and a long name there as BMPs.
 int EditTest(HINSTANCE instance, const wchar_t* shots) {
   if (!OnDesktop("edit in place")) {
@@ -2151,6 +2152,67 @@ int EditTest(HINSTANCE instance, const wchar_t* shots) {
   };
   shownWhole(L"SPACE VPN", L"edit-live-name.bmp");
   shownWhole(L"Моя подписка на год", L"edit-live-long.bmp");
+
+  // The settings' well with a site asked about (23.12.2026): its letters stay the page's when it's typed in, and a
+  // press on the empty space, which drags the window, takes the caret out of it - asking nothing over again. Wiped
+  // out, its answer goes.
+  const auto face = [](HWND of) {
+    const wil::unique_hdc_window dc = wil::GetDC(of);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr) - the message's answer
+    const auto selected = wil::SelectObject(dc.get(), reinterpret_cast<HFONT>(SendMessageW(of, WM_GETFONT, 0, 0)));
+    std::array<wchar_t, LF_FACESIZE> name{};
+    GetTextFaceW(dc.get(), static_cast<int>(name.size()), name.data());
+    return std::wstring(name.data());
+  };
+  box = startEdit();
+  check(box != nullptr && face(box) == L"Geist SemiBold", "the name is typed in another font than it's shown in");
+  key(VK_ESCAPE);
+  UiContent content = SampleContent();
+  CalmSettings(content);
+  AskSite(content, L"telegram.org", sovereign::tray::UiCheck::End::Went, 1, L" пойдёт через VPN", L"По твоему правилу.");
+  window.Update(content);
+  window.Show(UiPage::Settings);
+  for (int i = 0; i < 10; ++i) {
+    Pump();  // the site is there
+  }
+  if (shots != nullptr) {
+    check(SaveShown(hwnd, std::wstring(shots) + L"\\edit-live-well-rest.bmp"), "no frame");
+  }
+  using sovereign::tray::UiCommand;
+  const auto type = [&] {
+    window.EditInPlace(UiCommand::CheckRoute, 0, UiCommand::CheckRouteText, L"telegram.org", false);
+    Pump();
+    return FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+  };
+  box = type();
+  check(box != nullptr, "no edit box in the settings' well");
+  if (box != nullptr) {
+    check(face(box) == L"Geist", "a site is typed in another font than it's shown in");
+    if (shots != nullptr) {
+      SendMessageW(box, EM_SETSEL, 12, 12);
+      HideCaret(box);
+      Pump();
+      check(SaveShown(hwnd, std::wstring(shots) + L"\\edit-live-well-typed.bmp"), "no frame");
+    }
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT empty{4, client.bottom / 2};
+    ClientToScreen(hwnd, &empty);
+    check(SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(empty.x, empty.y)) == HTCAPTION,
+          "the empty space doesn't drag the window");
+    const int before = commands;
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTNOWHERE, 0);  // HTCAPTION would drag it, and wait for the button
+    Pump();
+    check(FindWindowExW(hwnd, nullptr, L"EDIT", nullptr) == nullptr, "a press on the empty space left the box there");
+    check(commands == before, "a site not touched was asked about again");
+  }
+  box = type();
+  if (box != nullptr) {
+    SetWindowTextW(box, L" ");
+    SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+    Pump();
+    check(command == UiCommand::ForgetSite, "the site wiped out, its answer stayed");
+  }
   window.Hide();
   return failures == 0 ? 0 : 1;
 }

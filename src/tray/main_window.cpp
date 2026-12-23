@@ -90,6 +90,8 @@ constexpr float kButton = 34;
 constexpr float kGap = 8;          // between cards (the law's 8)
 constexpr float kSettingsGap = 8;   // between the settings' cards
 constexpr float kRadius = 8;
+constexpr float kFindText = 36;  // where a search well's words start, typed or not: past its magnifier
+constexpr float kTypedIn = 8;    // the text's own margin in an edit box (BeginEdit)
 constexpr float kWellRound = 6;  // a search well's corners (Kind::Find), and its plate's while typed in
 constexpr float kWheelStep = 64;
 constexpr float kAppIcon = 20;     // a program's icon in the per-app list
@@ -1492,6 +1494,20 @@ wil::com_ptr<IDWriteTextLayout> MakeNumbersLayout(IDWriteFactory* dwrite, std::w
 // Device-independent resources and everything between content and pixels:
 // the layout of a page and its drawing onto any Direct2D target - a window's
 // or, for snapshots, a WIC bitmap's.
+// Geist's file, from the exe's resources: the painter's collection is made of it, and the edit boxes' font. Null if
+// the exe has none (a test's).
+struct FontFile {
+  void* data = nullptr;
+  DWORD bytes = 0;
+};
+
+FontFile GeistFile() {
+  const HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_FONT_TEXT), MAKEINTRESOURCEW(10));  // RT_RCDATA
+  const HGLOBAL loaded = found != nullptr ? LoadResource(nullptr, found) : nullptr;
+  void* const data = loaded != nullptr ? LockResource(loaded) : nullptr;
+  return data != nullptr ? FontFile{data, SizeofResource(nullptr, found)} : FontFile{};
+}
+
 class Painter {
  public:
   // MainWindow::Ask's card coming in (0..1): the dimming deepens, the card
@@ -2254,17 +2270,12 @@ class Painter {
     if (FAILED(factory5->CreateFontSetBuilder(builder.put()))) {
       return nullptr;
     }
-    for (const int id : {IDR_FONT_TEXT}) {
-      const HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));  // RT_RCDATA
-      const HGLOBAL loaded = found != nullptr ? LoadResource(nullptr, found) : nullptr;
-      const void* data = loaded != nullptr ? LockResource(loaded) : nullptr;
-      wil::com_ptr<IDWriteFontFile> file;
-      if (data == nullptr ||
-          FAILED(loader->CreateInMemoryFontFileReference(factory5.get(), data, SizeofResource(nullptr, found), nullptr,
-                                                          file.put())) ||
-          FAILED(builder->AddFontFile(file.get()))) {
-        return nullptr;
-      }
+    const auto [data, bytes] = GeistFile();
+    wil::com_ptr<IDWriteFontFile> file;
+    if (data == nullptr ||
+        FAILED(loader->CreateInMemoryFontFileReference(factory5.get(), data, bytes, nullptr, file.put())) ||
+        FAILED(builder->AddFontFile(file.get()))) {
+      return nullptr;
     }
     wil::com_ptr<IDWriteFontSet> set;
     wil::com_ptr<IDWriteFontCollection1> collection;
@@ -8683,7 +8694,7 @@ class Painter {
         // (text2: what to seek in, where it isn't the log - the routing page's address)
         const std::wstring_view placeholder = it.text2.empty() ? std::wstring_view(L"Поиск: сайт, сервер, ошибка") : std::wstring_view(it.text2);
         k.Text(it.text.empty() ? placeholder : std::wstring_view(it.text),
-               body_.get(), {r.left + 36, cy - 10, r.right - 8, cy + 10}, it.text.empty() ? secondary : primary);
+               body_.get(), {r.left + kFindText, cy - 10, r.right - 8, cy + 10}, it.text.empty() ? secondary : primary);
         break;
       }
       case Kind::LogBox: break;  // DrawLog
@@ -11226,7 +11237,7 @@ struct MainWindow::Impl {
   // A question over the page (MainWindow::Ask): whatever was going on in it
   // stops, the card comes in.
   void Ask(UiQuestion asked, std::function<void()> yes, std::function<void()> other = {}) {
-    EndEdit(true);
+    LeaveEdit();
     StopPan();
     selecting = false;
     barGrab.reset();
@@ -11323,7 +11334,7 @@ struct MainWindow::Impl {
           // the title bar is on the page under it, whole.
           in.focusVisible = false;  // the name's ring stuck out from under the box
           InvalidateRect(hwnd, nullptr, FALSE);
-          rect.left -= 4;
+          rect.left -= kTypedIn;  // what's typed starts where the name did
           rect.right = rect.left + 640;  // the 64 letters a name may have
           for (const Item& key : layout.items) {
             if (key.action == ItemAction::Hide) {
@@ -11619,7 +11630,7 @@ struct MainWindow::Impl {
   }
 
   void Go(UiPage p) {
-    EndEdit(true);
+    LeaveEdit();
     if (page == UiPage::Config && p != UiPage::Config && !LeaveCode(p)) {
       return;  // asked first: the text isn't saved
     }
@@ -12300,7 +12311,7 @@ struct MainWindow::Impl {
   }
 
   void ScrollBy(float dip) {
-    EndEdit(true);
+    LeaveEdit();
     scroll += dip;
     Relayout();
   }
@@ -12319,11 +12330,26 @@ struct MainWindow::Impl {
   wil::unique_hfont editFont;
   wil::unique_hbrush editBrush;
 
+  // From the middle of a line of Geist down to its baseline, of its size (its ascent 1005 and descent 295 of 1000).
+  static constexpr float kGeistMiddle = 0.355f;
+
+  // Geist for the edit boxes too: they are the system's and draw with GDI, which knows nothing of DirectWrite's
+  // collection. For this process alone, till it ends; GDI names a variable font's weights as fonts of their own
+  // ("Geist SemiBold").
+  static bool GeistForBoxes() {
+    static const bool there = [] {
+      const auto [data, bytes] = GeistFile();
+      DWORD fonts = 0;
+      return data != nullptr && AddFontMemResourceEx(data, bytes, nullptr, &fonts) != nullptr;
+    }();
+    return there;
+  }
+
   // A search well typed in (the log's, a route's address): the box after its magnifier and inside its ring,
   // on a plate of the box's own colour over the whole well. Before 0.6.42 the box lay over the well as it
   // was: over the ring's sides, lower than the well and of another shade - the well looked holed at its edges.
   void EditInWell(const Item& well, UiCommand onEnter, int index, const std::wstring& initial) {
-    BeginEdit({well.rect.left + 32, well.rect.top, well.rect.right - 6, well.rect.bottom}, onEnter, index, initial,
+    BeginEdit({well.rect.left + kFindText - kTypedIn, well.rect.top, well.rect.right - 6, well.rect.bottom}, onEnter, index, initial,
               false);
     if (edit.box) {
       in.edit = well.rect;
@@ -12340,17 +12366,32 @@ struct MainWindow::Impl {
     in.editSecret = false;
     in.editScrolls = true;
     const UINT dpi = Dpi();
-    // Over the page's name: of its size, so a name that fits the title bar fits the box.
-    const int fontHeight = Scale(onEnter == UiCommand::RenameProfile ? 15.75f : 17.0f, dpi);
-    editFont.reset(CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+    // The letters of what it lies over, so that a click into a line doesn't change them (23.12.2026, his "че за
+    // шрифт когда пишешь жирный": the box had Segoe UI, semibold and larger, everywhere): the page's name in the
+    // heading's (heading_), all else in the body's (body_). The log's search has RenameProfile too, over no name.
+    const bool title = onEnter == UiCommand::RenameProfile && index >= 0;
+    const float size = title ? 15.75f : 14.0f;
+    const bool geist = GeistForBoxes();
+    const wchar_t* const face = title ? (geist ? L"Geist SemiBold" : L"Segoe UI Semibold") : (geist ? L"Geist" : L"Segoe UI");
+    editFont.reset(CreateFontW(-Scale(size, dpi), 0, 0, 0, title ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
+                               DEFAULT_PITCH, face));
+    TEXTMETRICW letters{};
+    {
+      const wil::unique_hdc_window dc = wil::GetDC(hwnd);
+      const auto selected = wil::SelectObject(dc.get(), editFont.get());
+      GetTextMetricsW(dc.get(), &letters);
+    }
     if (!editBrush) {
       editBrush.reset(CreateSolidBrush(ui::kCardColor));
     }
     const int left = Scale(rect.left, dpi);
     const int right = Scale(rect.right, dpi);
-    const int height = fontHeight + Scale(10, dpi);
-    const int top = Scale((rect.top + rect.bottom) / 2, dpi) - height / 2;
+    // Its line on the line of the page's own text, which stands there in the middle of its row.
+    const float middle = (rect.top + rect.bottom) / 2;
+    const int top = geist ? Scale(middle + size * kGeistMiddle, dpi) - letters.tmAscent
+                          : Scale(middle, dpi) - letters.tmHeight / 2;
+    const int height = letters.tmHeight + Scale(2, dpi);
     const bool secret = onEnter == UiCommand::OwnPasswordText;
     edit.box.reset(CreateWindowExW(
         0, L"EDIT", initial.c_str(),
@@ -12365,7 +12406,7 @@ struct MainWindow::Impl {
     edit.secret = secret;
     edit.initial = initial;
     SendMessageW(edit.box.get(), WM_SETFONT, reinterpret_cast<WPARAM>(editFont.get()), TRUE);
-    SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(8, dpi), Scale(8, dpi)));
+    SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(kTypedIn, dpi), Scale(kTypedIn, dpi)));
     // A name is short; a rule's sites, a DNS server's URL may be long (64 cut
     // them silently before 0.4.85).
     const bool name = onEnter == UiCommand::RenameProfile || onEnter == UiCommand::ChipRuleName;
@@ -12391,6 +12432,13 @@ struct MainWindow::Impl {
     std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(edit.box.get())) + 1, L'\0');
     text.resize(static_cast<std::size_t>(GetWindowTextW(edit.box.get(), text.data(), static_cast<int>(text.size()))));
     return text != edit.initial;
+  }
+
+  // Left by anything but Enter and Esc: a click past it, the wheel, another page, the window sized or shut.
+  void LeaveEdit() {
+    if (edit.box) {
+      EndEdit(KeptAside());
+    }
   }
 
   // The box gone; with keep, what was typed goes to the tray.
@@ -12433,12 +12481,18 @@ struct MainWindow::Impl {
       return;
     }
     const auto first = text.find_first_not_of(L" \t");
-    if (!keep || first == std::wstring::npos) {
+    if (!keep) {
       return;
     }
     UiArgs args;
     args.index = index;
     args.owner = hwnd;
+    if (first == std::wstring::npos) {
+      if (command == UiCommand::CheckRouteText && !edit.initial.empty()) {
+        onCommand(UiCommand::ForgetSite, args);  // the asked site wiped out: its answer goes, as by the "×"
+      }
+      return;
+    }
     args.text = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
     onCommand(command, args);
   }
@@ -13010,6 +13064,9 @@ struct MainWindow::Impl {
           GetClientRect(w, &rc);
           return at.x < frame * 2 ? HTTOPLEFT : at.x >= rc.right - frame * 2 ? HTTOPRIGHT : HTTOP;
         }
+        if (edit.box && in.edit && Contains(*in.edit, ToDip(at.x), ToDip(at.y))) {
+          return HTCLIENT;  // the box's plate, beside the box: its own (WM_LBUTTONDOWN)
+        }
         if (HitAt(at) >= 0 ||
             (!question && (InLog(at) || log.pan.has_value() || barGrab.has_value() || selecting))) {
           return HTCLIENT;
@@ -13017,7 +13074,7 @@ struct MainWindow::Impl {
         return HTCAPTION;
       }
       case WM_SIZE:
-        EndEdit(true);
+        LeaveEdit();
         if (target) {
           target->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
         }
@@ -13050,6 +13107,11 @@ struct MainWindow::Impl {
         }
         return DefWindowProcW(w, message, wParam, lParam);  // its WM_SIZE and WM_MOVE
       }
+      case WM_NCLBUTTONDOWN:
+        // The empty space and the cards drag the window (WM_NCHITTEST), so a click there never came as the page's:
+        // a box typed in kept the caret until some key was pressed (23.12.2026, his "строка постоянно активная").
+        LeaveEdit();
+        return DefWindowProcW(w, message, wParam, lParam);
       case WM_NCLBUTTONDBLCLK:
         // Not the system's: the top's or the bottom's would stretch it to the screen's height.
         if (Unlearn(wParam, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
@@ -13335,7 +13397,7 @@ struct MainWindow::Impl {
         return DefWindowProcW(w, message, wParam, lParam);
       case kEndEditMessage:
         if (edit.box && GetFocus() != edit.box.get()) {
-          EndEdit(KeptAside());
+          LeaveEdit();
         }
         return 0;
       case WM_CTLCOLOREDIT:
@@ -13348,7 +13410,7 @@ struct MainWindow::Impl {
         return DefWindowProcW(w, message, wParam, lParam);
       case WM_CLOSE:
         // Only the view closes: the tray keeps running.
-        EndEdit(true);
+        LeaveEdit();
         ShowWindow(w, SW_HIDE);
         return 0;
       case WM_SHOWWINDOW:

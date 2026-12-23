@@ -186,6 +186,19 @@ struct TraceResult {
   std::string error;     // why there is nothing
 };
 
+// How long the DNS servers the user can pick take to answer, each by the way
+// its pick would take (gocore/dnsping.go).
+struct DnsTime {
+  std::string id;       // the caller's
+  std::int64_t ms = 0;  // the middle answer's; 0: none
+  std::string error;    // why there is none
+};
+struct DnsTimes {
+  bool pending = false;  // a run goes; `results` are the ones done so far
+  std::vector<DnsTime> results;
+  std::string error;     // why there is nothing
+};
+
 struct SiteResults {
   std::string tag;
   bool pending = false;  // a check runs; `results` may be partial
@@ -288,6 +301,13 @@ class ICore {
     result.tag = tag;
     result.error = "not supported by this engine";
     return result;
+  }
+
+  // The DNS servers' times: with `start` a run over `servers` - a JSON array of
+  // {"id", "server"}, the server as sing-box's config has it - starts when none
+  // goes (up to 20 s); without, only what's known.
+  virtual DnsTimes LookupDns(const std::string& /*servers*/, bool /*start*/) {
+    return {.pending = false, .results = {}, .error = "not supported by this engine"};
   }
 
   // Switches the selector outbound `selector` to its option `outbound`, for

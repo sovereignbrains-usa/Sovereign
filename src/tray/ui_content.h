@@ -284,6 +284,16 @@ struct UiSeen {
   std::wstring program;
 };
 
+// A DNS server worth taking instead of the one in use (dns_times.h AdviseDns), in the window's words.
+struct UiDnsAdvice {
+  bool direct = false;  // the "DNS напрямую" row's; else the "DNS через VPN" one's
+  std::wstring now;     // "Cloudflare"
+  std::wstring take;    // "Google"
+  int nowMs = 0;        // 0: silent
+  int takeMs = 0;
+  int pick = 0;  // for the command: RoutingSettings::RemoteDns' or LocalDns' number
+};
+
 struct UiRouting {
   int russia = kBucketDirect;  // the Russian sites' way, a bucket; -1: none of their own
   bool blockAds = true;
@@ -306,6 +316,7 @@ struct UiRouting {
   bool ipv4Only = true;
   std::wstring remoteDns;  // "Cloudflare"
   std::wstring localDns;   // "Cloudflare (DoH)"
+  std::optional<UiDnsAdvice> dnsAdvice{};
   std::vector<UiRule> rules;
   std::wstring lists;      // "списки обновлены 01.10 14:00", "скачиваются: 2 из 4"
   bool listsFailed = false;
@@ -632,6 +643,8 @@ enum class UiCommand : std::uint8_t {
   ChooseLocalDns,     // anchor
   RemoteDnsText,      // text: a DNS server of the user's own, typed over the row (routing.h ParseCustomDns)
   LocalDnsText,       // text: the same, for direct names
+  TakeRemoteDns,      // index: RoutingSettings::RemoteDns' number - the one offered for the one in use
+  TakeLocalDns,       // index: RoutingSettings::LocalDns' number
   AddRule,            // starts typing over the button
   AddRuleText,        // text: what was typed
   RuleMenu,           // index into the rules; anchor

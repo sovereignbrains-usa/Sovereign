@@ -47,6 +47,7 @@ class MainWindow {
   // (on the overview, unless it was open behind others).
   void Toggle();
   bool IsVisible() const;
+  bool ShowsSettings() const;  // the settings' page in sight
   // New content; repaints if visible.
   void Update(const UiContent& content);
 

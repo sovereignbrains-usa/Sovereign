@@ -105,6 +105,10 @@ GoCore::GoCore(const std::wstring& dllPath) {
     boxTrace_ = reinterpret_cast<BoxTraceFn>(  // NOLINT(performance-no-int-to-ptr)
         reinterpret_cast<std::uintptr_t>(trace));
   }
+  if (const FARPROC dns = GetProcAddress(module_.get(), "box_dns")) {
+    boxDns_ = reinterpret_cast<BoxDnsFn>(  // NOLINT(performance-no-int-to-ptr)
+        reinterpret_cast<std::uintptr_t>(dns));
+  }
   boxSelect_ = ResolveExport<BoxSelectFn>(module_.get(), "box_select");
   boxSetLogCallback_ = ResolveExport<BoxSetLogCallbackFn>(module_.get(), "box_set_log_callback");
   boxFree_ = ResolveExport<BoxFreeFn>(module_.get(), "box_free");
@@ -538,6 +542,51 @@ TraceResult GoCore::LookupTrace(const std::string& tag, const std::string& via, 
                               .bytes = static_cast<std::int64_t>(number(item, "bytes", 1'000'000'000)),
                               .tries = static_cast<int>(number(item, "tries", 100)),
                               .error = text(item, "error")});
+    }
+  }
+  return result;
+}
+
+DnsTimes GoCore::LookupDns(const std::string& servers, bool start) {
+  DnsTimes result;
+  if (boxDns_ == nullptr) {
+    result.error = "not supported by this core";
+    return result;
+  }
+  nlohmann::json request;
+  request["start"] = start;
+  if (start) {
+    request["servers"] = nlohmann::json::parse(servers, nullptr, /*allow_exceptions=*/false);
+    if (!request["servers"].is_array()) {
+      result.error = "servers must be a list";
+      return result;
+    }
+  }
+  // gocore/dnsping.go writes it; whatever is of the wrong shape or type is left out.
+  const auto json =
+      nlohmann::json::parse(TakeOwnedString(boxDns_(request.dump().c_str())), nullptr, /*allow_exceptions=*/false);
+  if (!json.is_object()) {
+    result.error = "unexpected answer from the core";
+    return result;
+  }
+  const auto text = [](const nlohmann::json& object, const char* key) {
+    const auto it = object.find(key);
+    return it != object.end() && it->is_string() ? it->get<std::string>().substr(0, 200) : std::string();
+  };
+  result.error = text(json, "error");
+  const auto pending = json.find("pending");
+  result.pending = pending != json.end() && pending->is_boolean() && pending->get<bool>();
+  const auto list = json.find("results");
+  if (list != json.end() && list->is_array()) {
+    for (const auto& item : *list) {
+      if (!item.is_object() || text(item, "id").empty()) {
+        continue;
+      }
+      const auto ms = item.find("ms");
+      const std::uint64_t took = ms != item.end() && ms->is_number_unsigned() ? ms->get<std::uint64_t>() : 0;
+      result.results.push_back({.id = text(item, "id"),
+                                .ms = static_cast<std::int64_t>(std::min<std::uint64_t>(took, 600'000)),
+                                .error = text(item, "error")});
     }
   }
   return result;

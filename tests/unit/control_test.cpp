@@ -83,6 +83,12 @@ class FakeCore final : public ICore {
     return result;
   }
 
+  sovereign::service::DnsTimes LookupDns(const std::string& servers, bool start) override {
+    dnsAsked = {servers, start};
+    return dns;
+  }
+  sovereign::service::DnsTimes dns;
+  std::optional<std::pair<std::string, bool>> dnsAsked;
   sovereign::service::TraceResult LookupTrace(const std::string& tag, const std::string& via, bool start) override {
     traceAsked = {tag, via};
     traceStart = start;
@@ -432,6 +438,39 @@ void TestExitIp() {
   core.trace.error = "no such outbound";
   answer = Send(handler, R"({"cmd":"box_trace","tag":"nl"})");
   CHECK(answer == json::parse(R"({"cmd":"box_trace","tag":"nl","error":"no such outbound"})"));
+
+  // box_dns: a list of servers, each with an id and its settings, timed only with "start".
+  const std::string tooMany = [] {
+    json servers = json::array();
+    for (int i = 0; i < 17; ++i) {
+      servers.push_back({{"id", "a"}, {"server", json::object()}});
+    }
+    return json{{"cmd", "box_dns"}, {"start", true}, {"servers", servers}}.dump();
+  }();
+  const std::string tooLong =
+      json{{"cmd", "box_dns"},
+           {"start", true},
+           {"servers", json::array({{{"id", "a"}, {"server", {{"server", std::string(20000, 'x')}}}}})}}
+          .dump();
+  for (const std::string& bad :
+       {std::string(R"({"cmd":"box_dns","start":1})"), std::string(R"({"cmd":"box_dns","start":true})"),
+        std::string(R"({"cmd":"box_dns","servers":"all"})"), std::string(R"({"cmd":"box_dns","servers":[5]})"),
+        std::string(R"({"cmd":"box_dns","servers":[{"id":"","server":{}}]})"),
+        std::string(R"({"cmd":"box_dns","servers":[{"id":"a"}]})"),
+        std::string(R"({"cmd":"box_dns","servers":[{"id":"a","server":"8.8.8.8"}]})"), tooMany, tooLong}) {
+    CHECK(Send(handler, bad).value("cmd", "") == "error" && !core.dnsAsked);
+  }
+  core.dns.pending = true;
+  answer = Send(handler, R"({"cmd":"box_dns","start":true,"servers":[{"id":"a","server":{"type":"local"}}]})");
+  CHECK(core.dnsAsked && core.dnsAsked->second &&
+        json::parse(core.dnsAsked->first) == json::parse(R"([{"id":"a","server":{"type":"local"}}])"));
+  CHECK(answer == json::parse(R"({"cmd":"box_dns","pending":true})"));
+  core.dns = {.pending = false, .results = {{.id = "a", .ms = 24, .error = {}}, {.id = "b", .ms = 0, .error = "timeout"}}, .error = {}};
+  answer = Send(handler, R"({"cmd":"box_dns"})");
+  CHECK(core.dnsAsked && !core.dnsAsked->second);  // a poll
+  CHECK(answer == json::parse(R"({"cmd":"box_dns","results":[{"id":"a","ms":24},{"id":"b","error":"timeout"}]})"));
+  core.dns = {.pending = false, .results = {}, .error = "box not running"};
+  CHECK(Send(handler, R"({"cmd":"box_dns"})") == json::parse(R"({"cmd":"box_dns","error":"box not running"})"));
 
   // box_sites: checked like box_exitip, answered with what the core knows.
   const auto sitesRejected = [&](const std::string& request) {

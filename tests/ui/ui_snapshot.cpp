@@ -1169,6 +1169,18 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-locked.png");
   });
+  // The DNS server in use silent while another answers: folded, and its stop open under a worse trouble.
+  variant([&](UiContent& dns) {
+    CalmSettings(dns);
+    dns.routing.dnsAdvice = {.direct = false, .now = L"Cloudflare", .take = L"Google", .nowMs = 0, .takeMs = 31, .pick = 1};
+    sovereign::tray::RenderMainWindowSnapshot(dns, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-dns-silent.png");
+    OpenFirewall(dns);
+    dns.settingsStop = UiStop::Dns;
+    dns.routing.dnsAdvice = {.direct = true, .now = L"DNS Windows", .take = L"Cloudflare", .nowMs = 240, .takeMs = 42, .pick = 0};
+    sovereign::tray::RenderMainWindowSnapshot(dns, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-dns-slow.png");
+  });
   // Updates installed unasked, one downloaded and waiting for a quiet
   // moment: its key in the bar, "update now" under the foot, the row's "?"
   // open; and looked for only when asked, nothing found yet.
@@ -2753,7 +2765,7 @@ int LayoutTest(const std::wstring& dir) {
     stops[i].settingsStop = kStopNames.at(i).first;
     shown.push_back({UiPage::Settings, kStopNames.at(i).second, &stops[i]});
   }
-  std::vector<UiContent> roads(7, content);
+  std::vector<UiContent> roads(9, content);
   CalmSettings(roads[0]);
   shown.push_back({UiPage::Settings, L"road-calm", &roads[0]});
   roads[1] = roads[0];
@@ -2778,6 +2790,15 @@ int LayoutTest(const std::wstring& dir) {
   shown.push_back({UiPage::Settings, L"road-update-failed", &roads[5]});
   roads[6] = troubled;
   shown.push_back({UiPage::Settings, L"road-troubled", &roads[6]});
+  // The DNS server in use silent, another answering; and a slow one, its stop open, under a worse trouble.
+  roads[7] = roads[0];
+  roads[7].routing.dnsAdvice = {.direct = false, .now = L"Cloudflare", .take = L"Google", .nowMs = 0, .takeMs = 31, .pick = 1};
+  roads[7].settingsStop = UiStop::Dns;
+  shown.push_back({UiPage::Settings, L"road-dns-silent", &roads[7]});
+  roads[8] = roads[3];
+  roads[8].routing.dnsAdvice = {.direct = true, .now = L"DNS Windows", .take = L"Cloudflare", .nowMs = 240, .takeMs = 42, .pick = 0};
+  roads[8].settingsStop = UiStop::Dns;
+  shown.push_back({UiPage::Settings, L"road-dns-slow", &roads[8]});
   const std::vector<std::pair<std::wstring, UiContent>> askedSites = AskedSites(roads[0]);
   for (const auto& [name, view] : askedSites) {
     shown.push_back({UiPage::Settings, name.c_str(), &view});

@@ -26,6 +26,7 @@
 "\x22box_delays\x22"
 "\x22box_exitip\x22"
 "\x22box_trace\x22"
+"\x22box_dns\x22"
 "\x22via\x22"
 "\x22start\x22"
 "\x22steps\x22"

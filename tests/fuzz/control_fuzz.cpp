@@ -64,6 +64,11 @@ class FakeCore final : public ICore {
     result.error = "err \xFC";
     return result;
   }
+  DnsTimes LookupDns(const std::string& servers, bool start) override {
+    return {.pending = start,
+            .results = {{.id = servers, .ms = 24, .error = {}}, {.id = "id \xFE", .ms = 0, .error = "err \xFD"}},
+            .error = "err \xFC"};
+  }
   std::string Select(const std::string& /*selector*/, const std::string& outbound) override {
     // The core's refusal names what the request asked for: any bytes.
     return outbound.size() % 2 == 0 ? std::string{} : "no such option " + outbound;

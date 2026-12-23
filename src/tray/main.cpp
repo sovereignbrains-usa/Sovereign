@@ -68,6 +68,7 @@
 #include "config_sync.h"
 #include "config_text.h"
 #include "delays.h"
+#include "dns_times.h"
 #include "effective_config.h"
 #include "exit_ip.h"
 #include "fetch.h"
@@ -212,6 +213,11 @@ constexpr std::chrono::seconds kLanScan{10};
 constexpr std::size_t kDnsFailuresToSwitch = 3;
 constexpr std::chrono::seconds kDnsFailureWindow{60};
 constexpr std::chrono::minutes kDnsSwitchGap{2};
+// The DNS servers' times (UpdateDnsTimes): a box just started is let connect first - its silence then
+// is its own, not theirs; how old they may be with the settings in sight, and with the menu opened.
+constexpr std::chrono::seconds kDnsTimesSettle{5};
+constexpr std::int64_t kDnsTimesOldSeconds = 300;
+constexpr std::int64_t kDnsTimesMenuSeconds = 60;
 
 // A switch of the running selector the service refused is retried this often.
 constexpr std::chrono::seconds kSelectRetry{5};
@@ -322,6 +328,12 @@ struct View {
   sovereign::tray::RoutingSettings routing;  // as set (routing.h)
   // The local DNS the box runs with instead of routing's pick, which stopped answering.
   std::optional<sovereign::tray::RoutingSettings::LocalDns> dnsInstead;
+  // How long the DNS servers take (dns_times.h): the last run over, the one going, and when the last was
+  // started, unix s; 0: none in this box by this server.
+  sovereign::tray::DnsTimes dnsKnown;
+  sovereign::tray::DnsTimes dnsFresh;
+  std::int64_t dnsAskedAt = 0;
+  bool dnsWanted = false;  // one is to start once the box has settled: not asked for over and over
   // WARP's tunnel (WatchWarp): whether its last check got through (none yet:
   // nullopt), the server it goes through, and whether it goes directly
   // instead of over the proxy - no server got it through.
@@ -587,6 +599,7 @@ struct Shared {
   bool pendingUrlTest = false;
   std::optional<std::string> pendingSpeed;  // a way to run a speed test through ("замерить")
   std::vector<TraceAsk> pendingTraces;      // ways to find where their roads are cut ("где режут?"), in order
+  bool pendingDns = false;                  // the DNS servers' times wanted
   bool pendingToggleExitIp = false;
   bool pendingToggleDelayDetails = false;
   bool pendingToggleRouteDetails = false;
@@ -618,7 +631,7 @@ struct Shared {
     return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
+           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingDns || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice;
   }
@@ -985,6 +998,7 @@ class Worker {
       bool urlTest = false;
       std::optional<std::string> speed;
       std::vector<TraceAsk> traces;
+      bool dnsAsked = false;
       bool toggleExitIp = false;
       bool toggleDelayDetails = false;
       bool toggleRouteDetails = false;
@@ -1017,6 +1031,7 @@ class Worker {
         urlTest = std::exchange(shared.pendingUrlTest, false);
         speed = std::exchange(shared.pendingSpeed, std::nullopt);
         traces = std::exchange(shared.pendingTraces, {});
+        dnsAsked = std::exchange(shared.pendingDns, false);
         toggleExitIp = std::exchange(shared.pendingToggleExitIp, false);
         toggleDelayDetails = std::exchange(shared.pendingToggleDelayDetails, false);
         toggleRouteDetails = std::exchange(shared.pendingToggleRouteDetails, false);
@@ -1173,6 +1188,7 @@ class Worker {
       UpdateServerSites(stats);
       UpdateServerSpeeds(stats, speed);
       UpdateTraces(stats, traces);
+      UpdateDnsTimes(stats, dnsAsked);
       if (toggleExitIp) {
         settings_.hideExitIp = !settings_.hideExitIp;
         Save();
@@ -3135,6 +3151,56 @@ class Worker {
     }
   }
 
+  // How long the DNS servers take, each asked by the way its pick would take (routing.h DnsProbes): a run
+  // when the window wants one, read at every look while it goes. A new box forgets them; another server of
+  // the VPN's forgets those asked through it.
+  void UpdateDnsTimes(const std::optional<sovereign::tray::Stats>& stats, bool asked) {
+    const auto clock = TrayModel::Clock::now();
+    const bool running = stats && stats->running;
+    if (!running || stats->generation != dnsGeneration_) {
+      dnsGeneration_ = running ? stats->generation : -1;
+      dnsSince_ = clock;
+      dnsKnown_ = {};
+      dnsFresh_ = {};
+      dnsAskedAt_ = 0;
+      dnsWanted_ = false;
+      if (!running) {
+        return;
+      }
+    }
+    if (!dnsFresh_.pending && dnsAskedAt_ != 0 && dnsServer_ != selected_) {
+      std::erase_if(dnsKnown_.results, [](const sovereign::tray::DnsTime& t) { return t.id.starts_with("remote:"); });
+      dnsAskedAt_ = 0;
+    }
+    dnsWanted_ = dnsWanted_ || asked;
+    const bool start = dnsWanted_ && !dnsFresh_.pending && clock - dnsSince_ >= kDnsTimesSettle;
+    if (!start && !dnsFresh_.pending) {
+      return;
+    }
+    nlohmann::json request{{"cmd", "box_dns"}, {"start", start}};
+    if (start) {
+      sovereign::tray::RoutingSettings routing = settings_.routing;  // as the box has them (Recombine)
+      if (const auto instead = DnsInstead()) {
+        routing.localDns = *instead;
+      }
+      routing.lanClosed = LanClosedNow();
+      request["servers"] = nlohmann::json::parse(sovereign::tray::DnsProbes(routing, Choices().first.selector));
+      dnsWanted_ = false;
+      dnsServer_ = selected_;
+      dnsAskedAt_ = std::time(nullptr);
+    }
+    const auto response = sovereign::tray::RequestService(request.dump());
+    auto parsed = response ? sovereign::tray::ParseDnsResponse(*response) : std::nullopt;
+    if (!parsed || !parsed->error.empty()) {
+      dnsFresh_ = {};  // no answer, or a service older than this: what was known stays
+      return;
+    }
+    dnsFresh_ = std::move(*parsed);
+    if (!dnsFresh_.pending) {
+      dnsKnown_ = std::exchange(dnsFresh_, {});
+    }
+  }
+
   // The running box's selector switched to what it should be on (Wanted) -
   // after every start of a box too: sing-box starts it on what its cache
   // file kept, not necessarily what is wanted now.
@@ -3908,6 +3974,10 @@ class Worker {
       v.combineNotes = combineNotes_;
       v.routing = settings_.routing;
       v.dnsInstead = DnsInstead();
+      v.dnsKnown = dnsKnown_;
+      v.dnsFresh = dnsFresh_;
+      v.dnsAskedAt = dnsAskedAt_;
+      v.dnsWanted = dnsWanted_;
       v.warpAnswers = warpAnswers_;
       v.warpServer = warpServer_;
       v.warpDirect = warpDirect_;
@@ -4242,6 +4312,13 @@ class Worker {
   std::deque<TraceAsk> traceAsks_;  // roads to walk, the first one going
   std::map<std::string, sovereign::tray::WayTrace> traces_;  // what the walks found, by tag
   std::int64_t tracesGeneration_ = -1;                       // which box
+  sovereign::tray::DnsTimes dnsKnown_;  // the DNS servers' times (UpdateDnsTimes): the last run's
+  sovereign::tray::DnsTimes dnsFresh_;  // and the one's that goes
+  std::int64_t dnsAskedAt_ = 0;         // unix s
+  bool dnsWanted_ = false;              // a run to start once the box is up for a while
+  std::string dnsServer_;               // the VPN's server they were asked through
+  std::int64_t dnsGeneration_ = -1;     // which box
+  TrayModel::Clock::time_point dnsSince_;  // and since when
   bool killSwitchActive_ = false;
   std::string killSwitchError_;
   std::optional<TrayModel::Clock::time_point> lockedSince_;  // UpdateLockout's
@@ -5320,13 +5397,53 @@ std::vector<wil::unique_hbitmap> ServiceMenuIcons(const std::vector<std::string>
   return icons;
 }
 
+// The words of the menu that is open, brought up to date while it is: Windows widens it for them.
+struct LiveMenu {
+  HMENU menu = nullptr;
+  std::vector<std::wstring> shown;
+  std::function<std::vector<std::wstring>()> words;
+};
+LiveMenu g_liveMenu;
+
+void CALLBACK RefreshLiveMenu(HWND /*window*/, UINT /*message*/, UINT_PTR /*timer*/, DWORD /*now*/) {
+  if (g_liveMenu.menu == nullptr || !g_liveMenu.words) {
+    return;
+  }
+  std::vector<std::wstring> words = g_liveMenu.words();
+  bool changed = false;
+  for (std::size_t i = 0; i < words.size() && i < g_liveMenu.shown.size(); ++i) {
+    if (words[i] == g_liveMenu.shown[i]) {
+      continue;
+    }
+    MENUITEMINFOW item{};
+    item.cbSize = sizeof item;
+    item.fMask = MIIM_STRING;
+    item.dwTypeData = words[i].data();
+    changed = SetMenuItemInfoW(g_liveMenu.menu, static_cast<UINT>(i + 1), FALSE, &item) != FALSE || changed;
+    g_liveMenu.shown[i] = words[i];
+  }
+  if (changed) {
+    EnumThreadWindows(
+        GetCurrentThreadId(),
+        [](HWND window, LPARAM) -> BOOL {
+          if (GetClassLongPtrW(window, GCW_ATOM) == 32768) {  // a menu's window
+            InvalidateRect(window, nullptr, TRUE);
+          }
+          return TRUE;
+        },
+        0);
+  }
+}
+
 // A popup menu of `items` at `at`: the one picked (its index), or nullopt.
 // `icons`: a picture per item (none: no picture), alive while the menu is.
 // `labels`: the items that only say something (grey, not picked); an empty
-// item is a line between the others.
+// item is a line between the others. `words`: the items anew, asked for while
+// the menu is open - what's still being measured comes into it.
 std::optional<std::size_t> PickFromMenu(HWND window, POINT at, const std::vector<std::wstring>& items, int checked,
                                         const std::vector<wil::unique_hbitmap>& icons = {},
-                                        const std::vector<std::size_t>& labels = {}) {
+                                        const std::vector<std::size_t>& labels = {},
+                                        const std::function<std::vector<std::wstring>()>& words = {}) {
   wil::unique_hmenu menu(CreatePopupMenu());
   if (!menu) {
     return std::nullopt;
@@ -5355,10 +5472,21 @@ std::optional<std::size_t> PickFromMenu(HWND window, POINT at, const std::vector
     style.dwStyle = MNS_NOCHECK;
     SetMenuInfo(menu.get(), &style);
   }
+  UINT_PTR timer = 0;
+  if (words) {
+    g_liveMenu = {.menu = menu.get(), .shown = items, .words = words};
+    timer = SetTimer(nullptr, 0, 250, RefreshLiveMenu);
+  }
   SetForegroundWindow(window);
   const auto command = static_cast<UINT>(
       TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, window,
                      nullptr));
+  if (words) {
+    if (timer != 0) {
+      KillTimer(nullptr, timer);
+    }
+    g_liveMenu = {};
+  }
   if (command == 0 || command > items.size()) {
     return std::nullopt;
   }
@@ -5795,6 +5923,27 @@ void RequestTraces(std::vector<TraceAsk> asks) {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
     std::ranges::move(asks, std::back_inserter(shared.pendingTraces));
+  }
+  Wake();
+}
+
+// The DNS servers timed again, if their times are older than `seconds` and the VPN is on.
+void WantDnsTimes(const View& view, std::int64_t seconds) {
+  if (view.display != Display::On || view.dnsWanted || view.dnsFresh.pending ||
+      std::time(nullptr) - view.dnsAskedAt < seconds) {
+    return;
+  }
+  // The worker's answer to a wake brings the window here again: not at once, whatever the answer was.
+  static std::uint64_t last = 0;  // the window's thread only
+  const std::uint64_t tick = GetTickCount64();
+  if (last != 0 && tick - last < 1000) {
+    return;
+  }
+  last = tick;
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    shared.pendingDns = true;
   }
   Wake();
 }
@@ -6438,6 +6587,36 @@ UiContent ContentFrom(const View& v) {
   } else {
     c.routing.localDns = encrypted(r.localDns);
   }
+  // One of the two in use silent or slow while another isn't: the way through the VPN first, most names go it.
+  if (const auto advice = sovereign::tray::AdviseDns(v.dnsKnown, sovereign::tray::RemoteDnsId(r.remoteDns))) {
+    for (const auto& [pick, name] : {std::pair(RemoteDnsPick::Cloudflare, L"Cloudflare"), std::pair(RemoteDnsPick::Google, L"Google"),
+                                     std::pair(RemoteDnsPick::Quad9, L"Quad9")}) {
+      if (sovereign::tray::RemoteDnsId(pick) == advice->take) {
+        c.routing.dnsAdvice = {.direct = false,
+                               .now = r.remoteDns == RemoteDnsPick::Custom   ? own(r.remoteDnsCustom)
+                                      : r.remoteDns == RemoteDnsPick::Google ? L"Google"
+                                      : r.remoteDns == RemoteDnsPick::Quad9  ? L"Quad9"
+                                                                             : L"Cloudflare",
+                               .take = name,
+                               .nowMs = advice->nowMs,
+                               .takeMs = advice->takeMs,
+                               .pick = static_cast<int>(pick)};
+      }
+    }
+  } else if (const auto local = sovereign::tray::AdviseDns(v.dnsKnown, sovereign::tray::LocalDnsId(now))) {
+    for (const LocalDnsPick pick : {LocalDnsPick::Cloudflare, LocalDnsPick::Google, LocalDnsPick::Quad9, LocalDnsPick::Yandex}) {
+      if (sovereign::tray::LocalDnsId(pick) == local->take) {
+        c.routing.dnsAdvice = {.direct = true,
+                               .now = now == LocalDnsPick::Custom   ? own(r.localDnsCustom)
+                                      : now == LocalDnsPick::System ? std::wstring(L"DNS Windows")
+                                                                    : Widen(std::string(sovereign::tray::LocalDnsName(now))),
+                               .take = Widen(std::string(sovereign::tray::LocalDnsName(pick))),
+                               .nowMs = local->nowMs,
+                               .takeMs = local->takeMs,
+                               .pick = static_cast<int>(pick)};
+      }
+    }
+  }
   for (const auto& rule : r.rules) {
     c.routing.rules.push_back(
         {.text = Widen(sovereign::tray::RuleText(rule)),
@@ -6745,9 +6924,13 @@ void UpdateLogs() {
 }
 
 void UpdateWindows() {
-  const UiContent content = ContentFrom(CurrentView());
+  const View view = CurrentView();
+  const UiContent content = ContentFrom(view);
   if (g_mainWindow != nullptr) {
     g_mainWindow->Update(content);
+    if (g_mainWindow->ShowsSettings()) {  // their DNS stop says when the server in use fails
+      WantDnsTimes(view, kDnsTimesOldSeconds);
+    }
   }
 }
 
@@ -7819,6 +8002,21 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
   }
 }
 
+// The DNS menus' names, each with how long it takes to answer at the right; `ids` are dns_times.h's, an
+// empty one has none. Without the VPN nothing is timed: the names alone.
+std::vector<std::wstring> WithDnsTimes(const std::vector<std::wstring>& names, const std::vector<std::string>& ids) {
+  const View view = CurrentView();
+  std::vector<std::wstring> items = names;
+  for (std::size_t i = 0; i < items.size() && i < ids.size() && view.display == Display::On; ++i) {
+    const std::wstring time =
+        ids[i].empty() ? std::wstring() : sovereign::tray::DnsTimeText(view.dnsKnown, view.dnsFresh, ids[i]);
+    if (!time.empty()) {
+      items[i] += L"\t" + time;
+    }
+  }
+  return items;
+}
+
 // A command from the routing's page.
 void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& args, const View& view) {
   using What = RoutingChange::What;
@@ -8130,11 +8328,20 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       static constexpr std::array kChoices = {RemoteDns::Auto, RemoteDns::Cloudflare, RemoteDns::Google, RemoteDns::Quad9,
                                               RemoteDns::Custom};
       const auto current = std::find(kChoices.begin(), kChoices.end(), r.remoteDns) - kChoices.begin();
-      if (const auto picked = PickFromMenu(owner, args.anchor,
-                                           {L"Авто (Cloudflare)", L"Cloudflare (DoH)", L"Google (DoH)", L"Quad9 (DoH)",
-                                            L"Свой адрес…"},
-                                           static_cast<int>(current),
-                                           ServiceMenuIcons({"", "cloudflare", "google", "quad9", ""}))) {
+      WantDnsTimes(view, kDnsTimesMenuSeconds);
+      std::vector<std::string> ids;
+      ids.reserve(std::size(kChoices));
+      for (const RemoteDns dns : kChoices) {
+        ids.push_back(dns == RemoteDns::Custom && !sovereign::tray::ParseCustomDns(r.remoteDnsCustom)
+                          ? std::string()
+                          : sovereign::tray::RemoteDnsId(dns));
+      }
+      const auto words = [&ids] {
+        return WithDnsTimes(
+            {L"Авто (Cloudflare)", L"Cloudflare (DoH)", L"Google (DoH)", L"Quad9 (DoH)", L"Свой адрес…"}, ids);
+      };
+      if (const auto picked = PickFromMenu(owner, args.anchor, words(), static_cast<int>(current),
+                                           ServiceMenuIcons({"", "cloudflare", "google", "quad9", ""}), {}, words)) {
         if (kChoices.at(*picked) == RemoteDns::Custom) {
           if (g_mainWindow != nullptr) {
             g_mainWindow->EditInPlace(UiCommand::ChooseRemoteDns, 0, UiCommand::RemoteDnsText,
@@ -8152,12 +8359,26 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       static constexpr std::array kChoices = {LocalDns::Auto,   LocalDns::Cloudflare, LocalDns::Google, LocalDns::Quad9,
                                               LocalDns::Yandex, LocalDns::System,     LocalDns::Custom};
       const auto current = std::find(kChoices.begin(), kChoices.end(), r.localDns) - kChoices.begin();
-      if (const auto picked = PickFromMenu(owner, args.anchor,
-                                           {L"Авто (Cloudflare, не отвечает — следующий)", L"Cloudflare (DoH, зашифрованный)",
-                                            L"Google (DoH, зашифрованный)", L"Quad9 (DoH, зашифрованный)",
-                                            L"Яндекс (DoH, зашифрованный)", L"Системный (провайдера)", L"Свой адрес…"},
-                                           static_cast<int>(current),
-                                           ServiceMenuIcons({"", "cloudflare", "google", "quad9", "yandex", "", ""}))) {
+      WantDnsTimes(view, kDnsTimesMenuSeconds);
+      // Auto is what it is on now: the one that took over, if the first stopped answering.
+      const LocalDns autoNow = r.localDns == LocalDns::Auto && view.dnsInstead ? *view.dnsInstead : LocalDns::Cloudflare;
+      std::vector<std::string> ids;
+      ids.reserve(std::size(kChoices));
+      for (const LocalDns dns : kChoices) {
+        const bool none = (dns == LocalDns::Custom && !sovereign::tray::ParseCustomDns(r.localDnsCustom)) ||
+                          (dns == LocalDns::System && view.lanClosed);
+        ids.push_back(none ? std::string() : sovereign::tray::LocalDnsId(dns == LocalDns::Auto ? autoNow : dns));
+      }
+      const std::wstring automatic =
+          L"Авто (" + Widen(std::string(sovereign::tray::LocalDnsName(autoNow))) + L")";
+      const auto words = [&ids, &automatic] {
+        return WithDnsTimes({automatic, L"Cloudflare (DoH)", L"Google (DoH)", L"Quad9 (DoH)", L"Яндекс (DoH)",
+                             L"Системный (провайдера)", L"Свой адрес…"},
+                            ids);
+      };
+      if (const auto picked = PickFromMenu(owner, args.anchor, words(), static_cast<int>(current),
+                                           ServiceMenuIcons({"", "cloudflare", "google", "quad9", "yandex", "", ""}), {},
+                                           words)) {
         if (kChoices.at(*picked) == LocalDns::Custom) {
           if (g_mainWindow != nullptr) {
             g_mainWindow->EditInPlace(UiCommand::ChooseLocalDns, 0, UiCommand::LocalDnsText, Widen(r.localDnsCustom),
@@ -8169,6 +8390,12 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
+    case UiCommand::TakeRemoteDns:
+      send(What::RemoteDns, false, args.index);
+      break;
+    case UiCommand::TakeLocalDns:
+      send(What::LocalDns, false, args.index);
+      break;
     case UiCommand::RemoteDnsText:
     case UiCommand::LocalDnsText: {  // a server of the user's own, typed over its row
       if (args.text.empty()) {
@@ -8688,6 +8915,8 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::ChooseLocalDns:
     case UiCommand::RemoteDnsText:
     case UiCommand::LocalDnsText:
+    case UiCommand::TakeRemoteDns:
+    case UiCommand::TakeLocalDns:
     case UiCommand::AddRule:
     case UiCommand::AddRuleText:
     case UiCommand::RuleMenu:

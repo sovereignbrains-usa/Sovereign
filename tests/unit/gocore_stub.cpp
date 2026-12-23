@@ -154,6 +154,17 @@ __declspec(dllexport) char* __cdecl box_trace(const char* request) {
                   R"({"id":"tls","kind":"silent","tries":2,"error":"i/o timeout"}]})");
 }
 
+// A fixed answer with entries of the wrong shapes among it; a running one for a request that starts it.
+__declspec(dllexport) char* __cdecl box_dns(const char* request) {
+  const std::string text = request != nullptr ? request : "";
+  if (text.find("\"start\":true") != std::string::npos) {
+    return Allocate(text.find("\"id\":\"remote:google\"") != std::string::npos ? R"({"pending":true})"
+                                                                               : R"({"error":"no servers"})");
+  }
+  return Allocate(R"({"results":[{"id":"remote:google","ms":31},{"id":"local:quad9","error":"i/o timeout"},)"
+                  R"(5,{"ms":7},{"id":"x","ms":-4}]})");
+}
+
 // A fixed answer, like box_exitip's; "junk" gets entries of the wrong shapes.
 __declspec(dllexport) char* __cdecl box_sites(const char* request) {
   const std::string text = request != nullptr ? request : "";

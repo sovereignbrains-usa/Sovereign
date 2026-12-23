@@ -1651,6 +1651,51 @@ void TestCustomDns() {
   CHECK(encrypted);
 }
 
+// What box_dns is asked to time (DnsProbes): each server the user can pick, by the way its pick goes.
+void TestDnsProbes() {
+  const auto probes = [](const RoutingSettings& s, const std::string& selector) {
+    std::map<std::string, json> byId;
+    for (const json& probe : json::parse(DnsProbes(s, selector))) {
+      byId[probe.value("id", "")] = probe["server"];
+    }
+    return byId;
+  };
+  RoutingSettings s;
+  auto plain = probes(s, "proxy");
+  CHECK(plain.size() == 8);  // three through the VPN, five directly
+  CHECK(plain["remote:google"].value("server", "") == "8.8.8.8" && plain["remote:google"].value("detour", "") == "proxy");
+  CHECK(plain["remote:quad9"].value("server", "") == "9.9.9.9");
+  CHECK(plain["local:yandex"].value("server", "") == "77.88.8.8" && !plain["local:yandex"].contains("detour"));
+  CHECK(plain["local:system"].value("type", "") == "local");
+  // No selector to go by: not asked past the VPN instead.
+  const auto direct = probes(s, "");
+  CHECK(direct.size() == 5 && !direct.contains("remote:cloudflare"));
+  // The local network closed: the system's resolver isn't there to be picked.
+  s.lanClosed = true;
+  CHECK(!probes(s, "proxy").contains("local:system"));
+  // The user's own; its name resolved by the box's DNS server that is there.
+  s.lanClosed = false;
+  s.remoteDnsCustom = "https://dns.example.com/dns-query";
+  s.localDnsCustom = "77.88.8.1";
+  auto own = probes(s, "proxy");
+  CHECK(own.size() == 10 && own["remote:custom"].value("domain_resolver", "") == "sov-local" &&
+        own["remote:custom"].value("detour", "") == "proxy" && own["local:custom"].value("server", "") == "77.88.8.1");
+  s.remoteDns = RoutingSettings::RemoteDns::Custom;
+  own = probes(s, "proxy");
+  CHECK(own["remote:custom"].value("domain_resolver", "") == "sov-bootstrap");
+  // The core makes each of them as the box would: in a box that runs them all.
+  json box = json::parse(ApplyRouting(CombineConfigs({{"Ключи", Keys(), {}}}, OwnFrame(s)).config.value_or("{}"), s, {}));
+  for (auto& [id, server] : own) {
+    server["tag"] = id;
+    box["dns"]["servers"].push_back(server);
+  }
+  Checked().emplace_back("dns-probes", box.dump());
+  // Every pick has its probe, Auto's is Cloudflare's.
+  CHECK(RemoteDnsId(RoutingSettings::RemoteDns::Auto) == "remote:cloudflare" &&
+        LocalDnsId(RoutingSettings::LocalDns::Auto) == "local:cloudflare" &&
+        LocalDnsId(RoutingSettings::LocalDns::System) == "local:system");
+}
+
 // WARP's tunnel not getting through, as the core logs it; its servers when it
 // goes directly - none.
 void TestWarpWatch() {
@@ -1780,6 +1825,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
   TestBlockedAnswer();
     TestLocalDnsFallback();
     TestCustomDns();
+    TestDnsProbes();
     TestWarpWatch();
     TestRuleSetRound();
     TestQuic();

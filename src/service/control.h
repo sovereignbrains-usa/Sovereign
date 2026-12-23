@@ -44,7 +44,7 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // Commands: ping (echo), box_ping, box_start {config, at_boot?}, box_stop, box_boot {at_boot},
 // box_stats, box_logs {since}, box_urltest {tags, url?, timeout_ms?},
 // box_delays, box_exitip {tag, refresh?}, box_sites {tag, refresh?}, box_speed {tag, start?},
-// box_trace {tag, via?, start?}, box_route {targets}, box_smart,
+// box_trace {tag, via?, start?}, box_dns {servers?, start?}, box_route {targets}, box_smart,
 // kill_switch {enabled, allow_lan?, lan_closed?, lan_allowed?},
 // update_install {version, installer, session, release?},
 // seal {data} -> sealed {blob}, unseal {blob} -> unsealed {data} (base64 both ways; seal.h).
@@ -53,6 +53,9 @@ class ControlHandler {
   // box_urltest's limits: what one test may ask of the core.
   static constexpr std::size_t kMaxUrlTestTags = 256;
   static constexpr std::size_t kMaxTagBytes = 256;
+  // box_dns's: the servers one run may ask, and what their JSON may take.
+  static constexpr std::size_t kMaxDnsServers = 16;
+  static constexpr std::size_t kMaxDnsBytes = 16384;
   static constexpr std::size_t kMaxUrlBytes = 2048;
   static constexpr std::int64_t kMinUrlTestTimeoutMs = 1000;
   static constexpr std::int64_t kMaxUrlTestTimeoutMs = 30000;

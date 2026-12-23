@@ -21,6 +21,7 @@
 #include "config_sync.h"
 #include "delays.h"
 #include "diagnostics.h"
+#include "dns_times.h"
 #include "exit_ip.h"
 #include "log_lines.h"
 #include "log_level.h"
@@ -77,6 +78,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   if (const auto trace = ParseTraceResponse(text)) {
     (void)TraceVerdict(*trace);
     (void)TraceFacts(*trace);
+  }
+  if (const auto times = ParseDnsResponse(text)) {
+    for (const DnsTime& time : times->results) {
+      (void)DnsTimeText(*times, {}, time.id);
+      if (const auto advice = AdviseDns(*times, time.id); advice && (advice->take == time.id || advice->takeMs <= 0)) {
+        std::abort();
+      }
+    }
   }
   if (const auto exit = ParseExitIpResponse(text)) {
     (void)HosterOf(exit->host, exit->ip);

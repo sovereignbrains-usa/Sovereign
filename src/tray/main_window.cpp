@@ -6695,9 +6695,21 @@ class Painter {
     UiStop stop = UiStop::None;  // where the same is on that stop's card: open, it needs no button here
   };
 
+  // The DNS server in use silent or slow while another isn't; only with the VPN on: they're timed then.
+  static bool DnsTrouble(const UiContent& c) { return c.display == Display::On && c.routing.dnsAdvice.has_value(); }
+  // "Cloudflare молчит, а Google отвечает за 31 мс."
+  static std::wstring DnsTroubleText(const UiDnsAdvice& a) {
+    return a.nowMs == 0 ? std::format(L"{} молчит, а {} отвечает за {}\u00A0мс.", a.now, a.take, a.takeMs)
+                        : std::format(L"{} отвечает за {}\u00A0мс, а {} — за {}\u00A0мс.", a.now, a.nowMs, a.take, a.takeMs);
+  }
+  // The same on the stop's card, where nothing over it says which of its two rows it's of.
+  static std::wstring DnsTroubleRow(const UiDnsAdvice& a) {
+    return (a.direct ? L"Напрямую " : L"Через VPN ") + DnsTroubleText(a);
+  }
+
   // The worst first: nothing getting through, a protection that failed, a leak, a hole to the network, a VPN
-  // that won't connect, then the news of a version, the VPN's state, what's off by the user's own hand - and
-  // that all is well.
+  // that won't connect, then the news of a version, the VPN's state, a DNS server that fails, what's off by
+  // the user's own hand - and that all is well.
   static Verdict SettingsVerdict(const UiContent& c) {
     if (c.lockedOut) {
       return {.lamp = 3,
@@ -6773,6 +6785,16 @@ class Painter {
       return {.title = c.display == Display::Starting ? L"VPN подключается" : L"VPN выключен",
               .detail = L"Защита ниже включится вместе с ним."};
     }
+    if (DnsTrouble(c)) {
+      // No stop of its own for the button: the card has the menus, not this one key.
+      const UiDnsAdvice& a = *c.routing.dnsAdvice;
+      return {.lamp = 2,
+              .title = std::wstring(a.direct ? L"DNS напрямую " : L"DNS через VPN ") + (a.nowMs == 0 ? L"не отвечает" : L"тормозит"),
+              .detail = DnsTroubleText(a),
+              .verb = L"Взять " + a.take,
+              .command = a.direct ? UiCommand::TakeLocalDns : UiCommand::TakeRemoteDns,
+              .index = a.pick};
+    }
     if (!c.killSwitch) {
       return {.lamp = 2,
               .title = L"Kill switch выключен",
@@ -6785,6 +6807,12 @@ class Painter {
             .title = L"Всё в порядке",
             .detail = FiltersOn(c.routing) ? L"Менять ничего не нужно."
                                            : L"Менять ничего не нужно. Фильтры выключены: реклама проходит."};
+  }
+
+  // Whether the first words are the DNS server's.
+  static bool DnsOffered(const UiContent& c) {
+    const UiCommand command = SettingsVerdict(c).command;
+    return command == UiCommand::TakeRemoteDns || command == UiCommand::TakeLocalDns;
   }
 
   // The settings' road (22.12.2026, his: "сразу все разбигаются глаза и хочеться ... скипнуть" of the page of
@@ -6853,7 +6881,7 @@ class Painter {
          : c.blockedTotal == 0 ? Words{L"включены", L"вкл."}
                                : Words{L"закрыто " + Grouped(c.blockedTotal), Grouped(c.blockedTotal)},
          0, L"Реклама, трекеры, окна cookie, опасные сайты: что отсеивается по пути"},
-        {UiStop::Dns, L"DNS", Words{dns, r.remoteDns.starts_with(L"авто") ? L"авто" : L"выбран"}, 0,
+        {UiStop::Dns, L"DNS", Words{dns, r.remoteDns.starts_with(L"авто") ? L"авто" : L"выбран"}, DnsTrouble(c) ? 2 : 0,
          L"У кого спрашиваются адреса сайтов; QUIC и IPv6"},
         {UiStop::Drop, L"Обрыв",
          c.lockedOut                                   ? Words{L"закрыл"}
@@ -7006,8 +7034,9 @@ class Painter {
     l.items.push_back(std::move(remote));
     HintAfter(l, L"DNS через VPN", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
               L"Имена всех сайтов, кроме прямых: запрос идёт через VPN, провайдер его не видит.\n\n«Авто» "
-              L"подходит почти всем: это Cloudflare. Свой адрес пишется так: 1.2.3.4, tls://dns.example, "
-              L"https://dns.example/dns-query, quic://dns.example.");
+              L"подходит почти всем: это Cloudflare. В списке у каждого — за сколько он отвечает через твой "
+              L"VPN; разницу в десяток миллисекунд не заметить.\n\nСвой адрес пишется так: 1.2.3.4, "
+              L"tls://dns.example, https://dns.example/dns-query, quic://dns.example.");
     top += kSettingsRow + first;
     line(top);
     Item local = row(Kind::ValueRow, top, L"DNS напрямую", UiCommand::ChooseLocalDns);
@@ -7505,7 +7534,10 @@ class Painter {
     if (picked == UiStop::Dns) {
       const std::size_t card = open(y);
       const std::size_t at = head(y, L"DNS и протоколы",
-                                  L"У кого спрашивать адреса сайтов и чем с ними говорить. Обычно менять не нужно", 0, 0);
+                                  DnsTrouble(c) && !DnsOffered(c)
+                                      ? DnsTroubleRow(*c.routing.dnsAdvice)  // the first words are of something worse
+                                      : L"У кого спрашивать адреса сайтов и чем с ними говорить. Обычно менять не нужно",
+                                  0, 0);
       y = close(card, DnsRows(l, c, x0, x1, foot(at)));
     }
 
@@ -13154,6 +13186,10 @@ void MainWindow::Toggle() {
 }
 
 bool MainWindow::IsVisible() const { return impl_->hwnd != nullptr && IsWindowVisible(impl_->hwnd) != FALSE; }
+
+bool MainWindow::ShowsSettings() const {
+  return IsVisible() && IsIconic(impl_->hwnd) == FALSE && impl_->page == UiPage::Settings;
+}
 
 void MainWindow::Update(const UiContent& content) {
   Impl& m = *impl_;

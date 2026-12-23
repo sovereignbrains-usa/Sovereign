@@ -92,6 +92,11 @@ target_link_libraries(unit-way-trace PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-way-trace)
 add_test(NAME unit-way-trace COMMAND unit-way-trace)
 
+add_executable(unit-dns-times dns_times_test.cpp check.h)
+target_link_libraries(unit-dns-times PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-dns-times)
+add_test(NAME unit-dns-times COMMAND unit-dns-times)
+
 add_executable(unit-update update_test.cpp check.h)
 target_link_libraries(unit-update PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-update)

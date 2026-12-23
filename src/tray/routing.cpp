@@ -563,6 +563,22 @@ Json CustomDnsServer(const CustomDns& dns, const std::string& tag) {
   return server;
 }
 
+// The server through the VPN, by the outbound `detour`: an encrypted one by
+// its address, or the user's own (one that doesn't parse: Cloudflare's).
+Json RemoteDnsServer(RoutingSettings::RemoteDns dns, const std::string& custom, const std::string& detour) {
+  const char* address = dns == RoutingSettings::RemoteDns::Google  ? "8.8.8.8"
+                        : dns == RoutingSettings::RemoteDns::Quad9 ? "9.9.9.9"
+                                                                    : "1.1.1.1";
+  Json server{{"type", "https"}, {"tag", "remote"}, {"server", address}};
+  if (dns == RoutingSettings::RemoteDns::Custom) {
+    if (const auto own = ParseCustomDns(custom)) {
+      server = CustomDnsServer(*own, "remote");
+    }
+  }
+  server["detour"] = detour;
+  return server;
+}
+
 // The local server: an encrypted one by its address, the system's, or the
 // user's own (one that doesn't parse: Cloudflare's, as Auto). The local
 // network closed, not the system's: its resolver is mostly the router, shut
@@ -1684,17 +1700,63 @@ bool RuleSetRound::Over(std::span<const std::string> due) const {
   return std::all_of(due.begin(), due.end(), [&](const std::string& tag) { return tried_.contains(tag); });
 }
 
-std::string OwnFrame(const RoutingSettings& settings) {
-  const char* address = settings.remoteDns == RoutingSettings::RemoteDns::Google  ? "8.8.8.8"
-                        : settings.remoteDns == RoutingSettings::RemoteDns::Quad9 ? "9.9.9.9"
-                                                                                   : "1.1.1.1";
-  Json remote{{"type", "https"}, {"tag", "remote"}, {"server", address}};
-  if (settings.remoteDns == RoutingSettings::RemoteDns::Custom) {
-    if (const auto dns = ParseCustomDns(settings.remoteDnsCustom)) {
-      remote = CustomDnsServer(*dns, "remote");
+std::string RemoteDnsId(RoutingSettings::RemoteDns dns) {
+  switch (dns) {
+    case RoutingSettings::RemoteDns::Google: return "remote:google";
+    case RoutingSettings::RemoteDns::Quad9: return "remote:quad9";
+    case RoutingSettings::RemoteDns::Custom: return "remote:custom";
+    case RoutingSettings::RemoteDns::Auto:
+    case RoutingSettings::RemoteDns::Cloudflare: break;
+  }
+  return "remote:cloudflare";
+}
+
+std::string LocalDnsId(RoutingSettings::LocalDns dns) {
+  switch (dns) {
+    case RoutingSettings::LocalDns::Google: return "local:google";
+    case RoutingSettings::LocalDns::Quad9: return "local:quad9";
+    case RoutingSettings::LocalDns::Yandex: return "local:yandex";
+    case RoutingSettings::LocalDns::System: return "local:system";
+    case RoutingSettings::LocalDns::Custom: return "local:custom";
+    case RoutingSettings::LocalDns::Auto:
+    case RoutingSettings::LocalDns::Cloudflare: break;
+  }
+  return "local:cloudflare";
+}
+
+std::string DnsProbes(const RoutingSettings& settings, const std::string& selector) {
+  using RemoteDns = RoutingSettings::RemoteDns;
+  using LocalDns = RoutingSettings::LocalDns;
+  const auto remoteOwn = ParseCustomDns(settings.remoteDnsCustom);
+  const auto localOwn = ParseCustomDns(settings.localDnsCustom);
+  // The box has the resolver of typed names only while a typed one is picked (AddBootstrapDns).
+  const bool bootstrap = (settings.remoteDns == RemoteDns::Custom && remoteOwn && remoteOwn->named) ||
+                         (settings.localDns == LocalDns::Custom && localOwn && localOwn->named);
+  Json probes = Json::array();
+  const auto add = [&](std::string id, Json server) {
+    if (server.contains("domain_resolver") && !bootstrap) {
+      server["domain_resolver"] = kLocalDns;
+    }
+    probes.push_back(Json{{"id", std::move(id)}, {"server", std::move(server)}});
+  };
+  if (!selector.empty()) {
+    for (const RemoteDns dns : {RemoteDns::Cloudflare, RemoteDns::Google, RemoteDns::Quad9, RemoteDns::Custom}) {
+      if (dns != RemoteDns::Custom || remoteOwn) {
+        add(RemoteDnsId(dns), RemoteDnsServer(dns, settings.remoteDnsCustom, selector));
+      }
     }
   }
-  remote["detour"] = "proxy";
+  for (const LocalDns dns : {LocalDns::Cloudflare, LocalDns::Google, LocalDns::Quad9, LocalDns::Yandex, LocalDns::System,
+                             LocalDns::Custom}) {
+    if ((dns != LocalDns::System || !settings.lanClosed) && (dns != LocalDns::Custom || localOwn)) {
+      add(LocalDnsId(dns), LocalDnsServer(dns, settings.localDnsCustom, settings.lanClosed));
+    }
+  }
+  return probes.dump();
+}
+
+std::string OwnFrame(const RoutingSettings& settings) {
+  Json remote = RemoteDnsServer(settings.remoteDns, settings.remoteDnsCustom, "proxy");
   Json dns = {{"servers", Json::array({std::move(remote), LocalDnsServer(settings.localDns, settings.localDnsCustom,
                                                                           settings.lanClosed)})},
               {"final", "remote"}};

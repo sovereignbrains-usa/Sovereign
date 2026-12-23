@@ -138,6 +138,7 @@ func box_start(configJSON *C.char) (reply *C.char) {
 	resetSites()
 	resetSpeed()
 	resetTrace(options.Outbounds)
+	resetDns()
 	startSeen()
 	boxGeneration++
 	return C.CString("")
@@ -157,6 +158,7 @@ func box_stop() (reply *C.char) {
 	if boxInstance == nil {
 		return C.CString("")
 	}
+	resetDns() // its run is on this box's connections
 	err := boxInstance.Close()
 	boxTrafficScope.Close()
 	boxInstance = nil

@@ -411,6 +411,18 @@ struct CustomDns {
 };
 std::optional<CustomDns> ParseCustomDns(std::string_view text);
 
+// A pick's name among the timed ones (dns_times.h): "remote:google",
+// "local:yandex"; Auto's is Cloudflare's, which it is.
+std::string RemoteDnsId(RoutingSettings::RemoteDns dns);
+std::string LocalDnsId(RoutingSettings::LocalDns dns);
+// Every server the user can pick, as the box would run it - what box_dns asks
+// for its time: a JSON array of {"id", "server"}. The ones through the VPN by
+// `selector`, the box's main one (empty: they're left out, not asked past
+// it); a typed one when there is one; the system's not with the local network
+// closed. `settings`: as the running box has them - whose DNS server resolves
+// a typed one's name goes by them.
+std::string DnsProbes(const RoutingSettings& settings, const std::string& selector);
+
 // The servers WARP may go out through (kWarpViaTag in `config`), in their
 // order - the first is the one it starts on; empty when it goes directly.
 std::vector<std::string> WarpViaServers(std::string_view config);

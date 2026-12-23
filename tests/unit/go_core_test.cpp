@@ -202,6 +202,12 @@ void TestBridge(const std::wstring& stubPath) {
     const auto junkTrace = core->LookupTrace("junk", "", false);
     CHECK(!junkTrace.pending && junkTrace.port == 0 && junkTrace.steps.size() == 1 && junkTrace.steps[0].id == "x" &&
           !junkTrace.steps[0].ok && junkTrace.steps[0].ms == 0);
+    const auto dns = core->LookupDns("[]", false);
+    CHECK(!dns.pending && dns.error.empty() && dns.results.size() == 3);
+    CHECK(dns.results.size() == 3 && dns.results[0].id == "remote:google" && dns.results[0].ms == 31 &&
+          dns.results[1].ms == 0 && dns.results[1].error == "i/o timeout" && dns.results[2].ms == 0);
+    CHECK(core->LookupDns(R"([{"id":"remote:google","server":{"type":"https"}}])", true).pending);
+    CHECK(core->LookupDns("not a list", true).error == "servers must be a list");
     const auto junkSites = core->LookupSites("junk", false);
     CHECK(!junkSites.pending && junkSites.results.size() == 1 && junkSites.results[0].site == "x" &&
           junkSites.results[0].state.empty());

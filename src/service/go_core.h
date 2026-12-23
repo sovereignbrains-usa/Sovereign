@@ -49,6 +49,7 @@ class GoCore final : public ICore {
   SiteResults LookupSites(const std::string& tag, bool refresh) override;
   SpeedResult LookupSpeed(const std::string& tag, bool start) override;
   TraceResult LookupTrace(const std::string& tag, const std::string& via, bool start) override;
+  DnsTimes LookupDns(const std::string& servers, bool start) override;
   [[nodiscard]] std::string Select(const std::string& selector, const std::string& outbound) override;
   void SetLogSink(LogSink sink) override;
 
@@ -67,6 +68,7 @@ class GoCore final : public ICore {
   using BoxSitesFn = char*(__cdecl*)(const char*);
   using BoxSpeedFn = char*(__cdecl*)(const char*);
   using BoxTraceFn = char*(__cdecl*)(const char*);
+  using BoxDnsFn = char*(__cdecl*)(const char*);
   using BoxSelectFn = char*(__cdecl*)(const char*, const char*);
   using LogCallbackFn = void(__cdecl*)(void*, int, const char*);
   using BoxSetLogCallbackFn = void(__cdecl*)(LogCallbackFn, void*);
@@ -96,6 +98,7 @@ class GoCore final : public ICore {
   BoxExitIpFn boxExitIp_ = nullptr;
   BoxSpeedFn boxSpeed_ = nullptr;  // optional, like box_sites
   BoxTraceFn boxTrace_ = nullptr;  // optional, like box_sites
+  BoxDnsFn boxDns_ = nullptr;      // optional, like box_sites
   BoxSitesFn boxSites_ = nullptr;  // optional: a DLL without box_sites (older) leaves it empty
   BoxSelectFn boxSelect_ = nullptr;
   BoxSetLogCallbackFn boxSetLogCallback_ = nullptr;

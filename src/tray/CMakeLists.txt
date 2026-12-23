@@ -3,8 +3,8 @@ enable_language(RC)
 
 # The tray's decisions, apart from Win32 - linked by the tray and by
 # tests/unit (tray_model_test, subscription_test, app_rules_test,
-# protocol_choice_test, log_lines_test, delays_test, way_trace_test, update_test,
-# config_sync_test, exit_ip_test, log_level_test, share_links_test,
+# protocol_choice_test, log_lines_test, delays_test, way_trace_test, dns_times_test,
+# update_test, config_sync_test, exit_ip_test, log_level_test, share_links_test,
 # import_formats_test, qr_codes_test, profiles_test, effective_config_test,
 # log_events_test, config_text_test, sni_scan_test).
 add_library(sovereign_tray_lib STATIC
@@ -30,6 +30,8 @@ add_library(sovereign_tray_lib STATIC
   delays.h
   way_trace.cpp
   way_trace.h
+  dns_times.cpp
+  dns_times.h
   update.cpp
   update.h
   config_sync.cpp

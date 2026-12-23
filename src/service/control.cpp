@@ -329,7 +329,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
   const std::string cmd = parsed.value("cmd", "");
   for (const std::string_view known :
        {"box_ping", "box_start", "box_stop", "box_stats", "box_logs", "box_urltest", "box_delays", "box_exitip",
-        "box_sites", "box_speed", "box_trace", "box_select", "box_route", "box_smart", "box_blocked", "box_boot",
+        "box_sites", "box_speed", "box_trace", "box_dns", "box_select", "box_route", "box_smart", "box_blocked", "box_boot",
         "kill_switch", "update_install", "seal", "unseal"}) {
     if (cmd == known) {
       outcome.cmd = known;
@@ -342,6 +342,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
   const bool isCoreCommand = cmd == "box_ping" || cmd == "box_start" || cmd == "box_stop" ||
                              cmd == "box_stats" || cmd == "box_urltest" || cmd == "box_delays" ||
                              cmd == "box_exitip" || cmd == "box_sites" || cmd == "box_speed" || cmd == "box_trace" ||
+                             cmd == "box_dns" ||
                              cmd == "box_select" || cmd == "box_route" || cmd == "box_smart" || cmd == "box_blocked";
   if (isCoreCommand && core_ == nullptr) {
     return fail("gocore not loaded");
@@ -768,6 +769,50 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     }
     if (!trace.error.empty()) {
       response["error"] = trace.error;
+    }
+    return Dump(response);
+  }
+
+  if (cmd == "box_dns") {
+    const Json start = parsed.value("start", Json(false));
+    if (!start.is_boolean()) {
+      return fail("start must be a boolean");
+    }
+    const Json servers = parsed.value("servers", Json::array());
+    if (!servers.is_array() || servers.size() > kMaxDnsServers || (start.get<bool>() && servers.empty())) {
+      return fail("servers must be a list of 1 to 16");
+    }
+    for (const Json& server : servers) {
+      const bool named = server.is_object() && server.contains("id") && server.at("id").is_string() &&
+                         !server.at("id").get<std::string>().empty() &&
+                         server.at("id").get<std::string>().size() <= kMaxTagBytes;
+      if (!named || !server.contains("server") || !server.at("server").is_object()) {
+        return fail("a server must have an id and its settings");
+      }
+    }
+    const std::string text = Dump(servers);
+    if (text.size() > kMaxDnsBytes) {
+      return fail("servers are too long");
+    }
+    const DnsTimes times = core_->LookupDns(text, start.get<bool>());
+    Json response;
+    response["cmd"] = "box_dns";
+    if (times.pending) {
+      response["pending"] = true;
+    }
+    for (const DnsTime& time : times.results) {
+      Json item;
+      item["id"] = time.id;
+      if (time.ms > 0) {
+        item["ms"] = time.ms;
+      }
+      if (!time.error.empty()) {
+        item["error"] = time.error;
+      }
+      response["results"].push_back(std::move(item));
+    }
+    if (!times.error.empty()) {
+      response["error"] = times.error;
     }
     return Dump(response);
   }

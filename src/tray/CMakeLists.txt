@@ -157,5 +157,7 @@ target_compile_definitions(sovereign-tray PRIVATE "SOVEREIGN_SINGBOX_VERSION_W=L
 # The same version is what "Свой сервер" brings the server's sing-box up to (own_flow.cpp).
 target_compile_definitions(sovereign_tray_lib PRIVATE "SOVEREIGN_SINGBOX_VERSION=\"${SOVEREIGN_TRAY_SINGBOX_VERSION}\"")
 
+# main.cpp under ASan is past the 65,279 sections a plain object file holds.
+target_compile_options(sovereign-tray PRIVATE /bigobj)
 target_link_libraries(sovereign-tray PRIVATE sovereign_tray_ui sovereign_tray_capture sovereign_tray_settings sovereign_tray_net sovereign_tray_lib sovereign_common shell32 user32 gdi32 winhttp iphlpapi ole32 uuid ws2_32 dnsapi)
 sovereign_copy_asan_runtime(sovereign-tray)

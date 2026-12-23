@@ -610,6 +610,12 @@ void TestRoute() {
   core.route->blocked = "ads";
   answer = Send(handler, R"({"cmd":"box_route","targets":["doubleclick.net"]})");
   CHECK(answer == json::parse(R"({"cmd":"box_route","blocked":"ads"})"));
+
+  // A program has no one way: its open connections, counted by way.
+  core.route = sovereign::service::RouteSeen{};
+  core.route->program = {{"direct", 2}, {"proxy", 12}};
+  answer = Send(handler, R"({"cmd":"box_route","targets":["Telegram.exe"]})");
+  CHECK(answer == json::parse(R"({"cmd":"box_route","program":{"direct":2,"proxy":12}})"));
 }
 
 void TestSmart() {

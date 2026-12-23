@@ -102,6 +102,8 @@ struct ServiceInfo {
 };
 // A service's apps, one name each.
 std::vector<std::string> ServiceApps(const ServiceInfo& service);
+// Whether a program lying at `path` is one of the service's games (ServiceInfo::games).
+bool IsGameOf(const ServiceInfo& service, std::string_view path);
 // The services that can be sent their own way, in the order offered.
 std::span<const ServiceInfo> ServiceCatalog();
 // The names a service signs in through, sent its way with it (Gemini: google.com and the rest).

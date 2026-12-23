@@ -3,8 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "routing.h"
@@ -44,6 +46,8 @@ struct CheckResult {
   int siteWay = -1;
   SiteEnd siteEnd = SiteEnd::None;
   std::string siteFilter;  // SiteEnd::Filter: whose list ("ads", "trackers", "cookies", "malware")
+  bool program = false;    // `site` is a program ("Telegram.exe"), judged by the rules (JudgeProgram)
+  std::string exe{};       // where it lies, for its icon; empty: not known
 };
 
 // The speed test: a download and an upload, each this long at most, the
@@ -98,6 +102,9 @@ struct RouteWay {
   std::vector<std::string> chain;
   std::string rule;
   std::string blocked{};  // the block category that refused the name instead ("ads"): no outbound then
+  // Asked for a program: the connections it has open, by the outbound a rule sent them to ("direct",
+  // "warp", a server's or a group's tag) - the rest is empty then.
+  std::vector<std::pair<std::string, int>> program{};
 };
 // The service's box_route answer; nullopt - no way in it (none kept, an error).
 std::optional<RouteWay> ParseRouteAnswer(std::string_view json);
@@ -131,6 +138,21 @@ struct SiteWay {
 CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held);
 // The address in what was typed: "https://youtube.com/watch?v=1" is "youtube.com".
 std::string HostIn(std::string_view typed);
+
+// A program asked about (his 23.12.2026: "на exe проверку будем делать?"): there's no address to try, so
+// it's judged by the rules, and what it has open now is the evidence.
+struct ProgramWay {
+  std::string name;    // its exe's, as the rules and the core spell it
+  std::string path{};  // where it lies: its icon, and whose game it is; empty: not known
+  bool running = false;
+  std::vector<std::pair<std::string, int>> open{};  // RouteWay::program
+};
+// The program in what was typed: "dota2.exe", a path to it, quoted or not, or its name alone - "telegram" -
+// where a rule, a service or `known` (the running ones) has such; spelled as they spell it, for the core
+// compares letter by letter. Empty: it's no program, but an address (HostIn).
+std::string ProgramIn(std::string_view typed, const RoutingSettings& routing, std::span<const std::string> known);
+// Which way it goes and why, in the order the core asks the rules (routing.cpp ApplyRouting).
+CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routing, bool up, bool held);
 // A site's line for the detail: "chatgpt.com — через VPN (AnyTLS), правило
 // ядра: …" - the user's own rule, if one names it, before the core's.
 std::string SiteLine(const SiteWay& site, const RoutingSettings& routing);

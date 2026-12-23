@@ -192,9 +192,12 @@ __declspec(dllexport) char* __cdecl box_flows() {
                   R"("recent":[["ya.ru","direct","Telegram.exe"],["github.com","proxy"],["x"],[1,"direct"],"junk"]})");
 }
 
-// Knows where ya.ru went (by its name or address); anything else: none kept.
+// Knows where ya.ru went (by its name or address) and what Telegram.exe has open; anything else: none kept.
 __declspec(dllexport) char* __cdecl box_route(const char* targets) {
   const std::string list = targets == nullptr ? std::string() : std::string(targets);
+  if (list == "[\"Telegram.exe\"]") {
+    return Allocate(R"({"program":{"direct":2,"proxy":12,"bad":"x"}})");
+  }
   if (list.find("\"ya.ru\"") == std::string::npos && list.find("\"77.88.55.242\"") == std::string::npos) {
     return Allocate("{}");
   }

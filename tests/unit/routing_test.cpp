@@ -1098,6 +1098,11 @@ void TestServiceApps() {
   CHECK(ServiceOfProgram("EpicGamesLauncher.exe") == FindService("epicgames"));
   CHECK(ServiceOfProgram("steamwebhelper.exe") == FindService("steam"));
   CHECK(ServiceApps(*FindService("steam")) == std::vector<std::string>({"steam.exe", "steamwebhelper.exe"}));
+  // A game by where it lies, the core's expression read as a piece of the path.
+  CHECK(IsGameOf(*FindService("steam"), R"(d:\Library\SteamApps\Common\Portal 2\portal2.exe)"));
+  CHECK(IsGameOf(*FindService("epicgames"), R"(C:\Program Files\Epic Games\Fortnite\Fortnite.exe)"));
+  CHECK(!IsGameOf(*FindService("steam"), R"(C:\Program Files (x86)\Steam\steam.exe)"));
+  CHECK(!IsGameOf(*FindService("steam"), "") && !IsGameOf(*FindService("telegram"), R"(C:\x\Telegram.exe)"));
   CHECK(ServiceApps(*FindService("netflix")).empty());
   RoutingSettings s;
   s.services.push_back({.id = "telegram", .way = ServiceRoute::Way::Proxy, .country = {}});

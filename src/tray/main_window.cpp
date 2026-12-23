@@ -181,6 +181,7 @@ constexpr UINT kQuestionInMs = 170;  // MainWindow::Ask's card coming in
 constexpr UINT kFoldMs = 240;        // a fold opening or closing (law.md --d-fold)
 constexpr UINT kHandMs = 160;        // the pointer coming to a key or leaving it, a press let go (--d-state)
 constexpr UINT kPressMs = 90;        // a key going in (--d-press)
+constexpr float kCarryFrom = 5;      // DIPs a chip is dragged before it's taken off its place: less is a click
 constexpr float kWordsCome = 14;     // a settings' card's words come in from this far to the side of its stop
 
 // Segoe Fluent Icons (Windows 11; the same code points in Segoe MDL2 Assets).
@@ -280,7 +281,8 @@ enum class Kind : std::uint8_t {
   Pill,          // a small label in a rounded outline, not a button (`warn`: amber)
   Day,           // a calendar's key on a question's card: a day (text: its number, checked: chosen, sub 1: today) or a step (glyph set, sub: -1 back, 1 on)
   ModeTrack,     // the routing mode's switch: the groove its two keys lie in
-  ModeKey,       // one of them (`checked`: the mode on - a raised plate, a bar under its word: sub 0 the VPN's, 1 direct and VPN)
+  ModePlate,     // the raised plate under the key of the mode on, a bar at its foot (mid: 0 the VPN's, 1 direct and VPN)
+  ModeKey,       // one of its keys, a word (`checked`: the mode on; lit: the plate on its way over it)
   Route,         // a line of the routing scheme (rail: its way; sub: kRouteSpine, kRouteStation, kRouteEnd)
   GhostAdd,      // a dashed square "+" adding to a way (rail: the way)
   ServerColumns, // the heads of a server's ways' columns: ОТКРЫТИЕ, СКОРОСТЬ, over them
@@ -340,7 +342,7 @@ constexpr float kStopApart = 8;    // two stops' words, no nearer than this
 constexpr float kVerdictText = 20;  // the verdict's words, right of its dot
 constexpr float kSchemeInset = 20;  // the scheme in the card of the road's last stop: on the card's line
 
-// "Куда пойдёт сайт?": the site asked about, null with none.
+// "Куда пойдёт сайт или программа?": the one asked about, null with none.
 inline const UiCheck* AskedSite(const UiContent& c) {
   if (c.checks.size() <= kCheckRoute) {
     return nullptr;
@@ -452,7 +454,7 @@ struct Item {
   bool shy = false;     // drawn only while pointed at (it or what it sits on) or focused: a ↻, a "?"
   bool lid = false;     // an Instrument's switch under a lid: a click lifts it first
   bool lifted = false;  // the lid up: a click turns the switch now (its hinge drawn over the switch)
-  bool loud = false;    // an Instrument's detail in white: it tells what's wrong
+  bool loud = false;    // an Instrument's detail in white (it tells what's wrong), a wrapped answer too
   bool found = false;   // a line of what a check found (TraceBlock), asked for and being read: a neighbour's tip keeps off it
   UiRuns runs;            // `detail` in its inks (Say): a server's head, its group's, a way's; empty: all grey
   std::wstring figure;    // a server's folded head (Choice): its fastest way's opening, at the right (wf-spec 41)
@@ -467,7 +469,24 @@ struct Item {
   bool grouped = false;   // a server's head (Choice) in a configuration's group: its name a step down (14/400, wf-spec 37)
   int flag = -1;          // a server's head (Choice): its country's flag in the sprite (flags.h FlagIndex), drawn
                           // before the name on the line 20 - not an emoji in it; -1: none
+  std::wstring icon;      // the settings' well (Find) with a program asked about: its exe's path, its icon for the magnifier
+  std::uint64_t who = 0;  // the settings': what it is, the same from one layout to the next (Drift); 0: not followed
+  float seen = 1;         // how much of it is there while it comes in or goes out (Drift)
+  float aloft = 0;        // a Tag in the hand or on its way to another way: raised off the page, edged in its way's colour
+  float lit = -1;         // a ModeKey: how far the plate is over it while that goes; -1: at rest, `checked` says
+  bool under = false;     // on its way over others (Drift): the card's colour under it, so that they don't show through
+  bool loose = false;     // a Tag that can be dragged to another way (MainWindow::Impl::Carry)
 };
+
+// What an item is, from one layout to the next (Item::who): what names it, one after another (FNV-1a).
+constexpr std::uint64_t kWhoSeed = 14695981039346656037ULL;
+constexpr std::uint64_t Who(std::uint64_t was, std::uint64_t next) { return (was ^ next) * 1099511628211ULL; }
+constexpr std::uint64_t Who(std::uint64_t was, std::wstring_view next) {
+  for (const wchar_t ch : next) {
+    was = Who(was, static_cast<std::uint64_t>(ch));
+  }
+  return was;
+}
 
 // What of an item is seen: its rectangle, a moving fold's row cut at the fold's foot.
 inline D2D1_RECT_F Seen(const Item& it) {
@@ -587,6 +606,7 @@ struct Layout {
   std::optional<D2D1_RECT_F> glow;  // the main screen's switch: a light behind it, under it all (DrawBackdrop)
   float boardLeft = 0;              // the routing scheme's ways, left to right: a site is typed across them
   float boardRight = 0;
+  std::array<D2D1_RECT_F, 4> ways{};  // ...and each one's place on it, by bucket: a chip is let go there; empty: no scheme
 };
 
 // A fold's body built in full from `from` to `to`, shown as far as the fold has opened: its
@@ -1066,11 +1086,287 @@ struct Interaction {
   std::optional<VitrineFrame> vitrine;  // the switch mid-motion (vitrine.h); none: at rest in its state's pose
   float flow = 0;  // the routing scheme's traffic: seconds on a clock, its dots' place along their lines (DrawRoute)
   float pulse = 1;  // the stop the asked site waits at: its ring's light, 0..1 (DrawTrip)
+  // A chip in the hand: the ways it can be let go on, faintly edged (`shown`, 0..1), and the one it's over lit.
+  struct Zones {
+    float shown = 0;
+    std::array<float, 4> lit{};
+    int home = -1;  // the way it's from: not one of them
+  };
+  std::optional<Zones> zones;
 };
 
 bool Contains(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 
 D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float by) { return {r.left - by, r.top - by, r.right + by, r.bottom + by}; }
+
+// The settings' page from one layout to the next (law.md, «Единственное движение с содержанием — переезд фишки»):
+// what stands elsewhere now goes there, a chip put on another way over the rest; what's new comes in once there's
+// room for it, what's gone goes at once. The layout itself is there from the start - clicks, tips and the keyboard
+// go by it; only what's painted is on the way (At). Rectangles are the page's here, its scroll added.
+class Drift {
+ public:
+  using Time = std::chrono::steady_clock::time_point;
+
+  // `lift`: how far the page jumped up under the eye with it, not by the wheel.
+  void Note(const Layout& before, const Layout& after, float lift, Time now) {
+    Rest(before);
+    const std::vector<Mover> old = std::exchange(here_, {});
+    const std::vector<Match> was = Matches(before, after);
+    here_.resize(after.items.size());
+    std::vector<bool> stays(before.items.size(), false);
+    bool changed = false;
+    for (std::size_t i = 0; i < after.items.size(); ++i) {
+      const Item& it = after.items[i];
+      if (it.who == 0) {
+        continue;
+      }
+      const Place to = PlaceOf(it, after.scroll);
+      Mover& m = here_[i];
+      if (was[i].item < 0) {
+        m = {.from = to, .to = to, .at = now, .since = now + std::chrono::milliseconds(kPressMs), .dim = 0};
+        const auto back = std::ranges::find_if(gone_, [&](const Gone& g) { return g.item.who == it.who; });
+        if (back != gone_.end()) {  // on its way out still: from there
+          m.from = Where(back->mover, now);
+          m.dim = There(back->mover, now);
+          m.since = now;
+          gone_.erase(back);
+        }
+        changed = true;
+        continue;
+      }
+      const auto from = static_cast<std::size_t>(was[i].item);
+      stays[from] = true;
+      m = old[from];
+      const bool flying = m.over && Moved(m, now) < 1;
+      const bool away = was[i].same && before.items[from].rail != it.rail;
+      if (!away && Near(m.to, to)) {
+        m.to = to;  // there, or on its way there
+        continue;
+      }
+      m.from = Where(m, now);
+      m.to = to;
+      m.at = now;
+      m.over = flying || away;
+      m.held = flying;
+      changed = true;
+    }
+    std::erase_if(gone_, [&](const Gone& g) { return There(g.mover, now) <= 0; });
+    for (std::size_t i = 0; i < before.items.size(); ++i) {
+      if (before.items[i].who == 0 || stays[i] || There(old[i], now) <= 0) {
+        continue;
+      }
+      Mover m = old[i];
+      m.over = m.over && Moved(m, now) < 1;
+      m.held = m.over;
+      m.dim = There(m, now);
+      m.lit = 0;
+      m.from = m.to = Where(m, now);
+      m.at = m.since = now;
+      m.ms = kPressMs;
+      gone_.push_back({before.items[i], m});
+      changed = true;
+    }
+    if (before.road && after.road) {
+      if (const Place to = PlaceOf(after); !Near(road_.to, to)) {
+        road_ = {.from = Where(road_, now), .to = to, .at = now};
+        changed = true;
+      }
+    } else {
+      road_ = {.from = PlaceOf(after), .to = PlaceOf(after)};
+    }
+    if (std::abs(lift) > 0.01f) {
+      lift_ = Lifted(now) + lift;
+      liftAt_ = now;
+      changed = true;
+    }
+    if (changed) {
+      until_ = std::max(until_, now + std::chrono::milliseconds(std::max(kFoldMs, kPressMs + kHandMs)));
+    }
+  }
+
+  // Item `item` of the layout is in the hand, at `at` of the page: it's from there that it goes on.
+  void Hold(const Layout& l, std::size_t item, const D2D1_RECT_F& at, Time now) {
+    Rest(l);
+    Mover& m = here_[item];
+    m.from = m.to = {.rect = at};
+    m.at = now;
+    m.over = m.held = true;
+    until_ = std::max(until_, now + std::chrono::milliseconds(kFoldMs));
+  }
+
+  bool Moving(Time now) const { return now < until_; }
+  void Stop() { *this = {}; }
+
+  // What's painted of `to` just now, on whole pixels of the screen (`scale` of them in a DIP). Items past the
+  // layout's own are the ones going out and the chips over the rest.
+  Layout At(const Layout& to, float scale, Time now) const {
+    Layout l = to;
+    if (here_.size() != to.items.size()) {
+      return l;
+    }
+    const auto whole = [scale](float v) { return std::round(v * scale) / scale; };
+    const float lift = whole(Lifted(now));
+    std::vector<Item> over;
+    for (std::size_t i = 0; i < to.items.size(); ++i) {
+      Item& it = l.items[i];
+      if (it.who == 0) {
+        continue;
+      }
+      const Mover& m = here_[i];
+      const Place at = Where(m, now);
+      const D2D1_RECT_F by{whole(at.rect.left - m.to.rect.left), whole(at.rect.top - m.to.rect.top),
+                           whole(at.rect.right - m.to.rect.right), whole(at.rect.bottom - m.to.rect.bottom)};
+      const bool grows = it.kind == Kind::Card || it.kind == Kind::Route || it.kind == Kind::ModePlate;
+      it.rect.left += by.left;
+      it.rect.top += by.top - lift;
+      it.rect.right += grows ? by.right : by.left;
+      it.rect.bottom += (grows ? by.bottom : by.top) - lift;
+      it.mid += at.mid - m.to.mid;
+      it.seen = There(m, now);
+      it.under = it.kind == Kind::Tag && (by.left != 0 || by.top != 0);
+      if (m.over && Moved(m, now) < 1) {
+        over.push_back(it);
+        over.back().aloft = Aloft(m, now);
+        it.seen = 0;
+      }
+    }
+    if (const auto plate = std::ranges::find(l.items, Kind::ModePlate, &Item::kind); plate != l.items.end()) {
+      const D2D1_RECT_F under = plate->rect;
+      for (Item& it : l.items) {
+        if (it.kind == Kind::ModeKey) {
+          const float on = std::min(it.rect.right, under.right) - std::max(it.rect.left, under.left);
+          it.lit = std::clamp(on / std::max(1.0f, it.rect.right - it.rect.left), 0.0f, 1.0f);
+        }
+      }
+    }
+    for (const Gone& g : gone_) {
+      if (const float seen = There(g.mover, now); seen > 0) {
+        Item it = g.item;
+        const D2D1_RECT_F& r = g.mover.from.rect;
+        const float up = to.scroll + lift;
+        it.rect = {r.left, whole(r.top - up), r.right, whole(r.bottom - up)};
+        it.seen = seen;
+        it.aloft = g.mover.over ? Aloft(g.mover, now) : 0;
+        over.push_back(std::move(it));
+      }
+    }
+    l.items.insert(l.items.end(), std::make_move_iterator(over.begin()), std::make_move_iterator(over.end()));
+    if (l.road) {
+      const Place at = Where(road_, now);
+      l.road->top += whole(at.rect.top - road_.to.rect.top) - lift;
+      l.road->base += whole(at.rect.left - road_.to.rect.left) - lift;
+      l.road->bottom += whole(at.rect.bottom - road_.to.rect.bottom) - lift;
+      l.contentHeight += at.rect.right - road_.to.rect.right;
+    }
+    l.scroll += lift;
+    return l;
+  }
+
+ private:
+  struct Place {
+    D2D1_RECT_F rect{};
+    float mid = 0;
+  };
+  struct Mover {
+    Place from{};
+    Place to{};
+    Time at{};     // it went then
+    Time since{};  // it began to come in or to go out, `dim` of it there
+    float dim = 1;
+    float lit = 1;  // how much of it is to be there
+    UINT ms = kHandMs;
+    bool over = false;  // to another way: over the rest, raised
+    bool held = false;  // ...raised already as it went: out of the hand
+  };
+  struct Gone {
+    Item item;
+    Mover mover;
+  };
+  struct Match {
+    int item = -1;
+    bool same = false;  // the same thing, not another one said on the same spot
+  };
+
+  static float Part(Time from, UINT ms, Time now) {
+    return std::clamp(std::chrono::duration<float, std::milli>(now - from).count() / static_cast<float>(ms), 0.0f, 1.0f);
+  }
+  static float Moved(const Mover& m, Time now) { return EaseOut(Part(m.at, kFoldMs, now)); }
+  static float There(const Mover& m, Time now) { return Lerp(m.dim, m.lit, Part(m.since, m.ms, now)); }
+  static float Aloft(const Mover& m, Time now) {
+    return (m.held ? 1.0f : Part(m.at, kPressMs, now)) * (1 - Moved(m, now));
+  }
+  static Place Where(const Mover& m, Time now) {
+    const float s = Moved(m, now);
+    const D2D1_RECT_F& a = m.from.rect;
+    const D2D1_RECT_F& b = m.to.rect;
+    return {.rect = {Lerp(a.left, b.left, s), Lerp(a.top, b.top, s), Lerp(a.right, b.right, s), Lerp(a.bottom, b.bottom, s)},
+            .mid = Lerp(m.from.mid, m.to.mid, s)};
+  }
+  static bool Near(const Place& a, const Place& b) {
+    const auto near_by = [](float x, float y) { return std::abs(x - y) < 0.01f; };
+    return near_by(a.rect.left, b.rect.left) && near_by(a.rect.top, b.rect.top) && near_by(a.rect.right, b.rect.right) &&
+           near_by(a.rect.bottom, b.rect.bottom) && near_by(a.mid, b.mid);
+  }
+  static Place PlaceOf(const Item& it, float scroll) {
+    return {.rect = {it.rect.left, it.rect.top + scroll, it.rect.right, it.rect.bottom + scroll}, .mid = it.mid};
+  }
+  // The road's plate and the page's height: its foot and that height in the two sides it has no need of.
+  static Place PlaceOf(const Layout& l) {
+    Place at;
+    if (l.road) {
+      at.rect = {l.road->base + l.scroll, l.road->top + l.scroll, l.contentHeight, l.road->bottom + l.scroll};
+    }
+    return at;
+  }
+
+  float Lifted(Time now) const { return lift_ * (1 - EaseOut(Part(liftAt_, kFoldMs, now))); }
+
+  // Nothing known of `l` yet: all of it is where it stands.
+  void Rest(const Layout& l) {
+    if (here_.size() == l.items.size()) {
+      return;
+    }
+    Stop();
+    here_.reserve(l.items.size());
+    for (const Item& it : l.items) {
+      const Place at = PlaceOf(it, l.scroll);
+      here_.push_back({.from = at, .to = at});
+    }
+    road_ = {.from = PlaceOf(l), .to = PlaceOf(l)};
+  }
+
+  // Which of the items before each one is: the same thing on the same way, the same one on another way, or the
+  // line that stood on that very spot - words that changed where they stand don't go out and come in.
+  static std::vector<Match> Matches(const Layout& before, const Layout& after) {
+    std::vector<Match> was(after.items.size());
+    std::vector<bool> taken(before.items.size(), false);
+    const auto pass = [&](bool same, const auto& is) {
+      for (std::size_t i = 0; i < after.items.size(); ++i) {
+        const Item& it = after.items[i];
+        for (std::size_t j = 0; it.who != 0 && was[i].item < 0 && j < before.items.size(); ++j) {
+          if (const Item& old = before.items[j]; !taken[j] && old.who != 0 && old.kind == it.kind && is(old, it)) {
+            was[i] = {static_cast<int>(j), same};
+            taken[j] = true;
+          }
+        }
+      }
+    };
+    pass(true, [](const Item& a, const Item& b) { return a.who == b.who && a.rail == b.rail; });
+    pass(true, [](const Item& a, const Item& b) { return a.who == b.who; });
+    pass(false, [&](const Item& a, const Item& b) {
+      return std::abs(a.rect.left - b.rect.left) < 0.5f &&
+             std::abs(a.rect.top + before.scroll - b.rect.top - after.scroll) < 0.5f;
+    });
+    return was;
+  }
+
+  std::vector<Mover> here_;  // one per item of the layout; what isn't followed has one for nothing
+  std::vector<Gone> gone_;
+  Mover road_;
+  float lift_ = 0;
+  Time liftAt_{};
+  Time until_{};
+};
 
 // The own server's password: typed on a plate over the whole row its key is in ("Отмена" too), from the row's
 // first key to its own right edge, behind a lock and these words. Over the key alone it was a bare white-ringed
@@ -1600,6 +1896,16 @@ class Painter {
       case UiPage::Config: y = ConfigPage(l, c, profile, config, x0, x1, y, height); break;
       case UiPage::Share: y = SharePage(l, c, profile, x0, x1, y); break;
     }
+    if (page == UiPage::Settings) {  // what hasn't said itself what it is (Board does): by what it does, or its words
+      for (std::size_t i = first; i < l.items.size(); ++i) {
+        if (Item& it = l.items[i]; it.who == 0 && it.scrolls) {
+          it.who = Who(Who(Who(kWhoSeed, 256 + static_cast<std::uint64_t>(it.kind)), static_cast<std::uint64_t>(it.action)),
+                       static_cast<std::uint64_t>(it.command));
+          it.who = Who(Who(it.who, static_cast<std::uint64_t>(it.index)),
+                       it.action == ItemAction::Command ? std::wstring_view() : std::wstring_view(it.text));
+        }
+      }
+    }
     l.contentHeight = y + kPad - l.viewTop;  // from under our title bar, as the viewport
 
     scroll = std::clamp(scroll, 0.0f, std::max(0.0f, l.contentHeight - (l.viewBottom - l.viewTop)));
@@ -1607,6 +1913,10 @@ class Painter {
     for (std::size_t i = first; i < l.items.size(); ++i) {
       l.items[i].rect.top -= scroll;
       l.items[i].rect.bottom -= scroll;
+    }
+    for (D2D1_RECT_F& way : l.ways) {
+      way.top -= scroll;
+      way.bottom -= scroll;
     }
     if (l.logBox) {
       l.logBox->top -= scroll;
@@ -1828,9 +2138,10 @@ class Painter {
       if (it.shy && !(n == in.focus && in.focusVisible)) {
         const Interaction::Warmth* now = in.WarmOf(n);
         own.fade = now != nullptr ? now->shown : ShyShown(l, n, in) ? 1.0f : 0.0f;
-        if (own.fade <= 0) {
-          return;
-        }
+      }
+      own.fade *= it.seen;
+      if (own.fade <= 0) {
+        return;
       }
       // On a settings' card giving way to another: its words come in from the side the light goes to, cut at the
       // card's foot of now; what stands under the card goes along with the foot.
@@ -1914,6 +2225,9 @@ class Painter {
         t->SetTransform(D2D1::Matrix3x2F::Translation(0, in.road ? -k.Pixel(in.road->lift) : 0.0f) * still);
         DrawStops(k, l, in);
         t->SetTransform(still);
+        if (in.zones) {
+          DrawZones(k, l, *in.zones);
+        }
       }
       const float slack = in.road && l.road ? std::abs(l.road->base + in.road->tall - l.road->bottom) + in.road->lift : 0;
       if (it.scrolls && (it.rect.bottom < l.viewTop - slack || it.rect.top > l.viewBottom + slack)) {
@@ -1962,7 +2276,7 @@ class Painter {
       plate();
     }
     if (in.tip >= 0 && static_cast<std::size_t>(in.tip) < l.items.size()) {
-      DrawTip(k, l, l.items[static_cast<std::size_t>(in.tip)], size);
+      DrawTip(k, l, l.items[static_cast<std::size_t>(in.tip)], size, in.edit);
     }
   }
 
@@ -2022,12 +2336,12 @@ class Painter {
     return line;
   }
   std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
-    static constexpr std::array<const wchar_t*, 58> kNames = {
+    static constexpr std::array<const wchar_t*, 59> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
         L"Button",   L"Accent",   L"Danger",   L"Icon",     L"Switch",   L"Choice", L"Profile", L"Toggle",
         L"Check",    L"Segment",  L"Chip",     L"App",      L"Log",      L"Hint",   L"Value",   L"Meter",  L"Tag",
-        L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Mode",    L"Route",  L"Ghost",
+        L"AppTitle", L"Question", L"Pill",     L"Day",      L"Track",  L"Plate",   L"Mode",   L"Route",  L"Ghost",
         L"Columns",  L"Way",      L"Link",     L"Instrument", L"Dot",  L"Trace",
         L"Readout",  L"Find",     L"Days",     L"FlowStep", L"FlowRow",  L"FlowLog",  L"Code",
         L"LinkRow",  L"QrCode",   L"Rail",     L"Group",    L"Diagnosis", L"Verdict", L"Stop"};
@@ -2759,9 +3073,10 @@ class Painter {
   // way, the rest's last, in the way's colour, ending in an arrow by its name (the block's: the
   // metro's "no entry" sign). A way's name and what goes there by it - chips, a dashed "+" after
   // them (BoardAdd: what can go there, a site typed across the ways); a click on a chip: where it
-  // goes instead, or away (ChipMenu). Pointing at a chip, a way's name or its "+" lights its route
-  // and puts the others back (Draw's `hot`). Each mode keeps its own lists (RoutingSettings); the
-  // way everything else goes shows what's named there anyway, quieter (UiChip::idle). Returns the foot.
+  // goes instead, or away (ChipMenu); dragged onto another way it goes there (Item::loose, Layout::ways).
+  // Each mode keeps its own lists (RoutingSettings); the way everything else goes shows what's named there
+  // anyway, quieter (UiChip::idle). What each thing here is, is said (Item::who): it goes to its new place
+  // when that changes (Drift). Returns the foot.
   float Board(Layout& l, const UiContent& c, float x0, float x1, float y) const {
     const UiRouting& r = c.routing;
     // The VPN off (20.11.2026, the routing page's audit): none of it works - everything goes directly.
@@ -2773,6 +3088,14 @@ class Painter {
     l.boardLeft = left;
     l.boardRight = x1;
     const std::size_t lines = l.items.size();  // the scheme's lines go in here, under all of it
+    // A way's part from one layout to the next. The other mode puts "напрямую" and "через VPN" in each other's
+    // place: they'd fly through one another, so there one goes out and the other comes in.
+    enum class Part : std::uint8_t { Plate, Trunk, Branch, Name, Aside, TurnOn, Own, Plus, Filters, Shut, Now, More, Chip };
+    const auto whose = [&](Part part, int way) {
+      const bool swaps = way == kBucketDirect || way == kBucketProxy;
+      return Who(Who(Who(kWhoSeed, static_cast<std::uint64_t>(part)), static_cast<std::uint64_t>(way)),
+                 swaps ? static_cast<std::uint64_t>(mode) + 1 : std::uint64_t{0});
+    };
 
     // The mode: two keys in a groove, the one on raised, its way's colour under its word, and a line
     // under them of what it means (20.11.2026, his "A": the sentence "Всё идёт [через VPN ▾]" and its
@@ -2791,6 +3114,8 @@ class Painter {
         {L"В обход блокировок", L"В обход", L"Напрямую, а что не открывается — через VPN", 2, r.smart},
     }};
     l.items.push_back(Make(Kind::ModeTrack, {left, y, x1, y + kModeHeight}));
+    const auto groove = static_cast<std::ptrdiff_t>(l.items.size());  // the plate lies here, under both words
+    std::optional<Item> plate;
     const float inner = x1 - left - 2 * kModeInset;
     std::array<float, 2> need{};
     bool narrow = false;
@@ -2812,10 +3137,17 @@ class Painter {
       Item key = CommandItem(Kind::ModeKey, {kx, y + kModeInset, kx + w, y + kModeHeight - kModeInset},
                              narrow ? m.narrow : m.word, nullptr, UiCommand::SetRouteMode, m.command);
       key.checked = m.on;
-      key.sub = m.command == 2 ? 1 : 0;  // its colour under the word: the VPN's, or direct then the VPN's
+      if (m.on) {
+        plate = Make(Kind::ModePlate, key.rect);
+        plate->mid = m.command == 2 ? 1.0f : 0.0f;  // the colour at its foot: the VPN's, or direct then the VPN's
+        plate->who = Who(kWhoSeed, static_cast<std::uint64_t>(Part::Plate));
+      }
       key.tip = m.tip;
       l.items.push_back(std::move(key));
       kx += w;
+    }
+    if (plate) {
+      l.items.insert(l.items.begin() + groove, std::move(*plate));
     }
     const float nodeY = y + kModeHeight / 2;
     y = Paragraph(l, Kind::Caption,
@@ -2892,8 +3224,9 @@ class Painter {
         return chip.bucket == id && !(rest && chip.idle) && chip.kind != UiChip::Kind::Pass;
       });
       Item head = Make(Kind::Heading, {left, y, left + nameWidth + 4, y + 28}, way.name);
-      head.action = ItemAction::Hint;  // a tip, no key: the way lights while pointed at
+      head.action = ItemAction::Hint;  // a tip, no key
       head.rail = id;
+      head.who = whose(Part::Name, id);
       head.tip = rest && idle > 0 ? way.hint + L"\n\n" + RestHint(idle) : way.hint;
       if (id == kBucketWarp && !r.warp) {
         head.tip += L"\n\nСейчас WARP выключен: то, что здесь, идёт как всё остальное.";
@@ -2918,6 +3251,7 @@ class Painter {
       const auto turnOnKey = [&](float kx, float ky) {
         Item key = CommandItem(Kind::Link, {kx, ky, kx + turnOnWidth, ky + 22}, turnOn, nullptr, UiCommand::ToggleWarp);
         key.tip = L"Включить WARP: то, что в этом списке, снова пойдёт через него";
+        key.who = whose(Part::TurnOn, id);
         l.items.push_back(std::move(key));
       };
       float after = left + nameWidth + 12;  // where the name's line is free: an empty way's "+"
@@ -2931,6 +3265,7 @@ class Painter {
           after = asideLeft + asideWidth + 8;
           Item note = Make(Kind::Muted, {asideLeft, y, warpIdle || bare ? asideLeft + asideWidth : x1, y + 28}, aside);
           note.lamp = lamp;
+          note.who = whose(Part::Aside, id);
           l.items.push_back(std::move(note));
           if (warpIdle) {
             turnOnKey(after, y + 3);
@@ -2939,6 +3274,7 @@ class Painter {
         } else {
           const float h = TextHeight(aside, captionWrap_.get(), x1 - left);
           l.items.push_back(Make(Kind::Caption, {left, top, x1, top + h}, aside));
+          l.items.back().who = whose(Part::Aside, id);
           top += h;
           if (warpIdle) {
             turnOnKey(left, top);
@@ -3004,6 +3340,10 @@ class Painter {
         tag.logo = chip.logo;
         tag.quiet = chip.idle || (id == kBucketWarp && !r.warp);  // (WARP off: they don't go through it)
         tag.rail = id;
+        tag.who = Who(Who(Who(Who(kWhoSeed, static_cast<std::uint64_t>(Part::Chip)), static_cast<std::uint64_t>(chip.kind)),
+                          std::wstring_view(chip.text)),
+                      std::wstring_view(chip.icon));
+        tag.loose = true;
         l.items.push_back(std::move(tag));
       }
       // «В обход блокировок»: what the client sends through the VPN by itself, a race can't
@@ -3030,6 +3370,7 @@ class Painter {
                   L"TikTok, ИИ и стриминги сами не пускают из России.\n\nЧтобы пустить сервис иначе, добавь его "
                   L"в другой список через «+».";
         tag.logo = r.smartVpn.front().first;
+        tag.who = whose(Part::Own, id);
         tag.quiet = true;
         tag.rail = id;
         l.items.push_back(std::move(tag));
@@ -3044,6 +3385,7 @@ class Painter {
         const D2D1_RECT_F at = inLine ? D2D1::RectF(after, y, after + kBarePlus, y + kBarePlus) : place(kTag, kTag);
         Item add = CommandItem(Kind::GhostAdd, at, L"", nullptr, UiCommand::BoardAdd, id);
         add.rail = id;
+        add.who = whose(Part::Plus, id);
         add.tip = id == kBucketBlock ? std::wstring(L"Отрезать сайт или программу")
                   : !rest         ? std::wstring(L"Добавить сайт, сервис или программу")
                   : r.finalDirect ? std::wstring(L"Добавить то, что пойдёт напрямую без проверки: банки и сайты, "
@@ -3086,8 +3428,10 @@ class Painter {
         link.action = ItemAction::OpenStop;
         link.index = static_cast<int>(UiStop::Filters);
         link.tip = L"Остановка «Фильтры» на дороге: включить и выключить, что пропущено мимо них";
+        link.who = whose(Part::Filters, id);
         l.items.push_back(std::move(link));
         l.items.push_back(Make(Kind::Muted, {textLeft, ly, x1, ly + 22}, text));
+        l.items.back().who = whose(Part::Shut, id);
         foot = ly + 22;
       }
       // What goes this way just now, off the log: a few sites, the rest counted; "ещё N" opens the log of them.
@@ -3117,12 +3461,14 @@ class Painter {
         const float ly = foot + 6;
         const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
         l.items.push_back(Make(Kind::Muted, {left, ly, std::min(x1, left + textWidth), ly + 22}, text));
+        l.items.back().who = whose(Part::Now, id);
         if (!more.empty()) {
           const float linkWidth = std::ceil(TextWidthNumbers(more, trailing_.get())) + 2;
           Item link = Make(Kind::Link, {left + textWidth, ly, left + textWidth + linkWidth, ly + 22}, more);
           link.action = ItemAction::RouteLog;
           link.index = id;
           link.tip = L"Открыть журнал: только такие сайты";
+          link.who = whose(Part::More, id);
           l.items.push_back(std::move(link));
         }
         foot = ly + 22;
@@ -3131,10 +3477,12 @@ class Painter {
       Item route = Make(Kind::Route, {x0, cy - kLineTurn, x0 + kSchemeIndent - 4, cy + kLineTurn});
       route.rail = id;
       route.sub = id == kBucketBlock ? kRouteEnd : kRouteStation;
-      route.checked = live && !now.empty();  // sites went this way just now: its dots run (DrawRoute)
+      route.checked = !off && !now.empty();  // sites went this way just now: its dots run (DrawRoute)
       route.quiet = off;
+      route.who = whose(Part::Branch, id);
       routes.push_back(std::move(route));
       restY = cy;
+      l.ways.at(static_cast<std::size_t>(id)) = {x0 - 6, y - 6, x1 + 6, foot + 6};
       y = foot + 20;
     }
     // What the client worked out itself in «в обход блокировок»: the sites its first way
@@ -3161,8 +3509,9 @@ class Painter {
     Item spine = Make(Kind::Route, {x0, nodeY, x0 + kSchemeIndent - 4, restY - kLineTurn});
     spine.rail = mode;
     spine.sub = kRouteSpine;
-    spine.checked = live;  // "Подробно": the traffic runs down it
+    spine.checked = !off;  // the traffic runs down it
     spine.quiet = off;
+    spine.who = Who(kWhoSeed, static_cast<std::uint64_t>(Part::Trunk));
     routes.insert(routes.begin(), std::move(spine));
     l.items.insert(l.items.begin() + static_cast<std::ptrdiff_t>(lines), std::make_move_iterator(routes.begin()),
                    std::make_move_iterator(routes.end()));
@@ -5868,7 +6217,7 @@ class Painter {
   float Routes(Layout& l, const UiContent& c, float x0, float x1, float y) const {
     // The scheme alone, or with what goes each way just now and the blocked counts (15.11.2026, his:
     // "может 2 режима сделать тут подробный и обычный"): a title bar's key in its look, lit while the detail
-    // is on. Its glyph the scheme in small (20.11.2026, his "1"), the traffic running on it while it's on.
+    // is on. Its glyph the scheme in small (20.11.2026, his "1").
     constexpr float kKey = 36;
     const float bottom = Heading(
         l, L"Маршруты", x0, x1 - kKey, y,
@@ -5877,8 +6226,8 @@ class Painter {
         L"иначе: через VPN, напрямую, через WARP или никуда. У каждого режима свои списки: при смене они "
         L"не теряются.\n\nЕсли сайт есть в двух списках, срабатывает более точный: сначала сайты, вписанные тобой, "
         L"потом фильтры (реклама, трекеры и прочее — они на остановке «Фильтры»), потом сервисы (Яндекс, YouTube…), "
-        L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nНаведи "
-        L"на сайт или программу — подсветится её путь. Нажми — перенести или убрать.");
+        L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nСайт или "
+        L"программу можно перетащить на другой путь. Нажми — перенести, изменить или убрать.");
     // Its pill (32 of the 36) ends on the scheme's right edge.
     Item details = CommandItem(Kind::IconButton, {x1 + 2 - kKey, y, x1 + 2, y + 28}, L"Подробно", kGlyphScheme,
                                UiCommand::ToggleRouteDetails);
@@ -5903,7 +6252,7 @@ class Painter {
     return c.appsInclude ? Apps(l, c, x0, x1, y + 20) : y;
   }
 
-  // "Куда пойдёт сайт?" over the settings' road (23.12.2026, his "заебись так да" of the mockup where a site
+  // "Куда пойдёт сайт или программа?" over the settings' road (23.12.2026, his "заебись так да" of the mockup where a site
   // rides along it): the log's search well, and with a site asked about what became of it, under the well - so
   // that the line of its way, down to the scheme, crosses no words. First what, then the ways as keys, the one
   // it went lit and any other a click away, then why. (A line under the scheme with a button of its own,
@@ -5919,7 +6268,9 @@ class Painter {
     Item well = CommandItem(Kind::Find, {x0, y, asked != nullptr ? x1 - kWell - 4 : x1, y + kWell},
                             asked != nullptr ? asked->site : std::wstring(), nullptr, UiCommand::CheckRoute, 0);
     well.text2 = c.checks[kCheckRoute].title;
-    well.tip = L"Введи адрес и нажми Enter: он проедет по дороге, и станет видно, каким путём идёт или где застрял";
+    well.tip = L"Введи сайт или программу, хоть youtube.com, хоть telegram.exe, и нажми Enter: по дороге станет видно, "
+               L"каким путём идёт или где застревает";
+    well.icon = asked != nullptr ? asked->icon : std::wstring();
     l.items.push_back(std::move(well));
     if (asked == nullptr) {
       return y + kWell + 12;
@@ -5929,12 +6280,16 @@ class Painter {
     y += kWell + 12;
 
     const bool there = c.siteThere && asked->status != UiCheck::Status::Running;
-    const std::wstring said = there ? asked->summary : L"Открываю " + asked->site + L"…";
+    const bool program = asked->program;
+    const std::wstring said = there     ? asked->summary
+                              : program ? L"Смотрю, куда идёт " + asked->site + L"…"
+                                        : L"Открываю " + asked->site + L"…";
     if (std::ceil(TextWidth(said, heading_.get())) + 2 <= x1 - x0) {
       l.items.push_back(Make(Kind::Heading, {x0, y, x1, y + 28}, said));
       y += 28;
     } else {
       y = Paragraph(l, Kind::Wrap, said, x0, x1, y);
+      l.items.back().loud = true;  // the answer all the same: in its ink
     }
     y += 6;
     if (!there || asked->canPass) {
@@ -5943,12 +6298,17 @@ class Painter {
         const wchar_t* word;
         const wchar_t* tip;
       };
-      std::vector<WayKey> ways = {{kBucketDirect, L"Напрямую", L"Пустить этот сайт напрямую, мимо VPN"},
-                                  {kBucketProxy, L"VPN", L"Пустить этот сайт через VPN"}};
+      std::vector<WayKey> ways = {
+          {kBucketDirect, L"Напрямую",
+           program ? L"Пустить эту программу напрямую, мимо VPN" : L"Пустить этот сайт напрямую, мимо VPN"},
+          {kBucketProxy, L"VPN", program ? L"Пустить эту программу через VPN" : L"Пустить этот сайт через VPN"}};
       if (c.routing.warp) {
-        ways.push_back({kBucketWarp, L"WARP", L"Пустить этот сайт через WARP"});
+        ways.push_back(
+            {kBucketWarp, L"WARP", program ? L"Пустить эту программу через WARP" : L"Пустить этот сайт через WARP"});
       }
-      ways.push_back({kBucketBlock, L"Блок", L"Не открывать этот сайт никому на этом компьютере"});
+      ways.push_back({kBucketBlock, L"Блок",
+                      program ? L"Не выпускать эту программу в сеть, даже в домашнюю"
+                              : L"Не открывать этот сайт никому на этом компьютере"});
       const auto count = static_cast<float>(ways.size());
       const float gap = x1 - x0 < 340 ? 4.0f : 8.0f;  // four of them at the narrowest: "Напрямую" whole
       const float wide = std::min(kKeyWide, std::floor((x1 - x0 - gap * (count - 1)) / count));
@@ -5962,7 +6322,8 @@ class Painter {
         key.tip = way.tip;
         if (key.checked) {  // it goes so already
           key.action = ItemAction::Hint;
-          key.tip = L"Сейчас он идёт так. Другой путь — нажми на него";
+          key.tip = program ? L"Сейчас она идёт так. Другой путь — нажми на него"
+                            : L"Сейчас он идёт так. Другой путь — нажми на него";
         }
         l.items.push_back(std::move(key));
         x += wide + gap;
@@ -5970,8 +6331,10 @@ class Painter {
       y += kKey + 8;
     }
     // Room for two lines whatever is said: the road under it stays where it is as the answer comes.
-    const float foot = Paragraph(l, Kind::Caption, there ? asked->detail : std::wstring(L"Смотрю, как его ведёт ядро."),
-                                 x0, x1, y);
+    const std::wstring why = there     ? asked->detail
+                             : program ? std::wstring(L"Смотрю правила и что у неё открыто сейчас.")
+                                       : std::wstring(L"Смотрю, как его ведёт ядро.");
+    const float foot = Paragraph(l, Kind::Caption, why, x0, x1, y);
     return std::max(foot, y + TextHeight(L"А\nА", captionWrap_.get(), x1 - x0)) + 12;
   }
 
@@ -7944,8 +8307,6 @@ class Painter {
 
   /* ---- drawing ---- */
 
-  // `hot`: the way (rail) whose route the pointer is on - a chip, a heading or a "+" of it (Draw);
-  // the routing scheme's lines lit for it, the others put back. -1: none.
   void DrawItem(const Canvas& k, const Item& it, const UiContent& c, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
     const D2D1_COLOR_F primary = FromColorRef(ui::kPrimaryText);
@@ -7993,29 +8354,31 @@ class Painter {
         k.Round(r, 10, FromColorRef(ui::kCardColor));
         k.Outline(r, 10, Rgb(255, 255, 255, 0.08f));
         break;
+      case Kind::ModePlate: {
+        // Under the mode on: a raised plate - a soft shadow, a lit top edge - and its way's colour at its foot,
+        // the VPN's; «в обход блокировок» direct, then the VPN's. Between the two the direct part grows or goes.
+        k.Round({r.left, r.top + 1, r.right, r.bottom + 1.5f}, 7, Rgb(0, 0, 0, 0.30f));
+        k.Round(r, 7, FromColorRef(ui::kRaisedColor));
+        k.Line({r.left + 7, r.top + 0.5f}, {r.right - 7, r.top + 0.5f}, Rgb(255, 255, 255, 0.06f));
+        const float bar0 = r.left + 14;
+        const float bar1 = r.right - 14;
+        const float w = bar1 - bar0;
+        if (const float direct = w * 0.48f * it.mid; direct >= 1) {
+          k.Round({bar0, r.bottom - 2, bar0 + direct, r.bottom}, 1, FromColorRef(ui::kDirect));
+        }
+        k.Round({bar0 + w * 0.54f * it.mid, r.bottom - 2, bar1, r.bottom}, 1, FromColorRef(ui::kVpn));
+        break;
+      }
       case Kind::ModeKey: {
-        // The mode on: a raised plate - a soft shadow under it, a lit top edge - and its way's colour under
-        // its word (the VPN's; «в обход блокировок» direct, then the VPN's). Off: its word, lit pointed at.
-        if (it.checked) {
-          k.Round({r.left, r.top + 1, r.right, r.bottom + 1.5f}, 7, Rgb(0, 0, 0, 0.30f));
-          k.Round(r, 7, FromColorRef(ui::kRaisedColor));
-          k.Line({r.left + 7, r.top + 0.5f}, {r.right - 7, r.top + 0.5f}, Rgb(255, 255, 255, 0.06f));
-          const float bar0 = r.left + 14;
-          const float bar1 = r.right - 14;
-          const D2D1_RECT_F bar{bar0, r.bottom - 2, bar1, r.bottom};
-          if (it.sub == 1) {
-            const float w = bar1 - bar0;
-            k.Round({bar0, bar.top, bar0 + w * 0.48f, bar.bottom}, 1, FromColorRef(ui::kDirect));
-            k.Round({bar0 + w * 0.54f, bar.top, bar1, bar.bottom}, 1, FromColorRef(ui::kVpn));
-          } else {
-            k.Round(bar, 1, FromColorRef(ui::kVpn));
-          }
-        } else if (hand.press > 0) {
+        // Its word: white with the plate under it; without, lit pointed at.
+        if (!it.checked && hand.press > 0) {
           k.Round(r, 7, Rgb(255, 255, 255, 0.04f * hand.press));
         }
-        k.Text(it.text, mode_.get(), r, it.checked ? primary : hand.Over(secondary, lit));
+        const float on = it.lit >= 0 ? it.lit : it.checked ? 1.0f : 0.0f;
+        k.Text(it.text, mode_.get(), r, Lerp(hand.Over(secondary, lit), primary, on));
         break;
-      }      case Kind::Route: DrawRoute(k, it); break;
+      }
+      case Kind::Route: DrawRoute(k, it); break;
       case Kind::GhostAdd: {
         // A dashed place for one more: its way's colour round it under the pointer.
         const COLORREF tone = BucketColor(it.rail);
@@ -8061,7 +8424,7 @@ class Painter {
                 FromColorRef(used, used == ui::kPrimaryText ? 0.75f : 1.0f));
         break;
       }
-      case Kind::Wrap: k.Text(it.text, wrap_.get(), r, secondary); break;
+      case Kind::Wrap: k.Text(it.text, wrap_.get(), r, it.loud ? primary : secondary); break;
       case Kind::Caption:  // `warn`: a caution, amber (the routing's "nothing goes through the VPN yet")
         // `loud`: what a check found, white; `runs`: its red ones (TraceBlock)
         if (it.runs.empty() || it.loud) {
@@ -8651,8 +9014,19 @@ class Painter {
       case Kind::Tag: {
         // A thing on a way: a plate a breath lighter than the page, a hairline, its icon 8 in
         // (a program's, a service's logo, else a globe: a site) and its name 8 after it.
+        // On its way (under) nothing shows through it; in the hand or going to another way (aloft) it's raised
+        // too: a lighter plate, a shadow under it.
+        if (it.aloft > 0) {
+          k.Round({r.left - 2, r.top + 3, r.right + 2, r.bottom + 6}, kRadius + 2, Rgb(0, 0, 0, 0.16f * it.aloft));
+          k.Round({r.left - 1, r.top + 1, r.right + 1, r.bottom + 3}, kRadius + 1, Rgb(0, 0, 0, 0.28f * it.aloft));
+        }
+        if (it.under || it.aloft > 0) {
+          k.Round(r, kRadius, Lerp(FromColorRef(ui::kCardColor), FromColorRef(ui::kRaisedColor), it.aloft));
+        }
         k.Round(r, kRadius, Rgb(255, 255, 255, 0.045f + hand.At(0.0f, 0.035f, 0.02f)));
-        k.Outline(r, kRadius, Rgb(255, 255, 255, hand.Over(0.13f, 0.2f)));
+        k.Outline(r, kRadius,
+                  it.aloft > 0 ? Lerp(Rgb(255, 255, 255, 0.13f), FromColorRef(BucketColor(it.rail), 0.9f), it.aloft)
+                               : Rgb(255, 255, 255, hand.Over(0.13f, 0.2f)));
         const float iconY = it.stacked ? r.top + kTag / 2 : (r.top + r.bottom) / 2;
         const float iconLeft = r.left + 8;
         if (ID2D1Bitmap* icon = it.logo.empty() ? ProgramIcon(k.t, it.text2) : Logo(k.t, it.logo); icon != nullptr) {
@@ -8690,7 +9064,11 @@ class Painter {
         k.Round(r, kWellRound, Rgb(255, 255, 255, hoverAlpha));
         k.Outline(r, kWellRound, Rgb(255, 255, 255, it.text.empty() ? 0.08f : 0.22f));
         const float cy = (r.top + r.bottom) / 2;
-        k.Text(kGlyphSearch, glyph_.get(), {r.left + 6, cy - 10, r.left + 30, cy + 10}, secondary);
+        if (ID2D1Bitmap* icon = it.icon.empty() ? nullptr : ProgramIcon(k.t, it.icon); icon != nullptr) {
+          k.t->DrawBitmap(icon, {r.left + 10, cy - 8, r.left + 26, cy + 8}, k.fade);
+        } else {
+          k.Text(kGlyphSearch, glyph_.get(), {r.left + 6, cy - 10, r.left + 30, cy + 10}, secondary);
+        }
         // (text2: what to seek in, where it isn't the log - the routing page's address)
         const std::wstring_view placeholder = it.text2.empty() ? std::wstring_view(L"Поиск: сайт, сервер, ошибка") : std::wstring_view(it.text2);
         k.Text(it.text.empty() ? placeholder : std::wstring_view(it.text),
@@ -8711,7 +9089,9 @@ class Painter {
   // the next way's "где режут?", and its tip lay over the answer), beside a
   // title bar key, inside the window. A "?"'s paragraphs wrap and get more
   // room round them.
-  void DrawTip(const Canvas& k, const Layout& l, const Item& it, D2D1_SIZE_F size) const {
+  // Never on a line being typed (`typed`): its box is a window of its own, and the tip went under it.
+  void DrawTip(const Canvas& k, const Layout& l, const Item& it, D2D1_SIZE_F size,
+               const std::optional<D2D1_RECT_F>& typed) const {
     const std::wstring_view text = TipText(it);
     if (text.empty()) {
       return;
@@ -8752,10 +9132,15 @@ class Painter {
       }
       return sum;
     };
-    const bool below = (h > above && (h <= under || under > above)) ||
-                       (h <= under && covers(at.top - kTipGap - kNose - h) > covers(at.bottom + kTipGap + kNose));
-    float top = below ? std::min(at.bottom + kTipGap + kNose, std::max(kEdge, size.height - kEdge - h))
-                      : std::max(kEdge, at.top - kTipGap - kNose - h);
+    const float overTop = std::max(kEdge, at.top - kTipGap - kNose - h);
+    const float underTop = std::min(at.bottom + kTipGap + kNose, std::max(kEdge, size.height - kEdge - h));
+    const auto onTyped = [&](float y) {
+      return typed && y < typed->bottom && y + h > typed->top && left < typed->right && left + w > typed->left;
+    };
+    const bool wantsBelow = (h > above && (h <= under || under > above)) ||
+                            (h <= under && covers(at.top - kTipGap - kNose - h) > covers(at.bottom + kTipGap + kNose));
+    const bool below = onTyped(overTop) != onTyped(underTop) ? onTyped(overTop) : wantsBelow;
+    float top = below ? underTop : overTop;
     // A title bar key's line beside it, towards the window's middle, where it fits: under it, it would
     // lie over the page's first row (08.12.2026: "Назад (Esc)" over the Config page's "Прошлые версии").
     enum class Side : std::uint8_t { None, Right, Left };
@@ -8774,6 +9159,9 @@ class Painter {
       if (side != Side::None) {
         top = std::max(kEdge, std::round(middleY - h / 2));
       }
+    }
+    if (onTyped(top)) {
+      return;
     }
 
     const D2D1_COLOR_F fill = FromColorRef(ui::kRaisedColor);
@@ -9221,9 +9609,9 @@ class Painter {
   // from the mode's node down to the last branch's turn; or a way's branch off it in the way's colour, round
   // its turn to an arrow by the way's name - the block's into the metro's "no entry" sign, a ring with a bar
   // (his "в блок я бы взял из метро знак"). Steady: the pointer does not light it. The trunk goes first
-  // (Board), the branches over it. Item::checked ("Подробно"): the traffic, white dots running down the
-  // trunk, and along a branch that carried some just now (its "сейчас:" has sites). Item::quiet: the VPN is
-  // off and none of it works - the lines faint, the node an empty ring.
+  // (Board), the branches over it. Item::checked: the traffic, white dots running down the trunk, and along a
+  // branch that carried some just now. Item::quiet: the VPN is off and none of it works - the lines faint, the
+  // node an empty ring.
   void DrawRoute(const Canvas& k, const Item& it) const {
     const D2D1_RECT_F r = it.rect;
     const float x = r.left + kLineX;
@@ -9270,6 +9658,20 @@ class Painter {
       k.t->DrawLine({sign - 2.6f, y}, {sign + 2.6f, y}, k.Color(ink), 2.0f, roundCaps_.get());
     } else {
       Polyline(k, {{end - 4, y - 4}, {end, y}, {end - 4, y + 4}}, ink, 2.0f);
+    }
+  }
+
+  // The ways a chip in the hand can be let go on: a hairline round each, the one it's over in its colour.
+  static void DrawZones(const Canvas& k, const Layout& l, const Interaction::Zones& zones) {
+    for (std::size_t i = 0; i < l.ways.size(); ++i) {
+      const D2D1_RECT_F& r = l.ways.at(i);
+      if (r.bottom <= r.top || static_cast<int>(i) == zones.home) {
+        continue;
+      }
+      const float lit = zones.lit.at(i);
+      const COLORREF tone = BucketColor(static_cast<int>(i));
+      k.Round(r, kRadius, FromColorRef(tone, 0.12f * lit));
+      k.Outline(r, kRadius, Lerp(Rgb(255, 255, 255, 0.08f * zones.shown), FromColorRef(tone, 0.40f), lit));
     }
   }
 
@@ -10440,10 +10842,11 @@ struct MainWindow::Impl {
   // The routing scheme is on the page: the settings' last stop open.
   bool RoutesShown() const { return page == UiPage::Settings && stop == UiStop::Internet; }
 
-  // The routing scheme's traffic runs while it's shown in full ("Подробно") on screen, animations on, the VPN on.
+  // The routing scheme's traffic runs while it's on screen, animations on, the VPN on - with "Подробно" or without
+  // (his 23.12.2026: «че у нас линия анимированная только на подробно»).
   bool Flowing() const {
-    return Motion() && RoutesShown() && content.routeDetailed && content.on && hwnd != nullptr &&
-           IsWindowVisible(hwnd) != FALSE && IsIconic(hwnd) == FALSE;
+    return Motion() && RoutesShown() && content.on && hwnd != nullptr && IsWindowVisible(hwnd) != FALSE &&
+           IsIconic(hwnd) == FALSE;
   }
   void KickFlow() {
     if (Flowing()) {
@@ -10632,6 +11035,203 @@ struct MainWindow::Impl {
     return more;
   }
 
+  // The settings' page on its way from the layout before to this one (Drift): begun by a Relayout that moved
+  // something on the page as it stood - not by another page, stop or width, and not under a box typed in.
+  Drift drift;
+  struct Laid {
+    UiPage page{};
+    UiStop stop{};
+    float width = 0;
+    bool operator==(const Laid&) const = default;
+  };
+  Laid laid;
+  std::optional<float> scrollWas;  // the page is brought to its top for a new question: how far down it was
+
+  // A chip of the routing scheme pressed on, and dragged: let go over another way it goes there (UiCommand::ChipTo).
+  // It stays where it was let go until the routing says it's there, a moment at most, else goes back home.
+  struct Grab {
+    std::uint64_t who = 0;
+    int way = -1;        // its home, a bucket
+    D2D1_POINT_2F at{};  // where it was pressed
+    D2D1_POINT_2F in{};  // ...from its own corner
+  };
+  struct Carry {
+    Grab grab{};
+    D2D1_POINT_2F at{};  // the pointer
+    int over = -1;       // the way it's over, not its own; -1: none
+    bool dropped = false;
+    std::chrono::steady_clock::time_point since{};  // let go then
+    std::chrono::steady_clock::time_point frame{};  // the frame before, for the page's scroll at its edges
+    Glide up{};
+  };
+  std::optional<Grab> chipGrab;
+  std::optional<Carry> carry;
+  Glide zonesShown;
+  std::array<Glide, 4> zonesLit;
+  int zonesHome = -1;
+
+  static int ChipAt(const Layout& l, const Grab& chip) {
+    const auto at =
+        std::ranges::find_if(l.items, [&](const Item& it) { return it.loose && it.who == chip.who && it.rail == chip.way; });
+    return at != l.items.end() ? static_cast<int>(at - l.items.begin()) : -1;
+  }
+  // Where it is in the hand, as large as it is at home; `down`: the page's scroll, for a place on the page.
+  static D2D1_RECT_F Carried(const Item& chip, const Carry& hand, float down = 0) {
+    const float x = hand.at.x - hand.grab.in.x;
+    const float y = hand.at.y - hand.grab.in.y + down;
+    return {x, y, x + chip.rect.right - chip.rect.left, y + chip.rect.bottom - chip.rect.top};
+  }
+
+  // The way under the pointer: the one it's over holds on a little past its edge.
+  int WayUnder(const Carry& hand) const {
+    const auto on = [&](int way, float by) {
+      const D2D1_RECT_F& r = layout.ways.at(static_cast<std::size_t>(way));
+      return r.bottom > r.top && Contains(Inflate(r, by), hand.at.x, hand.at.y);
+    };
+    int way = hand.over >= 0 && on(hand.over, 10) ? hand.over : -1;
+    for (int i = 0; i < static_cast<int>(layout.ways.size()) && way < 0; ++i) {
+      way = on(i, 4) ? i : -1;
+    }
+    return way == hand.grab.way ? -1 : way;
+  }
+
+  void TakeChip(const Grab& chip, D2D1_POINT_2F at) {
+    PutBack();  // the one before waits for its answer still
+    const auto now = std::chrono::steady_clock::now();
+    carry = Carry{.grab = chip, .at = at, .frame = now, .up = {0, 1, now, Motion() ? kPressMs : 1}};
+    zonesHome = chip.way;
+    chipGrab.reset();
+    in.pressed = -1;
+    Hover(-1);
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+
+  // Out of the hand and home: it glides there from where it is.
+  void PutBack() {
+    if (!carry) {
+      return;
+    }
+    if (const int i = ChipAt(layout, carry->grab); i >= 0 && Motion() && RoutesShown()) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto chip = static_cast<std::size_t>(i);
+      drift.Hold(layout, chip, Carried(layout.items[chip], *carry, layout.scroll), now);
+      drift.Note(layout, layout, 0, now);
+    }
+    carry.reset();
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+
+  // Let go: on another way the host is asked to send it there.
+  void DropChip() {
+    if (!carry) {
+      return;
+    }
+    const int i = ChipAt(layout, carry->grab);
+    if (i < 0 || carry->over < 0) {
+      PutBack();
+      ReleaseCapture();
+      return;
+    }
+    carry->dropped = true;
+    carry->since = std::chrono::steady_clock::now();
+    UiArgs args;
+    args.owner = hwnd;
+    args.index = layout.items[static_cast<std::size_t>(i)].index;
+    args.sub = carry->over;
+    args.text = layout.items[static_cast<std::size_t>(i)].text;
+    ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    onCommand(UiCommand::ChipTo, args);
+  }
+
+  // A frame of the drag: the page goes on by itself at its edges, the way under the pointer lights. True while
+  // there's a next one.
+  bool StepCarry() {
+    constexpr float kEdge = 44;                          // from the page's edge
+    constexpr float kFast = 640;                         // DIPs a second at the very edge
+    constexpr std::chrono::milliseconds kHeldMs{1500};  // no answer in it: home
+    const auto now = std::chrono::steady_clock::now();
+    if (carry && !carry->dropped && (!RoutesShown() || ChipAt(layout, carry->grab) < 0)) {
+      carry.reset();
+      ReleaseCapture();
+    }
+    if (carry && carry->dropped && (!RoutesShown() || now - carry->since > kHeldMs)) {
+      PutBack();
+    }
+    if (carry && !carry->dropped) {
+      const float dt = std::min(0.05f, std::chrono::duration<float>(now - carry->frame).count());
+      carry->frame = now;
+      const float up = std::clamp((layout.viewTop + kEdge - carry->at.y) / kEdge, 0.0f, 1.0f);
+      const float down = std::clamp((carry->at.y - layout.viewBottom + kEdge) / kEdge, 0.0f, 1.0f);
+      const float most = std::max(0.0f, layout.contentHeight - (layout.viewBottom - layout.viewTop));
+      if (const float to = std::clamp(scroll + (down - up) * kFast * dt, 0.0f, most); std::abs(to - scroll) > 0.05f) {
+        scroll = to;
+        Relayout();
+      }
+    }
+    if (carry && !carry->dropped) {
+      carry->over = WayUnder(*carry);
+    }
+    const UINT ms = Motion() ? kHandMs : 1;
+    const bool held = carry && !carry->dropped;
+    zonesShown.Aim(held, ms, now);
+    Interaction::Zones zones{.shown = zonesShown.Now(now), .lit = {}, .home = zonesHome};
+    bool more = carry.has_value() || zones.shown > 0;
+    for (std::size_t i = 0; i < zonesLit.size(); ++i) {
+      zonesLit.at(i).Aim(held && carry->over == static_cast<int>(i), ms, now);
+      zones.lit.at(i) = zonesLit.at(i).Now(now);
+      more = more || zones.lit.at(i) > 0;
+    }
+    in.zones = more ? std::optional(zones) : std::nullopt;
+    return more;
+  }
+
+  // The layout is new, `before` it the page was as `before` has it, `wanted` the scroll it was asked for.
+  void NoteDrift(const Layout& before, float wanted, float width) {
+    const auto now = std::chrono::steady_clock::now();
+    const std::optional<float> jumped = std::exchange(scrollWas, std::nullopt);
+    const Laid next{page, stop, width};
+    const bool on = page == UiPage::Settings && next == laid && Motion() && hwnd != nullptr && IsWindowVisible(hwnd) != FALSE &&
+                    !Blocked() && !slide && !stopMove.Moving() && content.settingsFold < 0 && !in.edit;
+    laid = next;
+    if (carry && carry->dropped && ChipAt(layout, carry->grab) < 0) {  // it's on its new way: from the hand there
+      if (const int i = ChipAt(before, carry->grab); i >= 0 && on) {
+        const auto chip = static_cast<std::size_t>(i);
+        drift.Hold(before, chip, Carried(before.items[chip], *carry, before.scroll), now);
+      }
+      carry.reset();
+    }
+    if (!on) {
+      drift.Stop();
+      return;
+    }
+    drift.Note(before, layout, jumped ? *jumped - scroll : std::max(0.0f, std::min(wanted, before.scroll) - scroll), now);
+  }
+
+  // What's painted while it's not the layout itself: that on its way, the chip in the hand over it.
+  std::optional<Layout> Shown() const {
+    const auto now = std::chrono::steady_clock::now();
+    std::optional<Layout> shown;
+    if (drift.Moving(now)) {
+      shown = drift.At(layout, static_cast<float>(Dpi()) / 96.0f, now);
+    }
+    if (carry) {
+      if (const int i = ChipAt(layout, carry->grab); i >= 0) {
+        if (!shown) {
+          shown = layout;
+        }
+        const float up = carry->up.Now(now);
+        Item chip = layout.items[static_cast<std::size_t>(i)];
+        chip.rect = Carried(chip, *carry);
+        chip.aloft = up;
+        chip.rail = carry->over >= 0 ? carry->over : chip.rail;
+        shown->items[static_cast<std::size_t>(i)].seen = Lerp(1.0f, 0.3f, up);  // its place, kept for it
+        shown->items.push_back(std::move(chip));
+      }
+    }
+    return shown;
+  }
+
   // The flag says where the fold goes; if that's new, it moves from where it is - at once with the
   // window away, a modal box up or Windows' animations off.
   void Aim(FoldMove& move, bool open) {
@@ -10672,7 +11272,7 @@ struct MainWindow::Impl {
     return true;
   }
 
-  // "Куда пойдёт сайт?" (23.12.2026): the asked site's dot along the settings' road, a stop at a time from
+  // "Куда пойдёт сайт или программа?" (23.12.2026): the asked one's dot along the settings' road, a stop at a time from
   // `since` on, then along its way's branch while the scheme is in sight. `there` stays once it reached where the
   // road's part of it ends: the answer said isn't taken back when it goes on to the scheme, or to another way.
   struct Trip {
@@ -10700,6 +11300,7 @@ struct MainWindow::Impl {
         if (stop != UiStop::Internet) {
           SetStop(UiStop::Internet, false);
         }
+        scrollWas = scroll;
         scroll = 0;
       }
     } else if (was->status != UiCheck::Status::Running && (was->end != now->end || was->siteWay != now->siteWay)) {
@@ -11197,8 +11798,10 @@ struct MainWindow::Impl {
     }
     StampContent();
     const std::optional<D2D1_RECT_F> wasLog = layout.logBox;
-    layout = painter.Build(content, page, openProfile, size.width, size.height, scroll, state,
-                           ConfigState{code.dirty, code.saved, code.error, code.note, {}});
+    const float wanted = scroll;
+    Layout next = painter.Build(content, page, openProfile, size.width, size.height, scroll, state,
+                                ConfigState{code.dirty, code.saved, code.error, code.note, {}});
+    NoteDrift(std::exchange(layout, std::move(next)), wanted, size.width);
     // The card came under the list (a row picked): the rows stay where they were on the screen, not
     // pushed up by it - the bottom no longer followed. It went: at the bottom again, followed again.
     if (wasLog && layout.logBox && std::abs(wasLog->top - layout.logBox->top) < 0.5f) {
@@ -11217,7 +11820,7 @@ struct MainWindow::Impl {
     // The same spot may hold another item now (the content refreshes every
     // second under a resting pointer): it is pointed at anew, its tip timed
     // as if the pointer had just come; the same item keeps its tip.
-    const int over = mouse ? HitAt(*mouse) : -1;
+    const int over = mouse && !(carry && !carry->dropped) ? HitAt(*mouse) : -1;
     in.head = mouse ? HeadAt(*mouse) : -1;
     if (over != in.hover) {
       Hover(over);
@@ -11229,7 +11832,7 @@ struct MainWindow::Impl {
                            (question && layout.items[static_cast<std::size_t>(in.focus)].action != ItemAction::Answer)))) {
       in.focus = -1;
     }
-    KickFlow();  // the routing scheme's traffic in full, or stopped
+    KickFlow();  // the routing scheme's traffic, or stopped
     PlaceCode();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
@@ -13018,11 +13621,13 @@ struct MainWindow::Impl {
         const bool sliding = StepRoad();
         const bool riding = StepTrip();
         const bool warming = StepWarm();
+        const bool carrying = StepCarry();
+        const bool drifting = drift.Moving(std::chrono::steady_clock::now());
         PAINTSTRUCT ps;
         BeginPaint(w, &ps);
         Paint();
         EndPaint(w, &ps);
-        if (coming || folding || sliding || riding || warming) {
+        if (coming || folding || sliding || riding || warming || carrying || drifting) {
           InvalidateRect(w, nullptr, FALSE);  // the next frame: this one waited for the screen's refresh
         }
         return 0;
@@ -13158,6 +13763,18 @@ struct MainWindow::Impl {
           }
           return 0;
         }
+        if (carry && !carry->dropped) {
+          carry->at = {ToDip(at.x), ToDip(at.y)};
+          InvalidateRect(w, nullptr, FALSE);
+          return 0;
+        }
+        if (chipGrab && (wParam & MK_LBUTTON) != 0) {
+          const D2D1_POINT_2F to{ToDip(at.x), ToDip(at.y)};
+          if (std::hypot(to.x - chipGrab->at.x, to.y - chipGrab->at.y) >= kCarryFrom) {
+            TakeChip(Grab(*chipGrab), to);
+            return 0;
+          }
+        }
         if (const int head = HeadAt(at); head != in.head) {
           in.head = head;
           InvalidateRect(w, nullptr, FALSE);
@@ -13271,10 +13888,24 @@ struct MainWindow::Impl {
           return 0;
         }
         in.pressed = HitAt(at);
+        chipGrab.reset();
+        if (in.pressed >= 0) {
+          if (const Item& chip = layout.items[static_cast<std::size_t>(in.pressed)]; chip.loose) {
+            const D2D1_POINT_2F to{ToDip(at.x), ToDip(at.y)};
+            chipGrab = Grab{chip.who, chip.rail, to, {to.x - chip.rect.left, to.y - chip.rect.top}};
+          }
+        }
         InvalidateRect(w, nullptr, FALSE);
         return 0;
       }
       case WM_LBUTTONUP: {
+        chipGrab.reset();
+        if (carry && !carry->dropped) {
+          carry->at = {ToDip(GET_X_LPARAM(lParam)), ToDip(GET_Y_LPARAM(lParam))};
+          carry->over = WayUnder(*carry);
+          DropChip();
+          return 0;
+        }
         if (barGrab) {
           barGrab.reset();
           ReleaseCapture();
@@ -13306,6 +13937,10 @@ struct MainWindow::Impl {
         selecting = false;
         barGrab.reset();
         StopPan();
+        chipGrab.reset();
+        if (carry && !carry->dropped) {  // taken away: another window came over this one
+          PutBack();
+        }
         return 0;
       case WM_MBUTTONDOWN: {
         // The middle button on the log: scrolling by where the pointer goes.
@@ -13428,6 +14063,11 @@ struct MainWindow::Impl {
   }
 
   bool Key(WPARAM key) {
+    if (key == VK_ESCAPE && carry && !carry->dropped) {  // the chip goes back
+      PutBack();
+      ReleaseCapture();
+      return true;
+    }
     if (log.pan) {
       StopPan();  // a key ends the middle button's scrolling, and does nothing else
       return true;
@@ -13601,7 +14241,8 @@ struct MainWindow::Impl {
     const auto breath = static_cast<float>(now % 1200) / 1200.0f;  // there and back
     in.pulse = Motion() ? EaseOut(breath < 0.5f ? breath * 2 : 2 - breath * 2) : 1.0f;
     target->BeginDraw();
-    painter.Draw(target.get(), layout, content, in, log);
+    const std::optional<Layout> shown = Shown();
+    painter.Draw(target.get(), shown ? *shown : layout, content, in, log);
     if (target->EndDraw() == D2DERR_RECREATE_TARGET) {
       target.reset();
       painter.ForgetIcons();
@@ -14054,7 +14695,28 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   constexpr std::wstring_view kVitrinePrefix = L"vitrine:";
   constexpr std::wstring_view kSecretPrefix = L"secret:";
   constexpr std::wstring_view kRoadPrefix = L"road:";
-  if (tipFor.starts_with(kRoadPrefix)) {
+  constexpr std::wstring_view kCarryPrefix = L"carry:";
+  Layout held;  // the scheme with a chip in the hand
+  if (tipFor.starts_with(kCarryPrefix)) {
+    // A chip of the routing scheme in the hand over another way (Impl::Shown), "carry:3:Steam": the bucket, the chip.
+    const int way = tipFor.size() > kCarryPrefix.size() ? tipFor[kCarryPrefix.size()] - L'0' : -1;
+    const std::wstring_view name = tipFor.substr(std::min(tipFor.size(), kCarryPrefix.size() + 2));
+    const auto it = std::find_if(layout.items.begin(), layout.items.end(),
+                                 [&](const Item& item) { return item.loose && item.text == name; });
+    THROW_HR_IF(E_INVALIDARG, it == layout.items.end() || way < 0 || way >= static_cast<int>(layout.ways.size()));
+    const D2D1_RECT_F& over = layout.ways.at(static_cast<std::size_t>(way));
+    Item chip = *it;
+    const float right = over.right - 24;
+    const float top = (over.top + over.bottom) / 2 - 4;
+    chip.rect = {right - (it->rect.right - it->rect.left), top, right, top + (it->rect.bottom - it->rect.top)};
+    chip.aloft = 1;
+    chip.rail = way;
+    in.zones = Interaction::Zones{.shown = 1, .lit = {}, .home = it->rail};
+    in.zones->lit.at(static_cast<std::size_t>(way)) = 1;
+    held = layout;
+    held.items[static_cast<std::size_t>(it - layout.items.begin())].seen = 0.3f;
+    held.items.push_back(std::move(chip));
+  } else if (tipFor.starts_with(kRoadPrefix)) {
     // A stop of the settings' road under the hand, "road:hover:DNS", or the light on its way from it, "road:slide:DNS".
     const std::wstring_view how = tipFor.substr(kRoadPrefix.size(), tipFor.find(L':', kRoadPrefix.size()) - kRoadPrefix.size());
     const std::wstring_view name = tipFor.substr(kRoadPrefix.size() + how.size() + 1);
@@ -14102,8 +14764,17 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
                           layout.boardRight, it->rect.top + kTag};
     in.editWay = it->rail;
   } else if (tipFor.starts_with(kFindPrefix)) {
-    // A search well typed in (EditInWell): its plate; the box itself is a window.
-    const std::wstring_view words = tipFor.substr(kFindPrefix.size());
+    // A search well typed in (EditInWell): its plate; the box itself is a window. "find:Куда|DNS": a stop of the
+    // road pointed at meanwhile, its tip up.
+    const std::size_t bar = std::min(tipFor.find(L'|'), tipFor.size());
+    const std::wstring_view words = tipFor.substr(kFindPrefix.size(), bar - kFindPrefix.size());
+    if (bar < tipFor.size()) {
+      const auto stop = std::find_if(layout.items.begin(), layout.items.end(), [&](const Item& item) {
+        return item.kind == Kind::Stop && item.text == tipFor.substr(bar + 1);
+      });
+      THROW_HR_IF(E_INVALIDARG, stop == layout.items.end());
+      in.hover = in.tip = static_cast<int>(stop - layout.items.begin());
+    }
     const auto it = std::find_if(layout.items.begin(), layout.items.end(),
                                  [&](const Item& item) { return item.kind == Kind::Find && item.text2.starts_with(words); });
     THROW_HR_IF(E_INVALIDARG, it == layout.items.end());
@@ -14120,7 +14791,7 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
     in.tip = TipText(*it).empty() ? -1 : in.hover;
   }
   target->BeginDraw();
-  painter.Draw(target.get(), layout, content, in, log);
+  painter.Draw(target.get(), held.items.empty() ? layout : held, content, in, log);
   THROW_IF_FAILED(target->EndDraw());
 
   wil::com_ptr<IWICStream> stream;

@@ -166,6 +166,10 @@ void TestBridge(const std::wstring& stubPath) {
           route->rule == "rule_set=geosite-ru => route(direct)");
     CHECK(route && route->chain == std::vector<std::string>{"direct"});
     CHECK(!core->RouteOf({"example.com"}));
+    // A program's: how many of its connections go each way, what isn't a number skipped.
+    const auto program = core->RouteOf({"Telegram.exe"});
+    const std::vector<std::pair<std::string, int>> open = {{"direct", 2}, {"proxy", 12}};
+    CHECK(program && program->outbound.empty() && program->program == open);
     CHECK(stub.outstanding() == 0);
 
     CHECK(core->Select("proxy", "nl").empty());

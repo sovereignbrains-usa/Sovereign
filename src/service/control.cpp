@@ -896,7 +896,13 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     const auto seen = core_->RouteOf(list);
     if (seen && !seen->blocked.empty()) {
       response["blocked"] = seen->blocked;
-    } else if (seen) {
+    } else if (seen && !seen->program.empty()) {
+      Json program = Json::object();
+      for (const auto& [tag, count] : seen->program) {
+        program[tag] = count;
+      }
+      response["program"] = std::move(program);
+    } else if (seen && !seen->outbound.empty()) {
       response["outbound"] = seen->outbound;
       response["type"] = seen->type;
       response["chain"] = seen->chain;

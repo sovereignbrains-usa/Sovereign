@@ -307,8 +307,9 @@ BlockedWho GoCore::BlockedByWho() {
 
 std::optional<RouteSeen> GoCore::RouteOf(const std::vector<std::string>& targets) {
   // gocore/route.go writes it: {"route":{"outbound","type","chain","rule"}},
-  // {"blocked":"ads"} - a block list refused the name - or {} - none kept; a
-  // field of the wrong type is left empty.
+  // {"blocked":"ads"} - a block list refused the name - {"program":{"direct":2}}
+  // - a program's open connections - or {} - none kept; a field of the wrong
+  // type is left empty.
   const auto json =
       nlohmann::json::parse(TakeOwnedString(boxRoute_(nlohmann::json(targets).dump().c_str())), nullptr,
                             /*allow_exceptions=*/false);
@@ -316,6 +317,15 @@ std::optional<RouteSeen> GoCore::RouteOf(const std::vector<std::string>& targets
     RouteSeen refused;
     refused.blocked = json["blocked"].get<std::string>();
     return refused;
+  }
+  if (json.is_object() && json.contains("program") && json["program"].is_object()) {
+    RouteSeen seen;
+    for (const auto& [tag, count] : json["program"].items()) {
+      if (count.is_number_unsigned() && count.get<std::uint64_t>() > 0) {
+        seen.program.emplace_back(tag, static_cast<int>(std::min<std::uint64_t>(count.get<std::uint64_t>(), 1'000'000)));
+      }
+    }
+    return seen;
   }
   if (!json.is_object() || !json.contains("route") || !json["route"].is_object()) {
     return std::nullopt;

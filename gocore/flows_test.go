@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -64,6 +65,27 @@ func by(m *trafficcontrol.TrackerMetadata, path, rule string) *trafficcontrol.Tr
 	m.Metadata.ProcessInfo = &adapter.ConnectionOwner{ProcessPath: path}
 	m.Rule = ruled{text: rule}
 	return m
+}
+
+func TestProgramWaysCountsItsConnectionsByWay(t *testing.T) {
+	now := time.Now()
+	const telegram = `C:\Apps\Telegram Desktop\Telegram.exe`
+	open := []*trafficcontrol.TrackerMetadata{
+		by(site("", "", now, "direct"), telegram, "process_name=Telegram.exe"),
+		by(site("rutube.ru", "", now, "direct"), telegram, "domain_suffix=rutube.ru"), // in it all the same
+		by(site("x.example", "", now, "AnyTLS", "proxy"), telegram, ""),
+		by(site("y.example", "", now), telegram, ""),                           // no way picked
+		by(site("z.example", "", now, "proxy"), `C:\Apps\NotTelegram.exe`, ""), // a name's tail
+		site("ya.ru", "", now, "direct"),                                       // whose: not known
+		nil,
+	}
+	want := map[string]int{"direct": 2, "proxy": 1}
+	if got := ProgramWays("TELEGRAM.exe", open); !maps.Equal(got, want) {
+		t.Fatalf("telegram = %v, want %v", got, want)
+	}
+	if got := ProgramWays("chrome.exe", open); len(got) != 0 {
+		t.Fatalf("chrome = %v", got)
+	}
 }
 
 func TestRecentSitesNameTheProgramOnlyWhereItsRuleDecided(t *testing.T) {

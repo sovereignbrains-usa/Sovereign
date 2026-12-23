@@ -26,6 +26,7 @@ inline constexpr std::size_t kCheckCount = 10;
 struct DiagnoseInput {
   RoutingSettings routing;
   std::string host;  // Route: the address to look up (UTF-8); empty - kRouteProbes
+  std::optional<ProgramWay> program{};  // Route: a program asked about instead (its `open` is filled here)
   std::wstring userAgent;
   // Where the newest connection to one of the addresses went (the service's
   // box_route): Route and Speed ask it after their requests.

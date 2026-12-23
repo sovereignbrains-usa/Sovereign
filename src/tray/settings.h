@@ -178,6 +178,9 @@ bool UnlockSettings(TraySettings& settings);
 // An app's remembered exe path, or null; and setting one (replacing).
 const std::string* AppPath(const TraySettings& settings, const std::string& app);
 void SetAppPath(TraySettings& settings, const std::string& app, std::string path);
+// The programs typed in another case than their exe's ("telegram.exe") spelled as it is ("Telegram.exe"):
+// the core compares names letter by letter, and such a rule never worked. True: something changed.
+bool SpellPrograms(TraySettings& settings);
 
 // The apps sent around the proxy (AppsMode::Exclude) as routing rules, one a
 // program, directly - since 0.4.51 a program goes any way a rule can (through

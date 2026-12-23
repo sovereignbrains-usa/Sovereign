@@ -1309,6 +1309,22 @@ std::vector<std::string> ServiceApps(const ServiceInfo& service) {
   return apps;
 }
 
+bool IsGameOf(const ServiceInfo& service, std::string_view path) {
+  // The expression is "any case" and a piece of a path, its backslashes doubled: read as that.
+  constexpr std::string_view kAnyCase = "(?i)";
+  if (path.empty() || !service.games.starts_with(kAnyCase)) {
+    return false;
+  }
+  std::string piece;
+  for (std::size_t i = kAnyCase.size(); i < service.games.size(); ++i) {
+    if (service.games[i] == '\\' && i + 1 < service.games.size()) {
+      ++i;
+    }
+    piece += service.games[i];
+  }
+  return Lower(path).find(Lower(piece)) != std::string::npos;
+}
+
 const ServiceInfo* ServiceOfProgram(std::string_view exe) {
   std::string name = Lower(exe);
   if (!name.ends_with(".exe")) {

@@ -1,8 +1,11 @@
 #include "diagnostics.h"
 
+#include "tray_model.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <format>
 #include <set>
@@ -55,6 +58,12 @@ const char* ActionText(RouteRule::Action action) {
          : action == RouteRule::Action::Proxy ? "через VPN"
          : action == RouteRule::Action::Warp  ? "через WARP"
                                               : "блокировать";
+}
+
+std::string_view Plural(int n, std::string_view one, std::string_view few, std::string_view many) {
+  const int tens = n % 100;
+  const int last = n % 10;
+  return tens > 10 && tens < 20 ? many : last == 1 ? one : last > 1 && last < 5 ? few : many;
 }
 
 // The Russian sites' way in force: through WARP while it's off is none (routing.h).
@@ -270,7 +279,14 @@ std::optional<RouteWay> ParseRouteAnswer(std::string_view json) {
                .chain = {},
                .rule = text("rule"),
                .blocked = text("blocked")};
-  if (way.outbound.empty() && way.blocked.empty()) {
+  if (const auto program = answer.find("program"); program != answer.end() && program->is_object()) {
+    for (const auto& [tag, count] : program->items()) {
+      if (count.is_number_integer() && count.get<std::int64_t>() > 0) {
+        way.program.emplace_back(tag, static_cast<int>(std::min<std::int64_t>(count.get<std::int64_t>(), 1'000'000)));
+      }
+    }
+  }
+  if (way.outbound.empty() && way.blocked.empty() && way.program.empty()) {
     return std::nullopt;
   }
   if (const auto chain = answer.find("chain"); chain != answer.end() && chain->is_array()) {
@@ -495,6 +511,38 @@ std::string WhyThisWay(const SiteWay& site, const RoutingSettings& routing) {
   return "Сработало правило ядра: " + way.rule + ".";
 }
 
+// What a program has open now, its own way (`own`) first: "Сейчас у неё 14 соединений: 12 напрямую, 2 через
+// VPN, к адресам со своим путём." Empty: nothing seen.
+std::string OpenNow(const std::vector<std::pair<std::string, int>>& open, RouteRule::Action own) {
+  std::array<int, 3> by{};  // directly, through the VPN, through WARP
+  static constexpr std::array<std::string_view, 3> kWays = {"напрямую", "через VPN", "через WARP"};
+  const std::size_t first = own == RouteRule::Action::Direct ? 0 : own == RouteRule::Action::Warp ? 2 : 1;
+  int all = 0;
+  for (const auto& [tag, count] : open) {
+    const FlowWay way = FlowWayOf(tag);
+    if (way != FlowWay::None && count > 0) {
+      by.at(way == FlowWay::Direct ? 0 : way == FlowWay::Vpn ? 1 : 2) += count;
+      all += count;
+    }
+  }
+  if (all == 0) {
+    return {};
+  }
+  std::string ways;
+  int several = 0;
+  for (std::size_t n = 0; n < by.size(); ++n) {
+    const std::size_t i = n == 0 ? first : n <= first ? n - 1 : n;
+    if (by.at(i) > 0) {
+      ways += (ways.empty() ? "" : ", ") + (by.at(i) == all ? std::string() : std::format("{} ", by.at(i))) +
+              std::string(kWays.at(i));
+      ++several;
+    }
+  }
+  return std::format("Сейчас у неё {} {}{}{}{}.", all, Plural(all, "соединение", "соединения", "соединений"),
+                     several > 1 ? ": " : all > 1 ? ", все " : ", ", ways,
+                     several > 1 ? ", к адресам со своим путём" : "");
+}
+
 }  // namespace
 
 std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing) {
@@ -512,6 +560,177 @@ std::string HostIn(std::string_view typed) {
     typed.remove_prefix(scheme + 3);
   }
   return Lower(typed.substr(0, typed.find_first_of("/:?# ")));
+}
+
+std::string ProgramIn(std::string_view typed, const RoutingSettings& routing, std::span<const std::string> known) {
+  typed = Trim(typed);
+  if (typed.size() > 1 && typed.front() == '"' && typed.back() == '"') {  // the Explorer's "Copy as path"
+    typed = Trim(typed.substr(1, typed.size() - 2));
+  }
+  if (typed.find("://") != std::string_view::npos) {
+    return {};
+  }
+  const bool path = typed.find('\\') != std::string_view::npos ||
+                    (typed.size() > 2 && typed[1] == ':' && typed[2] == '/');
+  if (path) {
+    typed.remove_prefix(typed.find_last_of("\\/") + 1);
+  }
+  std::string name(typed);
+  const auto program = [](const std::string& n) { return ProgramRule(n, RouteRule::Action::Direct).has_value(); };
+  const bool exe = program(name);
+  if (!exe) {
+    if (path || name.empty() || name.find('.') != std::string::npos) {
+      return {};
+    }
+    name += ".exe";  // "telegram": a program only if there's one of that name
+    if (!program(name)) {
+      return {};
+    }
+  }
+  const std::string wanted = Lower(name);
+  std::string found;
+  const auto look = [&](std::span<const std::string> names) {
+    if (const auto it = std::find_if(names.begin(), names.end(), [&](const std::string& n) { return Lower(n) == wanted; });
+        found.empty() && it != names.end()) {
+      found = *it;
+    }
+  };
+  for (const RouteRule& rule : routing.rules) {
+    look(rule.processes);
+  }
+  look(routing.apps);
+  look(known);
+  for (const ServiceRoute& route : routing.services) {
+    if (const ServiceInfo* service = FindService(route.id)) {
+      look(ServiceApps(*service));
+    }
+  }
+  return !found.empty() ? found : exe ? name : std::string();
+}
+
+CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routing, bool up, bool held) {
+  using Action = RouteRule::Action;
+  CheckResult r;
+  r.site = program.name;
+  r.program = true;
+  r.exe = program.path;
+  r.status = CheckResult::Status::Ok;
+  r.siteEnd = SiteEnd::Went;
+  const std::string name = Lower(program.name);
+  const auto among = [&](std::span<const std::string> names) {
+    return std::any_of(names.begin(), names.end(), [&](const std::string& n) { return Lower(n) == name; });
+  };
+  const auto own = [&](bool block) {
+    return std::find_if(routing.rules.begin(), routing.rules.end(), [&](const RouteRule& rule) {
+      return (rule.action == Action::Block) == block && among(rule.processes);
+    });
+  };
+  const auto byRule = [](const RouteRule& rule) {
+    return rule.name.empty() ? std::string("По твоему правилу") : "По твоему правилу «" + rule.name + "»";
+  };
+  const auto none = routing.rules.end();
+  const bool warp = WarpReady(routing);
+  const bool onlyApps = routing.appsMode == AppsMode::Include && !routing.apps.empty();
+  const bool smart = routing.finalDirect && routing.smart && !onlyApps;
+
+  // What's left when nothing names it.
+  Action way = routing.finalDirect || onlyApps ? Action::Direct : Action::Proxy;
+  const std::string rest = onlyApps ? "Через VPN идут только программы из списка, её там нет."
+                           : smart  ? "Своего правила у неё нет: что открывается напрямую, идёт напрямую, остальное — "
+                                     "через VPN."
+                                   : "Своего правила у неё нет: идёт, как всё остальное.";
+  std::string why;
+  if (const auto rule = own(true); rule != none) {
+    way = Action::Block;
+    why = byRule(*rule) + ": в сеть она не выйдет совсем, и в домашнюю тоже.";
+  } else if (among(routing.apps)) {
+    way = onlyApps ? Action::Proxy : Action::Direct;
+    why = onlyApps ? "Она в списке программ, которые идут через VPN." : "Она в списке программ, которые идут мимо VPN.";
+  } else if (const auto other = own(false); other != none) {
+    if (other->action != Action::Warp || warp) {
+      way = other->action;
+      why = byRule(*other) + ".";
+    } else {
+      why = byRule(*other) + " она ждёт WARP, а он выключен. Пока идёт, как всё остальное.";
+    }
+  } else {
+    // A service sent its own way takes its programs along, and its games by where they lie.
+    const ServiceInfo* of = nullptr;
+    const ServiceRoute* chosen = nullptr;
+    bool game = false;
+    for (const ServiceRoute& route : routing.services) {
+      const ServiceInfo* service = FindService(route.id);
+      if (service == nullptr || of != nullptr) {
+        continue;
+      }
+      const bool app = among(ServiceApps(*service));
+      if (app || IsGameOf(*service, program.path)) {
+        of = service;
+        chosen = &route;
+        game = !app;
+      }
+    }
+    if (of == nullptr) {
+      for (const std::string_view id : SmartViaVpnServices(routing)) {
+        if (const ServiceInfo* service = FindService(id); of == nullptr && service != nullptr && among(ServiceApps(*service))) {
+          of = service;
+        }
+      }
+    }
+    if (of == nullptr) {
+      why = rest;
+      if (!program.running) {
+        why += " Среди запущенных её нет — проверь имя.";
+      }
+    } else {
+      const std::string part = std::string(game ? "Это игра из «" : "Она часть «") + std::string(of->name) + "»";
+      if (chosen == nullptr) {
+        way = Action::Proxy;
+        why = part + ": в режиме «В обход блокировок» он идёт через VPN.";
+      } else if (chosen->way == ServiceRoute::Way::Warp && !warp) {
+        why = part + ", а он ждёт выключенный WARP. Пока идёт, как всё остальное.";
+      } else if (chosen->way == ServiceRoute::Way::Block) {
+        way = Action::Block;
+        why = part + ", а он у тебя закрыт.";
+      } else {
+        way = chosen->way == ServiceRoute::Way::Warp     ? Action::Warp
+              : chosen->way == ServiceRoute::Way::Direct ? Action::Direct
+                                                         : Action::Proxy;
+        why = chosen->way == ServiceRoute::Way::Country
+                  ? part + ", а ему ты выбрал путь через " + CountryNameVia(chosen->country) + "."
+                  : part + ", а этот путь ему выбрал ты.";
+      }
+    }
+  }
+
+  r.siteWay = static_cast<int>(way);
+  if (way == Action::Block) {
+    r.siteEnd = SiteEnd::Blocked;
+    r.status = CheckResult::Status::Warn;
+    r.summary = program.name + " закрыта «Блоком»";
+    r.detail = why;
+    return r;
+  }
+  if (!up) {
+    r.status = CheckResult::Status::Warn;
+    if (held) {
+      r.siteEnd = SiteEnd::Held;
+      r.siteWay = -1;
+      r.summary = program.name + " не выйдет в сеть";
+      r.detail = "VPN не отвечает, а Kill switch ничего не пускает мимо него.";
+    } else {
+      r.siteWay = static_cast<int>(Action::Direct);
+      r.summary = program.name + " пока идёт напрямую";
+      r.detail = "VPN ещё не подключился: маршруты пока не действуют.";
+    }
+    return r;
+  }
+  r.summary = program.name + " пойдёт " + ActionText(way);
+  r.detail = why;
+  if (const std::string now = OpenNow(program.open, way); !now.empty()) {
+    r.detail += " " + now;
+  }
+  return r;
 }
 
 CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held) {
@@ -536,7 +755,7 @@ CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool 
       (filter.empty() && rule && rule->action == RouteRule::Action::Block)) {
     r.siteEnd = SiteEnd::Blocked;
     r.siteWay = static_cast<int>(RouteRule::Action::Block);
-    r.summary = site.host + " закрыт твоим «Блоком»";
+    r.summary = site.host + " закрыт «Блоком»";
     r.detail = rule && !rule->russia ? std::format("По твоему правилу «{}».", rule->entry)
                                      : std::string("«Российские сайты» стоят на «Блок».");
     return r;

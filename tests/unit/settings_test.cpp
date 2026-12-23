@@ -453,6 +453,25 @@ void TestSealed(const fs::path& data) {
   fs::remove_all(data, ec);
 }
 
+// A program typed in another case never matched its rule: the core compares names letter for letter.
+void TestSpelling() {
+  TraySettings s;
+  s.routing.rules.push_back({.processes = {"telegram.exe"}});
+  s.routing.rules.push_back({.processes = {"chrome.exe", "Chrome.exe", "nowhere.exe"}});
+  s.apps = {"telegram.exe"};
+  CHECK(!SpellPrograms(s));  // not found yet
+  SetAppPath(s, "telegram.exe", R"(C:\Apps\Telegram Desktop\Telegram.exe)");
+  SetAppPath(s, "chrome.exe", R"(C:\Chrome\Chrome.exe)");
+  SetAppPath(s, "steam.exe", R"(C:\Steam\steam.exe)");
+  CHECK(SpellPrograms(s));
+  CHECK(s.routing.rules[0].processes == std::vector<std::string>({"Telegram.exe"}));
+  CHECK(s.routing.rules[1].processes == std::vector<std::string>({"Chrome.exe", "nowhere.exe"}));  // not twice
+  CHECK(s.apps == std::vector<std::string>({"Telegram.exe"}));
+  CHECK(AppPath(s, "Telegram.exe") != nullptr && AppPath(s, "telegram.exe") == nullptr);
+  CHECK(AppPath(s, "steam.exe") != nullptr);
+  CHECK(!SpellPrograms(s));
+}
+
 }  // namespace
 
 // `--migrate <dir>`: LoadSettings on a copy of a real %LOCALAPPDATA% (<dir>
@@ -493,6 +512,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestRelay(data);
     TestFiles(data);
     TestSealed(data);
+    TestSpelling();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

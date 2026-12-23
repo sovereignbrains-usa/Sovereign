@@ -272,6 +272,51 @@ void SetAppPath(TraySettings& settings, const std::string& app, std::string path
   }
 }
 
+bool SpellPrograms(TraySettings& settings) {
+  const auto wide = [](std::string_view utf8) {
+    std::wstring out(utf8.size(), L'\0');
+    out.resize(static_cast<std::size_t>(std::max(
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), static_cast<int>(out.size())),
+        0)));
+    return out;
+  };
+  std::vector<std::pair<std::string, std::string>> spelled;  // as typed, as it is
+  for (const auto& [name, path] : settings.appPaths) {
+    std::string exe = path.substr(path.find_last_of("\\/") + 1);
+    if (exe != name && CompareStringOrdinal(wide(exe).c_str(), -1, wide(name).c_str(), -1, TRUE) == CSTR_EQUAL) {
+      spelled.emplace_back(name, std::move(exe));
+    }
+  }
+  if (spelled.empty()) {
+    return false;
+  }
+  const auto fix = [&](std::vector<std::string>& names) {
+    for (const auto& [typed, exe] : spelled) {
+      const auto at = std::find(names.begin(), names.end(), typed);
+      if (at == names.end()) {
+        continue;
+      }
+      if (std::find(names.begin(), names.end(), exe) != names.end()) {
+        names.erase(at);
+      } else {
+        *at = exe;
+      }
+    }
+  };
+  fix(settings.apps);
+  for (RouteRule& rule : settings.routing.rules) {
+    fix(rule.processes);
+  }
+  for (const auto& [typed, exe] : spelled) {
+    const auto old = std::find_if(settings.appPaths.begin(), settings.appPaths.end(),
+                                  [&](const auto& entry) { return entry.first == typed; });
+    std::string path = std::move(old->second);
+    settings.appPaths.erase(old);
+    SetAppPath(settings, exe, std::move(path));
+  }
+  return true;
+}
+
 namespace {
 
 // A config.json in the folder itself - a tray's one configuration from

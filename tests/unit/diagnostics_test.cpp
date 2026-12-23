@@ -5,6 +5,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -85,7 +86,7 @@ void TestDnsLeak() {
   CHECK(ParseDnsLeak("not json").empty());
 }
 
-// "Куда пойдёт сайт?": how the way of the one asked about ended, and why, in the user's words.
+// "Куда пойдёт сайт или программа?": how the way of the one asked about ended, and why, in the user's words.
 void TestSite() {
   CHECK(HostIn(" https://YouTube.com/watch?v=1 ") == "youtube.com");
   CHECK(HostIn("ya.ru:443") == "ya.ru");
@@ -134,7 +135,7 @@ void TestSite() {
                                                          .outbound = "block", .type = "block", .chain = {}, .rule = {}, .blocked = {}})}) {
     r = JudgeSite(site("casino.com", way, "", false), routing, true, true);
     CHECK(r.siteEnd == SiteEnd::Blocked && r.siteWay == static_cast<int>(RouteRule::Action::Block));
-    CHECK(r.summary == "casino.com закрыт твоим «Блоком»");
+    CHECK(r.summary == "casino.com закрыт «Блоком»");
   }
   // A filter's list, whichever rule the site has besides; the malware's says where it's turned off.
   r = JudgeSite(site("doubleclick.net", std::nullopt, "ads", false), routing, true, true);
@@ -148,6 +149,86 @@ void TestSite() {
   // No such name; a name with an address and nothing seen going there.
   CHECK(JudgeSite(site("exmple.con", std::nullopt, "", false), routing, true, true).siteEnd == SiteEnd::NoName);
   CHECK(JudgeSite(site("example.com", std::nullopt), routing, true, true).siteEnd == SiteEnd::Silent);
+}
+
+// The same question of a program: which of the typed is one, and the way it takes - by its rules, not a try.
+void TestProgram() {
+  RoutingSettings routing;
+  routing.rules.push_back(*ParseRule("Telegram.exe", RouteRule::Action::Direct));
+  const std::vector<std::string> known = {"chrome.exe", "dota2.exe"};
+  CHECK(ProgramIn(" telegram.EXE ", routing, known) == "Telegram.exe");  // spelled as its rule spells it
+  CHECK(ProgramIn("Telegram", routing, known) == "Telegram.exe");        // a bare name, where there's one so called
+  const std::string copied = "\"C:\\Games\\Dota 2\\DOTA2.exe\"";  // the Explorer's "Copy as path"
+  CHECK(ProgramIn(copied, routing, known) == "dota2.exe");
+  CHECK(ProgramIn("C:/Games/other.exe", routing, known) == "other.exe");
+  CHECK(ProgramIn("nobody.exe", routing, known) == "nobody.exe");
+  for (const char* site : {"nobody", "youtube.com", "https://example.com/setup.exe", "ya.ru", "", "\"", "C:\\", "C:\\Games"}) {
+    CHECK(ProgramIn(site, routing, known).empty());
+  }
+
+  const auto judged = [&](const char* name, std::vector<std::pair<std::string, int>> open = {}, const char* path = "",
+                          bool up = true, bool held = true) {
+    return JudgeProgram({.name = name, .path = path, .running = true, .open = std::move(open)}, routing, up, held);
+  };
+  const auto way = [](RouteRule::Action a) { return static_cast<int>(a); };
+
+  CheckResult r = judged("Telegram.exe", {{"direct", 2}, {"proxy", 12}});
+  CHECK(r.program && r.site == "Telegram.exe" && r.status == CheckResult::Status::Ok && r.siteEnd == SiteEnd::Went);
+  CHECK(r.siteWay == way(RouteRule::Action::Direct) && r.summary == "Telegram.exe пойдёт напрямую");
+  CHECK(r.detail == "По твоему правилу. Сейчас у неё 14 соединений: 2 напрямую, 12 через VPN, к адресам со своим путём.");
+  CHECK(judged("Telegram.exe", {{"direct", 1}}).detail == "По твоему правилу. Сейчас у неё 1 соединение, напрямую.");
+  CHECK(judged("Telegram.exe", {{"direct", 3}}).detail == "По твоему правилу. Сейчас у неё 3 соединения, все напрямую.");
+  routing.rules.front().name = "Мессенджер";
+  CHECK(judged("Telegram.exe").detail == "По твоему правилу «Мессенджер».");
+
+  // Nothing names it: as everything else; one that isn't running may be mistyped.
+  r = judged("chrome.exe");
+  CHECK(r.siteWay == way(RouteRule::Action::Proxy) && r.detail == "Своего правила у неё нет: идёт, как всё остальное.");
+  r = judged("chrome.exe", {{"direct", 1}, {"proxy", 4}});  // its own way first
+  CHECK(r.detail.ends_with("Сейчас у неё 5 соединений: 4 через VPN, 1 напрямую, к адресам со своим путём."));
+  r = JudgeProgram({.name = "crome.exe", .path = {}, .running = false, .open = {}}, routing, true, true);
+  CHECK(r.detail.ends_with("Среди запущенных её нет — проверь имя."));
+
+  // Blocked, whatever else says of it; its site rules don't count then.
+  routing.rules.push_back(*ParseRule("chrome.exe", RouteRule::Action::Block));
+  routing.rules.push_back(*ParseRule("chrome.exe", RouteRule::Action::Proxy));
+  r = judged("chrome.exe");
+  CHECK(r.siteEnd == SiteEnd::Blocked && r.siteWay == way(RouteRule::Action::Block));
+  CHECK(r.summary == "chrome.exe закрыта «Блоком»" && r.status == CheckResult::Status::Warn);
+
+  // For WARP, which is off: said, and on the way of the rest meanwhile.
+  routing.rules.push_back(*ParseRule("dota2.exe", RouteRule::Action::Warp));
+  r = judged("dota2.exe");
+  CHECK(r.siteWay == way(RouteRule::Action::Proxy) && r.detail.find("ждёт WARP, а он выключен") != std::string::npos);
+  routing.warp = true;
+  routing.warpAccount = WarpAccount{};
+  CHECK(judged("dota2.exe").siteWay == way(RouteRule::Action::Warp));
+
+  // A service's own program and a game by where it lies, by the service's way; its own rule comes first.
+  routing.services.push_back({.id = "steam", .way = ServiceRoute::Way::Direct, .country = {}});
+  r = judged("steam.exe");
+  CHECK(r.siteWay == way(RouteRule::Action::Direct) && r.detail == "Она часть «Steam», а этот путь ему выбрал ты.");
+  constexpr const char* kGame = R"(D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe)";
+  r = judged("portal2.exe", {}, kGame);
+  CHECK(r.siteWay == way(RouteRule::Action::Direct) && r.exe == kGame && r.detail.starts_with("Это игра из «Steam»"));
+  CHECK(judged("dota2.exe", {}, kGame).siteWay == way(RouteRule::Action::Warp));
+
+  // The VPN down: held by the kill switch, or straight out until it's up.
+  r = judged("chatgpt.exe", {}, "", false, true);
+  CHECK(r.siteEnd == SiteEnd::Held && r.siteWay == -1);
+  r = judged("chatgpt.exe", {}, "", false, false);
+  CHECK(r.siteWay == way(RouteRule::Action::Direct) && r.status == CheckResult::Status::Warn);
+
+  // Only the listed programs through the VPN.
+  routing.rules.clear();
+  routing.appsMode = AppsMode::Include;
+  routing.apps = {"chrome.exe"};
+  CHECK(judged("Chrome.exe").siteWay == way(RouteRule::Action::Proxy));
+  CHECK(judged("other.exe").siteWay == way(RouteRule::Action::Direct));
+
+  const auto seen = ParseRouteAnswer(R"({"cmd":"box_route","program":{"direct":2,"proxy":12,"bad":"x"}})");
+  const std::vector<std::pair<std::string, int>> open = {{"direct", 2}, {"proxy", 12}};
+  CHECK(seen && seen->outbound.empty() && seen->program == open);
 }
 
 void TestRoutes() {
@@ -308,6 +389,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestDnsLeak();
     TestRoutes();
     TestSite();
+    TestProgram();
     TestRules();
     TestExposure();
   } catch (const std::exception& e) {

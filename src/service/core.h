@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sovereign::service {
@@ -88,6 +89,9 @@ struct RouteSeen {
   std::vector<std::string> chain;
   std::string rule;
   std::string blocked{};  // the block category that refused the name instead ("ads"): no way then
+  // A program was asked about ("Telegram.exe"): its open connections by the outbound their rule picked;
+  // the rest is empty then.
+  std::vector<std::pair<std::string, int>> program{};
 };
 
 // What the engine's smart outbound decided itself (gocore/smart.go): a site

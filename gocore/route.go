@@ -134,7 +134,9 @@ func shortened(text string, limit int) string {
 // {"route":{"outbound","type","chain","rule"}}, or {} if none is kept or
 // nothing runs. A name the block lists refused, with no connection since:
 // {"blocked":"ads"} (or "trackers", "cookies", "malware", "russia" - whose
-// list it was). Freed with box_free.
+// list it was). For a program ("Telegram.exe" alone: no address ends so), its
+// open connections by way: {"program":{"direct":2,"proxy":12}}. Freed with
+// box_free.
 //
 //export box_route
 func box_route(targets *C.char) (reply *C.char) {
@@ -147,6 +149,14 @@ func box_route(targets *C.char) (reply *C.char) {
 	defer boxMu.Unlock()
 	if boxTraffic == nil {
 		return C.CString(`{}`)
+	}
+	if len(list) == 1 && strings.HasSuffix(strings.ToLower(list[0]), ".exe") {
+		ways := ProgramWays(list[0], boxTraffic.Connections())
+		out, err := json.Marshal(map[string]any{"program": ways})
+		if err != nil || len(ways) == 0 {
+			return C.CString(`{}`)
+		}
+		return C.CString(string(out))
 	}
 	seen := RouteOf(list, boxTraffic.Connections(), boxTraffic.ClosedConnections())
 	var since time.Time

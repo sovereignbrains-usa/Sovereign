@@ -322,6 +322,9 @@ ExposureFacts CollectExposure() {
   return facts;
 }
 
+// What the route check asks about: the address typed, or the program.
+std::string RouteAsked(const DiagnoseInput& input) { return input.program ? input.program->name : HostIn(input.host); }
+
 struct Run {
   const DiagnoseInput& input;
   std::stop_token stop;
@@ -845,7 +848,7 @@ struct Run {
   // The address typed - or, with none, a Russian, a European and an American
   // site at once (kRouteProbes), judged against where each should go.
   CheckResult Route() const {
-    const std::string host = HostIn(input.host);
+    const std::string host = RouteAsked(input);
     if (!input.on) {
       // Nothing to ask the core: everything goes directly, as without the client.
       CheckResult r;
@@ -855,7 +858,16 @@ struct Run {
       r.site = host;  // it can still be sent a way of its own under the result
       r.siteWay = host.empty() ? -1 : static_cast<int>(RouteRule::Action::Direct);
       r.siteEnd = host.empty() ? SiteEnd::None : SiteEnd::Went;
+      r.program = input.program.has_value();
+      r.exe = input.program ? input.program->path : std::string();
       return r;
+    }
+    if (input.program) {  // no address to try: the rules say, and what it has open now
+      ProgramWay program = *input.program;
+      if (const auto seen = input.routeOf ? input.routeOf({program.name}) : std::nullopt) {
+        program.open = seen->program;
+      }
+      return JudgeProgram(program, input.routing, input.up, input.held);
     }
     if (host.empty()) {
       std::vector<SiteWay> sites;
@@ -884,10 +896,12 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
                                .fix = CheckFix::None,
                                .speedDown = {},
                                .speedUp = {},
-                               .site = id == CheckId::Route ? HostIn(input.host) : std::string(),
+                               .site = id == CheckId::Route ? RouteAsked(input) : std::string(),
                                .siteWay = -1,
                                .siteEnd = SiteEnd::Silent,
-                               .siteFilter = {}});
+                               .siteFilter = {},
+                               .program = id == CheckId::Route && input.program.has_value(),
+                               .exe = id == CheckId::Route && input.program ? input.program->path : std::string()});
     }
     return;
   }
@@ -903,10 +917,12 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
                              .fix = CheckFix::None,
                              .speedDown = {},
                              .speedUp = {},
-                             .site = id == CheckId::Route ? HostIn(input.host) : std::string(),
+                             .site = id == CheckId::Route ? RouteAsked(input) : std::string(),
                              .siteWay = -1,
                              .siteEnd = SiteEnd::None,
-                             .siteFilter = {}});
+                             .siteFilter = {},
+                             .program = id == CheckId::Route && input.program.has_value(),
+                             .exe = id == CheckId::Route && input.program ? input.program->path : std::string()});
     run.live = [&progress, id](const CheckResult& partial) { progress(id, partial); };
     if (id == CheckId::Exit || id == CheckId::RussiaDirect || id == CheckId::WebRtc || id == CheckId::Ipv6) {
       run.RefreshVpn();  // the ones that compare with the VPN's exit: its address as it is now

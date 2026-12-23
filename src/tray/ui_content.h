@@ -352,12 +352,14 @@ struct UiCheck {
   enum class End : std::uint8_t { None, Went, Blocked, Filter, NoName, Held, Silent };
   End end = End::None;
   bool canPass = true;  // a way may be picked for it with a click (not what the malware lists closed)
+  bool program = false;  // `site` is a program ("Telegram.exe"), not an address
+  std::wstring icon{};   // its exe's path, for its icon; empty: not known
 };
 
 // UiContent::checks, always all four (main.cpp ContentFrom), by place.
 inline constexpr std::size_t kCheckExit = 0;      // what the internet sees: the overview
 inline constexpr std::size_t kCheckLeaks = 1;     // DNS, WebRTC, IPv6 as one: the overview
-inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт?": over the settings' road
+inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт или программа?": over the settings' road
 inline constexpr std::size_t kCheckExposure = 3;  // seen in the network: the settings
 
 // The date a calendar on a question's card holds (UiQuestion::calendar).
@@ -654,6 +656,7 @@ enum class UiCommand : std::uint8_t {
   BoardAdd,           // index: a bucket (UiChip::bucket); anchor: what can go there - a site typed across it
   BoardSiteText,      // index: the bucket; text: sites (or subnets) typed
   ChipMenu,           // index: into the board; anchor: where it goes instead, or away
+  ChipTo,             // index: into the board; text: the chip's; sub: the bucket it's dragged to
   ChipRuleText,       // index: into the board (a rule's chip); text: its sites and programs typed anew
   ChipRuleName,       // index: into the board (a rule's chip); text: its name typed (empty: none)
   // The checks':

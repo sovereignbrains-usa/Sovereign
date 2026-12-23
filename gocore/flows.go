@@ -32,11 +32,53 @@ const (
 // "" where a site's rule, a list or the route's final decided - whose
 // connection it was says nothing about its way then.
 func ruledProgram(m *trafficcontrol.TrackerMetadata) string {
-	if m.Rule == nil || m.Metadata.ProcessInfo == nil || !strings.HasPrefix(m.Rule.String(), "process_") {
+	if m.Rule == nil || !strings.HasPrefix(m.Rule.String(), "process_") {
+		return ""
+	}
+	return programFile(m)
+}
+
+// programFile is the file name of the program that opened the connection; "" where
+// it wasn't looked up (the core does only for a rule that needs it).
+func programFile(m *trafficcontrol.TrackerMetadata) string {
+	if m.Metadata.ProcessInfo == nil {
 		return ""
 	}
 	path := m.Metadata.ProcessInfo.ProcessPath
 	return path[strings.LastIndexAny(path, `\/`)+1:]
+}
+
+// wayTag is the outbound a connection's rule picked: the last of the chain
+// (sing-box keeps it from the server back to the rule's outbound), the smart
+// one resolved to the way it took - "direct" or the proxy, not "sov-smart". ""
+// with no chain.
+func wayTag(m *trafficcontrol.TrackerMetadata) string {
+	tag := ""
+	if n := len(m.Chain); n > 0 {
+		tag = m.Chain[n-1]
+	}
+	if way, ok := smartWay(tag, &m.Metadata); ok {
+		tag = way.Tag()
+	}
+	return tag
+}
+
+// ProgramWays counts the connections of a program ("Telegram.exe", in any case)
+// by the outbound their rule picked: the routes check's evidence for one, which
+// has no address to try.
+func ProgramWays(exe string, connections ...[]*trafficcontrol.TrackerMetadata) map[string]int {
+	ways := map[string]int{}
+	for _, list := range connections {
+		for _, m := range list {
+			if m == nil || !strings.EqualFold(programFile(m), exe) {
+				continue
+			}
+			if tag := wayTag(m); tag != "" {
+				ways[tag]++
+			}
+		}
+	}
+	return ways
 }
 
 // RecentSites lists the names connections went to since `since`, newest
@@ -67,13 +109,7 @@ func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.Tr
 			if host == "" {
 				continue
 			}
-			tag := ""
-			if n := len(m.Chain); n > 0 {
-				tag = m.Chain[n-1]
-			}
-			if way, ok := smartWay(tag, &m.Metadata); ok {
-				tag = way.Tag()
-			}
+			tag := wayTag(m)
 			if tag == "" {
 				continue
 			}
@@ -97,20 +133,13 @@ func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.Tr
 	return sites
 }
 
-// FlowTotals sums connections by the outbound their rule picked: the last of
-// the chain (sing-box keeps it from the server back to the rule's outbound).
-// A connection with no chain counts under "".
+// FlowTotals sums connections by the outbound their rule picked (wayTag). A
+// connection with no chain counts under "".
 func FlowTotals(connections ...[]*trafficcontrol.TrackerMetadata) map[string][2]int64 {
 	flows := map[string][2]int64{}
 	for _, list := range connections {
 		for _, m := range list {
-			tag := ""
-			if n := len(m.Chain); n > 0 {
-				tag = m.Chain[n-1]
-			}
-			if way, ok := smartWay(tag, &m.Metadata); ok {
-				tag = way.Tag() // "direct" or the proxy, not "sov-smart"
-			}
+			tag := wayTag(m)
 			f := flows[tag]
 			if m.Upload != nil {
 				f[0] += m.Upload.Load()

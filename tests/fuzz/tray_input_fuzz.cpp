@@ -139,6 +139,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     RoutingSettings{}, true, false);
   }
   (void)ClientRuleFor(text, RoutingSettings{});
+  if (const std::string program = ProgramIn(text, RoutingSettings{}, {}); !program.empty()) {
+    (void)JudgeProgram({.name = program, .path = std::string(text), .running = false, .open = {}}, RoutingSettings{}, true, false);
+  }
 
   // The routing over a config from a subscription, its rules taken, a rule
   // typed, tray.json's routing: a JSON object stays one.

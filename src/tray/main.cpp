@@ -361,7 +361,7 @@ struct View {
   std::array<sovereign::tray::CheckResult, sovereign::tray::kCheckCount> checks{};
   bool checksRunning = false;
   bool speedRunning = false;  // the speed test: a run of its own, not held by the other checks
-  std::uint64_t routeRun = 0;  // which "Куда пойдёт сайт?" is the last asked: an older one's answer is dropped
+  std::uint64_t routeRun = 0;  // which site or program is the last asked about: an older one's answer is dropped
   bool routeOn = false;        // the connection wanted when it was: the answer is of that alone
   std::int64_t protectionChecked = 0;  // unix seconds the protection's run (Exit among it) ended; 0: none yet
   // The configurations (profiles.h), in the settings' order.
@@ -1739,6 +1739,8 @@ class Worker {
         }
         if (!change.path.empty() && rule->processes.size() == 1) {  // a program picked: its icon
           sovereign::tray::SetAppPath(settings_, rule->processes.front(), change.path);
+        } else if (!rule->processes.empty()) {
+          lastPathLookup_.reset();  // typed: its exe is looked for in this very round, for its spelling
         }
         rule->pass = change.what == RoutingChange::What::PassNames;  // shown under the block (routing.h)
         sovereign::tray::AddRule(r.rules, *rule);  // already elsewhere: moved here
@@ -1782,6 +1784,7 @@ class Worker {
         if (change.index >= 0) {
           // False: nothing understood - the rule stays as it was.
           static_cast<void>(sovereign::tray::EditRule(r.rules, static_cast<std::size_t>(change.index), change.text));
+          lastPathLookup_.reset();  // a program typed: AddRule
         }
         break;
       case RoutingChange::What::AddToRule:
@@ -3822,13 +3825,22 @@ class Worker {
   }
 
   // Listed apps whose exe hasn't been seen: looked for among the running
-  // processes now and then, so their icons show once they've run.
+  // processes now and then, so their icons show once they've run - and their
+  // names are the exe's own, letter by letter, as the core compares them.
   void FindAppPaths() {
     const auto now = TrayModel::Clock::now();
     if (lastPathLookup_ && now - *lastPathLookup_ < kAppPathLookup) {
       return;
     }
     lastPathLookup_ = now;
+    const bool found = SeeAppPaths();
+    if (sovereign::tray::SpellPrograms(settings_) || found) {
+      Save();
+    }
+  }
+
+  // FindAppPaths' look among the processes. True: some were there.
+  bool SeeAppPaths() {
     std::vector<std::wstring> missing;
     for (const std::string& app : Programs()) {
       if (sovereign::tray::AppPath(settings_, app) == nullptr) {
@@ -3836,11 +3848,11 @@ class Worker {
       }
     }
     if (missing.empty()) {
-      return;
+      return false;
     }
     const wil::unique_handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snapshot || snapshot.get() == INVALID_HANDLE_VALUE) {
-      return;
+      return false;
     }
     bool found = false;
     PROCESSENTRY32W entry{};
@@ -3861,9 +3873,7 @@ class Worker {
         found = true;
       }
     }
-    if (found) {
-      Save();
-    }
+    return found;
   }
 
   void Publish() {
@@ -5055,7 +5065,7 @@ std::wstring Capitalized(std::wstring text) {
 // seconds, the speed test half a minute. One at a time.
 std::optional<std::jthread> g_checks;
 std::optional<std::jthread> g_speed;  // the speed test's run (StartChecks with Speed alone)
-// "Куда пойдёт сайт?" runs, each beside all others: a new question never waits for the last one's site.
+// "Куда пойдёт сайт или программа?" runs, each beside all others: a new question never waits for the last one's.
 struct RouteAsked {
   std::shared_ptr<std::atomic<bool>> done;
   std::jthread run;
@@ -5093,13 +5103,33 @@ void ForgetProtectionResults(Shared& shared) {
   }
 }
 
-// "Куда пойдёт сайт?" (23.12.2026: the dot on the settings' road goes with it): the last question's
-// answer alone is kept, and it's asked whatever else is checked meanwhile.
+bool SameName(const std::string& a, const std::string& b);
+std::wstring ProcessExePath(DWORD pid);
+
+// Every process running: its exe's name and its id.
+std::vector<std::pair<std::string, DWORD>> RunningProcesses() {
+  std::vector<std::pair<std::string, DWORD>> running;
+  const wil::unique_handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+  if (!snapshot || snapshot.get() == INVALID_HANDLE_VALUE) {
+    return running;
+  }
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof entry;
+  for (BOOL more = Process32FirstW(snapshot.get(), &entry); more; more = Process32NextW(snapshot.get(), &entry)) {
+    running.emplace_back(Narrow(entry.szExeFile), entry.th32ProcessID);
+  }
+  return running;
+}
+
+// "Куда пойдёт сайт или программа?" (23.12.2026: the dot on the settings' road goes with it): the last
+// question's answer alone is kept, and it's asked whatever else is checked meanwhile.
 void AskWhereSiteGoes(const std::string& typed) {
   using sovereign::tray::CheckId;
-  const std::string host = sovereign::tray::HostIn(typed);
-  if (host.empty()) {
-    return;
+  const auto running = RunningProcesses();
+  std::vector<std::string> names;
+  names.reserve(running.size());
+  for (const auto& [name, pid] : running) {
+    names.push_back(name);
   }
   std::erase_if(g_routeAsked, [](const RouteAsked& r) { return r.done->load(); });
   auto& shared = State();
@@ -5108,18 +5138,39 @@ void AskWhereSiteGoes(const std::string& typed) {
   {
     const std::scoped_lock lock(shared.mutex);
     View& v = shared.view;
+    input.routing = v.routing;
+    input.routing.appsMode = v.appsMode;
+    input.routing.apps = v.apps;
+    sovereign::tray::CheckResult asked;
+    if (std::string program = sovereign::tray::ProgramIn(typed, input.routing, names); !program.empty()) {
+      const auto process = std::find_if(running.begin(), running.end(),
+                                        [&](const auto& entry) { return SameName(entry.first, program); });
+      std::string path = process != running.end() ? Narrow(ProcessExePath(process->second)) : std::string();
+      for (const auto& [name, known] : v.programPaths) {
+        if (path.empty() && SameName(name, program)) {
+          path = known;
+        }
+      }
+      asked.site = program;
+      asked.program = true;
+      asked.exe = path;
+      input.program = sovereign::tray::ProgramWay{
+          .name = std::move(program), .path = std::move(path), .running = process != running.end(), .open = {}};
+    } else {
+      asked.site = sovereign::tray::HostIn(typed);
+      input.host = asked.site;
+    }
+    if (asked.site.empty()) {
+      return;
+    }
     mine = ++v.routeRun;
     v.routeOn = v.wantOn;
-    sovereign::tray::CheckResult asked;
     asked.status = sovereign::tray::CheckResult::Status::Running;
-    asked.site = host;
     v.checks[static_cast<std::size_t>(CheckId::Route)] = std::move(asked);
-    input.routing = v.routing;
     input.on = v.wantOn;
     input.up = v.display == Display::On;
     input.held = v.killSwitch;
   }
-  input.host = host;
   input.userAgent = kUserAgent;
   input.routeOf = RouteOf;
   auto done = std::make_shared<std::atomic<bool>>(false);
@@ -5143,7 +5194,7 @@ void AskWhereSiteGoes(const std::string& typed) {
        })});
 }
 
-// The answer about a site put away: closed by the user, or no longer true. `shared.mutex` held.
+// The answer about a site or a program put away: closed by the user, or no longer true. `shared.mutex` held.
 void ForgetSite(Shared& shared) {
   ++shared.view.routeRun;
   shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)] = {};
@@ -5285,7 +5336,8 @@ void RequestRoutingChange(RoutingChange change) {
     const std::scoped_lock lock(shared.mutex);
     // What was said of a site was by the rules before this one - unless this one sends it itself.
     const auto& asked = shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)];
-    if (!asked.site.empty() && !(change.what == RoutingChange::What::AddRule && change.text == asked.site)) {
+    if (!asked.site.empty() && !(change.what == RoutingChange::What::AddRule &&
+                                 (change.text == asked.site || change.text == '"' + asked.site + '"'))) {
       ForgetSite(shared);
     }
     shared.pendingRouting.push_back(std::move(change));
@@ -6453,15 +6505,18 @@ UiContent ContentFrom(const View& v) {
                    .site = Widen(result.site),
                    .siteWay = result.siteWay,
                    .end = static_cast<UiCheck::End>(result.siteEnd),
-                   .canPass = result.siteFilter != "malware"};
+                   .canPass = result.siteFilter != "malware",
+                   .program = result.program,
+                   .icon = Widen(result.exe)};
   };
   c.checks.push_back(line(CheckId::Exit, L"Выход через VPN",
                           L"Какой адрес и страну видят сайты, которые идут через VPN. Должен быть адрес сервера, а "
                           L"не твой."));
   c.checks.push_back(LeaksLine(v));
-  c.checks.push_back(line(CheckId::Route, L"Куда пойдёт сайт?",
+  c.checks.push_back(line(CheckId::Route, L"Куда пойдёт сайт или программа?",
                           L"Введи адрес — клиент откроет его и спросит ядро, как он пошёл: напрямую, через VPN, через "
-                          L"WARP или заблокирован, и по какому правилу."));
+                          L"WARP или заблокирован, и по какому правилу. Программу — скажет по правилам и по тому, что у "
+                          L"неё открыто сейчас."));
   if (v.routeOn != v.wantOn) {  // asked with the VPN the other way: no answer to what is now
     UiCheck& route = c.checks.back();
     route.status = UiCheck::Status::NotRun;
@@ -6470,6 +6525,8 @@ UiContent ContentFrom(const View& v) {
     route.site.clear();
     route.siteWay = -1;
     route.end = UiCheck::End::None;
+    route.program = false;
+    route.icon.clear();
   }
   c.checks.push_back(line(CheckId::Exposure, L"Виден ли компьютер в сети",
                           L"Включён ли брандмауэр, блокирует ли он входящие, работают ли службы общего доступа. "
@@ -8025,6 +8082,22 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     RequestRoutingChange(
         {.what = what, .on = on, .value = value, .index = index, .text = std::move(text), .path = {}});
   };
+  // A chip of the board sent another way: by its menu, or dragged there.
+  using sovereign::tray::UiChip;
+  const auto chipTo = [&](const UiChip& chip, int bucket) {
+    static constexpr std::array<const char*, 4> kWays = {"direct", "proxy", "block", "warp"};  // by bucket
+    switch (chip.kind) {
+      case UiChip::Kind::Russia: send(What::Russia, false, bucket); break;
+      case UiChip::Kind::Rule: send(What::SetRuleAction, false, bucket, chip.index); break;
+      case UiChip::Kind::Service:
+        send(What::SetServiceWay, true, 0, chip.index, kWays.at(static_cast<std::size_t>(bucket)));
+        if (chip.program >= 0) {
+          send(What::SetRuleAction, false, bucket, chip.program);
+        }
+        break;
+      case UiChip::Kind::Pass: break;
+    }
+  };
   POINT cursor{};
   GetCursorPos(&cursor);
   switch (command) {
@@ -8034,18 +8107,36 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         send(What::Quic, false, static_cast<int>(*picked));
       }
       break;
-    case UiCommand::RouteSite: {  // the address just checked, sent another way from the check's own row
+    case UiCommand::RouteSite: {  // the site or program just checked, sent another way from the check's own row
       using sovereign::tray::CheckId;
       const auto& checked = view.checks[static_cast<std::size_t>(CheckId::Route)];
       if (checked.site.empty() || args.index < 0 || args.index > 3 ||
           (args.index == static_cast<int>(sovereign::tray::RouteRule::Action::Warp) && !r.warp)) {
         break;
       }
-      send(What::AddRule, false, args.index, 0, checked.site);
+      if (checked.program) {
+        // The list "only these through the VPN" is asked before the rules: out of it, or the rule is for nothing.
+        if (args.index != static_cast<int>(sovereign::tray::RouteRule::Action::Proxy)) {
+          AppsChange listed{view.appsMode, view.apps, {}};
+          if (std::erase_if(listed.list, [&](const std::string& app) { return SameName(app, checked.site); }) > 0) {
+            RequestApps(std::move(listed));
+          }
+        }
+        // Where it lies, for its icon; not known - its name quoted: it may have a space in it.
+        RequestRoutingChange({.what = What::AddRule,
+                              .on = false,
+                              .value = args.index,
+                              .index = 0,
+                              .text = checked.exe.empty() ? '"' + checked.site + '"' : checked.site,
+                              .path = checked.exe});
+      } else {
+        send(What::AddRule, false, args.index, 0, checked.site);
+      }
       // What was seen is no more: the answer says where it goes now, and the dot goes there. Order as
       // RouteRule::Action.
-      static constexpr std::array<const wchar_t*, 4> kWay = {L" теперь пойдёт напрямую", L" теперь пойдёт через VPN",
-                                                             L" закрыт твоим «Блоком»", L" теперь пойдёт через WARP"};
+      const std::array<const wchar_t*, 4> kWay = {
+          L" теперь пойдёт напрямую", L" теперь пойдёт через VPN",
+          checked.program ? L" закрыта «Блоком»" : L" закрыт «Блоком»", L" теперь пойдёт через WARP"};
       using sovereign::tray::SiteEnd;
       sovereign::tray::CheckResult now;
       now.status = sovereign::tray::CheckResult::Status::Ok;
@@ -8053,6 +8144,8 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       now.detail = view.wantOn ? "Правило добавлено, оно ниже, в «Маршрутах»."
                                : "Правило добавлено и сработает, когда включишь VPN.";
       now.site = checked.site;
+      now.program = checked.program;
+      now.exe = checked.exe;
       now.siteWay = args.index;
       now.siteEnd = args.index == static_cast<int>(sovereign::tray::RouteRule::Action::Block) ? SiteEnd::Blocked
                                                                                               : SiteEnd::Went;
@@ -8586,8 +8679,18 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
+    case UiCommand::ChipTo: {
+      const std::vector<UiChip> board = BoardOf(view);
+      if (args.index < 0 || static_cast<std::size_t>(args.index) >= board.size() || args.sub < 0 || args.sub > 3) {
+        break;
+      }
+      // By its name too: the board may have changed since the page was drawn.
+      if (const UiChip& chip = board[static_cast<std::size_t>(args.index)]; chip.text == args.text && chip.bucket != args.sub) {
+        chipTo(chip, args.sub);
+      }
+      break;
+    }
     case UiCommand::ChipMenu: {
-      using sovereign::tray::UiChip;
       const std::vector<UiChip> board = BoardOf(view);
       if (args.index < 0 || static_cast<std::size_t>(args.index) >= board.size()) {
         break;
@@ -8615,7 +8718,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         const auto current = std::find(wayOrder.begin(), wayOrder.end(), chip.bucket);
         const auto picked = PickFromMenu(owner, cursor, items, static_cast<int>(current - wayOrder.begin()));
         if (picked && *picked < wayOrder.size()) {
-          send(What::Russia, false, wayOrder.at(*picked));
+          chipTo(chip, wayOrder.at(*picked));
         } else if (picked && *picked == items.size() - 1) {
           send(What::Russia, false, -1);
         }
@@ -8662,7 +8765,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         }
         switch (does.at(*picked).first) {
           case Do::Nothing: break;
-          case Do::Way: send(What::SetRuleAction, false, does.at(*picked).second, chip.index); break;
+          case Do::Way: chipTo(chip, does.at(*picked).second); break;
           case Do::Edit:
             if (g_mainWindow != nullptr) {
               g_mainWindow->EditInPlace(UiCommand::ChipMenu, args.index, UiCommand::ChipRuleText,
@@ -8738,14 +8841,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       const auto [what, which] = does.at(*picked);
       switch (what) {
         case Do::Nothing: break;
-        case Do::Way: {
-          static constexpr std::array<const char*, 4> kWays = {"direct", "proxy", "block", "warp"};  // by bucket
-          send(What::SetServiceWay, true, 0, chip.index, kWays.at(static_cast<std::size_t>(wayOrder.at(which))));
-          if (chip.program >= 0) {
-            send(What::SetRuleAction, false, wayOrder.at(which), chip.program);
-          }
-          break;
-        }
+        case Do::Way: chipTo(chip, wayOrder.at(which)); break;
         case Do::Country: send(What::SetServiceWay, true, 0, chip.index, countries.at(which)); break;
         case Do::Apart: {
           // Its app a rule of its own, in a bucket of its own: before the
@@ -8926,6 +9022,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::BoardAdd:
     case UiCommand::BoardSiteText:
     case UiCommand::ChipMenu:
+    case UiCommand::ChipTo:
     case UiCommand::ChipRuleText:
     case UiCommand::ChipRuleName:
       OnRoutingCommand(owner, command, args, view);

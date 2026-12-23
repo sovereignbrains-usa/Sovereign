@@ -333,7 +333,7 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
       {L"Выход через VPN", L"198.51.100.210 · DE", L"Этот адрес видят зарубежные сайты.", Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Утечки", L"есть: IPv6", L"DNS: CloudFlare Inc (DE) — нет\nWebRTC: 198.51.100.210 — нет\nIPv6: 2a01:db8::1 · RU — уходит мимо VPN",
        Check::Status::Fail, L"Что проверяет и как.", Check::Fix::KillSwitch, {}, -1},
-      {L"Куда пойдёт сайт?", {}, {}, Check::Status::NotRun, L"Что проверяет и как.", Check::Fix::None, {}, -1},
+      {L"Куда пойдёт сайт или программа?", {}, {}, Check::Status::NotRun, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Виден в сети", L"работает: общий доступ к файлам", L"Компьютер отвечает соседям по сети.",
        Check::Status::Warn, L"Что проверяет и как.", Check::Fix::LocalNetwork, {}, -1}};
 }
@@ -395,7 +395,7 @@ std::vector<std::pair<std::wstring, UiContent>> AskedSites(const UiContent& calm
   constexpr const wchar_t* kServer = L"По твоему правилу «youtube.com». Сервер — AnyTLS · Франкфурт.";
   add(L"site-vpn", L"youtube.com", End::Went, 1, L" пойдёт через VPN", kServer);
   add(L"site-direct", L"ya.ru", End::Went, 0, L" пойдёт напрямую", L"Зона .ru — это «Российские сайты».");
-  add(L"site-block", L"casino.com", End::Blocked, 2, L" закрыт твоим «Блоком»", L"По твоему правилу «casino.com».");
+  add(L"site-block", L"casino.com", End::Blocked, 2, L" закрыт «Блоком»", L"По твоему правилу «casino.com».");
   add(L"site-warp", L"chatgpt.com", End::Went, 3, L" пойдёт через WARP", L"По твоему правилу «chatgpt.com».")
       .routing.warp = true;
   add(L"site-filter", L"doubleclick.net", End::Filter, -1, L" закрыт фильтром «Реклама»",
@@ -408,6 +408,19 @@ std::vector<std::pair<std::wstring, UiContent>> AskedSites(const UiContent& calm
       L"Адрес у него есть, но соединения не видно: сайт лежит или не пускает.");
   add(L"site-long", L"static-cdn.very-long-subdomain-name.storage.example-company.international", End::Went, 1,
       L" пойдёт через VPN", L"Своего правила у него нет: идёт, как всё остальное. Сервер — AnyTLS · Франкфурт.");
+  const auto program = [&](UiContent& c) -> UiContent& {
+    c.checks.at(sovereign::tray::kCheckRoute).program = true;
+    return c;
+  };
+  program(add(L"site-program", L"dota2.exe", End::Went, 0, L" пойдёт напрямую",
+              L"По твоему правилу «dota2.exe». Сейчас у неё 14 соединений: 12 напрямую, 2 через VPN, к адресам со "
+              L"своим путём."))
+      .checks.at(sovereign::tray::kCheckRoute)
+      .icon = L"C:\\Windows\\explorer.exe";
+  program(add(L"site-program-none", L"Discrod.exe", End::Went, 1, L" пойдёт через VPN",
+              L"Своего правила у неё нет: идёт, как всё остальное. Среди запущенных её нет — проверь имя."));
+  program(add(L"site-program-block", L"EpicGamesLauncher.exe", End::Blocked, 2, L" закрыта «Блоком»",
+              L"По твоему правилу «EpicGamesLauncher.exe»: в сеть она не выйдет совсем, и в домашнюю тоже."));
   UiContent& held = add(L"site-held", L"youtube.com", End::Held, -1, L" не откроется",
                         L"VPN не отвечает, а Kill switch ничего не пускает мимо него.");
   held.on = false;
@@ -1146,6 +1159,21 @@ int Snapshots(const std::wstring& dir) {
       sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 840, 1000, 192,
                                                 dir + L"\\settings-road-" + name + L".png", how);
     }
+    // Typing over the road with a stop pointed at: its tip leaves the typed line alone.
+    for (const auto& [how, name] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"find:Куда|Компьютер", L"tip-first"}, {L"find:Куда|DNS", L"tip"}, {L"find:Куда|Интернет", L"tip-last"}}) {
+      sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
+                                                dir + L"\\settings-typing-" + name + L".png", how);
+    }
+    // A chip of the scheme in the hand: the ways it can go to, the one it's over in its colour.
+    calm.settingsStop = UiStop::Internet;
+    calm.routing.board = SampleBoard();
+    for (const auto& [how, name] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"carry:3:Steam", L"warp"}, {L"carry:2:Steam", L"block"}, {L"carry:1:Российские сайты", L"vpn"}}) {
+      sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 1180, 96,
+                                                dir + L"\\settings-carry-" + name + L".png", how);
+    }
+    calm.routing.board.clear();
     calm.settingsStop = UiStop::None;
     calm.routing.smart = true;
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
@@ -1156,7 +1184,8 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-off.png");
   });
-  // "Куда пойдёт сайт?": the site along the road, every way it can end; two of them wide and at the narrowest.
+  // "Куда пойдёт сайт или программа?": the one asked about along the road, every way it can end; two of them wide
+  // and at the narrowest.
   variant([&](UiContent& calm) {
     CalmSettings(calm);
     for (const auto& [name, asked] : AskedSites(calm)) {
@@ -2419,7 +2448,7 @@ int FoldTest(HINSTANCE instance) {
   return failures == 0 ? 0 : 1;
 }
 
-// --trip-test: "Куда пойдёт сайт?" in a window that shows the settings: asked, the site waits on the road and the
+// --trip-test: "Куда пойдёт сайт или программа?" in a window that shows the settings: asked, the site waits on the road and the
 // frames go on; the core's answer in, it rides on, and a while later the frames stop; sent another way, it goes
 // there; Esc asks the host to take the answer away and stays, and without it the road is as it was. With Windows'
 // animations off it's there at once, and only the ends are checked. Needs a desktop.
@@ -2468,7 +2497,7 @@ int TripTest(HINSTANCE instance) {
   const std::vector<std::uint8_t> there = rest();
   Pump();
   const std::vector<std::uint8_t> later = WindowFrame(hwnd);
-  AskSite(content, L"youtube.com", End::Blocked, 2, L" закрыт твоим «Блоком»", L"По твоему правилу «youtube.com».");
+  AskSite(content, L"youtube.com", End::Blocked, 2, L" закрыт «Блоком»", L"По твоему правилу «youtube.com».");
   window.Update(content);
   const std::vector<std::uint8_t> blocked = rest();
   SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
@@ -2496,6 +2525,209 @@ int TripTest(HINSTANCE instance) {
     check(waits != stillWaits, "the stop it waits at doesn't breathe");
     check(rides != waits && rides != there, "no frame between the question and its answer");
   }
+  return failures == 0 ? 0 : 1;
+}
+
+// --drag-test [folder]: a chip of "Маршруты" dragged from its way to another in a window that shows it: in the hand
+// it follows the pointer and the ways show themselves as places; let go, the host is asked once to send it there
+// (UiCommand::ChipTo), and with the new routing it goes from the hand to its row, the rest of the scheme making
+// room, then the frames stop. Let go over its own way, and Esc: home, nothing asked. A press without a move is a
+// click still: its menu. Another mode: the scheme goes there, not jumps. With Windows' animations off all of it is
+// at once. The VPN is off meanwhile, its traffic down the scheme would never let a frame stay; on at the end, it
+// runs without "Подробно" too. The frames go to `shots` if it's given, to look at (the VPN on all along). Needs a
+// desktop.
+int DragTest(HINSTANCE instance, const wchar_t* shots) {
+  using sovereign::tray::UiChip;
+  using sovereign::tray::UiCommand;
+  if (!OnDesktop("drag")) {
+    return 0;
+  }
+  std::vector<sovereign::tray::UiArgs> sent;
+  int menus = 0;
+  sovereign::tray::MainWindow window(instance, [&](UiCommand command, const sovereign::tray::UiArgs& args) {
+    if (command == UiCommand::ChipTo) {
+      sent.push_back(args);
+    }
+    menus += command == UiCommand::ChipMenu ? 1 : 0;
+  });
+  UiContent content = SampleContent();
+  CalmSettings(content);
+  // Few enough of them for the whole scheme to be in sight.
+  content.routing.board = {
+      {.kind = UiChip::Kind::Russia, .index = 0, .bucket = 0, .text = L"Российские сайты", .detail = {}, .icon = {}, .logo = "russia"},
+      {.kind = UiChip::Kind::Service, .index = 0, .bucket = 0, .text = L"Steam", .detail = {}, .icon = {}, .logo = "steam"},
+      {.kind = UiChip::Kind::Rule, .index = 0, .bucket = 0, .text = L"qwen.ai", .detail = {}, .icon = {}, .logo = {}},
+      {.kind = UiChip::Kind::Service, .index = 1, .bucket = 3, .text = L"ChatGPT", .detail = {}, .icon = {}, .logo = "chatgpt"},
+      {.kind = UiChip::Kind::Rule, .index = 1, .bucket = 2, .text = L"dota2.exe", .detail = {}, .icon = {}, .logo = {}},
+  };
+  content.routeDetailed = false;
+  content.on = shots != nullptr;
+  const auto still = [&](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) { return content.on || a == b; };
+  window.Update(content);
+  window.Show(UiPage::Settings);
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("drag: no window of this test's own\n", stderr);
+    return 1;
+  }
+  Pump();
+  int failures = 0;
+  const auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "drag: %s\n", what);
+      ++failures;
+    }
+  };
+  int frame = 0;
+  const auto shot = [&](const wchar_t* name) {
+    if (shots != nullptr) {
+      check(SaveShown(hwnd, std::format(L"{}\\drag-{:02}-{}.bmp", shots, ++frame, name)), "no frame saved");
+    }
+  };
+  const auto part = [](int ms) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < until) {
+      MSG msg;
+      if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      } else {
+        Sleep(3);
+      }
+    }
+  };
+  const auto centre = [](const RECT& r) { return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2}; };
+  const auto send = [&](UINT message, WPARAM keys, POINT at) { SendMessageW(hwnd, message, keys, MAKELPARAM(at.x, at.y)); };
+  const std::optional<RECT> stop = BoxOf(hwnd, content, UiPage::Settings, L"Stop", L"Интернет");
+  if (!stop) {
+    std::fputs("drag: no last stop on the settings' road\n", stderr);
+    return 1;
+  }
+  send(WM_MOUSEMOVE, 0, centre(*stop));
+  send(WM_LBUTTONDOWN, MK_LBUTTON, centre(*stop));
+  send(WM_LBUTTONUP, 0, centre(*stop));
+  Pump();
+  Pump();
+  content.settingsStop = sovereign::tray::UiStop::Internet;  // what the boxes below are read off
+  const POINT nowhere{4, 4};
+  send(WM_MOUSEMOVE, 0, nowhere);
+  Pump();
+  shot(L"rest");
+  const std::optional<RECT> chip = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Steam");
+  const std::optional<RECT> warp = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"ChatGPT");
+  const std::optional<RECT> own = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"qwen.ai");
+  if (!chip || !warp || !own) {
+    std::fputs("drag: a chip of the scheme isn't there\n", stderr);
+    return 1;
+  }
+  const POINT from = centre(*chip);
+  const POINT to{warp->right + 90, centre(*warp).y + 3};
+  const auto drag = [&](POINT where) {
+    send(WM_MOUSEMOVE, 0, from);
+    part(60);
+    send(WM_LBUTTONDOWN, MK_LBUTTON, from);
+    for (int i = 1; i <= 8; ++i) {
+      send(WM_MOUSEMOVE, MK_LBUTTON, {from.x + (where.x - from.x) * i / 8, from.y + (where.y - from.y) * i / 8});
+      part(24);
+      if (i == 2 || i == 5) {
+        shot(L"on-its-way");
+      }
+    }
+  };
+
+  // Pressed and let go where it was: the menu, as ever.
+  send(WM_MOUSEMOVE, 0, from);
+  send(WM_LBUTTONDOWN, MK_LBUTTON, from);
+  send(WM_MOUSEMOVE, MK_LBUTTON, {from.x + 2, from.y + 1});
+  send(WM_LBUTTONUP, 0, {from.x + 2, from.y + 1});
+  check(menus == 1 && sent.empty(), "a press on a chip isn't a click any more");
+  Pump();
+
+  // Over its own way: home.
+  drag(centre(*own));
+  send(WM_LBUTTONUP, 0, centre(*own));
+  part(80);
+  shot(L"home-part");
+  send(WM_MOUSEMOVE, 0, nowhere);
+  Pump();
+  Pump();
+  check(sent.empty() && menus == 1, "let go over its own way it asked for something");
+  // (its focus ring aside: the click above put the keys' focus on it - the frame is compared with one later.)
+  const std::vector<std::uint8_t> home = WindowFrame(hwnd);
+  shot(L"home");
+  Pump();
+  check(still(home, WindowFrame(hwnd)), "the frames didn't stop with the chip home");
+
+  // Esc with it in the hand: home, the window stays.
+  drag(to);
+  send(WM_KEYDOWN, VK_ESCAPE, {0, 0});
+  send(WM_LBUTTONUP, 0, to);
+  send(WM_MOUSEMOVE, 0, nowhere);
+  Pump();
+  Pump();
+  check(sent.empty() && menus == 1, "Esc didn't take it out of the hand");
+  check(IsWindowVisible(hwnd) != FALSE, "Esc closed the window with a chip in the hand");
+  check(still(home, WindowFrame(hwnd)), "after Esc the scheme isn't as it was");
+
+  // To WARP's.
+  drag(to);
+  Pump();
+  const std::vector<std::uint8_t> held = WindowFrame(hwnd);
+  shot(L"held");
+  send(WM_LBUTTONUP, 0, to);
+  check(sent.size() == 1 && sent[0].index == 1 && sent[0].sub == 3 && sent[0].text == L"Steam",
+        "let go over WARP's it isn't sent there");
+  part(60);  // the service takes its time
+  shot(L"let-go");
+  content.routing.board[1].bucket = 3;
+  window.Update(content);
+  for (int i = 0; i < 4; ++i) {
+    part(45);
+    shot(L"lands");
+  }
+  send(WM_MOUSEMOVE, 0, nowhere);
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> landed = WindowFrame(hwnd);
+  shot(L"landed");
+  Pump();
+  check(!held.empty() && held != home && held != landed, "a chip in the hand isn't shown");
+  check(landed != home, "the chip didn't come to its new way");
+  check(still(landed, WindowFrame(hwnd)), "the frames didn't stop once the chip was there");
+
+  // The other mode: the ways trade places.
+  BOOL animations = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+  content.routing.finalDirect = true;
+  content.routing.smart = true;
+  window.Update(content);
+  part(20);
+  std::vector<std::uint8_t> meanwhile;
+  for (int i = 0; i < 4; ++i) {
+    part(45);
+    if (i == 1) {
+      meanwhile = WindowFrame(hwnd);
+    }
+    shot(L"mode");
+  }
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> other = WindowFrame(hwnd);
+  shot(L"mode-there");
+  Pump();
+  check(other != landed, "the other mode isn't shown");
+  check(still(other, WindowFrame(hwnd)), "the frames didn't stop after the mode's change");
+  if (animations != FALSE) {
+    check(meanwhile != landed && meanwhile != other, "no frame between the two modes");
+    content.on = true;
+    window.Update(content);
+    Pump();
+    Pump();
+    const std::vector<std::uint8_t> runs = WindowFrame(hwnd);
+    Pump();
+    check(runs != WindowFrame(hwnd), "the traffic doesn't run down the scheme");
+  }
+  std::printf("drag: animations %s, %d failed\n", animations != FALSE ? "on" : "off", failures);
   return failures == 0 ? 0 : 1;
 }
 
@@ -2958,6 +3190,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
              : arg == L"--trip-test" ? TripTest(GetModuleHandleW(nullptr))
+             : arg == L"--drag-test" ? DragTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--config-test" ? ConfigTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--layout-test" ? LayoutTest(argc > 2 ? argv[2] : L"ui-layout")
                                      : Snapshots(arg);

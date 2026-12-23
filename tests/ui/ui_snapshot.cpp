@@ -1141,13 +1141,14 @@ int Snapshots(const std::wstring& dir) {
   variant([&](UiContent& calm) {
     CalmSettings(calm);
     for (const auto& [name, asked] : AskedSites(calm)) {
+      const std::wstring shot = std::format(L"{}\\settings-{}", dir, name);
       sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 420, 1180, 96,
-                                                dir + L"\\settings-" + name + L".png");
+                                                shot + L".png");
       if (name == L"site-vpn" || name == L"site-block") {
         sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 900, 1100, 96,
-                                                  dir + L"\\settings-" + name + L"-wide.png");
+                                                  shot + L"-wide.png");
         sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 350, 1300, 96,
-                                                  dir + L"\\settings-" + name + L"-narrow.png");
+                                                  shot + L"-narrow.png");
       }
     }
   });

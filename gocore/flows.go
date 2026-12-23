@@ -26,17 +26,32 @@ const (
 	sitesLimit  = 300
 )
 
+// ruledProgram names the program a connection went its way for: the file name of
+// the program that opened it, where the rule that sent it is one of programs
+// ("Telegram.exe" directly: whatever it opens goes directly, apple.com too).
+// "" where a site's rule, a list or the route's final decided - whose
+// connection it was says nothing about its way then.
+func ruledProgram(m *trafficcontrol.TrackerMetadata) string {
+	if m.Rule == nil || m.Metadata.ProcessInfo == nil || !strings.HasPrefix(m.Rule.String(), "process_") {
+		return ""
+	}
+	path := m.Metadata.ProcessInfo.ProcessPath
+	return path[strings.LastIndexAny(path, `\/`)+1:]
+}
+
 // RecentSites lists the names connections went to since `since`, newest
 // first, each with the way it took ("direct", "warp", a proxy selector; the
-// smart outbound resolved to its real way), one entry per name and way, at
+// smart outbound resolved to its real way) and the program it went so for
+// (ruledProgram, the newest connection's), one entry per name and way, at
 // most `limit`. Only routed connections are tracked, so the client's own
 // probes (latency, exit IP, sites, speed) and the losing leg of a smart race
 // are not here, as they are in the log. A connection by address alone (no
 // sniffed or asked name) is left out.
-func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.TrackerMetadata) [][2]string {
+func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.TrackerMetadata) [][3]string {
 	type seen struct {
 		host, tag string
 		at        time.Time
+		m         *trafficcontrol.TrackerMetadata
 	}
 	var all []seen
 	for _, list := range connections {
@@ -62,11 +77,11 @@ func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.Tr
 			if tag == "" {
 				continue
 			}
-			all = append(all, seen{host, tag, m.CreatedAt})
+			all = append(all, seen{host, tag, m.CreatedAt, m})
 		}
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].at.After(all[j].at) })
-	sites := [][2]string{}
+	sites := [][3]string{}
 	done := map[[2]string]bool{}
 	for _, s := range all {
 		key := [2]string{s.host, s.tag}
@@ -74,7 +89,7 @@ func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.Tr
 			continue
 		}
 		done[key] = true
-		sites = append(sites, key)
+		sites = append(sites, [3]string{s.host, s.tag, ruledProgram(s.m)})
 		if len(sites) >= limit {
 			break
 		}
@@ -112,8 +127,8 @@ func FlowTotals(connections ...[]*trafficcontrol.TrackerMetadata) map[string][2]
 // box_flows reports the running instance's traffic by outbound: open
 // connections plus the closed ones the manager still keeps (the oldest fall
 // off its list - a total may drop; the tray counts a drop as nothing).
-// {"flows":{"<tag>":[up,down],...},"recent":[["<host>","<tag>"],...]} (the
-// sites of the last 10 minutes, RecentSites), empty while nothing runs.
+// {"flows":{"<tag>":[up,down],...},"recent":[["<host>","<tag>","<program>"],...]}
+// (the sites of the last 10 minutes, RecentSites), empty while nothing runs.
 // Freed with box_free.
 //
 //export box_flows
@@ -122,7 +137,7 @@ func box_flows() (reply *C.char) {
 	boxMu.Lock()
 	defer boxMu.Unlock()
 	flows := map[string][2]int64{}
-	recent := [][2]string{}
+	recent := [][3]string{}
 	if boxTraffic != nil {
 		open, closed := boxTraffic.Connections(), boxTraffic.ClosedConnections()
 		flows = FlowTotals(open, closed)

@@ -94,6 +94,8 @@ constexpr float kWellRound = 6;  // a search well's corners (Kind::Find), and it
 constexpr float kWheelStep = 64;
 constexpr float kAppIcon = 20;     // a program's icon in the per-app list
 constexpr float kTag = 32;         // a thing on the routing scheme, and its "+"
+constexpr float kBarePlus = 28;    // the "+" on the name's own line, where the way has nothing: the line's height
+constexpr float kTypeRoom = 160;   // from a "+" to the scheme's right: less is too little to type an address in
 // The routing scheme (Routing): its lines down a strip at the page's left, the words and things
 // past it (the metro map he took, 03.11.2026: "симуляция веток метро"; a trunk and its branches since
 // 20.11.2026, his "3", the block's end the metro's sign).
@@ -275,7 +277,7 @@ enum class Kind : std::uint8_t {
   ModeTrack,     // the routing mode's switch: the groove its two keys lie in
   ModeKey,       // one of them (`checked`: the mode on - a raised plate, a bar under its word: sub 0 the VPN's, 1 direct and VPN)
   Route,         // a line of the routing scheme (rail: its way; sub: kRouteSpine, kRouteStation, kRouteEnd)
-  GhostAdd,      // a dashed key adding to a way (rail: the way); its text empty: a square "+"
+  GhostAdd,      // a dashed square "+" adding to a way (rail: the way)
   ServerColumns, // the heads of a server's ways' columns: ОТКРЫТИЕ, СКОРОСТЬ, over them
   Way,           // a way to a server (index: protocols; checked: the traffic goes by it, sub 1: pinned by hand): dot, name, figures
   Link,          // a word that is a button, white as the text (a way's "замерить", "вернуть Авто")
@@ -1838,12 +1840,6 @@ class Painter {
         case Kind::Title:
         case Kind::Heading: room = w; need = TextWidth(it.text, heading_.get()); break;
         case Kind::ModeKey: room = w; need = TextWidth(it.text, mode_.get()); break;
-        case Kind::GhostAdd:
-          if (!it.text.empty()) {
-            room = w - 2 * 12;
-            need = TextWidth(it.text, body_.get());
-          }
-          break;
         case Kind::Button:
         case Kind::AccentButton:
         case Kind::DangerButton:
@@ -2632,8 +2628,7 @@ class Painter {
       }
       y += 22;
     }
-    // No "кроме того, что в списках ниже" under it: the line's end says "и всё
-    // остальное", an empty way its "+ сайт, сервис или программа" (03.11.2026).
+    // No "кроме того, что в списках ниже" under it: the line's end says "всё остальное" (03.11.2026).
     y += 20;
     struct Way {
       const wchar_t* name;
@@ -2673,6 +2668,12 @@ class Painter {
       const bool rest = id == mode;
       const float cy = y + 14;  // the name's line: its station on it
       const float nameWidth = std::ceil(TextWidth(way.name, heading_.get()));
+      // Nothing on it (22.12.2026, his "давай" to a tidier scheme): the way is one line, its "+" by the
+      // name. Till then a dashed "+ сайт, сервис или программа" a row high stood under each empty way.
+      const bool byItself = r.smart && id == kBucketProxy && !r.smartVpn.empty();  // (its quiet chip, below)
+      const bool bare = !byItself && std::none_of(r.board.begin(), r.board.end(), [&](const UiChip& chip) {
+        return chip.bucket == id && !(rest && chip.idle) && chip.kind != UiChip::Kind::Pass;
+      });
       Item head = Make(Kind::Heading, {left, y, left + nameWidth + 4, y + 28}, way.name);
       head.action = ItemAction::Hint;  // a tip, no key: the way lights while pointed at
       head.rail = id;
@@ -2687,10 +2688,11 @@ class Painter {
       // is the block's word on this page («фильтры закрыли»), and "заблокированное" just under «Блок»
       // read as if the ads went through the VPN (20.11.2026). The block's count "закрыто с подключения"
       // stood here till 05.12.2026: it was the filters' mostly, they have a line of their own now.
+      // WARP with nothing on it: how it goes is no one's concern, unless it doesn't.
       const std::wstring aside = rest && r.smart ? std::wstring(L"всё остальное; что не открывается — через VPN")
                                  : rest           ? std::wstring(L"всё остальное")
-                                 : id == kBucketWarp ? r.warpState
-                                                     : std::wstring();
+                                 : id == kBucketWarp && (!bare || !r.warp || r.warpTone < 0) ? r.warpState
+                                                                                             : std::wstring();
       // WARP off with things on it (turned off in the JSON): they go as the rest does, and a key turns it
       // back on - nothing else on the page did (20.11.2026, the routing page's audit).
       const bool warpIdle = id == kBucketWarp && !r.warp && !aside.empty();
@@ -2701,6 +2703,7 @@ class Painter {
         key.tip = L"Включить WARP: то, что в этом списке, снова пойдёт через него";
         l.items.push_back(std::move(key));
       };
+      float after = left + nameWidth + 12;  // where the name's line is free: an empty way's "+"
       if (!aside.empty()) {
         const float asideLeft = left + nameWidth + 8;
         // WARP's state has a lamp: green while it answers, amber while it doesn't.
@@ -2708,11 +2711,13 @@ class Painter {
         const float lampRoom = lamp > 0 ? kMutedLamp : 0.0f;
         const float asideWidth = std::ceil(TextWidth(aside, caption_.get())) + lampRoom + 4;
         if (asideLeft + asideWidth + (warpIdle ? 8 + turnOnWidth : 0.0f) <= x1) {
-          Item note = Make(Kind::Muted, {asideLeft, y, warpIdle ? asideLeft + asideWidth : x1, y + 28}, aside);
+          after = asideLeft + asideWidth + 8;
+          Item note = Make(Kind::Muted, {asideLeft, y, warpIdle || bare ? asideLeft + asideWidth : x1, y + 28}, aside);
           note.lamp = lamp;
           l.items.push_back(std::move(note));
           if (warpIdle) {
-            turnOnKey(asideLeft + asideWidth + 8, y + 3);
+            turnOnKey(after, y + 3);
+            after += turnOnWidth + 12;
           }
         } else {
           const float h = TextHeight(aside, captionWrap_.get(), x1 - left);
@@ -2787,7 +2792,6 @@ class Painter {
       // «В обход блокировок»: what the client sends through the VPN by itself, a race can't
       // see shut (routing.h SmartViaVpnServices) - one quiet chip, the first two named, all
       // of them in its tip. They went there unseen before 0.6.19 (15.11.2026).
-      const bool byItself = r.smart && id == kBucketProxy && !r.smartVpn.empty();
       if (byItself) {
         const std::size_t named = std::min<std::size_t>(2, r.smartVpn.size());
         std::wstring text;
@@ -2813,69 +2817,61 @@ class Painter {
         tag.rail = id;
         l.items.push_back(std::move(tag));
       }
-      // The "+": a square after the things, a word where there are none. The way everything else goes
-      // to has a square even with nothing on it (20.11.2026, the routing page's second audit): what's
+      // The "+": a square after the things; with none, on the name's own line while that has the room.
+      // The way everything else goes to has it too (20.11.2026, the routing page's second audit): what's
       // put there is an exception to a list above - one Russian site through the VPN while the rest go
       // directly, a bank directly without the race. Before 0.6.43 an empty one had no "+": such a site
       // took two steps, in by another way's "+" and moved by its chip.
+      const bool inLine = bare && after + kTypeRoom <= x1;  // (typed from the "+" on: never over the name)
       {
-        const std::wstring label = !placed.empty() || byItself || rest ? std::wstring()
-                                   : id == kBucketBlock        ? std::wstring(L"+ отрезать сайт или программу")
-                                                               : std::wstring(L"+ сайт, сервис или программа");
-        float w = kTag;
-        float h = kTag;
-        if (!label.empty()) {
-          w = std::min(x1 - left, 12 + std::ceil(TextWidth(label, body_.get())) + 12);
-          h = std::max(kTag, TextHeight(label, wrap_.get(), w - 24) + 12);
-        }
-        Item add = CommandItem(Kind::GhostAdd, place(w, h), label, nullptr, UiCommand::BoardAdd, id);
+        const D2D1_RECT_F at = inLine ? D2D1::RectF(after, y, after + kBarePlus, y + kBarePlus) : place(kTag, kTag);
+        Item add = CommandItem(Kind::GhostAdd, at, L"", nullptr, UiCommand::BoardAdd, id);
         add.rail = id;
-        add.tip = !rest           ? (label.empty() ? std::wstring(L"Добавить сайт, сервис или программу") : std::wstring())
+        add.tip = id == kBucketBlock ? std::wstring(L"Отрезать сайт или программу")
+                  : !rest         ? std::wstring(L"Добавить сайт, сервис или программу")
                   : r.finalDirect ? std::wstring(L"Добавить то, что пойдёт напрямую без проверки: банки и сайты, "
                                                  L"которым VPN мешает")
                                   : std::wstring(L"Добавить исключение: сайт, который пойдёт через VPN, хоть он и в "
                                                  L"списке выше — например, один российский сайт");
         l.items.push_back(std::move(add));
       }
-      float foot = rowTop + rowHeight;  // the last line's bottom: what comes under goes from here
-      // Under the block: what the filters shut besides, counted, and where they are - the settings'
-      // "Фильтры" (05.12.2026, his: "давай A сделаем посмотрим че из этого выйдет"): the block is the
-      // user's own things only, the filters' chips and their passes ("Не закрывать") went there. Said,
-      // or the scheme lies: an ad cut off and no word of it under «Блок».
+      // The last line's bottom: what comes under goes from here. (An empty way's line is taller than its words.)
+      float foot = inLine ? top - 4 : rowTop + rowHeight;
+      // Under the block: what the filters shut besides, and where they are - the settings' "Фильтры"
+      // (05.12.2026, his: "давай A сделаем посмотрим че из этого выйдет"): the block is the user's own
+      // things only, the filters' chips and their passes ("Не закрывать") went there. Said, or the
+      // scheme lies: an ad cut off and no word of it under «Блок». One line, its first word the way
+      // there, no count: the stop above has it (23.12.2026).
       if (id == kBucketBlock && (r.blockAds || r.trackers || r.cookieWindows || r.malware)) {
-        std::wstring names;  // as the settings' dots are named
-        const auto name = [&](bool on, const wchar_t* what) {
-          if (on) {
-            names += (names.empty() ? L"" : L", ") + std::wstring(what);
-          }
+        const auto list = [&](const wchar_t* ads, const wchar_t* cookies, const wchar_t* bad) {
+          std::wstring names;
+          const auto name = [&](bool on, const wchar_t* what) {
+            if (on) {
+              names += (names.empty() ? L"" : L", ") + std::wstring(what);
+            }
+          };
+          name(r.blockAds, ads);
+          name(r.trackers, L"трекеры");
+          name(r.cookieWindows, cookies);
+          name(r.malware, bad);
+          return names;
         };
-        name(r.blockAds, L"реклама");
-        name(r.trackers, L"трекеры");
-        name(r.cookieWindows, L"окна cookie");
-        name(r.malware, L"опасные");
-        std::wstring text = L"ещё закрывают фильтры: " + names;
-        if (live && c.blockedByFilters > 0) {
-          text += L" — " + Grouped(c.blockedByFilters) + L" с подключения";
-        }
         const std::wstring go = L"Фильтры";
         const float goWidth = std::ceil(TextWidth(go, trailing_.get())) + 2;
-        const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
         const float ly = foot + 6;
-        D2D1_POINT_2F at{left, ly};
-        if (left + textWidth + 8 + goWidth <= x1) {  // the line and the key beside it
-          l.items.push_back(Make(Kind::Muted, {left, ly, left + textWidth, ly + 22}, text));
-          at.x = left + textWidth + 8;
-        } else {  // narrow: the line wrapped, the key under it
-          const float h = TextHeight(text, captionWrap_.get(), x1 - left);
-          l.items.push_back(Make(Kind::Caption, {left, ly, x1, ly + h}, text));
-          at.y = ly + h;
+        const float goLeft = left - 2;  // (a link's words end at its right: its first letter on the line)
+        const float textLeft = goLeft + goWidth + 4;
+        std::wstring text = L"закрывают ещё " + list(L"рекламу", L"окна cookie", L"опасные сайты");
+        if (textLeft + std::ceil(TextWidth(text, caption_.get())) + 4 > x1) {  // narrow: the names alone
+          text = L"— " + list(L"реклама", L"cookie", L"опасные");
         }
-        Item link = Make(Kind::Link, {at.x, at.y, at.x + goWidth, at.y + 22}, go);
+        Item link = Make(Kind::Link, {goLeft, ly, goLeft + goWidth, ly + 22}, go);
         link.action = ItemAction::OpenStop;
         link.index = static_cast<int>(UiStop::Filters);
         link.tip = L"Остановка «Фильтры» на дороге: включить и выключить, что пропущено мимо них";
         l.items.push_back(std::move(link));
-        foot = at.y + 22;
+        l.items.push_back(Make(Kind::Muted, {textLeft, ly, x1, ly + 22}, text));
+        foot = ly + 22;
       }
       // What goes this way just now, off the log: a few sites, the rest counted; "ещё N" opens the log of them.
       // Not the block's (05.12.2026): what it shut just now was the filters' mostly - its line says them.
@@ -5707,7 +5703,7 @@ class Painter {
     const float buttonLeft = x1 - kRouteButton;  // on the scheme's right edge (x1 - 4 before 0.6.43)
     const std::wstring tip = L"Введи адрес — клиент откроет его и спросит ядро, как он пошёл: напрямую, через VPN, "
                              L"через WARP или заблокирован, и по какому правилу.";
-    Item well = CommandItem(Kind::Find, {x0 + 4, top, buttonLeft - 8, top + kProbe}, L"", nullptr,
+    Item well = CommandItem(Kind::Find, {x0, top, buttonLeft - 8, top + kProbe}, L"", nullptr,
                             UiCommand::CheckRoute, 0);
     well.text2 = check.title;
     well.tip = tip;
@@ -5720,7 +5716,7 @@ class Painter {
     l.items.push_back(std::move(run));
     float bottom = top + kProbe;
     if (check.status != UiCheck::Status::NotRun) {
-      Item answer = Make(Kind::CheckRow, {x0 + 4, bottom + 2, x1, bottom + 2 + kAnswer});
+      Item answer = Make(Kind::CheckRow, {x0, bottom + 2, x1, bottom + 2 + kAnswer});
       answer.detail = check.summary;
       answer.index = static_cast<int>(check.status);
       answer.sub = static_cast<int>(kCheckRoute);
@@ -7637,15 +7633,12 @@ class Painter {
         k.t->DrawRoundedRectangle(D2D1::RoundedRect(in, kRadius - 0.5f, kRadius - 0.5f),
                                   k.Color(hovered ? FromColorRef(tone, 0.9f) : Rgb(255, 255, 255, 0.2f)), 1,
                                   dashed_.get());
+        // A "+" of two strokes on its middle.
         const D2D1_COLOR_F ink = hovered ? primary : secondary;
-        if (it.text.empty()) {  // the square: a "+" of two strokes on its middle
-          const float cx = (r.left + r.right) / 2;
-          const float cy = (r.top + r.bottom) / 2;
-          Polyline(k, {{cx - 5, cy}, {cx + 5, cy}}, ink, 1.5f);
-          Polyline(k, {{cx, cy - 5}, {cx, cy + 5}}, ink, 1.5f);
-        } else {
-          k.Text(it.text, wrap_.get(), {r.left + 12, r.top + 6, r.right - 12, r.bottom - 6}, ink);
-        }
+        const float cx = (r.left + r.right) / 2;
+        const float cy = (r.top + r.bottom) / 2;
+        Polyline(k, {{cx - 5, cy}, {cx + 5, cy}}, ink, 1.5f);
+        Polyline(k, {{cx, cy - 5}, {cx, cy + 5}}, ink, 1.5f);
         break;
       }
       case Kind::Text: k.Text(it.text, body_.get(), r, it.warn ? FromColorRef(ui::kDanger) : primary); break;
@@ -8844,7 +8837,7 @@ class Painter {
     const bool block = it.sub == kRouteEnd;
     constexpr float kWidth = 2.5f;
     constexpr float kSign = 5.5f;      // the block's sign: its ring's radius
-    const float sign = end - 2;        // its middle
+    const float sign = end - 5;        // its middle: as far from the way's name as the arrows, by the eye
     const float y = (r.top + r.bottom) / 2;  // a branch's way: the name's line
     const D2D1_COLOR_F hole = FromColorRef(ui::kWindowColor);
     const D2D1_COLOR_F ink = trunk      ? FromColorRef(ui::kSecondaryText, it.quiet ? 0.22f : 0.42f)
@@ -8859,7 +8852,7 @@ class Painter {
       } else {
         sink->BeginFigure({x, y - kLineTurn}, D2D1_FIGURE_BEGIN_HOLLOW);
         sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment({x, y}, {x + kLineTurn, y}));
-        sink->AddLine({block ? sign - kSign : end, y});
+        sink->AddLine({block ? std::max(sign - kSign, x + kLineTurn) : end, y});
       }
       sink->EndFigure(D2D1_FIGURE_END_OPEN);
       if (SUCCEEDED(sink->Close())) {
@@ -10063,6 +10056,7 @@ struct MainWindow::Impl {
     constexpr std::size_t kNamed = 3;
     constexpr int kRecent = 10;       // minutes
     constexpr std::size_t kName = 26;  // a longer host is cut
+    constexpr std::size_t kProgram = 16;  // ...and a program's name
     for (std::vector<std::wstring>& way : content.routeNow) {
       way.clear();
     }
@@ -10077,8 +10071,10 @@ struct MainWindow::Impl {
       return numbers || host.find(L':') != std::wstring::npos ? std::wstring() : host;
     };
     // A site is cut at its end; a whole blocked name at its start, by whole labels, so the site
-    // it's under stays (CutHostStart). Two names cut alike are named once, the other counted.
-    const auto note = [&](std::size_t way, const std::wstring& name) {
+    // it's under stays (CutHostStart). Two names cut alike are named once, the other counted. After
+    // it the program whose rule sent it that way, if one did: "apple.com" on «Напрямую» with only
+    // Telegram.exe listed there read as a leak (22.12.2026, his screenshot).
+    const auto note = [&](std::size_t way, const std::wstring& name, std::wstring program = {}) {
       if (name.empty() || way >= seen.size() || !seen[way].insert(name).second) {
         return;
       }
@@ -10086,6 +10082,12 @@ struct MainWindow::Impl {
       std::wstring shown = name.size() <= kName ? name
                            : whole              ? CutHostStart(name, kName)
                                                 : name.substr(0, kName - 1) + L"…";
+      if (program.size() > 4 && _wcsicmp(program.c_str() + program.size() - 4, L".exe") == 0) {
+        program.resize(program.size() - 4);
+      }
+      if (!program.empty()) {
+        shown += L" (" + (program.size() <= kProgram ? program : program.substr(0, kProgram - 1) + L"…") + L")";
+      }
       std::vector<std::wstring>& list = content.routeNow[way];
       if (list.size() < kNamed && std::find(list.begin(), list.end(), shown) == list.end()) {
         list.push_back(std::move(shown));
@@ -10093,7 +10095,7 @@ struct MainWindow::Impl {
         ++content.routeNowMore[way];
       }
     };
-    for (const auto& [host, bucket] : content.routeSeen) {
+    for (const auto& [host, bucket, program] : content.routeSeen) {
       std::wstring name = named(host);
       // The site it's registered under says more at a glance than the host: "datadoghq.com", not
       // "http-intake.logs.us5.datadoghq.com" (a zone of two parts, co.uk or com.ru, counts as one).
@@ -10109,7 +10111,7 @@ struct MainWindow::Impl {
         }
       }
       if (bucket == kBucketDirect || bucket == kBucketProxy || bucket == kBucketWarp) {
-        note(static_cast<std::size_t>(bucket), name);
+        note(static_cast<std::size_t>(bucket), name, program);
       }
     }
     SYSTEMTIME local{};
@@ -10353,8 +10355,7 @@ struct MainWindow::Impl {
         } else if (anchor == UiCommand::BoardAdd) {
           // A way's "+": a site is typed from it to the scheme's right, from the scheme's left
           // where that leaves too little for an address.
-          constexpr float kRoom = 160;
-          rect = {layout.boardRight - it.rect.left >= kRoom ? it.rect.left : layout.boardLeft, it.rect.top,
+          rect = {layout.boardRight - it.rect.left >= kTypeRoom ? it.rect.left : layout.boardLeft, it.rect.top,
                   layout.boardRight, it.rect.top + kTag};
         } else if (anchor == UiCommand::ChipMenu) {
           // A chip: what's in it, or its name, across the scheme on its line.
@@ -12988,10 +12989,10 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
     // A way's line typed over (the box itself is a window: only its plate shows here).
     const std::wstring_view words = tipFor.substr(kEditPrefix.size());
     const auto it = std::find_if(layout.items.begin(), layout.items.end(), [&](const Item& item) {
-      return item.kind == Kind::GhostAdd && item.text.starts_with(words);
+      return item.kind == Kind::GhostAdd && item.tip.starts_with(words);
     });
     THROW_HR_IF(E_INVALIDARG, it == layout.items.end());
-    in.edit = D2D1_RECT_F{layout.boardRight - it->rect.left >= 160 ? it->rect.left : layout.boardLeft, it->rect.top,
+    in.edit = D2D1_RECT_F{layout.boardRight - it->rect.left >= kTypeRoom ? it->rect.left : layout.boardLeft, it->rect.top,
                           layout.boardRight, it->rect.top + kTag};
     in.editWay = it->rail;
   } else if (tipFor.starts_with(kFindPrefix)) {

@@ -23,6 +23,14 @@ enum class Display : std::uint8_t {
 };
 
 // One box_stats answer (see ControlHandler in src/service/control.cpp).
+// A name the box's connections went to lately: the outbound it left by, and the program whose rule
+// sent it there (its file name; empty: a site's rule did, a list, or no rule).
+struct RecentSite {
+  std::string host;
+  std::string tag;
+  std::string program;
+};
+
 struct Stats {
   bool running = false;
   std::int64_t uplinkBytes = 0;
@@ -37,9 +45,9 @@ struct Stats {
   // Bytes up and down together by the outbound a rule picked ("flows": the
   // window's live streams); totals of the box's generation.
   std::map<std::string, std::int64_t> flows;
-  // The names the box's connections went to lately, newest first, with the
-  // outbound each left by ("recent": the "Маршруты" page's "сейчас:").
-  std::vector<std::pair<std::string, std::string>> recent;
+  // The names the box's connections went to lately, newest first ("recent":
+  // the routing board's "сейчас:").
+  std::vector<RecentSite> recent;
 };
 
 // Which of the window's streams an outbound a rule picked is: the config's

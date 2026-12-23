@@ -458,7 +458,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       response["flows"] = std::move(flows);
       Json recent = Json::array();
       for (const RecentSite& site : report.recent) {
-        recent.push_back(Json::array({site.host, site.tag}));
+        recent.push_back(Json::array({site.host, site.tag, site.program}));
       }
       response["recent"] = std::move(recent);
     }

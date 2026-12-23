@@ -142,10 +142,11 @@ void TestBridge(const std::wstring& stubPath) {
     const auto report = core->Flows();
     const auto& flows = report.totals;
     CHECK(flows.size() == 2);
-    // The recent sites: the [name, way] pairs kept, the rest skipped.
+    // The recent sites: the [name, way, program] kept, one with no program too, the rest skipped.
     CHECK(report.recent.size() == 2);
     CHECK(report.recent.size() == 2 && report.recent[0].host == "ya.ru" && report.recent[0].tag == "direct" &&
-          report.recent[1].host == "github.com" && report.recent[1].tag == "proxy");
+          report.recent[1].host == "github.com" && report.recent[1].tag == "proxy" &&
+          report.recent[0].program == "Telegram.exe" && report.recent[1].program.empty());
     // "up/down" of a tag, "" if it isn't there.
     const auto flow = [&](const char* tag) {
       for (const auto& f : flows) {

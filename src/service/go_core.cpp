@@ -180,8 +180,8 @@ std::string GoCore::StartUrlTest(const UrlTestRequest& request) {
 
 FlowReport GoCore::Flows() {
   // gocore/flows.go writes it: {"flows":{"<tag>":[up,down],...},
-  // "recent":[["<host>","<tag>"],...]}; anything else in it is skipped, never
-  // thrown.
+  // "recent":[["<host>","<tag>","<program>"],...]}; anything else in it is
+  // skipped, never thrown.
   const auto json = nlohmann::json::parse(TakeOwnedString(boxFlows_()), nullptr, /*allow_exceptions=*/false);
   FlowReport report;
   if (!json.is_object()) {
@@ -196,9 +196,11 @@ FlowReport GoCore::Flows() {
     }
   }
   if (const auto recent = json.find("recent"); recent != json.end() && recent->is_array()) {
-    for (const auto& pair : *recent) {
-      if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string()) {
-        report.recent.push_back({.host = pair[0].get<std::string>(), .tag = pair[1].get<std::string>()});
+    for (const auto& site : *recent) {
+      if (site.is_array() && site.size() >= 2 && site[0].is_string() && site[1].is_string()) {
+        report.recent.push_back({.host = site[0].get<std::string>(),
+                                 .tag = site[1].get<std::string>(),
+                                 .program = site.size() > 2 && site[2].is_string() ? site[2].get<std::string>() : std::string()});
       }
     }
   }

@@ -56,6 +56,7 @@ struct FlowTotal {
 struct RecentSite {
   std::string host;
   std::string tag;
+  std::string program;  // its file name, where a rule of programs sent it so; else empty
 };
 
 // One read of the engine's tracker: the totals by outbound and the sites

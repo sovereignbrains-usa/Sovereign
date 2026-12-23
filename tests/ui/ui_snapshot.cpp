@@ -862,6 +862,14 @@ int Snapshots(const std::wstring& dir) {
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 2; });
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
                                               dir + L"\\routing-block-empty.png");
+    // Only the direct way has things, as his (22.12.2026): the empty ways a line each, their "+" by the name.
+    std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket != 0; });
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
+                                              dir + L"\\routing-bare.png");
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 360, 1140, 96,
+                                              dir + L"\\routing-bare-narrow.png");
+    routed.routing.board = SampleBoard();
+    std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 2; });
     // His narrow window (350, 31.10.2026): WARP's note - a long server's name - on a line under the
     // name, not cut to "…".
     routed.routing.warpState = L"напрямую: через VPN не прошёл, пробуем «AnyTLS-Reality | Frankfurt №1»";
@@ -897,7 +905,7 @@ int Snapshots(const std::wstring& dir) {
     routed.routing.board = SampleBoard();
     routed.routing.smartVpn = {{"telegram", L"Telegram"}, {"whatsapp", L"WhatsApp"}, {"instagram", L"Instagram"},
                                {"tiktok", L"TikTok"}, {"discord", L"Discord"}};
-    routed.routeNow = {std::vector<std::wstring>{L"ya.ru", L"gosuslugi.ru", L"vk.com"},
+    routed.routeNow = {std::vector<std::wstring>{L"apple.com (Telegram)", L"gosuslugi.ru", L"vk.com"},
                        std::vector<std::wstring>{L"github.com", L"rutracker.org"},
                        std::vector<std::wstring>{L"adservice.google.com", L"mc.yandex.ru"}, std::vector<std::wstring>{}};
     routed.routeNowMore = {7, 0, 12, 0};
@@ -1570,13 +1578,13 @@ int Snapshots(const std::wstring& dir) {
     // The rest's square "+" pointed at: in this mode an exception through the VPN.
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96, dir + L"\\tip-rest-add.png",
                                               L"Добавить исключение");
-    // An empty way's "+" pointed at: its route lit (no tip of its own: its words say it).
+    // An empty way's "+" pointed at: its route lit, its tip.
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 2; });
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96, dir + L"\\hover-block.png",
-                                              L"+ отрезать");
+                                              L"Отрезать сайт");
     // The same typed over: a rounded plate in the way's colour, the "+" gone under it.
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96, dir + L"\\edit-block.png",
-                                              L"edit:+ отрезать");
+                                              L"edit:Отрезать сайт");
   });
 
   variant([&](UiContent& merged) {

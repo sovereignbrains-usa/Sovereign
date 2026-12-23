@@ -328,8 +328,7 @@ struct View {
   std::string warpServer;
   bool warpDirect = false;
   std::vector<sovereign::tray::SmartSeen> smartLearned;  // what the smart mode decided itself, newest first
-  // The names the box's connections went to lately and the outbound of each (Stats::recent).
-  std::vector<std::pair<std::string, std::string>> recentSites;
+  std::vector<sovereign::tray::RecentSite> recentSites;  // the names the box's connections went to lately (Stats::recent)
   bool quicBlocked = true;  // RoutingSettings::quic as it came to with the servers (QuicBlocked)
   std::vector<std::string> rulesFrom;  // the configurations with rules the user hasn't taken yet (ids)
   std::vector<std::string> blockedAds;  // what the ads lists blocked lately, newest first
@@ -875,12 +874,15 @@ std::optional<sovereign::tray::Stats> PollStats() {
       }
     }
   }
-  // "recent": [["<host>", "<tag>"]] - the names of the last minutes.
-  std::vector<std::pair<std::string, std::string>> recent;
+  // "recent": [["<host>", "<tag>", "<program>"]] - the names of the last minutes (no program from a
+  // service older than 0.6.85).
+  std::vector<sovereign::tray::RecentSite> recent;
   if (const auto it = json.find("recent"); it != json.end() && it->is_array()) {
-    for (const auto& pair : *it) {
-      if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string()) {
-        recent.emplace_back(pair[0].get<std::string>(), pair[1].get<std::string>());
+    for (const auto& site : *it) {
+      if (site.is_array() && site.size() >= 2 && site[0].is_string() && site[1].is_string()) {
+        recent.push_back({.host = site[0].get<std::string>(),
+                          .tag = site[1].get<std::string>(),
+                          .program = site.size() > 2 && site[2].is_string() ? site[2].get<std::string>() : std::string()});
       }
     }
   }
@@ -4174,7 +4176,7 @@ class Worker {
   std::optional<bool> warpAnswers_;
   bool warpDirect_ = false;
   std::vector<sovereign::tray::SmartSeen> smartLearned_;  // View::smartLearned
-  std::vector<std::pair<std::string, std::string>> recentSites_;  // View::recentSites
+  std::vector<sovereign::tray::RecentSite> recentSites_;  // View::recentSites
   std::optional<TrayModel::Clock::time_point> smartAsked_;
   std::map<std::string, std::uint64_t> blockCounts_;  // View::blockCounts
   sovereign::tray::BlockedPrograms blockWho_;         // View::blockWho
@@ -6267,7 +6269,7 @@ UiContent ContentFrom(const View& v) {
   // What went directly, through the VPN and through WARP lately, off the box's own tracker (the
   // board's "сейчас:"): the client's probes and a smart race's losing way are not in it, as they
   // were in the log's lines (15.11.2026: "Через VPN" named sites that went directly).
-  for (const auto& [host, tag] : v.recentSites) {
+  for (const auto& [host, tag, program] : v.recentSites) {
     using sovereign::tray::FlowWay;
     const FlowWay way = sovereign::tray::FlowWayOf(tag);
     const int bucket = way == FlowWay::Direct ? sovereign::tray::kBucketDirect
@@ -6275,7 +6277,7 @@ UiContent ContentFrom(const View& v) {
                        : way == FlowWay::Warp ? sovereign::tray::kBucketWarp
                                               : -1;
     if (bucket >= 0) {
-      c.routeSeen.emplace_back(Widen(host), bucket);
+      c.routeSeen.push_back({.host = Widen(host), .bucket = bucket, .program = Widen(program)});
     }
   }
   // What the client decided itself: the site, the way, and what its first way did - up to

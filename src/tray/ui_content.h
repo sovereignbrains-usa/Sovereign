@@ -276,6 +276,14 @@ inline constexpr int kBucketProxy = 1;
 inline constexpr int kBucketBlock = 2;
 inline constexpr int kBucketWarp = 3;
 
+// A name the box's connections went to lately, the way it took, and the program whose rule sent it
+// there ("Telegram.exe"; empty: not a program's doing).
+struct UiSeen {
+  std::wstring host;
+  int bucket = kBucketDirect;
+  std::wstring program;
+};
+
 struct UiRouting {
   int russia = kBucketDirect;  // the Russian sites' way, a bucket; -1: none of their own
   bool blockAds = true;
@@ -541,11 +549,12 @@ struct UiContent {
   int sharePick = 0;                    // UiPage::Share: the link its QR code is of (the window's own)
   bool shareShown = false;              // ...and the code shown, not under its cover (the window's own)
   bool addOpen = false;                 // the configurations' add keys rolled out of the "+" (the window's own)
-  // The names the box's connections went to in the last minutes, newest first, each with its
-  // bucket (kBucketDirect, kBucketProxy, kBucketWarp): off the box's tracker, one per name and way.
-  std::vector<std::pair<std::wstring, int>> routeSeen;
+  // The names the box's connections went to in the last minutes, newest first (kBucketDirect,
+  // kBucketProxy, kBucketWarp): off the box's tracker, one per name and way.
+  std::vector<UiSeen> routeSeen;
   // What went each way of the routing in the last minutes (the window's own, from routeSeen and,
-  // for the blocked, the log): by bucket (kBucket*), the newest sites first, and how many more.
+  // for the blocked, the log): by bucket (kBucket*), the newest sites first - "apple.com (Telegram)"
+  // where a program's rule sent it - and how many more.
   std::array<std::vector<std::wstring>, 4> routeNow;
   std::array<std::size_t, 4> routeNowMore{};
   // How open each fold is while it moves (0 folded .. 1 open; the window's own, law.md --d-fold); -1: at rest,

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,36 @@ func site(host, fqdn string, at time.Time, chain ...string) *trafficcontrol.Trac
 	return m
 }
 
+// ruled is a rule that says only its text.
+type ruled struct {
+	adapter.Rule
+	text string
+}
+
+func (r ruled) String() string { return r.text }
+
+// by: the connection opened by the program at `path`, sent by the rule `rule`.
+func by(m *trafficcontrol.TrackerMetadata, path, rule string) *trafficcontrol.TrackerMetadata {
+	m.Metadata.ProcessInfo = &adapter.ConnectionOwner{ProcessPath: path}
+	m.Rule = ruled{text: rule}
+	return m
+}
+
+func TestRecentSitesNameTheProgramOnlyWhereItsRuleDecided(t *testing.T) {
+	now := time.Now()
+	const telegram = `C:\Apps\Telegram Desktop\Telegram.exe`
+	got := RecentSites(now.Add(-10*time.Minute), 10, []*trafficcontrol.TrackerMetadata{
+		by(site("apple.com", "", now, "direct"), telegram, "process_name=Telegram.exe"),
+		by(site("rutube.ru", "", now.Add(-1*time.Minute), "direct"), telegram, "domain_suffix=rutube.ru"), // the site's own rule
+		by(site("steam.example", "", now.Add(-2*time.Minute), "direct"), "", "process_path_regex=steam"),  // whose: not known
+		site("ya.ru", "", now.Add(-3*time.Minute), "direct"),                                              // no rule: the final
+	})
+	want := [][3]string{{"apple.com", "direct", "Telegram.exe"}, {"rutube.ru", "direct", ""}, {"steam.example", "direct", ""}, {"ya.ru", "direct", ""}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func TestRecentSitesNewestFirstByNameAndWay(t *testing.T) {
 	now := time.Now()
 	open := []*trafficcontrol.TrackerMetadata{
@@ -64,7 +95,7 @@ func TestRecentSitesNewestFirstByNameAndWay(t *testing.T) {
 		site("nochain.example", "", now),                            // no way
 	}
 	got := RecentSites(now.Add(-10*time.Minute), 10, open, closed)
-	want := [][2]string{{"ya.ru", "direct"}, {"github.com", "proxy"}, {"ya.ru", "proxy"}}
+	want := [][3]string{{"ya.ru", "direct", ""}, {"github.com", "proxy", ""}, {"ya.ru", "proxy", ""}}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

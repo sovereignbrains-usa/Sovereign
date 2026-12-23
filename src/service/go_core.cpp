@@ -303,10 +303,16 @@ BlockedWho GoCore::BlockedByWho() {
 
 std::optional<RouteSeen> GoCore::RouteOf(const std::vector<std::string>& targets) {
   // gocore/route.go writes it: {"route":{"outbound","type","chain","rule"}},
-  // or {} - none kept; a field of the wrong type is left empty.
+  // {"blocked":"ads"} - a block list refused the name - or {} - none kept; a
+  // field of the wrong type is left empty.
   const auto json =
       nlohmann::json::parse(TakeOwnedString(boxRoute_(nlohmann::json(targets).dump().c_str())), nullptr,
                             /*allow_exceptions=*/false);
+  if (json.is_object() && json.contains("blocked") && json["blocked"].is_string()) {
+    RouteSeen refused;
+    refused.blocked = json["blocked"].get<std::string>();
+    return refused;
+  }
   if (!json.is_object() || !json.contains("route") || !json["route"].is_object()) {
     return std::nullopt;
   }
@@ -315,7 +321,8 @@ std::optional<RouteSeen> GoCore::RouteOf(const std::vector<std::string>& targets
     const auto it = route.find(key);
     return it != route.end() && it->is_string() ? it->get<std::string>() : std::string();
   };
-  RouteSeen seen{.outbound = text("outbound"), .type = text("type"), .chain = {}, .rule = text("rule")};
+  RouteSeen seen{
+      .outbound = text("outbound"), .type = text("type"), .chain = {}, .rule = text("rule"), .blocked = {}};
   if (seen.outbound.empty()) {
     return std::nullopt;
   }

@@ -60,6 +60,8 @@ struct DiagnoseInput {
   // The connection wanted on. Off, nothing goes through the core - Route says so, not "no
   // connection seen" as if a rule had cut the site (20.11.2026, the routing page's audit).
   bool on = true;
+  bool up = true;     // the box runs, not just wanted on
+  bool held = false;  // without it the kill switch lets nothing out
 };
 
 // Each check as it starts (Running) and as it ends.

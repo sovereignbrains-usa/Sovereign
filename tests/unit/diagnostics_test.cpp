@@ -85,6 +85,71 @@ void TestDnsLeak() {
   CHECK(ParseDnsLeak("not json").empty());
 }
 
+// "Куда пойдёт сайт?": how the way of the one asked about ended, and why, in the user's words.
+void TestSite() {
+  CHECK(HostIn(" https://YouTube.com/watch?v=1 ") == "youtube.com");
+  CHECK(HostIn("ya.ru:443") == "ya.ru");
+  CHECK(HostIn("ya.ru") == "ya.ru" && HostIn("  ").empty());
+
+  const auto refused = ParseRouteAnswer(R"({"cmd":"box_route","blocked":"ads"})");
+  CHECK(refused && refused->blocked == "ads" && refused->outbound.empty());
+
+  const RouteWay vpn{.outbound = "Финляндия", .type = "anytls", .chain = {"Финляндия", "proxy"}, .rule = {}, .blocked = {}};
+  const RouteWay direct{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}, .blocked = {}};
+  const auto site = [](const char* host, std::optional<RouteWay> way, const char* blocked = "", bool resolved = true) {
+    return SiteWay{
+        .host = host, .where = {}, .russian = false, .resolved = resolved, .way = std::move(way), .blocked = blocked};
+  };
+  RoutingSettings routing;  // the Russian sites directly
+  routing.rules.push_back(*ParseRule("youtube.com", RouteRule::Action::Proxy));
+  routing.rules.push_back(*ParseRule("casino.com", RouteRule::Action::Block));
+
+  CheckResult r = JudgeSite(site("youtube.com", vpn), routing, true, true);
+  CHECK(r.status == CheckResult::Status::Ok && r.siteEnd == SiteEnd::Went);
+  CHECK(r.siteWay == static_cast<int>(RouteRule::Action::Proxy) && r.site == "youtube.com");
+  CHECK(r.summary == "youtube.com пойдёт через VPN");
+  CHECK(r.detail == "По твоему правилу «youtube.com». Сервер — Финляндия.");
+  r = JudgeSite(site("ya.ru", direct), routing, true, true);
+  CHECK(r.summary == "ya.ru пойдёт напрямую" && r.detail == "Зона .ru — это «Российские сайты».");
+  CHECK(r.siteWay == static_cast<int>(RouteRule::Action::Direct));
+  r = JudgeSite(site("example.com", direct), routing, true, true);
+  CHECK(r.detail == "Своего правила у него нет: идёт, как всё остальное.");
+  // Of a rule with many things, the one that took it.
+  routing.rules.push_back(*ParseRule("qwen.ai, alicdn.com, ~tracker", RouteRule::Action::Direct));
+  CHECK(JudgeSite(site("img.alicdn.com", direct), routing, true, true).detail == "По твоему правилу «alicdn.com».");
+  CHECK(JudgeSite(site("my-tracker.org", direct), routing, true, true).detail == "По твоему правилу «в имени: tracker».");
+  // By a service's list, not the core's words for it: its own, alone or among others; which one it can't tell.
+  RouteWay service = direct;
+  service.rule = "rule_set=sov-svc-netflix => route(direct)";
+  CHECK(JudgeSite(site("nflxvideo.net", service), routing, true, true).detail ==
+        "Он часть «Netflix», а этот путь ему выбрал ты.");
+  service.rule = "rule_set=[sov-svc-telegram-ip sov-svc-netflix sov-svc-spotify] => route(direct)";
+  CHECK(JudgeSite(site("netflix.com", service), routing, true, true).detail ==
+        "Он часть «Netflix», а этот путь ему выбрал ты.");
+  CHECK(JudgeSite(site("cdn.example.net", service), routing, true, true).detail ==
+        "Он часть сервиса, которому ты выбрал этот путь.");
+
+  // The user's own block, whatever the core kept of it.
+  for (const auto& way : {std::optional<RouteWay>(), std::optional<RouteWay>(RouteWay{
+                                                         .outbound = "block", .type = "block", .chain = {}, .rule = {}, .blocked = {}})}) {
+    r = JudgeSite(site("casino.com", way, "", false), routing, true, true);
+    CHECK(r.siteEnd == SiteEnd::Blocked && r.siteWay == static_cast<int>(RouteRule::Action::Block));
+    CHECK(r.summary == "casino.com закрыт твоим «Блоком»");
+  }
+  // A filter's list, whichever rule the site has besides; the malware's says where it's turned off.
+  r = JudgeSite(site("doubleclick.net", std::nullopt, "ads", false), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::Filter && r.siteFilter == "ads" && r.siteWay == -1);
+  CHECK(r.summary == "doubleclick.net закрыт фильтром «Реклама»");
+  r = JudgeSite(site("evil.example.org", std::nullopt, "malware", false), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::Filter && r.siteFilter == "malware");
+  // The VPN down: held by the kill switch, or only not up yet.
+  CHECK(JudgeSite(site("example.com", std::nullopt, "", false), routing, false, true).siteEnd == SiteEnd::Held);
+  CHECK(JudgeSite(site("example.com", std::nullopt, "", false), routing, false, false).siteEnd == SiteEnd::Silent);
+  // No such name; a name with an address and nothing seen going there.
+  CHECK(JudgeSite(site("exmple.con", std::nullopt, "", false), routing, true, true).siteEnd == SiteEnd::NoName);
+  CHECK(JudgeSite(site("example.com", std::nullopt), routing, true, true).siteEnd == SiteEnd::Silent);
+}
+
 void TestRoutes() {
   // The service's answer: a way, or none (no "outbound"), or not box_route's.
   const auto vpn = ParseRouteAnswer(
@@ -242,6 +307,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestStun();
     TestDnsLeak();
     TestRoutes();
+    TestSite();
     TestRules();
     TestExposure();
   } catch (const std::exception& e) {

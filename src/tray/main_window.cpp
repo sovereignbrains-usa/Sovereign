@@ -81,7 +81,7 @@ constexpr float kSwitchRow = 48;   // a switch whose explanation is in its "?"
 constexpr float kHint = 18;        // a "?" that shows a tip when pointed at
 constexpr float kSwitchSides = 92; // what a Switch row keeps from its words: 16 before them, the switch and its air after
 
-constexpr float kRouteButton = 100;  // the route's "Проверить", a word, not an arrow
+constexpr float kCheckWord = 100;  // a check's "Проверить", a word, not an arrow
 constexpr float kStackLine = 18;     // what a row grows by when its value stands under its title (2026-11-03: words wrap, they aren't cut with "…")
 constexpr float kLinkRow = 52;     // a link on the Share page: its label, where it leads under it
 constexpr float kLinkText = 46;    // ...its words from the row's left: the radio mark before them
@@ -330,6 +330,33 @@ constexpr float kStopState = 15;
 constexpr float kStopWide = 72;  // from this wide on the tile is the full one
 constexpr float StopTile(float width) { return width >= kStopWide ? 40.0f : 34.0f; }
 constexpr float kVerdictText = 20;  // the verdict's words, right of its dot
+constexpr float kRoadGap = 16;      // under the road; the asked site's way to the scheme goes along its middle
+
+// "Куда пойдёт сайт?": the site asked about, null with none.
+inline const UiCheck* AskedSite(const UiContent& c) {
+  if (c.checks.size() <= kCheckRoute) {
+    return nullptr;
+  }
+  const UiCheck& check = c.checks[kCheckRoute];
+  return check.status == UiCheck::Status::NotRun || check.site.empty() ? nullptr : &check;
+}
+
+// How far it gets, as UiContent::siteTrip counts: the stop it ends at, or its way's end on the scheme when that's
+// in sight. Not known yet: it waits at the filters, where the first of the answers is.
+constexpr int kTripStops = kUiStops - 1;  // the last stop's place
+constexpr int kTripEnd = kUiStops;        // the end of its way's branch
+constexpr int TripGoal(UiCheck::End end, bool scheme) {
+  switch (end) {
+    case UiCheck::End::Went:
+    case UiCheck::End::Blocked: return scheme ? kTripEnd : kTripStops;
+    case UiCheck::End::NoName: return static_cast<int>(UiStop::Dns) - 1;
+    case UiCheck::End::Held: return static_cast<int>(UiStop::Drop) - 1;
+    case UiCheck::End::Silent: return kTripStops;
+    case UiCheck::End::None:
+    case UiCheck::End::Filter: break;
+  }
+  return static_cast<int>(UiStop::Filters) - 1;
+}
 
 // The routing scheme's lines (Kind::Route's sub). The trunk, all the traffic, runs from the mode
 // down to the last way; each way branches off it in its colour, an arrow at its end, the block's a
@@ -408,6 +435,7 @@ struct Item {
   float linkTop = -1;   // a Card that is a link: lit and clicked below this line only, the head above has keys of its own; -1: whole
   float indent = 0;     // a row (ValueRow, Switch, Divider) in an instrument's card: in by this, under its name
   int step = 0;         // a Stop's name: 0 body, 1 caption, 2 micro - one size for the six
+  std::optional<COLORREF> tone;  // a Stop where the site asked about ended: its tile's ring and its state in it
   int lamp = 0;         // an Instrument's lamp: 0 none (nothing to check), 1 works, 2 worth fixing, 3 triggered
   int verdict = 0;      // a Card's outline: 0 none, 2 amber (worth fixing), 3 red (triggered)
   bool shy = false;     // drawn only while pointed at (it or what it sits on) or focused: a ↻, a "?"
@@ -942,6 +970,7 @@ struct Interaction {
   bool editSecret = false;
   std::optional<VitrineFrame> vitrine;  // the switch mid-motion (vitrine.h); none: at rest in its state's pose
   float flow = 0;  // the routing scheme's traffic: seconds on a clock, its dots' place along their lines (DrawRoute)
+  float pulse = 1;  // the stop the asked site waits at: its ring's light, 0..1 (DrawTrip)
 };
 
 bool Contains(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
@@ -1054,7 +1083,7 @@ float CheckButtonRoom(const Item& it) {
     return 16;  // the line 20 from the card, the row being 4 in
   }
   const bool word = it.index == static_cast<int>(UiCheck::Status::NotRun);  // CheckLine's "Проверить"
-  return word ? 16 + kRouteButton + 8 : 44;  // the word's button ends on the line 20; a key's zone on 14
+  return word ? 16 + kCheckWord + 8 : 44;  // the word's button ends on the line 20; a key's zone on 14
 }
 
 Item CommandItem(Kind kind, D2D1_RECT_F rect, std::wstring text, const wchar_t* glyph, UiCommand command, int index = 0) {
@@ -1625,7 +1654,12 @@ class Painter {
     if (FAILED(t->CreateSolidColorBrush(Rgb(0, 0, 0), brush.put()))) {
       return;
     }
-    Canvas k{t, brush.get(), dwrite_.get(), Flags(t), in.vitrine ? &*in.vitrine : nullptr, in.flow};
+    // A site asked about: the road is dimmed under its way, and once it's there the scheme's other ways are too.
+    const UiCheck* asked = AskedSite(c);
+    const bool ended = asked != nullptr && c.siteThere && c.siteTrip < 0 && c.settingsFold < 0 &&
+                       (asked->end == UiCheck::End::Went || asked->end == UiCheck::End::Blocked);
+    Canvas k{t,       brush.get(),        dwrite_.get(),  Flags(t), in.vitrine ? &*in.vitrine : nullptr,
+             in.flow, asked != nullptr, ended ? asked->siteWay : -1};
     const D2D1_SIZE_F size = t->GetSize();
     t->Clear(FromColorRef(ui::kWindowColor));
     if (l.glow) {
@@ -1737,6 +1771,9 @@ class Painter {
                FromColorRef(ui::kSecondaryText));
       }
     };
+    if (asked != nullptr) {
+      DrawTrip(k, l, c, *asked, in.pulse);
+    }
     if (in.edit && in.editScrolls) {
       plate();
     }
@@ -2087,6 +2124,8 @@ class Painter {
     ID2D1Bitmap* sprite;     // the flags (flags.h); null if it couldn't be had
     const VitrineFrame* vitrine;  // the switch's frame mid-motion; null: its state's at rest (vitrine.h)
     float flow;                   // Interaction::flow
+    bool asked;                   // a site's way is drawn over the settings' road: the road itself dimmed
+    int only;                     // the scheme's way it went, the others dimmed; -1: none
 
     ID2D1Brush* Color(D2D1_COLOR_F c) const { return SetColor(b, c); }
     void Fill(D2D1_RECT_F r, D2D1_COLOR_F c) const { t->FillRectangle(r, Color(c)); }
@@ -5683,49 +5722,78 @@ class Painter {
     if (!r.lists.empty()) {  // only while the lists are downloading, or failed
       y = Paragraph(l, r.listsFailed ? Kind::ErrorText : Kind::Caption, r.lists, x0 + kSchemeIndent, x1, y) + 4;
     }
-    // As far under the scheme as its ways are apart (Board's 20): with kGap (8) the well read as the
-    // last way's own (20.11.2026, the routing page's second audit).
-    y += 20;
-    if (c.checks.size() > kCheckRoute) {
-      y = RouteProbe(l, c, x0, x1, y) + kGap;
-    }
-    return c.appsInclude ? Apps(l, c, x0, x1, y) : y;
+    return c.appsInclude ? Apps(l, c, x0, x1, y + 20) : y;
   }
 
-  // The route check as the page's own tool (15.11.2026, his: the card with a dot, a title, a "?" and an
-  // icon "doesn't fit the tab"): the log's search well - what the page is asked - and its word beside it,
-  // both of one height; the answer a line under them, a dot of its verdict before it. The "?" went: the
-  // key's tip and the answer's say it.
-  float RouteProbe(Layout& l, const UiContent& c, float x0, float x1, float top) const {
-    const UiCheck& check = c.checks[kCheckRoute];
-    constexpr float kProbe = 36;
-    constexpr float kAnswer = 26;
-    const float buttonLeft = x1 - kRouteButton;  // on the scheme's right edge (x1 - 4 before 0.6.43)
-    const std::wstring tip = L"Введи адрес — клиент откроет его и спросит ядро, как он пошёл: напрямую, через VPN, "
-                             L"через WARP или заблокирован, и по какому правилу.";
-    Item well = CommandItem(Kind::Find, {x0, top, buttonLeft - 8, top + kProbe}, L"", nullptr,
-                            UiCommand::CheckRoute, 0);
-    well.text2 = check.title;
-    well.tip = tip;
-    well.enabled = !c.checksRunning;
-    l.items.push_back(std::move(well));
-    Item run = CommandItem(Kind::Button, {buttonLeft, top, x1, top + kProbe}, L"Проверить", nullptr,
-                           UiCommand::CheckRoute, 0);
-    run.enabled = !c.checksRunning;
-    run.tip = L"Ввести сайт и узнать, каким путём он пойдёт";
-    l.items.push_back(std::move(run));
-    float bottom = top + kProbe;
-    if (check.status != UiCheck::Status::NotRun) {
-      Item answer = Make(Kind::CheckRow, {x0, bottom + 2, x1, bottom + 2 + kAnswer});
-      answer.detail = check.summary;
-      answer.index = static_cast<int>(check.status);
-      answer.sub = static_cast<int>(kCheckRoute);
-      answer.text2 = check.detail;
-      answer.tip = check.detail.empty() ? tip : check.detail;
-      l.items.push_back(std::move(answer));
-      bottom += 2 + kAnswer;
+  // "Куда пойдёт сайт?" over the settings' road (23.12.2026, his "заебись так да" of the mockup where a site
+  // rides along it): the log's search well, and with a site asked about what became of it, under the well - so
+  // that the line of its way, down to the scheme, crosses no words. First what, then the ways as keys, the one
+  // it went lit and any other a click away, then why. (A line under the scheme with a button of its own,
+  // "Проверить", from 11.11.2026 till then.)
+  float SiteQuestion(Layout& l, const UiContent& c, float x0, float x1, float y) const {
+    if (c.checks.size() <= kCheckRoute) {
+      return y;
     }
-    return bottom;
+    constexpr float kWell = 36;
+    constexpr float kKey = 32;
+    constexpr float kKeyWide = 116;  // a way's key at most
+    const UiCheck* asked = AskedSite(c);
+    Item well = CommandItem(Kind::Find, {x0, y, asked != nullptr ? x1 - kWell - 4 : x1, y + kWell},
+                            asked != nullptr ? asked->site : std::wstring(), nullptr, UiCommand::CheckRoute, 0);
+    well.text2 = c.checks[kCheckRoute].title;
+    well.tip = L"Введи адрес и нажми Enter: он проедет по дороге, и станет видно, каким путём идёт или где застрял";
+    l.items.push_back(std::move(well));
+    if (asked == nullptr) {
+      return y + kWell + 12;
+    }
+    l.items.push_back(CommandItem(Kind::IconButton, {x1 - kWell, y, x1, y + kWell}, L"Убрать ответ", kGlyphClose,
+                                  UiCommand::ForgetSite));
+    y += kWell + 12;
+
+    const bool there = c.siteThere && asked->status != UiCheck::Status::Running;
+    const std::wstring said = there ? asked->summary : L"Открываю " + asked->site + L"…";
+    if (std::ceil(TextWidth(said, heading_.get())) + 2 <= x1 - x0) {
+      l.items.push_back(Make(Kind::Heading, {x0, y, x1, y + 28}, said));
+      y += 28;
+    } else {
+      y = Paragraph(l, Kind::Wrap, said, x0, x1, y);
+    }
+    y += 6;
+    if (!there || asked->canPass) {
+      struct WayKey {
+        int bucket;
+        const wchar_t* word;
+        const wchar_t* tip;
+      };
+      std::vector<WayKey> ways = {{kBucketDirect, L"Напрямую", L"Пустить этот сайт напрямую, мимо VPN"},
+                                  {kBucketProxy, L"VPN", L"Пустить этот сайт через VPN"}};
+      if (c.routing.warp) {
+        ways.push_back({kBucketWarp, L"WARP", L"Пустить этот сайт через WARP"});
+      }
+      ways.push_back({kBucketBlock, L"Блок", L"Не открывать этот сайт никому на этом компьютере"});
+      const auto count = static_cast<float>(ways.size());
+      const float wide = std::min(kKeyWide, std::floor((x1 - x0 - 8 * (count - 1)) / count));
+      const bool went = there && (asked->end == UiCheck::End::Went || asked->end == UiCheck::End::Blocked);
+      float x = x0;
+      for (const WayKey& way : ways) {
+        Item key = CommandItem(Kind::Segment, {x, y, x + wide, y + kKey}, way.word, nullptr, UiCommand::RouteSite,
+                               way.bucket);
+        key.checked = went && asked->siteWay == way.bucket;
+        key.enabled = there;
+        key.tip = way.tip;
+        if (key.checked) {  // it goes so already
+          key.action = ItemAction::Hint;
+          key.tip = L"Сейчас он идёт так. Другой путь — нажми на него";
+        }
+        l.items.push_back(std::move(key));
+        x += wide + 8;
+      }
+      y += kKey + 8;
+    }
+    // Room for two lines whatever is said: the road under it stays where it is as the answer comes.
+    const float foot = Paragraph(l, Kind::Caption, there ? asked->detail : std::wstring(L"Смотрю, как его ведёт ядро."),
+                                 x0, x1, y);
+    return std::max(foot, y + TextHeight(L"А\nА", captionWrap_.get(), x1 - x0)) + 12;
   }
 
   // What a row grows by (0 or kStackLine) when its value doesn't fit beside its title in the room the
@@ -6024,10 +6092,10 @@ class Painter {
   // Returns what the line grew by (0, or kStackLine: the result under the title).
   float CheckLine(Layout& l, const UiContent& c, std::size_t i, float x0, float x1, float top) const {
     const UiCheck& check = c.checks[i];
-    const bool hasButton = i == kCheckRoute || i == kCheckExposure;
+    const bool hasButton = i == kCheckExposure;
     Item row = Make(Kind::CheckRow, {x0 + 4, top + 1, x1 - 4, top + kCheckRow - 1}, check.title);
-    // Not run, a dash - unless the row's own button says what to do (the route's
-    // "—" read as a "minus" to fold, 30.10.2026).
+    // Not run, a dash - unless the row's own button says what to do (a "—" there
+    // read as a "minus" to fold, 30.10.2026).
     row.detail = check.status != UiCheck::Status::NotRun ? check.summary
                  : hasButton                             ? std::wstring()
                                                          : std::wstring(L"—");
@@ -6052,38 +6120,21 @@ class Painter {
     // With a result, its room (120) is the "?"'s limit; with the word "Проверить" and no result - the
     // button's edge: at 350 wide the "?" sat on "сайт?" (31.10.2026).
     const bool word = hasButton && check.status == UiCheck::Status::NotRun;
-    const float hintRight = word ? x1 - 20 - kRouteButton - 6 : x1 - 120;
+    const float hintRight = word ? x1 - 20 - kCheckWord - 6 : x1 - 120;
     HintAfter(l, check.title, body_.get(), x0 + 4 + 34, hintRight, top + kCheckRow / 2, std::move(hint));
 
     if (hasButton) {
-      // The route's a word, not an arrow: an arrow there read as "unfold" (30.10.2026);
-      // with a result in the room, "again" - the icons' refresh. The word's button ends on
-      // the line 20, the key (28) in the zone that ends on 14: its glyph ends on 20.
-      const bool route = i == kCheckRoute;
-      const UiCommand command = route ? UiCommand::CheckRoute : UiCommand::RunChecks;
-      const int index = route ? 0 : static_cast<int>(i);
-      Item run = word ? CommandItem(Kind::Button, {x1 - 20 - kRouteButton, top + 4, x1 - 20, top + kCheckRow - 4},
-                                    L"Проверить", nullptr, command, index)
+      // A word, not an arrow: an arrow there read as "unfold" (30.10.2026); with a result in the
+      // room, "again" - the icons' refresh. The word's button ends on the line 20, the key (28) in
+      // the zone that ends on 14: its glyph ends on 20.
+      const int index = static_cast<int>(i);
+      Item run = word ? CommandItem(Kind::Button, {x1 - 20 - kCheckWord, top + 4, x1 - 20, top + kCheckRow - 4},
+                                    L"Проверить", nullptr, UiCommand::RunChecks, index)
                       : CommandItem(Kind::IconButton, {x1 - 14 - 28, top + 7, x1 - 14, top + kCheckRow - 7},
-                                    route ? L"Проверить другой сайт…" : L"Проверить снова", kGlyphRefresh, command,
-                                    index);
+                                    L"Проверить снова", kGlyphRefresh, UiCommand::RunChecks, index);
       run.enabled = !c.checksRunning;
-      run.tip = route ? L"Ввести сайт и узнать, каким путём он пойдёт"
-                      : L"Проверить ещё раз, что видно этот компьютер в локальной сети";
-      const float runLeft = run.rect.left;
+      run.tip = L"Проверить ещё раз, что видно этот компьютер в локальной сети";
       l.items.push_back(std::move(run));
-      // The route's address is typed here, in a well of its own (a click anywhere on it, as on the button),
-      // while the room after the title holds one.
-      if (route && word) {
-        const float wellLeft = x0 + 4 + 30 + std::ceil(TextWidth(check.title, body_.get())) + kHint + 16;
-        if (runLeft - 8 - wellLeft >= 120) {
-          Item well = CommandItem(Kind::Find, {wellLeft, top + 5, runLeft - 8, top + kCheckRow - 5}, L"", nullptr,
-                                  command, index);
-          well.text2 = L"youtube.com";
-          well.enabled = !c.checksRunning;
-          l.items.push_back(std::move(well));
-        }
-      }
     }
     return grown;
   }
@@ -6764,7 +6815,7 @@ class Painter {
       foot = std::max(foot, top + 32);
       l.items.push_back(std::move(button));
     }
-    y = foot + 16;
+    y = SiteQuestion(l, c, x0, x1, foot + 16);
 
     // The stops. Each state in full, or in the shorter words that fit.
     struct Station {
@@ -6819,6 +6870,31 @@ class Painter {
                                     : Words{L"через VPN", L"VPN"},
          leaking ? 2 : 0, L"Маршруты: какие сайты и программы идут через VPN, а какие напрямую"},
     }};
+    // Where the site asked about ended: that stop says so instead of its own state, in the end's colour.
+    struct Ended {
+      UiStop stop = UiStop::None;
+      Words states;
+      COLORREF tone = 0;
+    };
+    Ended ended;
+    if (const UiCheck* asked = AskedSite(c);
+        asked != nullptr && c.siteThere && asked->status != UiCheck::Status::Running) {
+      switch (asked->end) {
+        case UiCheck::End::None: break;
+        case UiCheck::End::Went:
+          ended = {UiStop::Internet,
+                   asked->siteWay == kBucketDirect ? Words{L"напрямую", L"мимо"}
+                   : asked->siteWay == kBucketWarp ? Words{L"через WARP", L"WARP"}
+                                                   : Words{L"через VPN", L"VPN"},
+                   BucketColor(asked->siteWay)};
+          break;
+        case UiCheck::End::Blocked: ended = {UiStop::Internet, {L"в блок", L"блок"}, ui::kDanger}; break;
+        case UiCheck::End::Filter: ended = {UiStop::Filters, {L"закрыли", L"стоп"}, ui::kDanger}; break;
+        case UiCheck::End::NoName: ended = {UiStop::Dns, {L"нет адреса", L"нет"}, ui::kWarning}; break;
+        case UiCheck::End::Held: ended = {UiStop::Drop, {L"не пустил", L"стоп"}, ui::kDanger}; break;
+        case UiCheck::End::Silent: ended = {UiStop::Internet, {L"не ответил", L"молчит"}, ui::kWarning}; break;
+      }
+    }
     const float cell = (x1 - x0) / static_cast<float>(kUiStops);
     const auto fits = [&](int step) {
       return std::ranges::all_of(stations, [&](const Station& s) { return TextWidth(s.name, StopName(step)) <= cell - 2; });
@@ -6838,9 +6914,14 @@ class Painter {
       const float right = i + 1 == stations.size() ? x1 : x0 + cell * static_cast<float>(i + 1);
       Item stop = Make(Kind::Stop, {left, y, right, y + height},
                        TextWidth(s.name, StopName(step)) <= right - left ? s.name : std::wstring(L"ПК"));
+      const bool here = ended.stop == s.stop;
+      const Words& states = here ? ended.states : s.states;
       const auto state = std::ranges::find_if(
-          s.states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 8; });
-      stop.detail = state != s.states.end() ? *state : s.states.back();
+          states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 8; });
+      stop.detail = state != states.end() ? *state : states.back();
+      if (here) {
+        stop.tone = ended.tone;
+      }
       stop.action = ItemAction::PickStop;
       stop.index = static_cast<int>(s.stop);
       stop.step = step;
@@ -6851,7 +6932,7 @@ class Painter {
       stop.tip = s.tip;
       l.items.push_back(std::move(stop));
     }
-    return y + height + 12;
+    return y + height + kRoadGap;
   }
 
   // The DNS stop's rows under its instrument's head: who answers for the names of each kind, QUIC and
@@ -8075,10 +8156,13 @@ class Painter {
           k.Outline(r, 6, FromColorRef(ui::kLit, 0.40f));
         } else {
           k.Round(r, 6, Rgb(0, 0, 0, 0.18f));
-          k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
+          k.Round(r, 6, Rgb(255, 255, 255, it.enabled ? hoverAlpha : 0.0f));
           k.Outline(r, 6, Rgb(255, 255, 255, 0.08f));
         }
-        k.Text(it.text, button_.get(), r, it.checked ? primary : (hovered ? primary : secondary));
+        k.Text(it.text, button_.get(), r,
+               !it.enabled                ? FromColorRef(ui::kSecondaryText, 0.5f)
+               : it.checked || hovered ? primary
+                                          : secondary);
         break;
       }
       case Kind::Chip:
@@ -8840,9 +8924,10 @@ class Painter {
     const float sign = end - 5;        // its middle: as far from the way's name as the arrows, by the eye
     const float y = (r.top + r.bottom) / 2;  // a branch's way: the name's line
     const D2D1_COLOR_F hole = FromColorRef(ui::kWindowColor);
-    const D2D1_COLOR_F ink = trunk      ? FromColorRef(ui::kSecondaryText, it.quiet ? 0.22f : 0.42f)
-                             : it.quiet ? FromColorRef(BucketColor(it.rail), 0.38f)
-                                        : FromColorRef(BucketColor(it.rail));
+    // A site went one of the ways: the others step back.
+    const float seen = trunk || k.only < 0 || k.only == it.rail ? 1.0f : 0.35f;
+    const D2D1_COLOR_F ink = trunk ? FromColorRef(ui::kSecondaryText, it.quiet ? 0.22f : 0.42f)
+                                   : FromColorRef(BucketColor(it.rail), (it.quiet ? 0.38f : 1.0f) * seen);
     wil::com_ptr<ID2D1PathGeometry> path;
     wil::com_ptr<ID2D1GeometrySink> sink;
     if (SUCCEEDED(d2d_->CreatePathGeometry(path.put())) && SUCCEEDED(path->Open(sink.put()))) {
@@ -8866,11 +8951,8 @@ class Painter {
       const D2D1_POINT_2F node{x, r.top};
       k.t->FillEllipse(D2D1::Ellipse(node, 5.5f, 5.5f), k.Color(hole));
       k.t->DrawEllipse(D2D1::Ellipse(node, 5.0f, 5.0f), k.Color(FromColorRef(ui::kSecondaryText, 0.6f)), 1.5f);
-    } else if (trunk) {  // the mode's node at the top: a faint halo, a disc, a hole - the hand's white, not a way's
-      const D2D1_POINT_2F node{x, r.top};
-      k.t->FillEllipse(D2D1::Ellipse(node, 9, 9), k.Color(FromColorRef(ui::kLit, 0.14f)));
-      k.t->FillEllipse(D2D1::Ellipse(node, 5.5f, 5.5f), k.Color(FromColorRef(ui::kLit)));
-      k.t->FillEllipse(D2D1::Ellipse(node, 2.2f, 2.2f), k.Color(hole));
+    } else if (trunk) {
+      DrawNode(k, {x, r.top});
     } else if (block) {
       k.t->FillEllipse(D2D1::Ellipse({sign, y}, kSign, kSign), k.Color(hole));
       k.t->DrawEllipse(D2D1::Ellipse({sign, y}, kSign, kSign), k.Color(ink), 2.0f);
@@ -8879,10 +8961,185 @@ class Painter {
       Polyline(k, {{end - 4, y - 4}, {end, y}, {end - 4, y + 4}}, ink, 2.0f);
     }
   }
+
+  // The mode's node at the trunk's top: a faint halo, a disc, a hole - the hand's white, not a way's.
+  static void DrawNode(const Canvas& k, D2D1_POINT_2F node) {
+    k.t->FillEllipse(D2D1::Ellipse(node, 9, 9), k.Color(FromColorRef(ui::kLit, 0.14f)));
+    k.t->FillEllipse(D2D1::Ellipse(node, 5.5f, 5.5f), k.Color(FromColorRef(ui::kLit)));
+    k.t->FillEllipse(D2D1::Ellipse(node, 2.2f, 2.2f), k.Color(FromColorRef(ui::kWindowColor)));
+  }
+
+  // The asked site's way from the road's last stop to its branch's end: out past the stop, back along the gap
+  // under the road, down beside the scheme's title into its node, then the trunk and the branch. As points, close
+  // on the turns.
+  static std::vector<D2D1_POINT_2F> TripTail(const Item& last, const Item& trunk, const Item& branch) {
+    const D2D1_RECT_F tile = TileOf(last);
+    const float cy = (tile.top + tile.bottom) / 2;
+    const float out = last.rect.right + 6;
+    const float under = last.rect.bottom + kRoadGap / 2;
+    const float beside = trunk.rect.left - 7;
+    const float line = trunk.rect.left + kLineX;
+    const float way = (branch.rect.top + branch.rect.bottom) / 2;
+    const float end = branch.rect.left + kBranchEnd - (branch.sub == kRouteEnd ? 10.5f : 0.0f);  // the sign's ring
+    struct Corner {
+      D2D1_POINT_2F at;
+      float turn;  // how round
+    };
+    const std::array<Corner, 8> corners = {{{{tile.right, cy}, 0},
+                                            {{out, cy}, 7},
+                                            {{out, under}, 7},
+                                            {{beside, under}, 7},
+                                            {{beside, trunk.rect.top}, 7},
+                                            {{line, trunk.rect.top}, 0},
+                                            {{line, way}, kLineTurn},
+                                            {{end, way}, 0}}};
+    const auto toward = [](D2D1_POINT_2F from, D2D1_POINT_2F to, float by) {
+      const float length = std::hypot(to.x - from.x, to.y - from.y);
+      const float share = length > 0 ? std::min(by / length, 1.0f) : 0.0f;
+      return D2D1_POINT_2F{from.x + (to.x - from.x) * share, from.y + (to.y - from.y) * share};
+    };
+    std::vector<D2D1_POINT_2F> points;
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+      const auto& [at, turn] = corners.at(i);
+      if (turn <= 0) {
+        points.push_back(at);
+        continue;
+      }
+      const D2D1_POINT_2F a = toward(at, corners.at(i - 1).at, turn);
+      const D2D1_POINT_2F z = toward(at, corners.at(i + 1).at, turn);
+      constexpr int kSteps = 8;
+      for (int step = 0; step <= kSteps; ++step) {
+        const float s = static_cast<float>(step) / kSteps;
+        const float r = 1 - s;
+        points.push_back({r * r * a.x + 2 * r * s * at.x + s * s * z.x, r * r * a.y + 2 * r * s * at.y + s * s * z.y});
+      }
+    }
+    return points;
+  }
+
+  // The first `share` (0..1) of a line's length.
+  static std::vector<D2D1_POINT_2F> FirstOf(const std::vector<D2D1_POINT_2F>& points, float share) {
+    float whole = 0;
+    for (std::size_t i = 1; i < points.size(); ++i) {
+      whole += std::hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    }
+    float left = whole * std::clamp(share, 0.0f, 1.0f);
+    std::vector<D2D1_POINT_2F> first;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      if (i > 0) {
+        const D2D1_POINT_2F a = points[i - 1];
+        const float length = std::hypot(points[i].x - a.x, points[i].y - a.y);
+        if (length > left) {
+          first.push_back({a.x + (points[i].x - a.x) * left / length, a.y + (points[i].y - a.y) * left / length});
+          break;
+        }
+        left -= length;
+      }
+      first.push_back(points[i]);
+    }
+    return first;
+  }
+
+  // Whether a thing on the scheme is the one that sent the asked site: the site or its parent among its names, or
+  // the answer names it, «YouTube».
+  static bool SentBy(std::wstring_view chip, const UiCheck& asked) {
+    for (std::size_t at = 0; at <= chip.size();) {
+      const std::size_t comma = std::min(chip.find(L", ", at), chip.size());
+      const std::wstring name(chip.substr(at, comma - at));
+      if (!name.empty() && (asked.site == name || asked.site.ends_with(L"." + name) ||
+                            asked.detail.contains(L"«" + name + L"»"))) {
+        return true;
+      }
+      at = comma + 2;
+    }
+    return false;
+  }
+
+  // The site asked about along the settings' road, over it (UiContent::siteTrip): the stretches it passed - the
+  // names' and filters' part as it goes for all, its way's colour past the DNS - its dot while it moves, a ring
+  // round the stop it waits at; past the road on to its way's end on the scheme, and there a ring round the thing
+  // that sent it.
+  void DrawTrip(const Canvas& k, const Layout& l, const UiContent& c, const UiCheck& asked, float pulse) const {
+    std::array<const Item*, kUiStops> stops{};
+    const Item* trunk = nullptr;
+    const Item* branch = nullptr;
+    for (const Item& it : l.items) {
+      if (it.kind == Kind::Stop && it.index >= 1 && it.index <= kUiStops) {
+        stops.at(static_cast<std::size_t>(it.index) - 1) = &it;
+      } else if (it.kind == Kind::Route && it.sub == kRouteSpine) {
+        trunk = &it;
+      } else if (it.kind == Kind::Route && it.rail == asked.siteWay) {
+        branch = &it;
+      }
+    }
+    if (std::ranges::find(stops, nullptr) != stops.end()) {
+      return;
+    }
+    const bool scheme = trunk != nullptr && branch != nullptr && c.settingsFold < 0;
+    const auto goal = static_cast<float>(TripGoal(asked.end, scheme));
+    const float at = c.siteTrip >= 0 ? std::min(c.siteTrip, goal) : goal;
+    const bool known = asked.end == UiCheck::End::Went || asked.end == UiCheck::End::Blocked;
+    const COLORREF way = known ? BucketColor(asked.siteWay) : ui::kDirect;
+    const auto ink = [&](int stretch) { return stretch < static_cast<int>(UiStop::Dns) - 1 ? ui::kDirect : way; };
+    const int passed = std::min(static_cast<int>(at), kTripStops);
+    const float along = at - static_cast<float>(passed);
+    for (int i = 0; i <= passed; ++i) {
+      const D2D1_RECT_F tile = TileOf(*stops.at(static_cast<std::size_t>(i)));
+      const float cy = (tile.top + tile.bottom) / 2;
+      if (!stops.at(static_cast<std::size_t>(i))->tone) {
+        k.Outline(tile, 8, FromColorRef(ink(i - 1), 0.55f), 1.5f);
+      }
+      if (i == kTripStops || (i == passed && along <= 0)) {
+        continue;
+      }
+      const float next = TileOf(*stops.at(static_cast<std::size_t>(i) + 1)).left;
+      const float to = i < passed ? next : tile.right + (next - tile.right) * along;
+      k.t->DrawLine({tile.right, cy}, {to, cy}, k.Color(FromColorRef(ink(i))), 3);
+      if (i == passed) {
+        k.Led({to, cy}, 4.5f, FromColorRef(ink(i)));
+      }
+    }
+    if (asked.status == UiCheck::Status::Running && at >= goal) {  // the core is asked: this stop's ring breathes
+      k.Outline(TileOf(*stops.at(static_cast<std::size_t>(passed))), 8, FromColorRef(ui::kLit, 0.25f + 0.6f * pulse), 1.5f);
+    }
+    if (!scheme || !known || passed < kTripStops || along <= 0) {
+      return;
+    }
+    const std::vector<D2D1_POINT_2F> tail = FirstOf(TripTail(*stops.back(), *trunk, *branch), along);
+    wil::com_ptr<ID2D1PathGeometry> path;
+    wil::com_ptr<ID2D1GeometrySink> sink;
+    if (tail.size() < 2 || FAILED(d2d_->CreatePathGeometry(path.put())) || FAILED(path->Open(sink.put()))) {
+      return;
+    }
+    sink->BeginFigure(tail.front(), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLines(tail.data() + 1, static_cast<UINT32>(tail.size() - 1));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (SUCCEEDED(sink->Close())) {
+      k.t->DrawGeometry(path.get(), k.Color(FromColorRef(way)), 2.5f, roundCaps_.get());
+    }
+    if (!trunk->quiet) {
+      DrawNode(k, {trunk->rect.left + kLineX, trunk->rect.top});
+    }
+    if (along < 1) {
+      k.Led(tail.back(), 4.5f, FromColorRef(way));
+      return;
+    }
+    for (const Item& it : l.items) {
+      if (it.kind == Kind::Tag && it.rail == asked.siteWay && SentBy(it.text, asked)) {
+        k.Outline(it.rect, kRadius, FromColorRef(way), 1.5f);
+      }
+    }
+  }
+
   // A stretch of the settings' road between `x0` and `x1`, in what goes along it: a way's colour, both of
   // them one over the other, or red dashes where nothing gets through.
+  // Under a site's way of its own (Canvas::asked) all of it is one faint line.
   void DrawRoad(const Canvas& k, int fate, float x0, float x1, float y) const {
     if (fate == kRoadNone || x1 <= x0) {
+      return;
+    }
+    if (k.asked) {
+      k.t->DrawLine({x0, y}, {x1, y}, k.Color(FromColorRef(ui::kDirect, 0.22f)), 3);
       return;
     }
     if (fate == kRoadBoth) {
@@ -8902,6 +9159,14 @@ class Painter {
     k.t->DrawLine({x0, y}, {x1, y}, k.Color(FromColorRef(BucketColor(fate))), 3);
   }
 
+  // Its icon's tile, on the road's line.
+  static D2D1_RECT_F TileOf(const Item& stop) {
+    const float side = StopTile(stop.rect.right - stop.rect.left);
+    const float left = std::round((stop.rect.left + stop.rect.right) / 2) - side / 2;
+    const float top = stop.rect.top + kStopTop;
+    return {left, top, left + side, top + side};
+  }
+
   // A stop of the settings' road (Kind::Stop): the line through it, its tile on the line, its name and state.
   void DrawStop(const Canvas& k, const Item& it, float hoverAlpha) const {
     const D2D1_RECT_F r = it.rect;
@@ -8912,15 +9177,19 @@ class Painter {
     } else if (hoverAlpha > 0) {
       k.Round(plate, 8, Rgb(255, 255, 255, hoverAlpha));
     }
-    const float side = StopTile(r.right - r.left);
-    const float cx = std::round((r.left + r.right) / 2);
-    const float cy = r.top + kStopTop + side / 2;
-    const D2D1_RECT_F tile{cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2};
+    const D2D1_RECT_F tile = TileOf(it);
+    const float cx = (tile.left + tile.right) / 2;
+    const float cy = (tile.top + tile.bottom) / 2;
     // Each past its own edge by half: two that only met there left a paler seam between the pixels.
     DrawRoad(k, it.rail, r.left - 0.5f, tile.left, cy);
     DrawRoad(k, it.sub, tile.right, r.right + 0.5f, cy);
     k.Round(tile, 8, FromColorRef(ui::kCardColor));
-    k.Outline(tile, 8, it.checked ? FromColorRef(ui::kLit, 0.40f) : Rgb(255, 255, 255, 0.16f));
+    if (it.tone) {
+      k.Round(tile, 8, FromColorRef(*it.tone, 0.14f));
+      k.Outline(tile, 8, FromColorRef(*it.tone), 1.5f);
+    } else {
+      k.Outline(tile, 8, it.checked ? FromColorRef(ui::kLit, 0.40f) : Rgb(255, 255, 255, 0.16f));
+    }
     DrawStopIcon(k, static_cast<UiStop>(it.index), std::floor(cx) + 0.5f, std::floor(cy) + 0.5f,
                  FromColorRef(it.checked ? ui::kPrimaryText : ui::kLit));
     if (it.lamp > 0) {  // on the tile's corner, a ring of the page round it
@@ -8932,7 +9201,7 @@ class Painter {
     const float name = tile.bottom + 8;
     k.Text(it.text, StopName(it.step), {r.left, name, r.right, name + kStopName}, FromColorRef(ui::kPrimaryText));
     k.Text(it.detail, microCenter_.get(), {r.left, name + kStopName, r.right, name + kStopName + kStopState},
-           FromColorRef(ui::kSecondaryText));
+           FromColorRef(it.tone.value_or(ui::kSecondaryText)));
   }
 
   // The stops' own icons, 16 across, in the family's line.
@@ -9770,6 +10039,92 @@ struct MainWindow::Impl {
     return true;
   }
 
+  // "Куда пойдёт сайт?" (23.12.2026): the asked site's dot along the settings' road, a stop at a time from
+  // `since` on, then along its way's branch while the scheme is in sight. `there` stays once it reached where the
+  // road's part of it ends: the answer said isn't taken back when it goes on to the scheme, or to another way.
+  struct Trip {
+    int at = 0;  // the stop it's at, or on its way from (UiContent::siteTrip's whole part)
+    std::chrono::steady_clock::time_point since{};
+    bool there = true;
+  };
+  Trip trip;
+
+  // How far it goes as things stand: the scheme counts once its card is open.
+  int TripTo(const UiCheck& asked) const {
+    return TripGoal(asked.end, stop == UiStop::Internet && !stopMove.Moving() && asked.siteWay >= 0);
+  }
+
+  // What the host says anew about it against what it said before: a new question starts from the computer, the
+  // scheme opened under the road; the same site sent another way goes on from the last stop.
+  void NoteTrip(const std::optional<UiCheck>& was) {
+    const UiCheck* now = AskedSite(content);
+    if (now == nullptr) {
+      trip = {};
+    } else if (!was || was->site != now->site ||
+               (now->status == UiCheck::Status::Running && was->status != UiCheck::Status::Running)) {
+      trip = {.at = 0, .since = std::chrono::steady_clock::now(), .there = false};
+      if (page == UiPage::Settings) {
+        if (stop != UiStop::Internet) {
+          SetStop(UiStop::Internet, false);
+        }
+        scroll = 0;
+      }
+    } else if (was->status != UiCheck::Status::Running && (was->end != now->end || was->siteWay != now->siteWay)) {
+      trip.at = std::min(trip.at, kTripStops);
+      trip.since = std::chrono::steady_clock::now();
+    }
+    SetTrip();
+  }
+
+  // Its place of now into the content; true while it moves or waits for the core. At once at its end with the
+  // window away, a modal box up or Windows' animations off.
+  bool SetTrip() {
+    const UiCheck* asked = AskedSite(content);
+    if (asked == nullptr) {
+      content.siteTrip = -1;
+      content.siteThere = true;
+      return false;
+    }
+    using Ms = std::chrono::milliseconds;
+    constexpr Ms kAtStop{45};  // a breath at each stop
+    constexpr Ms kStretch{130};
+    constexpr Ms kTail{560};   // from the last stop to the way's end
+    const auto now = std::chrono::steady_clock::now();
+    const bool running = asked->status == UiCheck::Status::Running;
+    const int goal = TripTo(*asked);
+    const bool still = !Motion() || hwnd == nullptr || IsWindowVisible(hwnd) == FALSE || Blocked();
+    const auto leg = [&] { return kAtStop + (trip.at < kTripStops ? kStretch : kTail); };
+    while (trip.at < goal && (still || now - trip.since >= leg())) {
+      trip.since += leg();
+      ++trip.at;
+    }
+    if (trip.at >= goal) {
+      trip.at = goal;
+      trip.since = now;  // the next leg, if there's one after the core's answer, starts from here
+    }
+    trip.there = trip.there || (!running && trip.at >= std::min(goal, kTripStops));
+    const bool moving = trip.at < goal;
+    float along = 0;
+    if (moving) {
+      const float run = std::chrono::duration<float>(leg() - kAtStop).count();
+      const float t = std::clamp(std::chrono::duration<float>(now - trip.since - kAtStop).count() / run, 0.0f, 1.0f);
+      along = t * t * (3 - 2 * t);
+    }
+    content.siteTrip = moving ? static_cast<float>(trip.at) + along : -1.0f;
+    content.siteThere = trip.there;
+    return !still && (moving || running);
+  }
+
+  // A frame of it; the page laid out again as the answer comes. True while there's a next one.
+  bool StepTrip() {
+    const bool there = content.siteThere;
+    const bool more = SetTrip();
+    if (content.siteThere != there) {
+      Relayout();
+    }
+    return more && page == UiPage::Settings;
+  }
+
   // A frame of a question coming in (Painter::questionShown); true while it still is.
   bool StepQuestion() {
     if (!question || IsWindowVisible(hwnd) == FALSE || !Motion() || Blocked()) {
@@ -10371,15 +10726,6 @@ struct MainWindow::Impl {
             }
           }
         }
-        if (anchor == UiCommand::CheckRoute && it.kind != Kind::Find) {
-          // Its button is an icon: the address is typed over the line's result.
-          for (const Item& row : layout.items) {
-            if (row.kind == Kind::CheckRow && row.rect.top < it.rect.bottom && row.rect.bottom > it.rect.top) {
-              rect = {row.rect.left + 30 + TitleWidth(row) + kHint + 16, it.rect.top, it.rect.left - 4,
-                      it.rect.bottom};
-            }
-          }
-        }
         const bool onScheme = anchor == UiCommand::BoardAdd || anchor == UiCommand::ChipMenu;
         if (it.kind == Kind::Find) {
           EditInWell(it, onEnter, index, initial);
@@ -10407,8 +10753,6 @@ struct MainWindow::Impl {
       }
     }
   }
-
-  float TitleWidth(const Item& row) const { return painter.BodyWidth(row.text); }
 
   // Right-click on an item: what can be done with it - a server, a
   // configuration, a check, a rule, a program, the exit, a field. The row
@@ -10542,8 +10886,7 @@ struct MainWindow::Impl {
         }
         break;
       case Kind::CheckRow: {
-        add(kMenuRun, item.sub == static_cast<int>(kCheckRoute) ? L"Проверить адрес…" : L"Проверить снова",
-            !content.checksRunning);
+        add(kMenuRun, L"Проверить снова", !content.checksRunning);
         separator();
         add(kMenuCopyResult, L"Копировать результат", item.index > 1);
         add(kMenuCopyAll, L"Копировать все результаты");
@@ -10621,8 +10964,8 @@ struct MainWindow::Impl {
         onCommand(item.kind == Kind::AppRow ? UiCommand::RemoveApp : UiCommand::RemoveProfile, args);
         break;
       case kMenuRun:
-        args.index = item.sub == static_cast<int>(kCheckRoute) ? 0 : item.sub;
-        onCommand(item.sub == static_cast<int>(kCheckRoute) ? UiCommand::CheckRoute : UiCommand::RunChecks, args);
+        args.index = item.sub;
+        onCommand(UiCommand::RunChecks, args);
         break;
       case kMenuCopyResult:
         if (at(content.checks, item.sub)) {
@@ -11344,6 +11687,7 @@ struct MainWindow::Impl {
     int index = 0;
     bool search = false;  // the log's: what's typed filters the rows as it's typed, nothing goes to the tray
     bool secret = false;  // a password (OwnPasswordText): dots, as typed, not kept past Enter
+    std::wstring initial;  // what it opened with
   };
   InlineEdit edit;
   wil::unique_hfont editFont;
@@ -11393,6 +11737,7 @@ struct MainWindow::Impl {
     edit.index = index;
     edit.search = false;
     edit.secret = secret;
+    edit.initial = initial;
     SendMessageW(edit.box.get(), WM_SETFONT, reinterpret_cast<WPARAM>(editFont.get()), TRUE);
     SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(8, dpi), Scale(8, dpi)));
     // A name is short; a rule's sites, a DNS server's URL may be long (64 cut
@@ -11409,6 +11754,17 @@ struct MainWindow::Impl {
     }
     SetWindowSubclass(edit.box.get(), EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetFocus(edit.box.get());
+  }
+
+  // Whether losing the focus keeps what's typed. A password goes only by Enter: a click on "Отмена" isn't a login.
+  // A site asked about already isn't asked again by a click past its well - on its "×", on another way for it.
+  bool KeptAside() const {
+    if (edit.secret || edit.onEnter != UiCommand::CheckRouteText) {
+      return !edit.secret;
+    }
+    std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(edit.box.get())) + 1, L'\0');
+    text.resize(static_cast<std::size_t>(GetWindowTextW(edit.box.get(), text.data(), static_cast<int>(text.size()))));
+    return text != edit.initial;
   }
 
   // The box gone; with keep, what was typed goes to the tray.
@@ -11979,11 +12335,12 @@ struct MainWindow::Impl {
         }
         const bool coming = StepQuestion();
         const bool folding = StepFold();
+        const bool riding = StepTrip();
         PAINTSTRUCT ps;
         BeginPaint(w, &ps);
         Paint();
         EndPaint(w, &ps);
-        if (coming || folding) {
+        if (coming || folding || riding) {
           InvalidateRect(w, nullptr, FALSE);  // the next frame: this one waited for the screen's refresh
         }
         return 0;
@@ -11992,6 +12349,7 @@ struct MainWindow::Impl {
         if (wParam != FALSE) {
           KickVitrine();  // the modal box is gone (Blocked)
           KickFlow();
+          InvalidateRect(w, nullptr, FALSE);  // and a site still being asked about goes on (StepTrip)
         }
         return 0;
       case WM_ERASEBKGND: return 1;  // Direct2D paints everything
@@ -12349,7 +12707,7 @@ struct MainWindow::Impl {
         return DefWindowProcW(w, message, wParam, lParam);
       case kEndEditMessage:
         if (edit.box && GetFocus() != edit.box.get()) {
-          EndEdit(!edit.secret);  // a password goes only by Enter: a click on "Отмена" isn't a login
+          EndEdit(KeptAside());
         }
         return 0;
       case WM_CTLCOLOREDIT:
@@ -12469,8 +12827,12 @@ struct MainWindow::Impl {
       return true;
     }
     if (key == VK_ESCAPE) {
-      // Back (BackOf); from the overview, away. The settings' open card goes first.
-      if (page == UiPage::Settings && stop != UiStop::None) {
+      // Back (BackOf); from the overview, away. A site's answer on the settings' road goes first, then the open card.
+      if (page == UiPage::Settings && AskedSite(content) != nullptr) {
+        UiArgs args;
+        args.owner = hwnd;
+        onCommand(UiCommand::ForgetSite, args);
+      } else if (page == UiPage::Settings && stop != UiStop::None) {
         SetStop(UiStop::None, false);
         Relayout();
       } else if (page != UiPage::Overview) {
@@ -12528,6 +12890,8 @@ struct MainWindow::Impl {
     }
     in.vitrine = showcase.Known() ? std::optional(VitrineAt(now)) : std::nullopt;
     in.flow = Flowing() ? static_cast<float>(static_cast<double>(now % 3'600'000) / 1000.0) : 0.0f;
+    const auto breath = static_cast<float>(now % 1200) / 1200.0f;  // there and back
+    in.pulse = Motion() ? EaseOut(breath < 0.5f ? breath * 2 : 2 - breath * 2) : 1.0f;
     target->BeginDraw();
     painter.Draw(target.get(), layout, content, in, log);
     if (target->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -12813,6 +13177,8 @@ void MainWindow::Update(const UiContent& content) {
   if (roundEnded) {
     m.reorderAfterTest = false;
   }
+  const UiCheck* asked = AskedSite(m.content);
+  const std::optional<UiCheck> was = asked != nullptr ? std::optional(*asked) : std::nullopt;
   m.content = content;
   for (std::size_t i = 0; i < kUiPages; ++i) {  // what the worker says anew; not what it hasn't heard of yet
     if (content.pageSizes[i] != m.taughtHeard[i]) {
@@ -12820,6 +13186,7 @@ void MainWindow::Update(const UiContent& content) {
     }
   }
   m.NoteFolds();
+  m.NoteTrip(was);
   if (m.log.SetWays(WaysOf(content))) {
     m.log.Rebuild(!m.log.follow || m.log.HasSelection());  // a server's name or place changed: the rows say it now
   }

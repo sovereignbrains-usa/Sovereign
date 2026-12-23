@@ -87,6 +87,7 @@ struct RouteSeen {
   std::string type;
   std::vector<std::string> chain;
   std::string rule;
+  std::string blocked{};  // the block category that refused the name instead ("ads"): no way then
 };
 
 // What the engine's smart outbound decided itself (gocore/smart.go): a site

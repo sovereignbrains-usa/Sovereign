@@ -333,8 +333,7 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
       {L"Выход через VPN", L"198.51.100.210 · DE", L"Этот адрес видят зарубежные сайты.", Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Утечки", L"есть: IPv6", L"DNS: CloudFlare Inc (DE) — нет\nWebRTC: 198.51.100.210 — нет\nIPv6: 2a01:db8::1 · RU — уходит мимо VPN",
        Check::Status::Fail, L"Что проверяет и как.", Check::Fix::KillSwitch, {}, -1},
-      {L"Куда пойдёт сайт?", L"vk.com: напрямую", L"Ни одно из твоих правил не подошло — решили списки.",
-       Check::Status::Ok, L"Что проверяет и как.", Check::Fix::None, {}, -1},
+      {L"Куда пойдёт сайт?", {}, {}, Check::Status::NotRun, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Виден в сети", L"работает: общий доступ к файлам", L"Компьютер отвечает соседям по сети.",
        Check::Status::Warn, L"Что проверяет и как.", Check::Fix::LocalNetwork, {}, -1}};
 }
@@ -364,6 +363,65 @@ void CalmSettings(UiContent& calm) {
   calm.routing.remoteDns = L"авто · Cloudflare";
   calm.routing.localDns = L"авто · Cloudflare";
   calm.blockedTotal = 12847;
+}
+
+// A site asked about on the settings' road, as it came out (diagnostics.cpp JudgeSite's words).
+void AskSite(UiContent& content, const wchar_t* site, sovereign::tray::UiCheck::End end, int way,
+             const std::wstring& said, const wchar_t* why) {
+  using Check = sovereign::tray::UiCheck;
+  Check& asked = content.checks.at(sovereign::tray::kCheckRoute);
+  asked.site = site;
+  asked.end = end;
+  asked.siteWay = way;
+  asked.summary = site + said;
+  asked.detail = why;
+  asked.status = end == Check::End::None   ? Check::Status::Running
+                 : end == Check::End::Went ? Check::Status::Ok
+                                           : Check::Status::Warn;
+  asked.canPass = !asked.detail.contains(L"вирусов");
+}
+
+// Every way it can come out, and on its way there; their files' names.
+std::vector<std::pair<std::wstring, UiContent>> AskedSites(const UiContent& calm) {
+  using End = sovereign::tray::UiCheck::End;
+  std::vector<std::pair<std::wstring, UiContent>> all;
+  const auto add = [&](const wchar_t* name, const wchar_t* site, End end, int way, const wchar_t* said,
+                       const wchar_t* why) -> UiContent& {
+    UiContent& c = all.emplace_back(name, calm).second;
+    c.settingsStop = UiStop::Internet;
+    AskSite(c, site, end, way, said, why);
+    return c;
+  };
+  constexpr const wchar_t* kServer = L"По твоему правилу «youtube.com». Сервер — AnyTLS · Франкфурт.";
+  add(L"site-vpn", L"youtube.com", End::Went, 1, L" пойдёт через VPN", kServer);
+  add(L"site-direct", L"ya.ru", End::Went, 0, L" пойдёт напрямую", L"Зона .ru — это «Российские сайты».");
+  add(L"site-block", L"casino.com", End::Blocked, 2, L" закрыт твоим «Блоком»", L"По твоему правилу «casino.com».");
+  add(L"site-warp", L"chatgpt.com", End::Went, 3, L" пойдёт через WARP", L"По твоему правилу «chatgpt.com».")
+      .routing.warp = true;
+  add(L"site-filter", L"doubleclick.net", End::Filter, -1, L" закрыт фильтром «Реклама»",
+      L"Он в списке фильтра. Нужен — выбери ему путь, фильтр его пропустит.");
+  add(L"site-malware", L"evil.example.org", End::Filter, -1, L" закрыт фильтром «Опасные»",
+      L"Он в списках вирусов и подделок. Нужен всё равно — фильтр выключается на «Фильтрах».");
+  add(L"site-noname", L"exmple.con", End::NoName, -1, L" не найден",
+      L"DNS не знает такого адреса. Проверь, нет ли опечатки.");
+  add(L"site-silent", L"rutracker.org", End::Silent, -1, L" не ответил",
+      L"Адрес у него есть, но соединения не видно: сайт лежит или не пускает.");
+  add(L"site-long", L"static-cdn.very-long-subdomain-name.storage.example-company.international", End::Went, 1,
+      L" пойдёт через VPN", L"Своего правила у него нет: идёт, как всё остальное. Сервер — AnyTLS · Франкфурт.");
+  UiContent& held = add(L"site-held", L"youtube.com", End::Held, -1, L" не откроется",
+                        L"VPN не отвечает, а Kill switch ничего не пускает мимо него.");
+  held.on = false;
+  held.display = sovereign::tray::Display::Error;
+  UiContent& waits = add(L"site-waits", L"youtube.com", End::None, -1, L"", L"");
+  waits.siteThere = false;
+  UiContent& rides = add(L"site-rides", L"youtube.com", End::Went, 1, L" пойдёт через VPN", kServer);
+  rides.siteThere = false;
+  rides.siteTrip = 3.6f;
+  UiContent& tail = add(L"site-tail", L"youtube.com", End::Went, 1, L" пойдёт через VPN", kServer);
+  tail.siteTrip = 5.55f;
+  UiContent& folded = add(L"site-folded", L"youtube.com", End::Went, 1, L" пойдёт через VPN", kServer);
+  folded.settingsStop = UiStop::None;
+  return all;
 }
 
 // The firewall off, as the check of what the network sees says it.
@@ -847,6 +905,19 @@ int Snapshots(const std::wstring& dir) {
     routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
     routed.routing.board = SampleBoard();
     routed.routing.lists = L"Списки правил на месте, обновлены 01.10 14:00; обновляются раз в сутки.";
+    // A site asked about: the thing that sent it in a ring.
+    {
+      UiContent asked = routed;
+      CalmSettings(asked);
+      AskSite(asked, L"www.youtube.com", sovereign::tray::UiCheck::End::Went, 1, L" пойдёт через VPN",
+              L"Он часть «YouTube», а этот путь ему выбрал ты. Сервер — AnyTLS · Франкфурт.");
+      sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 420, 1180, 96,
+                                                dir + L"\\settings-site-chip.png");
+      AskSite(asked, L"img.alicdn.com", sovereign::tray::UiCheck::End::Went, 0, L" пойдёт напрямую",
+              L"По твоему правилу «alicdn.com».");
+      sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 420, 1180, 96,
+                                                dir + L"\\settings-site-chip-rule.png");
+    }
     // The plain view (one scheme) first, then the detailed one every snapshot below is of.
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1240, 96,
                                               dir + L"\\routing-plain.png");
@@ -1065,6 +1136,20 @@ int Snapshots(const std::wstring& dir) {
     calm.display = sovereign::tray::Display::Off;
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-off.png");
+  });
+  // "Куда пойдёт сайт?": the site along the road, every way it can end; two of them wide and at the narrowest.
+  variant([&](UiContent& calm) {
+    CalmSettings(calm);
+    for (const auto& [name, asked] : AskedSites(calm)) {
+      sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 420, 1180, 96,
+                                                dir + L"\\settings-" + name + L".png");
+      if (name == L"site-vpn" || name == L"site-block") {
+        sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 900, 1100, 96,
+                                                  dir + L"\\settings-" + name + L"-wide.png");
+        sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 350, 1300, 96,
+                                                  dir + L"\\settings-" + name + L"-narrow.png");
+      }
+    }
   });
   // What's wrong said over the road: the firewall off, a leak, the internet held shut.
   variant([&](UiContent& wrong) {
@@ -2223,6 +2308,86 @@ int FoldTest(HINSTANCE instance) {
   return failures == 0 ? 0 : 1;
 }
 
+// --trip-test: "Куда пойдёт сайт?" in a window that shows the settings: asked, the site waits on the road and the
+// frames go on; the core's answer in, it rides on, and a while later the frames stop; sent another way, it goes
+// there; Esc asks the host to take the answer away and stays, and without it the road is as it was. With Windows'
+// animations off it's there at once, and only the ends are checked. Needs a desktop.
+int TripTest(HINSTANCE instance) {
+  using End = sovereign::tray::UiCheck::End;
+  if (!OnDesktop("trip")) {
+    return 0;
+  }
+  int forgotten = 0;
+  sovereign::tray::MainWindow window(instance,
+                                     [&](sovereign::tray::UiCommand command, const sovereign::tray::UiArgs&) {
+                                       forgotten += command == sovereign::tray::UiCommand::ForgetSite ? 1 : 0;
+                                     });
+  UiContent content = SampleContent();
+  CalmSettings(content);
+  const UiContent quiet = content;
+  window.Update(content);
+  window.Show(UiPage::Settings);
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("trip: no window of this test's own\n", stderr);
+    return 1;
+  }
+  Pump();
+  BOOL animations = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+  const auto rest = [&] {  // the whole way, its tail too
+    for (int i = 0; i < 10; ++i) {
+      Pump();
+    }
+    return WindowFrame(hwnd);
+  };
+
+  AskSite(content, L"youtube.com", End::None, -1, L"", L"");
+  window.Update(content);
+  Pump();
+  const std::vector<std::uint8_t> asked = WindowFrame(hwnd);
+  rest();  // at the filters by now, the core still asked: its ring breathes
+  const std::vector<std::uint8_t> waits = WindowFrame(hwnd);
+  Pump();
+  const std::vector<std::uint8_t> stillWaits = WindowFrame(hwnd);
+  AskSite(content, L"youtube.com", End::Went, 1, L" пойдёт через VPN", L"По твоему правилу «youtube.com».");
+  window.Update(content);
+  Pump();
+  const std::vector<std::uint8_t> rides = WindowFrame(hwnd);
+  const std::vector<std::uint8_t> there = rest();
+  Pump();
+  const std::vector<std::uint8_t> later = WindowFrame(hwnd);
+  AskSite(content, L"youtube.com", End::Blocked, 2, L" закрыт твоим «Блоком»", L"По твоему правилу «youtube.com».");
+  window.Update(content);
+  const std::vector<std::uint8_t> blocked = rest();
+  SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+  Pump();
+  const bool stayed = IsWindowVisible(hwnd) != FALSE;
+  window.Update(quiet);
+  const std::vector<std::uint8_t> away = rest();
+
+  std::printf("trip: animations %s\n", animations != FALSE ? "on" : "off");
+  int failures = 0;
+  const auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "trip: %s\n", what);
+      ++failures;
+    }
+  };
+  check(!there.empty() && asked.size() == there.size(), "no frames of the window");
+  check(asked != there && waits != there, "the answer is shown before the site got there");
+  check(there == later, "the frames didn't stop once the site was there");
+  check(blocked != there, "sent another way, it stayed on the old one");
+  check(forgotten == 1, "Esc didn't take the answer away");
+  check(stayed, "Esc closed the window with an answer on the road");
+  check(away != blocked, "the answer stayed after it was taken away");
+  if (animations != FALSE) {
+    check(waits != stillWaits, "the stop it waits at doesn't breathe");
+    check(rides != waits && rides != there, "no frame between the question and its answer");
+  }
+  return failures == 0 ? 0 : 1;
+}
+
 // --ask-test: a question over the real window (MainWindow::Ask), answered as
 // a user would. The page under it takes no click; Esc and "Отмена" drop it,
 // Enter and its yes button answer it, Tab stays on its buttons; hiding the
@@ -2612,6 +2777,10 @@ int LayoutTest(const std::wstring& dir) {
   shown.push_back({UiPage::Settings, L"road-update-failed", &roads[5]});
   roads[6] = troubled;
   shown.push_back({UiPage::Settings, L"road-troubled", &roads[6]});
+  const std::vector<std::pair<std::wstring, UiContent>> askedSites = AskedSites(roads[0]);
+  for (const auto& [name, view] : askedSites) {
+    shown.push_back({UiPage::Settings, name.c_str(), &view});
+  }
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;
@@ -2668,6 +2837,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
+             : arg == L"--trip-test" ? TripTest(GetModuleHandleW(nullptr))
              : arg == L"--config-test" ? ConfigTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--layout-test" ? LayoutTest(argc > 2 ? argv[2] : L"ui-layout")
                                      : Snapshots(arg);

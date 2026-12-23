@@ -50,6 +50,36 @@ func TestBlockedNotice(t *testing.T) {
 	}
 }
 
+// "Куда пойдёт сайт?": whose list refused a name last - not once a connection went out after it, nor
+// after another box started; a name no list refused has none.
+func TestRefusedBy(t *testing.T) {
+	w := newBlockedWatch()
+	at := time.Unix(1_800_000_000, 0)
+	hit := func(id, name, rule string, when time.Time) {
+		w.notice("DEBUG ["+id+" 0ms] dns: exchange "+name+". IN A", when)
+		w.notice("DEBUG ["+id+" 1ms] dns: match[3] rule_set="+rule+" => predefined(rcode=NOERROR)", when)
+	}
+	hit("1", "doubleclick.net", "[sov-ads sov-ads-adguard]", at)
+	hit("2", "evil.example.org", "[sov-ads-malware sov-ads-phishing]", at.Add(time.Second))
+	asked := map[string]bool{"doubleclick.net": true}
+	if got := w.refusedBy(asked, time.Time{}); got != "ads" {
+		t.Fatalf("doubleclick.net: %q", got)
+	}
+	if got := w.refusedBy(map[string]bool{"evil.example.org": true}, time.Time{}); got != "malware" {
+		t.Fatalf("evil.example.org: %q", got)
+	}
+	if got := w.refusedBy(map[string]bool{"example.com": true}, time.Time{}); got != "" {
+		t.Fatalf("example.com: %q", got)
+	}
+	if got := w.refusedBy(asked, at.Add(time.Second)); got != "" {
+		t.Fatalf("let through since: %q", got)
+	}
+	w.forgetRefused()
+	if got := w.refusedBy(asked, time.Time{}); got != "" {
+		t.Fatalf("another box: %q", got)
+	}
+}
+
 // Every match is a count of its category, by the first list of its rule; the A and the AAAA of
 // one name together are one; the user's own rule counts nothing.
 func TestBlockedCounts(t *testing.T) {

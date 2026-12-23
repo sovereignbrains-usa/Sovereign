@@ -337,12 +337,16 @@ struct UiCheck {
   // seen): the page offers the other ways under the result. Empty: none was typed.
   std::wstring site;
   int siteWay = -1;
+  // How its way ended (diagnostics.h SiteEnd): the road's dot goes as far. None while it's asked.
+  enum class End : std::uint8_t { None, Went, Blocked, Filter, NoName, Held, Silent };
+  End end = End::None;
+  bool canPass = true;  // a way may be picked for it with a click (not what the malware lists closed)
 };
 
 // UiContent::checks, always all four (main.cpp ContentFrom), by place.
 inline constexpr std::size_t kCheckExit = 0;      // what the internet sees: the overview
 inline constexpr std::size_t kCheckLeaks = 1;     // DNS, WebRTC, IPv6 as one: the overview
-inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт?": under the routing scheme
+inline constexpr std::size_t kCheckRoute = 2;     // "Куда пойдёт сайт?": over the settings' road
 inline constexpr std::size_t kCheckExposure = 3;  // seen in the network: the settings
 
 // The date a calendar on a question's card holds (UiQuestion::calendar).
@@ -560,6 +564,11 @@ struct UiContent {
   // How open each fold is while it moves (0 folded .. 1 open; the window's own, law.md --d-fold); -1: at rest,
   // as the flag above says.
   float settingsFold = -1;              // the settings' stop's card
+  // The site asked about on its way along the settings' road (the window's own): how far its dot is - a stop's
+  // place (0 the computer .. 5 the internet), past that along its way's branch (6 its end); -1: at rest where it
+  // ends. `siteThere`: it got there, the answer may be said.
+  float siteTrip = -1;
+  bool siteThere = true;
   float addFold = -1;                   // the add keys' (their "+" turns into a cross by it)
   std::optional<UiQuestion> question;   // asked over the page (the window's own, MainWindow::Ask)
   bool lockedOut = false;               // on, the kill switch holding the internet shut, nothing getting through
@@ -639,6 +648,7 @@ enum class UiCommand : std::uint8_t {
   CheckRoute,         // starts typing an address over the button
   CheckRouteText,     // text: the address
   RouteSite,          // index: the bucket - the address just checked goes there (a rule for it)
+  ForgetSite,         // the answer about it put away
   TakeSubscription,  // the waiting subscription replaces the edited config
   KeepConfig,        // the edited config stays
   CarryOverEdits,    // the edits, merged into the waiting subscription

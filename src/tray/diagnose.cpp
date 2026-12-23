@@ -820,37 +820,44 @@ struct Run {
   // A real request to `host` - the core sees the name (TLS SNI) and routes
   // it as any program's - and where the core says it went.
   SiteWay Visit(std::string host, std::string where, bool russian) const {
-    SiteWay site{.host = std::move(host), .where = std::move(where), .russian = russian, .resolved = false, .way = std::nullopt};
+    SiteWay site{.host = std::move(host),
+                 .where = std::move(where),
+                 .russian = russian,
+                 .resolved = false,
+                 .way = std::nullopt,
+                 .blocked = {}};
     std::vector<std::string> targets = Addresses(site.host);
-    if (targets.empty()) {
-      return site;
-    }
-    site.resolved = true;
+    site.resolved = !targets.empty();
     targets.push_back(site.host);
-    [[maybe_unused]] const auto answer =
-        Download(Widen("https://" + site.host + "/"), input.userAgent, std::size_t{64} * 1024);
-    site.way = input.routeOf ? input.routeOf(targets) : std::nullopt;
+    if (site.resolved) {
+      [[maybe_unused]] const auto answer =
+          Download(Widen("https://" + site.host + "/"), input.userAgent, std::size_t{64} * 1024);
+    }
+    auto seen = input.routeOf ? input.routeOf(targets) : std::nullopt;
+    if (seen && !seen->blocked.empty()) {
+      site.blocked = std::move(seen->blocked);
+    } else if (site.resolved) {  // without an address, a connection kept by the name is an old one
+      site.way = std::move(seen);
+    }
     return site;
   }
 
   // The address typed - or, with none, a Russian, a European and an American
   // site at once (kRouteProbes), judged against where each should go.
   CheckResult Route() const {
+    const std::string host = HostIn(input.host);
     if (!input.on) {
       // Nothing to ask the core: everything goes directly, as without the client.
-      std::string host = input.host;
-      if (const std::size_t scheme = host.find("://"); scheme != std::string::npos) {
-        host = host.substr(scheme + 3);
-      }
-      host = host.substr(0, host.find_first_of("/:?#"));
       CheckResult r;
       r.status = Status::Warn;
-      r.summary = host.empty() ? std::string("VPN выключен") : host + ": VPN выключен";
-      r.detail = "VPN выключен: всё идёт напрямую, как без клиента, и маршруты не действуют. Включи VPN и проверь снова.";
+      r.summary = host.empty() ? std::string("VPN выключен") : host + " пойдёт напрямую";
+      r.detail = "VPN выключен: всё идёт напрямую, маршруты не действуют. Включи его и проверь снова.";
       r.site = host;  // it can still be sent a way of its own under the result
+      r.siteWay = host.empty() ? -1 : static_cast<int>(RouteRule::Action::Direct);
+      r.siteEnd = host.empty() ? SiteEnd::None : SiteEnd::Went;
       return r;
     }
-    if (input.host.empty()) {
+    if (host.empty()) {
       std::vector<SiteWay> sites;
       sites.reserve(kRouteProbes.size());
       for (const RouteProbe& probe : kRouteProbes) {
@@ -858,21 +865,7 @@ struct Run {
       }
       return JudgeRoutes(sites, input.routing, input.selective);
     }
-    std::string host = input.host;
-    if (const std::size_t scheme = host.find("://"); scheme != std::string::npos) {
-      host = host.substr(scheme + 3);
-    }
-    host = host.substr(0, host.find_first_of("/:?#"));
-    const SiteWay site = Visit(host, {}, false);
-    CheckResult r;
-    r.status = site.way ? Status::Ok : Status::Warn;
-    r.summary = host + ": " + (!site.resolved ? std::string("имя не находится")
-                               : !site.way    ? std::string("не видно")
-                                              : WayText(*site.way));
-    r.detail = SiteLine(site, input.routing);
-    r.site = host;  // the page offers the other ways under the result
-    r.siteWay = site.way ? WayAction(*site.way) : -1;
-    return r;
+    return JudgeSite(Visit(host, {}, false), input.routing, input.up, input.held);
   }
 };
 
@@ -891,8 +884,10 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
                                .fix = CheckFix::None,
                                .speedDown = {},
                                .speedUp = {},
-                               .site = {},
-                               .siteWay = -1});
+                               .site = id == CheckId::Route ? HostIn(input.host) : std::string(),
+                               .siteWay = -1,
+                               .siteEnd = SiteEnd::Silent,
+                               .siteFilter = {}});
     }
     return;
   }
@@ -908,8 +903,10 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
                              .fix = CheckFix::None,
                              .speedDown = {},
                              .speedUp = {},
-                             .site = {},
-                             .siteWay = -1});
+                             .site = id == CheckId::Route ? HostIn(input.host) : std::string(),
+                             .siteWay = -1,
+                             .siteEnd = SiteEnd::None,
+                             .siteFilter = {}});
     run.live = [&progress, id](const CheckResult& partial) { progress(id, partial); };
     if (id == CheckId::Exit || id == CheckId::RussiaDirect || id == CheckId::WebRtc || id == CheckId::Ipv6) {
       run.RefreshVpn();  // the ones that compare with the VPN's exit: its address as it is now

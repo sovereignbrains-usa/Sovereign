@@ -48,6 +48,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -348,6 +349,8 @@ struct View {
   std::array<sovereign::tray::CheckResult, sovereign::tray::kCheckCount> checks{};
   bool checksRunning = false;
   bool speedRunning = false;  // the speed test: a run of its own, not held by the other checks
+  std::uint64_t routeRun = 0;  // which "Куда пойдёт сайт?" is the last asked: an older one's answer is dropped
+  bool routeOn = false;        // the connection wanted when it was: the answer is of that alone
   std::int64_t protectionChecked = 0;  // unix seconds the protection's run (Exit among it) ended; 0: none yet
   // The configurations (profiles.h), in the settings' order.
   struct ServerView {
@@ -4975,6 +4978,12 @@ std::wstring Capitalized(std::wstring text) {
 // seconds, the speed test half a minute. One at a time.
 std::optional<std::jthread> g_checks;
 std::optional<std::jthread> g_speed;  // the speed test's run (StartChecks with Speed alone)
+// "Куда пойдёт сайт?" runs, each beside all others: a new question never waits for the last one's site.
+struct RouteAsked {
+  std::shared_ptr<std::atomic<bool>> done;
+  std::jthread run;
+};
+std::vector<RouteAsked> g_routeAsked;
 
 // Where the newest connection to one of `targets` went: the service asks the
 // core's traffic manager (box_route) - whatever the log's level.
@@ -5005,6 +5014,62 @@ void ForgetProtectionResults(Shared& shared) {
   for (const CheckId id : {CheckId::Exit, CheckId::RussiaDirect, CheckId::DnsLeak, CheckId::WebRtc, CheckId::Ipv6}) {
     shared.view.checks[static_cast<std::size_t>(id)] = {};
   }
+}
+
+// "Куда пойдёт сайт?" (23.12.2026: the dot on the settings' road goes with it): the last question's
+// answer alone is kept, and it's asked whatever else is checked meanwhile.
+void AskWhereSiteGoes(const std::string& typed) {
+  using sovereign::tray::CheckId;
+  const std::string host = sovereign::tray::HostIn(typed);
+  if (host.empty()) {
+    return;
+  }
+  std::erase_if(g_routeAsked, [](const RouteAsked& r) { return r.done->load(); });
+  auto& shared = State();
+  sovereign::tray::DiagnoseInput input;
+  std::uint64_t mine = 0;
+  {
+    const std::scoped_lock lock(shared.mutex);
+    View& v = shared.view;
+    mine = ++v.routeRun;
+    v.routeOn = v.wantOn;
+    sovereign::tray::CheckResult asked;
+    asked.status = sovereign::tray::CheckResult::Status::Running;
+    asked.site = host;
+    v.checks[static_cast<std::size_t>(CheckId::Route)] = std::move(asked);
+    input.routing = v.routing;
+    input.on = v.wantOn;
+    input.up = v.display == Display::On;
+    input.held = v.killSwitch;
+  }
+  input.host = host;
+  input.userAgent = kUserAgent;
+  input.routeOf = RouteOf;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  g_routeAsked.push_back(
+      {.done = done, .run = std::jthread([input = std::move(input), mine, done](const std::stop_token& stop) {
+         sovereign::tray::RunChecks(stop, {CheckId::Route}, input,
+                                    [&](CheckId id, const sovereign::tray::CheckResult& result) {
+                                      auto& s = State();
+                                      HWND window = nullptr;
+                                      {
+                                        const std::scoped_lock lock(s.mutex);
+                                        if (s.view.routeRun != mine) {
+                                          return;
+                                        }
+                                        s.view.checks[static_cast<std::size_t>(id)] = result;
+                                        window = s.window;
+                                      }
+                                      PostMessageW(window, kViewChangedMessage, 0, 0);
+                                    });
+         done->store(true);
+       })});
+}
+
+// The answer about a site put away: closed by the user, or no longer true. `shared.mutex` held.
+void ForgetSite(Shared& shared) {
+  ++shared.view.routeRun;
+  shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)] = {};
 }
 
 // `quiet`: the check after a connect - nobody asked, so a failure is said in
@@ -5141,6 +5206,11 @@ void RequestRoutingChange(RoutingChange change) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
+    // What was said of a site was by the rules before this one - unless this one sends it itself.
+    const auto& asked = shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)];
+    if (!asked.site.empty() && !(change.what == RoutingChange::What::AddRule && change.text == asked.site)) {
+      ForgetSite(shared);
+    }
     shared.pendingRouting.push_back(std::move(change));
   }
   Wake();
@@ -6232,7 +6302,9 @@ UiContent ContentFrom(const View& v) {
                               ? static_cast<UiCheck::Fix>(result.fix)
                               : UiCheck::Fix::None,
                    .site = Widen(result.site),
-                   .siteWay = result.siteWay};
+                   .siteWay = result.siteWay,
+                   .end = static_cast<UiCheck::End>(result.siteEnd),
+                   .canPass = result.siteFilter != "malware"};
   };
   c.checks.push_back(line(CheckId::Exit, L"Выход через VPN",
                           L"Какой адрес и страну видят сайты, которые идут через VPN. Должен быть адрес сервера, а "
@@ -6241,6 +6313,15 @@ UiContent ContentFrom(const View& v) {
   c.checks.push_back(line(CheckId::Route, L"Куда пойдёт сайт?",
                           L"Введи адрес — клиент откроет его и спросит ядро, как он пошёл: напрямую, через VPN, через "
                           L"WARP или заблокирован, и по какому правилу."));
+  if (v.routeOn != v.wantOn) {  // asked with the VPN the other way: no answer to what is now
+    UiCheck& route = c.checks.back();
+    route.status = UiCheck::Status::NotRun;
+    route.summary.clear();
+    route.detail.clear();
+    route.site.clear();
+    route.siteWay = -1;
+    route.end = UiCheck::End::None;
+  }
   c.checks.push_back(line(CheckId::Exposure, L"Виден ли компьютер в сети",
                           L"Включён ли брандмауэр, блокирует ли он входящие, работают ли службы общего доступа. "
                           L"Показывает, что видно другим устройствам в Wi-Fi. Проверяется сам после подключения."));
@@ -7763,16 +7844,30 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         break;
       }
       send(What::AddRule, false, args.index, 0, checked.site);
-      // What was seen is no more: the result says where the address goes now, with nothing to
-      // offer (a new check shows it by the core). Order as RouteRule::Action.
-      static constexpr std::array<const wchar_t*, 4> kWay = {L"напрямую", L"через VPN", L"заблокировано", L"через WARP"};
+      // What was seen is no more: the answer says where it goes now, and the dot goes there. Order as
+      // RouteRule::Action.
+      static constexpr std::array<const wchar_t*, 4> kWay = {L" теперь пойдёт напрямую", L" теперь пойдёт через VPN",
+                                                             L" закрыт твоим «Блоком»", L" теперь пойдёт через WARP"};
+      using sovereign::tray::SiteEnd;
       sovereign::tray::CheckResult now;
       now.status = sovereign::tray::CheckResult::Status::Ok;
-      now.summary = checked.site + ": теперь " + Narrow(kWay.at(static_cast<std::size_t>(args.index)));
-      now.detail = "Правило добавлено в «Маршруты». Проверь ещё раз, чтобы увидеть, как сайт пошёл.";
+      now.summary = checked.site + Narrow(kWay.at(static_cast<std::size_t>(args.index)));
+      now.detail = view.wantOn ? "Правило добавлено, оно ниже, в «Маршрутах»."
+                               : "Правило добавлено и сработает, когда включишь VPN.";
+      now.site = checked.site;
+      now.siteWay = args.index;
+      now.siteEnd = args.index == static_cast<int>(sovereign::tray::RouteRule::Action::Block) ? SiteEnd::Blocked
+                                                                                              : SiteEnd::Went;
       auto& s = State();
       const std::scoped_lock lock(s.mutex);
       s.view.checks[static_cast<std::size_t>(CheckId::Route)] = std::move(now);
+      break;
+    }
+    case UiCommand::ForgetSite: {
+      auto& s = State();
+      const std::scoped_lock lock(s.mutex);
+      ForgetSite(s);
+      PostMessageW(s.window, kViewChangedMessage, 0, 0);
       break;
     }
     // Two modes (0.6.19): «через VPN» and «в обход блокировок»; "only the list through the VPN" is gone.
@@ -8557,18 +8652,25 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
-    case UiCommand::CheckRoute:  // the address, typed over the button
+    case UiCommand::CheckRoute:  // the address, typed in its well: the last one there, to type over
       if (g_mainWindow != nullptr) {
-        g_mainWindow->EditInPlace(UiCommand::CheckRoute, 0, UiCommand::CheckRouteText, L"", false);
+        std::wstring last;
+        {
+          auto& shared = State();
+          const std::scoped_lock lock(shared.mutex);
+          last = Widen(shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)].site);
+        }
+        g_mainWindow->EditInPlace(UiCommand::CheckRoute, 0, UiCommand::CheckRouteText, last, false);
       }
       break;
     case UiCommand::CheckRouteText:
-      StartChecks({sovereign::tray::CheckId::Route}, Narrow(args.text));
+      AskWhereSiteGoes(Narrow(args.text));
       break;
     case UiCommand::ChooseQuic:
     case UiCommand::SetHysteriaMbps:
     case UiCommand::SetRouteMode:
     case UiCommand::RouteSite:
+    case UiCommand::ForgetSite:
     case UiCommand::ToggleIpv4Only:
     case UiCommand::ToggleWarp:
     case UiCommand::ToggleBlockAds:
@@ -9416,7 +9518,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
     exitCode = static_cast<int>(msg.wParam);
     thread.request_stop();
     g_checks.reset();  // stops and joins a check run, while its state is still here
-  g_speed.reset();
+    g_speed.reset();
+    g_routeAsked.clear();
     g_updateLaunch = {};  // and an update_install call
   }  // joins the worker before its state goes away
   g_updater = nullptr;

@@ -14,6 +14,7 @@ import "C"
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
@@ -28,17 +29,23 @@ type RouteSeen struct {
 	Type     string   `json:"type"`
 	Chain    []string `json:"chain"`
 	Rule     string   `json:"rule,omitempty"`
+	at       time.Time
 }
 
-// RouteOf finds the newest connection to one of `targets` (a name, matched
-// as sniffed or as dialled, or an address) in `connections`.
-func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata) *RouteSeen {
+func wantedNames(targets []string) map[string]bool {
 	wanted := map[string]bool{}
 	for _, t := range targets {
 		if t = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t), ".")); t != "" {
 			wanted[t] = true
 		}
 	}
+	return wanted
+}
+
+// RouteOf finds the newest connection to one of `targets` (a name, matched
+// as sniffed or as dialled, or an address) in `connections`.
+func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata) *RouteSeen {
+	wanted := wantedNames(targets)
 	var newest *trafficcontrol.TrackerMetadata
 	for _, list := range connections {
 		for _, m := range list {
@@ -60,7 +67,7 @@ func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata)
 	if newest == nil {
 		return nil
 	}
-	seen := &RouteSeen{Outbound: newest.Outbound, Type: newest.OutboundType, Chain: newest.Chain}
+	seen := &RouteSeen{Outbound: newest.Outbound, Type: newest.OutboundType, Chain: newest.Chain, at: newest.CreatedAt}
 	if n := len(newest.Chain); n > 0 {
 		if way, ok := smartWay(newest.Chain[n-1], &newest.Metadata); ok {
 			// The smart outbound's: the way it took, down its groups to the server.
@@ -125,7 +132,9 @@ func shortened(text string, limit int) string {
 // box_route answers where the newest connection to one of the addresses in
 // `targets` (a JSON array of strings: a name and what it resolved to) went:
 // {"route":{"outbound","type","chain","rule"}}, or {} if none is kept or
-// nothing runs. Freed with box_free.
+// nothing runs. A name the block lists refused, with no connection since:
+// {"blocked":"ads"} (or "trackers", "cookies", "malware", "russia" - whose
+// list it was). Freed with box_free.
 //
 //export box_route
 func box_route(targets *C.char) (reply *C.char) {
@@ -140,6 +149,13 @@ func box_route(targets *C.char) (reply *C.char) {
 		return C.CString(`{}`)
 	}
 	seen := RouteOf(list, boxTraffic.Connections(), boxTraffic.ClosedConnections())
+	var since time.Time
+	if seen != nil {
+		since = seen.at
+	}
+	if by := blocked.refusedBy(wantedNames(list), since); by != "" {
+		return C.CString(`{"blocked":"` + by + `"}`)
+	}
 	if seen == nil {
 		return C.CString(`{}`)
 	}

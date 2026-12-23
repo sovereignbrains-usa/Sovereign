@@ -126,6 +126,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   if (const auto way = ParseRouteAnswer(text)) {
     (void)JudgeRoutes({SiteWay{.host = std::string(text.substr(0, 16)), .where = {}, .russian = false, .resolved = true, .way = way}},
                       RoutingSettings{});
+    (void)JudgeSite({.host = HostIn(text), .where = {}, .russian = false, .resolved = true, .way = way, .blocked = way->blocked},
+                    RoutingSettings{}, true, false);
   }
   (void)ClientRuleFor(text, RoutingSettings{});
 

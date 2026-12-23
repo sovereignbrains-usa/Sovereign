@@ -848,7 +848,10 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     }
     Json response;
     response["cmd"] = "box_route";
-    if (const auto seen = core_->RouteOf(list)) {
+    const auto seen = core_->RouteOf(list);
+    if (seen && !seen->blocked.empty()) {
+      response["blocked"] = seen->blocked;
+    } else if (seen) {
       response["outbound"] = seen->outbound;
       response["type"] = seen->type;
       response["chain"] = seen->chain;

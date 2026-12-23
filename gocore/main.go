@@ -77,6 +77,7 @@ func box_start(configJSON *C.char) (reply *C.char) {
 		return C.CString("box already started; call box_stop first")
 	}
 
+	blocked.forgetRefused()
 	ctx := coreContext(context.Background())
 	if path := smartStorePath(); path != "" {
 		smartMemo.open(path, time.Now()) // what the last run learned (once)

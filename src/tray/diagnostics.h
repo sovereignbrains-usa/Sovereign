@@ -23,6 +23,11 @@ namespace sovereign::tray {
 // stops), the routing or its DNS opened, the local network's settings.
 enum class CheckFix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns, LocalNetwork };
 
+// How the way of an address asked about ended (the route check of one typed address): out by one of
+// the ways, on the user's own block, on a filter's list, with no address to its name, on the kill
+// switch with the VPN down, or with nothing seen.
+enum class SiteEnd : std::uint8_t { None, Went, Blocked, Filter, NoName, Held, Silent };
+
 struct CheckResult {
   enum class Status : std::uint8_t { NotRun, Running, Ok, Warn, Fail };
   Status status = Status::NotRun;
@@ -37,6 +42,8 @@ struct CheckResult {
   // (RouteRule::Action as int; -1: not seen) - the page offers the other ways under it.
   std::string site;
   int siteWay = -1;
+  SiteEnd siteEnd = SiteEnd::None;
+  std::string siteFilter;  // SiteEnd::Filter: whose list ("ads", "trackers", "cookies", "malware")
 };
 
 // The speed test: a download and an upload, each this long at most, the
@@ -90,6 +97,7 @@ struct RouteWay {
   std::string type;
   std::vector<std::string> chain;
   std::string rule;
+  std::string blocked{};  // the block category that refused the name instead ("ads"): no outbound then
 };
 // The service's box_route answer; nullopt - no way in it (none kept, an error).
 std::optional<RouteWay> ParseRouteAnswer(std::string_view json);
@@ -116,7 +124,13 @@ struct SiteWay {
   bool russian = false;
   bool resolved = false;
   std::optional<RouteWay> way;  // nullopt: the core kept no connection to it
+  std::string blocked{};        // the block category that refused it (RouteWay::blocked)
 };
+// Judged for the one asked about: where it goes and why, in the user's words - the road's answer
+// (his 23.12.2026). `up`: the VPN runs; `held`: without it the kill switch lets nothing out.
+CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held);
+// The address in what was typed: "https://youtube.com/watch?v=1" is "youtube.com".
+std::string HostIn(std::string_view typed);
 // A site's line for the detail: "chatgpt.com — через VPN (AnyTLS), правило
 // ядра: …" - the user's own rule, if one names it, before the core's.
 std::string SiteLine(const SiteWay& site, const RoutingSettings& routing);

@@ -265,8 +265,12 @@ std::optional<RouteWay> ParseRouteAnswer(std::string_view json) {
     const auto it = answer.find(key);
     return it != answer.end() && it->is_string() ? it->get<std::string>() : std::string();
   };
-  RouteWay way{.outbound = text("outbound"), .type = text("type"), .chain = {}, .rule = text("rule")};
-  if (way.outbound.empty()) {
+  RouteWay way{.outbound = text("outbound"),
+               .type = text("type"),
+               .chain = {},
+               .rule = text("rule"),
+               .blocked = text("blocked")};
+  if (way.outbound.empty() && way.blocked.empty()) {
     return std::nullopt;
   }
   if (const auto chain = answer.find("chain"); chain != answer.end() && chain->is_array()) {
@@ -385,22 +389,35 @@ CheckResult JudgeRoutes(const std::vector<SiteWay>& sites, const RoutingSettings
   return result;
 }
 
-std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing) {
+namespace {
+
+// The client's rule that names a host: what it's called, and where it sends.
+struct NamedRule {
+  std::string name;  // the rule's text; the zone for the Russian sites'
+  std::string entry;  // the one of its things that took the host, as the scheme names it
+  RouteRule::Action action = RouteRule::Action::Direct;
+  bool russia = false;
+};
+
+std::optional<NamedRule> RuleNaming(std::string_view host, const RoutingSettings& routing) {
   const std::string name = Lower(Trim(host));
   for (const RouteRule& rule : routing.rules) {
-    const bool domain = std::any_of(rule.domains.begin(), rule.domains.end(),
-                                    [&](const std::string& d) { return EndsWithLabel(name, d); });
-    const bool keyword = std::any_of(rule.keywords.begin(), rule.keywords.end(),
-                                     [&](const std::string& k) { return name.find(k) != std::string::npos; });
+    const auto domain = std::find_if(rule.domains.begin(), rule.domains.end(),
+                                     [&](const std::string& d) { return EndsWithLabel(name, d); });
+    const auto keyword = std::find_if(rule.keywords.begin(), rule.keywords.end(),
+                                      [&](const std::string& k) { return name.find(k) != std::string::npos; });
     const bool ip = std::any_of(rule.ips.begin(), rule.ips.end(), [&](const std::string& cidr) {
       return cidr == name + "/32" || cidr == name + "/128";
     });
-    if (domain || keyword || ip) {
+    if (domain != rule.domains.end() || keyword != rule.keywords.end() || ip) {
       std::string text = RuleText(rule);
       if (text.size() > 40) {
         text = text.substr(0, 40) + "...";
       }
-      return std::format("твоё правило «{}» → {}", text, ActionText(rule.action));
+      std::string entry = domain != rule.domains.end()     ? *domain
+                          : keyword != rule.keywords.end() ? "в имени: " + *keyword
+                                                           : name;
+      return NamedRule{.name = std::move(text), .entry = std::move(entry), .action = rule.action, .russia = false};
     }
   }
   // google.ru and the like: in a Russian zone, but going as google.com does (routing.h NotRussian).
@@ -411,11 +428,143 @@ std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing)
     for (const std::string_view zone : {"ru", "su", "xn--p1ai", "xn--p1acf", "xn--80adxhks", "moscow", "tatar",
                                         "xn--d1acj3b", "xn--80asehdb", "xn--80aswg", "xn--c1avg"}) {
       if (EndsWithLabel(name, zone)) {
-        return std::format("российская зона .{} → {}", zone, ActionText(*russia));
+        return NamedRule{.name = std::string(zone), .entry = {}, .action = *russia, .russia = true};
       }
     }
   }
-  return {};
+  return std::nullopt;
+}
+
+// Whose switch closed it, as the "Фильтры" stop names it; empty: a list not known by that.
+std::string FilterName(std::string_view category) {
+  return category == "ads"        ? "Реклама"
+         : category == "trackers" ? "Трекеры"
+         : category == "cookies"  ? "Окна cookie"
+         : category == "malware"  ? "Опасные"
+                                  : "";
+}
+
+// The service whose list the core's rule went by ("rule_set=sov-svc-youtube", or several in brackets): the one
+// the host is named after, or the only one there; null when it can't be told, or the rule isn't services'.
+const ServiceInfo* ServiceIn(std::string_view rule, std::string_view host) {
+  constexpr std::string_view kList = "sov-svc-";
+  const ServiceInfo* named = ServiceOfSite(host);
+  const ServiceInfo* only = nullptr;
+  bool several = false;
+  for (std::size_t at = rule.find(kList); at != std::string_view::npos; at = rule.find(kList, at + 1)) {
+    std::string_view id = rule.substr(at + kList.size());
+    id = id.substr(0, id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-"));
+    if (FindService(id) == nullptr && id.ends_with("-ip")) {
+      id.remove_suffix(3);  // its addresses' list
+    }
+    const ServiceInfo* service = FindService(id);
+    if (service == nullptr) {
+      continue;
+    }
+    if (service == named) {
+      return service;
+    }
+    several = several || (only != nullptr && only != service);
+    only = service;
+  }
+  return several ? nullptr : only;
+}
+
+// Why the core sent a host this way, in the user's words.
+std::string WhyThisWay(const SiteWay& site, const RoutingSettings& routing) {
+  const RouteWay& way = *site.way;
+  if (const auto rule = RuleNaming(site.host, routing); rule && static_cast<int>(rule->action) == WayAction(way)) {
+    return rule->russia ? std::format("Зона .{} — это «Российские сайты».", rule->name)
+                        : std::format("По твоему правилу «{}».", rule->entry);
+  }
+  if (way.rule.find("sov-svc-") != std::string::npos) {
+    const ServiceInfo* service = ServiceIn(way.rule, site.host);
+    return service != nullptr ? std::format("Он часть «{}», а этот путь ему выбрал ты.", service->name)
+                              : "Он часть сервиса, которому ты выбрал этот путь.";
+  }
+  if (way.rule.find("sov-geosite-ru") != std::string::npos || way.rule.find("sov-geosite-gov-ru") != std::string::npos ||
+      way.rule.find("sov-geoip-ru") != std::string::npos) {
+    return "Он в списке «Российские сайты».";
+  }
+  if (std::find(way.chain.begin(), way.chain.end(), kSmartTag) != way.chain.end()) {
+    return "Так решил режим «В обход блокировок».";
+  }
+  if (way.rule.empty()) {
+    return "Своего правила у него нет: идёт, как всё остальное.";
+  }
+  return "Сработало правило ядра: " + way.rule + ".";
+}
+
+}  // namespace
+
+std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing) {
+  const auto rule = RuleNaming(host, routing);
+  if (!rule) {
+    return {};
+  }
+  return rule->russia ? std::format("российская зона .{} → {}", rule->name, ActionText(rule->action))
+                      : std::format("твоё правило «{}» → {}", rule->name, ActionText(rule->action));
+}
+
+std::string HostIn(std::string_view typed) {
+  typed = Trim(typed);
+  if (const std::size_t scheme = typed.find("://"); scheme != std::string_view::npos) {
+    typed.remove_prefix(scheme + 3);
+  }
+  return Lower(typed.substr(0, typed.find_first_of("/:?# ")));
+}
+
+CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held) {
+  CheckResult r;
+  r.site = site.host;
+  r.status = CheckResult::Status::Warn;
+  const auto rule = RuleNaming(site.host, routing);
+  if (site.way && site.way->type != "block") {
+    r.status = CheckResult::Status::Ok;
+    r.siteEnd = SiteEnd::Went;
+    r.siteWay = WayAction(*site.way);
+    r.summary = site.host + " пойдёт " + WayText(*site.way);
+    r.detail = WhyThisWay(site, routing);
+    if (r.siteWay == static_cast<int>(RouteRule::Action::Proxy)) {
+      r.detail += " Сервер — " + site.way->outbound + ".";
+    }
+    return r;
+  }
+  const std::string filter = FilterName(site.blocked);
+  // The user's own block: the core says so, or its rule names a site that got no address or no connection.
+  if (site.blocked == "russia" || site.way ||
+      (filter.empty() && rule && rule->action == RouteRule::Action::Block)) {
+    r.siteEnd = SiteEnd::Blocked;
+    r.siteWay = static_cast<int>(RouteRule::Action::Block);
+    r.summary = site.host + " закрыт твоим «Блоком»";
+    r.detail = rule && !rule->russia ? std::format("По твоему правилу «{}».", rule->entry)
+                                     : std::string("«Российские сайты» стоят на «Блок».");
+    return r;
+  }
+  if (!site.blocked.empty()) {
+    r.siteEnd = SiteEnd::Filter;
+    r.siteFilter = site.blocked;
+    r.summary = site.host + (filter.empty() ? std::string(" закрыт фильтром") : " закрыт фильтром «" + filter + "»");
+    r.detail = site.blocked == "malware" ? "Он в списках вирусов и подделок. Нужен всё равно — фильтр выключается на «Фильтрах»."
+                                         : "Он в списке фильтра. Нужен — выбери ему путь, фильтр его пропустит.";
+    return r;
+  }
+  if (!up) {
+    r.siteEnd = held ? SiteEnd::Held : SiteEnd::Silent;
+    r.summary = site.host + " не откроется";
+    r.detail = held ? "VPN не отвечает, а Kill switch ничего не пускает мимо него." : "VPN ещё не подключился.";
+    return r;
+  }
+  if (!site.resolved) {
+    r.siteEnd = SiteEnd::NoName;
+    r.summary = site.host + " не найден";
+    r.detail = "DNS не знает такого адреса. Проверь, нет ли опечатки.";
+    return r;
+  }
+  r.siteEnd = SiteEnd::Silent;
+  r.summary = site.host + " не ответил";
+  r.detail = "Адрес у него есть, но соединения не видно: сайт лежит или не пускает.";
+  return r;
 }
 
 double StreamMbps(const std::vector<float>& samples) {

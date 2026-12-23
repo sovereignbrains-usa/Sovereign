@@ -66,6 +66,14 @@ type blockedWatch struct {
 	// The same for what the Russian sites' block refused ("Российские сайты → Блок"): kept apart,
 	// those names are let through directly, not the way the ads' are.
 	lastRu map[string]time.Time
+	// What refused each name last, and when - every category, since the box started: "Куда пойдёт сайт?"
+	// asks what stopped the one it was told of (route.go).
+	refused map[string]shutName
+}
+
+type shutName struct {
+	by string // the category: "ads", "trackers", "cookies", "malware", "russia"
+	at time.Time
 }
 
 const (
@@ -78,7 +86,7 @@ var blocked = newBlockedWatch()
 func newBlockedWatch() *blockedWatch {
 	return &blockedWatch{asked: map[string]string{}, said: map[string]time.Time{}, counts: map[string]uint64{},
 		counted: map[string]time.Time{}, apps: map[string]uint64{}, appNames: map[string][]string{}, last: map[string]time.Time{},
-		lastRu: map[string]time.Time{}}
+		lastRu: map[string]time.Time{}, refused: map[string]shutName{}}
 }
 
 // recentNames: the names refused within recentWindow of `now`, newest first, at most `most`.
@@ -169,6 +177,19 @@ const countWindow = 3 * time.Second
 // count: one block of `name` by `cat`, asked by the program `app` (its path, or ""), a name
 // behind a CNAME when `cloaked`; w.mu is held.
 func (w *blockedWatch) count(cat, name, app string, cloaked bool, now time.Time) {
+	if name != "" {
+		if len(w.refused) >= askedKeep {
+			for n, r := range w.refused {
+				if now.Sub(r.at) >= recentWindow {
+					delete(w.refused, n)
+				}
+			}
+			if len(w.refused) >= askedKeep {
+				w.refused = map[string]shutName{}
+			}
+		}
+		w.refused[name] = shutName{by: cat, at: now}
+	}
 	if name != "" && cat != "malware" { // a phishing name isn't let through in a bunch
 		last := w.last
 		if cat == russiaCategory {
@@ -209,6 +230,26 @@ func (w *blockedWatch) count(cat, name, app string, cloaked bool, now time.Time)
 			}
 		}
 	}
+}
+
+// refusedBy: the category that refused one of `names` last, unless a connection went out `after` it.
+func (w *blockedWatch) refusedBy(names map[string]bool, after time.Time) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	by := ""
+	for name := range names {
+		if r, ok := w.refused[name]; ok && r.at.After(after) {
+			by, after = r.by, r.at
+		}
+	}
+	return by
+}
+
+// forgetRefused: a box starts with rules of its own, what the last one's refused says nothing of them.
+func (w *blockedWatch) forgetRefused() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.refused = map[string]shutName{}
 }
 
 // blockedCounts: what each category has refused since the service loaded this DLL - not

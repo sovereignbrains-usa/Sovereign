@@ -565,6 +565,12 @@ void TestRoute() {
   core.route->rule = "rule_set=geosite-ru => route(direct)";
   CHECK(Send(handler, R"({"cmd":"box_route","targets":["ya.ru"]})").value("rule", "") ==
         "rule_set=geosite-ru => route(direct)");
+
+  // A name a block list refused: whose list, and no way.
+  core.route = sovereign::service::RouteSeen{};
+  core.route->blocked = "ads";
+  answer = Send(handler, R"({"cmd":"box_route","targets":["doubleclick.net"]})");
+  CHECK(answer == json::parse(R"({"cmd":"box_route","blocked":"ads"})"));
 }
 
 void TestSmart() {

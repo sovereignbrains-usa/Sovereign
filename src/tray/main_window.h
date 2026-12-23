@@ -96,7 +96,9 @@ class MainWindow {
 // has a server's trouble selected, its card under the list; "select:site"
 // a site's instead. On the Config
 // page `logs` are the config's lines (the first configuration's), and
-// "dirty", "saved" or "note:<which>" its editor's state.
+// "dirty", "saved" or "note:<which>" its editor's state. "road:hover:DNS"
+// ("press", "focus"): that stop of the settings' road under the hand;
+// "road:slide:DNS": the light half the way from it to the one picked.
 // Throws on failure, and if no tip starts so.
 void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::vector<std::wstring>& logs,
                               UINT width, UINT height, float dpi, const std::wstring& pngPath,

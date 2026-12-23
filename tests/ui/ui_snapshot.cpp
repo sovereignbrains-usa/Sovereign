@@ -4,7 +4,7 @@
 //
 //   ui-snapshot.exe <out dir>     every page, at 100% and the overview at 150%
 //   ui-snapshot.exe --window      the real window with the same content, to click through
-//                                 (--window servers: opened on the servers' page)
+//                                 (--window servers, --window settings: opened on that page)
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -428,7 +428,7 @@ std::vector<std::pair<std::wstring, UiContent>> AskedSites(const UiContent& calm
 void OpenFirewall(UiContent& content) {
   sovereign::tray::UiCheck& seen = content.checks.at(sovereign::tray::kCheckExposure);
   seen.status = sovereign::tray::UiCheck::Status::Fail;
-  seen.summary = L"выключен для общедоступных сетей";
+  seen.summary = L"брандмауэр выключен";
 }
 
 // Locked out by the kill switch.
@@ -1127,6 +1127,25 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-folding-internet.png");
     calm.settingsFold = -1;
+    // The road under the hand: a stop pointed at, pressed, with the keyboard on it - one of the others and the one
+    // picked - and the light half the way from one to another.
+    calm.settingsStop = UiStop::Dns;
+    for (const auto& [how, name] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"road:hover:Компьютер", L"hover-computer"},
+             {L"road:hover:Сеть", L"hover-network"},
+             {L"road:hover:Фильтры", L"hover-filters"},
+             {L"road:hover:DNS", L"hover-picked"},
+             {L"road:hover:Обрыв", L"hover-drop"},
+             {L"road:hover:Интернет", L"hover-internet"},
+             {L"road:press:Фильтры", L"press"},
+             {L"road:press:DNS", L"press-picked"},
+             {L"road:focus:Обрыв", L"focus"},
+             {L"road:focus:DNS", L"focus-picked"},
+             {L"road:slide:Компьютер", L"slide"},
+             {L"road:slide:Интернет", L"slide-back"}}) {
+      sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 840, 1000, 192,
+                                                dir + L"\\settings-road-" + name + L".png", how);
+    }
     calm.settingsStop = UiStop::None;
     calm.routing.smart = true;
     sovereign::tray::RenderMainWindowSnapshot(calm, UiPage::Settings, logs, 420, 660, 96,
@@ -1761,7 +1780,7 @@ int Snapshots(const std::wstring& dir) {
   return unreadable ? 1 : 0;
 }
 
-int Window(HINSTANCE instance, bool servers) {
+int Window(HINSTANCE instance, std::wstring_view page) {
   // The cross asks as the client's does (main.cpp); its yes closes this.
   sovereign::tray::MainWindow* self = nullptr;
   sovereign::tray::MainWindow window(instance, [&self](sovereign::tray::UiCommand c, const sovereign::tray::UiArgs&) {
@@ -1777,7 +1796,9 @@ int Window(HINSTANCE instance, bool servers) {
   self = &window;
   window.Update(SampleContent());
   window.SetLogs(SampleLogs());
-  window.Show(servers ? UiPage::Servers : UiPage::Overview);
+  window.Show(page == L"servers"    ? UiPage::Servers
+              : page == L"settings" ? UiPage::Settings
+                                    : UiPage::Overview);
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0 && window.IsVisible()) {
     TranslateMessage(&msg);
@@ -2248,7 +2269,8 @@ std::optional<RECT> BoxOf(HWND hwnd, const UiContent& c, UiPage page, std::wstri
 
 // --fold-test: a stop of the settings' road clicked in a window that shows it:
 // the frame meanwhile is neither the shut one nor the open one, and a while
-// later it is the open one and stays - the frames stopped; Esc folds the card
+// later it is the open one and stays - the frames stopped; an arrow takes the
+// light to the next stop the same way; Esc folds the card
 // away and stays in the settings. With Windows' animations off it opens at
 // once, and only the ends are checked. Needs a desktop.
 int FoldTest(HINSTANCE instance) {
@@ -2279,22 +2301,33 @@ int FoldTest(HINSTANCE instance) {
 
   SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, where);
   SendMessageW(hwnd, WM_LBUTTONUP, 0, where);
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
-  while (std::chrono::steady_clock::now() < until) {  // a part of the 240 ms
-    MSG msg;
-    if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    } else {
-      Sleep(5);
+  const auto part = [] {  // of the 240 ms
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+    while (std::chrono::steady_clock::now() < until) {
+      MSG msg;
+      if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      } else {
+        Sleep(5);
+      }
     }
-  }
+  };
+  part();
   const std::vector<std::uint8_t> meanwhile = WindowFrame(hwnd);
   Pump();
   Pump();
   const std::vector<std::uint8_t> open = WindowFrame(hwnd);
   Pump();
   const std::vector<std::uint8_t> later = WindowFrame(hwnd);
+  SendMessageW(hwnd, WM_KEYDOWN, VK_RIGHT, 0);
+  part();
+  const std::vector<std::uint8_t> between = WindowFrame(hwnd);
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> next = WindowFrame(hwnd);
+  Pump();
+  const std::vector<std::uint8_t> nextLater = WindowFrame(hwnd);
   SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
   Pump();
   Pump();
@@ -2313,10 +2346,13 @@ int FoldTest(HINSTANCE instance) {
   check(!folded.empty() && folded.size() == open.size(), "no frames of the window");
   check(open != folded, "the fold didn't open");
   check(open == later, "the frames didn't stop after the fold opened");
-  check(away != open, "Esc didn't fold the card away");
+  check(next != open, "the arrow didn't open the next stop's card");
+  check(next == nextLater, "the frames didn't stop after the light came to the next stop");
+  check(away != open && away != next, "Esc didn't fold the card away");
   check(stayed, "Esc closed the window with a card open");
   if (animations != FALSE) {
     check(meanwhile != folded && meanwhile != open, "no frame between the folded and the open one");
+    check(between != open && between != next, "no frame between the two stops");
   }
   return failures == 0 ? 0 : 1;
 }
@@ -2854,7 +2890,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
   int result = 2;
   try {
     const std::wstring arg = argc > 1 ? argv[1] : L"ui-snapshots";
-    result = arg == L"--window"      ? Window(GetModuleHandleW(nullptr), argc > 2 && std::wstring(argv[2]) == L"servers")
+    result = arg == L"--window"      ? Window(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : L"")
              : arg == L"--edit-test" ? EditTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))

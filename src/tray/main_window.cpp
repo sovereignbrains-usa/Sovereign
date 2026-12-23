@@ -177,6 +177,9 @@ constexpr UINT kVitrineIdleFrameMs = 33;  // the gloss and the motes are slow: 3
 constexpr ULONGLONG kVitrineHitMs = 2000; // a click's spot on the glass, kept for the state it asked for
 constexpr UINT kQuestionInMs = 170;  // MainWindow::Ask's card coming in
 constexpr UINT kFoldMs = 240;        // a fold opening or closing (law.md --d-fold)
+constexpr UINT kHandMs = 160;        // the pointer coming to a key or leaving it, a press let go (--d-state)
+constexpr UINT kPressMs = 90;        // a key going in (--d-press)
+constexpr float kWordsCome = 14;     // a settings' card's words come in from this far to the side of its stop
 
 // Segoe Fluent Icons (Windows 11; the same code points in Segoe MDL2 Assets).
 constexpr const wchar_t* kGlyphSync = L"\xE895";
@@ -309,13 +312,15 @@ enum class Kind : std::uint8_t {
                  // under it (detail), a fold's chevron (fold); the whole row folds it (ToggleServer)
   Verdict,       // the settings' first words: a dot (lamp), how it all is (text), what to do about it wrapped under
                  // it (detail)
-  Stop,          // the settings' road: a stop on it (index: UiStop) - its icon on a tile, its name in the largest of
-                 // three sizes the six fit in (step), how it is now (detail); the line through it (rail: the fate left
-                 // of the tile, sub: right of it), a dot at its corner (lamp), `checked`: its card is open
+  Stop,          // the settings' road: a stop on it (index: UiStop) - its icon on a tile (mid, side), its name in the
+                 // largest of three sizes the six fit in (step), how it is now (detail); the line on from it (sub), a
+                 // dot at its corner (lamp), `checked`: its card is open; `lid`: the kill switch will shut the
+                 // internet, its shield's check. Its rect is what it takes a click by; the six are drawn at once
+                 // (Painter::DrawStops)
 };
 
-// The road's line on either side of a stop (Kind::Stop's rail and sub): a way's (kBucketDirect, kBucketProxy),
-// nothing getting through, both ways at once, or none - past the road's ends.
+// The road's line on from a stop (Kind::Stop's sub): a way's (kBucketDirect, kBucketProxy), nothing getting
+// through, both ways at once, or none - past the road's end.
 constexpr int kRoadNone = -1;
 constexpr int kRoadShut = kBucketBlock;
 constexpr int kRoadBoth = 16;
@@ -323,14 +328,15 @@ constexpr int kRoadBoth = 16;
 // A dot of news, white: Item::lamp of a Verdict and a Stop, past the Instrument's.
 constexpr int kLampNews = 4;
 
-// A stop, from its top: its tile, its name, its state; the tile and the name smaller where the six are narrow.
-constexpr float kStopTop = 12;
+// A stop, from its top: its tile, its name, its state, and the room under them to where its card starts.
+constexpr float kStopTop = 10;
 constexpr float kStopName = 18;
 constexpr float kStopState = 15;
-constexpr float kStopWide = 72;  // from this wide on the tile is the full one
-constexpr float StopTile(float width) { return width >= kStopWide ? 40.0f : 34.0f; }
+constexpr float kStopFoot = 8;
+constexpr float kStopWide = 72;    // a sixth of the road from this wide on: room round the words in their tab
+constexpr float kStopApart = 8;    // two stops' words, no nearer than this
 constexpr float kVerdictText = 20;  // the verdict's words, right of its dot
-constexpr float kRoadGap = 16;      // under the road; the asked site's way to the scheme goes along its middle
+constexpr float kSchemeInset = 20;  // the scheme in the card of the road's last stop: on the card's line
 
 // "Куда пойдёт сайт?": the site asked about, null with none.
 inline const UiCheck* AskedSite(const UiContent& c) {
@@ -435,6 +441,9 @@ struct Item {
   float linkTop = -1;   // a Card that is a link: lit and clicked below this line only, the head above has keys of its own; -1: whole
   float indent = 0;     // a row (ValueRow, Switch, Divider) in an instrument's card: in by this, under its name
   int step = 0;         // a Stop's name: 0 body, 1 caption, 2 micro - one size for the six
+  float mid = 0;        // a Stop's tile: its middle, whole,
+  float side = 0;       // ...and its side
+  float wide = 0;       // a Stop picked: the tab it stands on, round its words
   std::optional<COLORREF> tone;  // a Stop where the site asked about ended: its tile's ring and its state in it
   int lamp = 0;         // an Instrument's lamp: 0 none (nothing to check), 1 works, 2 worth fixing, 3 triggered
   int verdict = 0;      // a Card's outline: 0 none, 2 amber (worth fixing), 3 red (triggered)
@@ -546,8 +555,27 @@ std::wstring_view TipText(const Item& it) {
   return it.kind == Kind::Hint || it.kind == Kind::IconButton ? std::wstring_view(it.text) : std::wstring_view();
 }
 
+// The settings' road and the card of the stop picked on it, one plate: the stop stands on the card's tab
+// (Painter::DrawTab). With none picked there is the road alone.
+struct RoadFigure {
+  std::size_t stops = 0;  // the first of its kUiStops items; the others follow it
+  float left = 0;
+  float right = 0;
+  float top = 0;
+  float base = 0;    // the road's foot, the card's top
+  float bottom = 0;  // the card's foot; `base` with none
+  float mid = 0;     // the picked stop's
+  float wide = 0;
+  float open = 0;    // how far the card is unfolded, 0..1
+  int stop = 0;      // whose card it is (UiStop); 0: none
+  std::size_t first = 0;  // what's on the card: items [first, last)
+  std::size_t last = 0;
+  int verdict = 0;   // its edge (Item::verdict)
+};
+
 struct Layout {
   std::vector<Item> items;
+  std::optional<RoadFigure> road;
   float contentHeight = 0;  // the page's full height from viewTop, for scrolling
   float scroll = 0;         // how far the page is scrolled
   float viewTop = 0;        // the scrolling viewport, in window DIPs
@@ -949,8 +977,73 @@ std::wstring CheckWords(const ConfigTextCheck& check) {
   return check.ok ? std::wstring() : check.line > 0 ? std::format(L"Строка {}: {}", check.line, check.error) : check.error;
 }
 
+// Between two of a colour's or a number's values.
+constexpr float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+constexpr D2D1_COLOR_F Lerp(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b, float t) {
+  return {Lerp(a.r, b.r, t), Lerp(a.g, b.g, t), Lerp(a.b, b.b, t), Lerp(a.a, b.a, t)};
+}
+constexpr D2D1_COLOR_F WithAlpha(const D2D1_COLOR_F& c, float share) { return {c.r, c.g, c.b, c.a * share}; }
+
+// The hand on an item, each 0..1 and on its way there while it changes (law.md: 160 ms, a press 90): the
+// pointer on it, the button down on it.
+struct Hand {
+  float hover = 0;
+  float press = 0;
+  bool On() const { return hover > 0 || press > 0; }
+  // Something of it as it is at rest, pointed at, pressed.
+  template <typename T>
+  T At(const T& rest, const T& over, const T& down) const {
+    return Lerp(Lerp(rest, over, hover), down, press);
+  }
+  template <typename T>
+  T Over(const T& rest, const T& over) const {
+    return Lerp(rest, over, hover);
+  }
+};
+
+// The settings' road between two stops: where the light and its tab are now, how tall the card is, and how much
+// of its words is there, coming in from `side` (-1 left, 1 right).
+struct RoadMotion {
+  float mid = 0;
+  float wide = 0;
+  float tall = 0;
+  float words = 1;
+  float side = 0;
+  float lift = 0;  // the page still up by this much: it was scrolled further than the new card lets it
+};
+RoadMotion RestingRoad(const RoadFigure& road) {
+  return {.mid = road.mid, .wide = road.wide, .tall = road.bottom - road.base};
+}
+// s of the way (0..1, eased) from there to where the layout has it.
+RoadMotion RoadBetween(const RoadMotion& from, const RoadFigure& to, float s) {
+  return {.mid = Lerp(from.mid, to.mid, s),
+          .wide = Lerp(from.wide, to.wide, s),
+          .tall = Lerp(from.tall, to.bottom - to.base, s),
+          .words = s,
+          .side = from.side,
+          .lift = from.lift * (1 - s)};
+}
+
 // What a paint depends on besides the layout.
 struct Interaction {
+  // The items the hand comes to or leaves just now. One that isn't here is as `hover` and `pressed` say.
+  struct Warmth {
+    int item = -1;
+    Hand hand;
+    float shown = 0;  // a shy one's (Item::shy)
+  };
+  std::vector<Warmth> warm;
+  std::optional<RoadMotion> road;  // none: at rest where the layout has it
+  std::optional<float> shield;     // the check on the kill switch's shield while it's drawn or goes; none: at rest
+  const Warmth* WarmOf(int item) const {
+    const auto at = std::ranges::find(warm, item, &Warmth::item);
+    return at != warm.end() ? &*at : nullptr;
+  }
+  Hand On(int item) const {
+    const Warmth* now = WarmOf(item);
+    return now != nullptr ? now->hand : Hand{item == hover ? 1.0f : 0.0f, item == pressed ? 1.0f : 0.0f};
+  }
+
   int hover = -1;
   int head = -1;  // the settings' card head (Kind::Instrument) the pointer is on: its shy "?" and ↻ show
   int pressed = -1;
@@ -992,8 +1085,33 @@ D2D1_RECT_F SecretPlate(const std::vector<Item>& items, const Item& key) {
   return plate;
 }
 
-// What a key shows of itself: the head's "+" is a 28 px zone to hit but a 22 px plate to see (hover, focus ring).
+// A shy item (a ↻, a "?" of an instrument) is seen while the pointer is on it or on what it lies on.
+bool ShyShown(const Layout& l, int item, const Interaction& in) {
+  const D2D1_RECT_F r = l.items[static_cast<std::size_t>(item)].rect;
+  const float x = (r.left + r.right) / 2;
+  const float y = (r.top + r.bottom) / 2;
+  const auto on = [&](int at) {
+    if (at < 0 || static_cast<std::size_t>(at) >= l.items.size()) {
+      return false;
+    }
+    const D2D1_RECT_F h = l.items[static_cast<std::size_t>(at)].rect;
+    return x >= h.left && x <= h.right && y >= h.top && y <= h.bottom;
+  };
+  return item == in.hover || on(in.hover) || on(in.head);
+}
+
+// A road's stop's icon tile.
+D2D1_RECT_F TileOf(const Item& stop) {
+  const float top = stop.rect.top + kStopTop;
+  return {stop.mid - stop.side / 2, top, stop.mid + stop.side / 2, top + stop.side};
+}
+
+// What a key shows of itself: the head's "+" is a 28 px zone to hit but a 22 px plate to see (hover, focus ring); a
+// road's stop has its tile.
 D2D1_RECT_F Plate(const Item& it) {
+  if (it.kind == Kind::Stop) {
+    return TileOf(it);
+  }
   if (it.glyph != kGlyphPlus) {
     return it.rect;
   }
@@ -1482,6 +1600,11 @@ class Painter {
       l.codeBox->top -= scroll;
       l.codeBox->bottom -= scroll;
     }
+    if (l.road) {
+      l.road->top -= scroll;
+      l.road->base -= scroll;
+      l.road->bottom -= scroll;
+    }
     if (l.glow) {
       l.glow->top -= scroll;
       l.glow->bottom -= scroll;
@@ -1682,22 +1805,43 @@ class Painter {
     const auto draw = [&](std::size_t i) {
       const Item& it = l.items[i];
       const auto n = static_cast<int>(i);
-      if (it.shy && n != in.hover && !(n == in.focus && in.focusVisible)) {
-        // Shy (a ↻, a "?" of an instrument): seen while the pointer is on it or on what it lies on.
-        const auto on = [&](int at) {
-          if (at < 0 || static_cast<std::size_t>(at) >= l.items.size()) {
-            return false;
-          }
-          const D2D1_RECT_F h = l.items[static_cast<std::size_t>(at)].rect;
-          const float x = (it.rect.left + it.rect.right) / 2;
-          const float y = (it.rect.top + it.rect.bottom) / 2;
-          return x >= h.left && x <= h.right && y >= h.top && y <= h.bottom;
-        };
-        const bool under = on(in.hover) || on(in.head);
-        if (!under) {
+      if (l.road && l.road->open > 0 && i == l.road->first) {
+        return;  // the plate of the settings' card: drawn with the road (DrawStops)
+      }
+      Canvas own = k;
+      if (it.shy && !(n == in.focus && in.focusVisible)) {
+        const Interaction::Warmth* now = in.WarmOf(n);
+        own.fade = now != nullptr ? now->shown : ShyShown(l, n, in) ? 1.0f : 0.0f;
+        if (own.fade <= 0) {
           return;
         }
       }
+      // On a settings' card giving way to another: its words come in from the side the light goes to, cut at the
+      // card's foot of now; what stands under the card goes along with the foot.
+      D2D1_MATRIX_3X2_F still{};
+      const bool sliding = in.road && l.road && it.scrolls;
+      const bool words = sliding && i >= l.road->first && i < l.road->last;
+      if (sliding) {
+        const float foot = l.road->base + in.road->tall;
+        t->GetTransform(&still);
+        const auto move = [&](float x, float y) {
+          t->SetTransform(D2D1::Matrix3x2F::Translation(x, k.Pixel(y - in.road->lift)) * still);
+        };
+        move(0, !words && i >= l.road->last ? foot - l.road->bottom : 0.0f);
+        if (words) {
+          own.fade *= in.road->words;
+          t->PushAxisAlignedClip({l.road->left, l.road->base, l.road->right, foot - 1}, D2D1_ANTIALIAS_MODE_ALIASED);
+          move(kWordsCome * in.road->side * (1 - in.road->words), 0);
+        }
+      }
+      const auto rest = wil::scope_exit([&] {
+        if (words) {
+          t->PopAxisAlignedClip();
+        }
+        if (sliding) {
+          t->SetTransform(still);
+        }
+      });
       if (in.edit && (it.kind == Kind::GhostAdd || it.kind == Kind::Tag) && it.rect.left < in.edit->right &&
           it.rect.right > in.edit->left && it.rect.top < in.edit->bottom && it.rect.bottom > in.edit->top) {
         return;  // under the line being typed
@@ -1722,7 +1866,7 @@ class Painter {
       if (it.kind == Kind::LogBox && l.logBox) {
         DrawLog(k, *l.logBox, log);
       } else {
-        DrawItem(k, it, c, n == in.hover, n == in.pressed);
+        DrawItem(own, it, c, in.On(n));
       }
       if (it.clip >= 0) {
         t->PopAxisAlignedClip();
@@ -1748,7 +1892,15 @@ class Painter {
         t->PushAxisAlignedClip({0, l.viewTop, size.width, l.viewBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
         clipped = true;
       }
-      if (it.scrolls && (it.rect.bottom < l.viewTop || it.rect.top > l.viewBottom)) {
+      if (l.road && i == l.road->stops) {  // here for its card too, the road itself scrolled out of sight
+        D2D1_MATRIX_3X2_F still{};
+        t->GetTransform(&still);
+        t->SetTransform(D2D1::Matrix3x2F::Translation(0, in.road ? -k.Pixel(in.road->lift) : 0.0f) * still);
+        DrawStops(k, l, in);
+        t->SetTransform(still);
+      }
+      const float slack = in.road && l.road ? std::abs(l.road->base + in.road->tall - l.road->bottom) + in.road->lift : 0;
+      if (it.scrolls && (it.rect.bottom < l.viewTop - slack || it.rect.top > l.viewBottom + slack)) {
         continue;
       }
       draw(i);
@@ -1772,7 +1924,7 @@ class Painter {
       }
     };
     if (asked != nullptr) {
-      DrawTrip(k, l, c, *asked, in.pulse);
+      DrawTrip(k, l, c, *asked, in.pulse, in.road.has_value());
     }
     if (in.edit && in.editScrolls) {
       plate();
@@ -1895,7 +2047,7 @@ class Painter {
         case Kind::Dot: room = w - kDotInk; need = TextWidth(it.text, caption_.get()); break;
         case Kind::Verdict: room = w - kVerdictText; need = TextWidth(it.text, state_.get()); break;
         case Kind::Stop:
-          room = w;
+          room = std::max(w, it.wide);
           need = std::max(TextWidth(it.text, StopName(it.step)), TextWidth(it.detail, microCenter_.get()));
           break;
         case Kind::Choice:
@@ -1986,13 +2138,20 @@ class Painter {
           off = !OnTheLines(it, r.left - c.left, c.right - r.right);
           if (it.kind == Kind::Tag) {  // things flow: the first of a row on the line 20, the rest 4 after the one before
             const Item* before = nullptr;
-            for (std::size_t k = i; k-- > j + 1 && before == nullptr;) {
-              before = l.items[k].kind == Kind::Tag ? &l.items[k] : nullptr;
+            const Item* name = nullptr;  // in the scheme: a branch's things, on the line of its name, 8 apart
+            bool scheme = false;
+            for (std::size_t k = i; k-- > j + 1;) {
+              const Item& o = l.items[k];
+              before = before == nullptr && name == nullptr && o.kind == Kind::Tag ? &o : before;
+              name = name == nullptr && o.kind == Kind::Heading ? &o : name;
+              scheme = scheme || o.kind == Kind::Route;
             }
+            const float apart = scheme ? 8.0f : 4.0f;
+            const float start = scheme && name != nullptr ? name->rect.left : c.left + 20;
             const bool sameRow = before != nullptr && std::abs(before->rect.top - r.top) <= 0.5f;
-            const bool first = std::abs(r.left - c.left - 20) <= 0.5f;
-            off = off || (sameRow ? std::abs(before->rect.right + 4 - r.left) > 0.5f
-                                  : !first || (before != nullptr && std::abs(before->rect.bottom + 4 - r.top) > 0.5f));
+            const bool first = std::abs(r.left - start) <= 0.5f;
+            off = off || (sameRow ? std::abs(before->rect.right + apart - r.left) > 0.5f
+                                  : !first || (before != nullptr && std::abs(before->rect.bottom + apart - r.top) > 0.5f));
           }
           break;
         }
@@ -2126,8 +2285,16 @@ class Painter {
     float flow;                   // Interaction::flow
     bool asked;                   // a site's way is drawn over the settings' road: the road itself dimmed
     int only;                     // the scheme's way it went, the others dimmed; -1: none
+    float fade = 1;               // all it draws at this share: words coming in (no layer: they keep their ClearType)
 
-    ID2D1Brush* Color(D2D1_COLOR_F c) const { return SetColor(b, c); }
+    ID2D1Brush* Color(D2D1_COLOR_F c) const { return SetColor(b, WithAlpha(c, fade)); }
+    // A length or a place on whole pixels of the screen.
+    float Pixel(float dip) const {
+      float x = 0;
+      float y = 0;
+      t->GetDpi(&x, &y);
+      return y > 0 ? std::round(dip * y / 96) * 96 / y : dip;
+    }
     void Fill(D2D1_RECT_F r, D2D1_COLOR_F c) const { t->FillRectangle(r, Color(c)); }
     void Round(D2D1_RECT_F r, float radius, D2D1_COLOR_F c) const {
       t->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), Color(c));
@@ -2167,7 +2334,7 @@ class Painter {
       wil::com_ptr<ID2D1SolidColorBrush> dimBrush;
       if (s.empty() || count == 0 || FAILED(dwrite->CreateTextLayout(s.data(), static_cast<UINT32>(s.size()), f, r.right - r.left,
                                                                     r.bottom - r.top, layout.put())) ||
-          FAILED(t->CreateSolidColorBrush(dim, dimBrush.put()))) {
+          FAILED(t->CreateSolidColorBrush(WithAlpha(dim, fade), dimBrush.put()))) {
         Text(s, f, r, c);
         return;
       }
@@ -2187,7 +2354,7 @@ class Painter {
         return;
       }
       wil::com_ptr<ID2D1SolidColorBrush> dimBrush;
-      if (count > 0 && SUCCEEDED(t->CreateSolidColorBrush(dim, dimBrush.put()))) {
+      if (count > 0 && SUCCEEDED(t->CreateSolidColorBrush(WithAlpha(dim, fade), dimBrush.put()))) {
         layout->SetDrawingEffect(dimBrush.get(), {from, count});
       }
       t->DrawTextLayout({r.left, r.top}, layout.get(), Color(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -2222,7 +2389,7 @@ class Painter {
           continue;
         }
         wil::com_ptr<ID2D1SolidColorBrush> brush;  // the layout keeps its own reference
-        if (run.ink && SUCCEEDED(t->CreateSolidColorBrush(*run.ink, brush.put()))) {
+        if (run.ink && SUCCEEDED(t->CreateSolidColorBrush(WithAlpha(*run.ink, fade), brush.put()))) {
           layout->SetDrawingEffect(brush.get(), {run.from, run.count});
         }
         if (run.weight) {
@@ -5772,7 +5939,8 @@ class Painter {
       }
       ways.push_back({kBucketBlock, L"Блок", L"Не открывать этот сайт никому на этом компьютере"});
       const auto count = static_cast<float>(ways.size());
-      const float wide = std::min(kKeyWide, std::floor((x1 - x0 - 8 * (count - 1)) / count));
+      const float gap = x1 - x0 < 340 ? 4.0f : 8.0f;  // four of them at the narrowest: "Напрямую" whole
+      const float wide = std::min(kKeyWide, std::floor((x1 - x0 - gap * (count - 1)) / count));
       const bool went = there && (asked->end == UiCheck::End::Went || asked->end == UiCheck::End::Blocked);
       float x = x0;
       for (const WayKey& way : ways) {
@@ -5786,7 +5954,7 @@ class Painter {
           key.tip = L"Сейчас он идёт так. Другой путь — нажми на него";
         }
         l.items.push_back(std::move(key));
-        x += wide + 8;
+        x += wide + gap;
       }
       y += kKey + 8;
     }
@@ -6747,8 +6915,10 @@ class Painter {
       const UiCheck& seen = *SeenOnNetwork(c);
       if (seen.status == UiCheck::Status::Fail) {
         return {.lamp = 2,
-                .title = L"Компьютер виден в сети",
-                .detail = L"Брандмауэр Windows: " + seen.summary + L".",
+                .title = Capital(seen.summary),  // "Брандмауэр выключен", "Входящие не блокируются"
+                .detail = c.lanClosed && c.display == Display::On
+                              ? L"Без VPN к компьютеру подключится кто угодно."
+                              : L"К компьютеру подключится кто угодно в сети.",
                 .verb = L"Открыть брандмауэр",
                 .command = UiCommand::OpenFirewall,
                 .stop = UiStop::Network};
@@ -6923,44 +7093,124 @@ class Painter {
         case UiCheck::End::Silent: ended = {UiStop::Internet, {L"не ответил", L"молчит"}, ui::kWarning}; break;
       }
     }
+    // The six across it: the first and the last keep a tab's room inside the page's edges, the rest stand evenly
+    // between them. Their places go by the names alone, so a state that changes moves nothing.
+    y = std::ceil(y);
     const float cell = (x1 - x0) / static_cast<float>(kUiStops);
-    const auto fits = [&](int step) {
-      return std::ranges::all_of(stations, [&](const Station& s) { return TextWidth(s.name, StopName(step)) <= cell - 2; });
+    const float side = x1 - x0 < 340 ? 36.0f : 40.0f;
+    const float pad = cell < kStopWide ? 5.0f : 12.0f;
+    const auto even = [](float v) { return 2 * std::ceil(v / 2); };
+    struct Places {
+      std::array<float, kUiStops> name{};
+      std::array<float, kUiStops> mid{};
+      bool fit = true;
     };
-    const int step = fits(0) ? 0 : fits(1) ? 1 : 2;
-    const float height = kStopTop + StopTile(cell) + 8 + kStopName + kStopState + 9;
-    // What goes along each stretch, the first after the computer: as it is till it's put in the VPN past the
-    // DNS; what a drop holds shut is the last one.
+    const auto place = [&](int step, bool shorter) {
+      Places at;
+      for (std::size_t i = 0; i < stations.size(); ++i) {
+        at.name.at(i) = TextWidth(shorter && i == 0 ? std::wstring(L"ПК") : stations.at(i).name, StopName(step));
+      }
+      const float first = x0 + even(std::max(side, at.name.front()) + 2 * pad) / 2;
+      const float last = x1 - even(std::max(side, at.name.back()) + 2 * pad) / 2;
+      for (std::size_t i = 0; i < stations.size(); ++i) {
+        at.mid.at(i) = std::round(first + (last - first) * static_cast<float>(i) / static_cast<float>(kUiStops - 1));
+        at.fit = at.fit && (i == 0 || (at.name.at(i - 1) + at.name.at(i)) / 2 + kStopApart <= at.mid.at(i) - at.mid.at(i - 1));
+      }
+      return at;
+    };
+    int step = 0;
+    bool shorter = false;
+    Places at = place(step, shorter);
+    while (!at.fit && step < 2) {
+      at = place(++step, shorter);
+    }
+    if (!at.fit) {
+      shorter = true;
+      at = place(step, shorter);
+    }
+    // Each state in the longest of its words with room for it: inside its own tab at the road's ends, a gap from
+    // its neighbour's everywhere.
+    std::array<const Words*, kUiStops> states{};
+    std::array<std::size_t, kUiStops> pick{};
+    for (std::size_t i = 0; i < stations.size(); ++i) {
+      states.at(i) = ended.stop == stations.at(i).stop ? &ended.states : &stations.at(i).states;
+    }
+    const auto wideAt = [&](std::size_t i) { return TextWidth(states.at(i)->at(pick.at(i)), microCenter_.get()); };
+    const auto shorten = [&](std::size_t i) {  // false: no shorter word
+      if (pick.at(i) + 1 >= states.at(i)->size()) {
+        return false;
+      }
+      ++pick.at(i);
+      return true;
+    };
+    for (std::size_t i = 0; i < stations.size(); ++i) {
+      const float edge = 2 * std::min(at.mid.at(i) - x0, x1 - at.mid.at(i));
+      while (wideAt(i) > std::min(edge, i == 0 || i + 1 == stations.size() ? edge : cell) - 8 && shorten(i)) {
+      }
+    }
+    for (std::size_t i = 1; i < stations.size(); ++i) {
+      const auto tight = [&] {
+        return (wideAt(i - 1) + wideAt(i)) / 2 + kStopApart > at.mid.at(i) - at.mid.at(i - 1);
+      };
+      while (tight() && (wideAt(i - 1) > wideAt(i) ? shorten(i - 1) || shorten(i) : shorten(i) || shorten(i - 1))) {
+      }
+    }
+    const float height = kStopTop + side + 8 + kStopName + kStopState + kStopFoot;
+    RoadFigure road;
+    road.stops = l.items.size();
+    road.left = x0;
+    road.right = x1;
+    road.top = y;
+    road.base = y + height;
+    road.bottom = road.base;
+    // What goes along the line past each stop: as it is till it's put in the VPN past the DNS; what a drop holds
+    // shut is the last stretch.
     const int out = !connected ? kBucketDirect : r.smart ? kRoadBoth : kBucketProxy;
-    const std::array<int, kUiStops + 1> stretch = {kRoadNone,     kBucketDirect,
-                                                   kBucketDirect, kBucketDirect,
-                                                   c.lockedOut ? kBucketDirect : out, c.lockedOut ? kRoadShut : out,
-                                                   kRoadNone};
+    const std::array<int, kUiStops> stretch = {kBucketDirect,
+                                               kBucketDirect,
+                                               kBucketDirect,
+                                               c.lockedOut ? kBucketDirect : out,
+                                               c.lockedOut ? kRoadShut : out,
+                                               kRoadNone};
+    const auto words = [&](std::size_t i) { return std::max({side, at.name.at(i), wideAt(i)}); };
     for (std::size_t i = 0; i < stations.size(); ++i) {
       const Station& s = stations.at(i);
-      const float left = x0 + cell * static_cast<float>(i);
-      const float right = i + 1 == stations.size() ? x1 : x0 + cell * static_cast<float>(i + 1);
-      Item stop = Make(Kind::Stop, {left, y, right, y + height},
-                       TextWidth(s.name, StopName(step)) <= right - left ? s.name : std::wstring(L"ПК"));
-      const bool here = ended.stop == s.stop;
-      const Words& states = here ? ended.states : s.states;
-      const auto state = std::ranges::find_if(
-          states, [&](const std::wstring& words) { return TextWidth(words, microCenter_.get()) <= cell - 8; });
-      stop.detail = state != states.end() ? *state : states.back();
-      if (here) {
+      const float mid = at.mid.at(i);
+      const float left = i == 0 ? x0 : std::floor((at.mid.at(i - 1) + mid) / 2);
+      const float right = i + 1 == stations.size() ? x1 : std::floor((mid + at.mid.at(i + 1)) / 2);
+      Item stop = Make(Kind::Stop, {left, y, right, y + height}, shorter && i == 0 ? std::wstring(L"ПК") : s.name);
+      stop.detail = states.at(i)->at(pick.at(i));
+      if (ended.stop == s.stop) {
         stop.tone = ended.tone;
       }
       stop.action = ItemAction::PickStop;
       stop.index = static_cast<int>(s.stop);
       stop.step = step;
       stop.lamp = s.lamp;
-      stop.rail = stretch.at(i);
-      stop.sub = stretch.at(i + 1);
+      stop.sub = stretch.at(i);
       stop.checked = c.settingsStop == s.stop;
+      stop.lid = s.stop == UiStop::Drop && c.killSwitch && c.killSwitchError.empty();
       stop.tip = s.tip;
+      // Its tab: room round its words, but not onto its neighbours'.
+      float room = pad;
+      if (i > 0) {
+        room = std::min(room, mid - at.mid.at(i - 1) - (words(i - 1) + words(i)) / 2 - 3);
+      }
+      if (i + 1 < stations.size()) {
+        room = std::min(room, at.mid.at(i + 1) - mid - (words(i) + words(i + 1)) / 2 - 3);
+      }
+      stop.mid = mid;
+      stop.side = side;
+      stop.wide = std::min(even(words(i) + 2 * std::max(room, 0.0f)), 2 * std::min(mid - x0, x1 - mid));
+      if (s.stop == shown) {
+        road.mid = stop.mid;
+        road.wide = stop.wide;
+        road.stop = stop.index;
+      }
       l.items.push_back(std::move(stop));
     }
-    return y + height + kRoadGap;
+    l.road = road;
+    return road.base;
   }
 
   // The DNS stop's rows under its instrument's head: who answers for the names of each kind, QUIC and
@@ -7077,19 +7327,20 @@ class Painter {
   }
 
   float Settings(Layout& l, const UiContent& c, float x0, float x1, float y) const {
-
-    // The road and, under it, the card of the stop picked on it - one at a time (Road); till 22.12.2026 all the
-    // cards stood open one under another.
+    // The road and the card of the stop picked on it, one plate with it (RoadFigure) - one at a time; till
+    // 22.12.2026 all the cards stood open one under another.
     const float fold = FoldOf(c.settingsStop != UiStop::None, c.settingsFold);
     const UiStop picked = fold <= 0                         ? UiStop::None
                        : c.settingsStop != UiStop::None ? c.settingsStop
                                                         : c.settingsLast;
     y = Road(l, c, picked, x0, x1, y);
     if (picked == UiStop::None) {
-      return Paragraph(l, Kind::Caption, L"Это дорога твоего трафика. Нажми на место, которое хочешь настроить.", x0, x1, y);
+      return Paragraph(l, Kind::Caption, L"Это дорога твоего трафика. Нажми на место, которое хочешь настроить.", x0, x1,
+                       y + 10);
     }
     const std::size_t opened = l.items.size();
     const float from = y;
+    std::size_t last = 0;  // past what's on the card; 0: all of it is
 
     // Instruments (docs/design/settings-instruments.html, 11.11.2026, his: "приборы больше понравились"):
     // a card each - its head a lamp, the name and what it does right now, its switch on the right; its rows
@@ -7228,7 +7479,11 @@ class Painter {
       if (seen != nullptr && seen->status == UiCheck::Status::Fail) {
         lamp = 2;
         loud = true;
-        said = L"Брандмауэр Windows: " + seen->summary;  // off, or letting in; its way out under the card
+        // The firewall off, or letting in: closed by this switch alone then, and only with the VPN on. Its way
+        // out is under the card.
+        said = !c.lanClosed || !connected ? L"Сейчас сюда подключится кто угодно в сети"
+               : allowed > 0             ? L"Пока включён VPN, подключатся только разрешённые ниже"
+                                         : L"Пока включён VPN, сюда никто не подключится";
       } else if (NetworkTrouble(c)) {
         lamp = 2;
         loud = true;
@@ -7302,11 +7557,10 @@ class Painter {
             return brief ? std::wstring(L"Других устройств не видно") : std::wstring(L"Других устройств в сети пока не видно");
           }
           if (others == 1) {
-            return (allowed > 0 ? std::wstring(L"Ещё одно") : std::wstring(L"Одно")) + L" устройство" + where +
-                   L" — вход закрыт";
+            return (allowed > 0 ? std::wstring(L"Ещё одно") : std::wstring(L"Одно")) + L" устройство" + where;
           }
           return (allowed > 0 ? std::wstring(L"Ещё ") : std::wstring()) + std::to_wstring(others) + L" " +
-                 Plural(others, L"устройство", L"устройства", L"устройств") + where + L" — вход закрыт";
+                 Plural(others, L"устройство", L"устройства", L"устройств") + where;
         };
         std::wstring rest = restSaid(false);
         if (TextWidth(rest, body_.get()) > restRoom) {
@@ -7319,9 +7573,10 @@ class Painter {
         top += kSettingsRow + put(std::move(add));
       }
       y = close(card, top);
+      last = l.items.size();
     }
-    if (picked == UiStop::Network && seen != nullptr && seen->status == UiCheck::Status::Fail) {
-      l.items.push_back(CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Брандмауэр: " + seen->summary + L" — открыть его",
+    if (picked == UiStop::Network && fold >= 1 && seen != nullptr && seen->status == UiCheck::Status::Fail) {
+      l.items.push_back(CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Открыть брандмауэр Windows",
                                     kGlyphWarning, UiCommand::OpenFirewall));
       y += 40 + kSettingsGap;
     }
@@ -7350,13 +7605,16 @@ class Painter {
       // long, not "7" twice (11.11.2026, review).
       const bool sameNumber = !wholeHour && !c.blockedSince.empty();
       const std::wstring minutes = std::to_wstring(known) + L" " + Plural(known, L"минуту", L"минуты", L"минут");
-      std::wstring said = !any         ? L"По дороге ничего не отсеивается: включи нужное ниже"
-                          : !connected ? L"Отсеивают лишнее, пока VPN включён"
-                          : wholeHour  ? L"Отсеяно " + Grouped(hour) + L" за последний час"
-                          : sameNumber ? L"Отсеяно за " + minutes
-                          : known == 1 ? L"Отсеяно " + Grouped(hour) + L" за последнюю минуту"
-                                       : L"Отсеяно " + Grouped(hour) + L" за последние " + minutes;
-      const std::size_t at = head(y, L"Фильтры", std::move(said), 0, counting ? 3 : 0);
+      std::wstring said = !any         ? L"Включи нужное ниже"
+                          : !connected ? L"Когда включится VPN"
+                          : wholeHour  ? Grouped(hour) + L" за последний час"
+                          : sameNumber ? L"Счёт идёт " + minutes
+                          : known == 1 ? Grouped(hour) + L" за последнюю минуту"
+                                       : Grouped(hour) + L" за последние " + minutes;
+      // The stop over it has the name, "Фильтры": the head goes on from it.
+      const std::size_t at =
+          head(y, !any ? L"Ничего не отсеивают" : connected ? L"Лишнее отсеяно" : L"Отсеют лишнее", std::move(said), 0,
+               counting ? 3 : 0);
       const float headTop = l.items[at].rect.top;
       float top = foot(at);
       headHint(at, L"Что закрывается по пути, по спискам. Точка в названии — закрывается; нажми, чтобы "
@@ -7455,36 +7713,37 @@ class Painter {
         Item broke = Make(Kind::ValueRow, row(top), L"Сайт сломался только что?");
         broke.indent = kInstrumentIndent;
         const std::size_t n = c.blockedJustNow;
-        // The button beside the question, shorter if that's what fits, else on a line of its own under it:
-        // on a narrow window "Пропустить последние 3…" lay over the question (20.11.2026).
-        const float asked = broke.rect.left + 16 + kInstrumentIndent + std::ceil(TextWidth(broke.text, body_.get())) + 12;
-        const auto label = [&](bool brief) {
-          return n == 0  ? std::wstring(L"Пропускать нечего")
-                 : brief ? L"Пропустить " + std::to_wstring(n) + L"…"
-                         : L"Пропустить последние " + std::to_wstring(n) + L"…";
-        };
-        std::wstring pass = label(false);
-        float bw = std::ceil(TextWidth(pass, body_.get())) + 28;
-        if (x1 - 20 - bw < asked) {
-          pass = label(true);
-          bw = std::ceil(TextWidth(pass, body_.get())) + 28;
-        }
-        const bool under = x1 - 20 - bw < asked;
-        l.items.push_back(std::move(broke));
-        if (under) {
-          top += kSettingsRow - 8;
-        }
-        Item button = CommandItem(Kind::Button, {x1 - 20 - bw, top + 4, x1 - 20, top + kSettingsRow - 4}, pass, nullptr,
-                                  UiCommand::PassJustNow);
-        button.quiet = true;
-        button.enabled = n > 0;
-        if (n > 0) {
+        if (n == 0) {  // nothing to press: the question's answer, not a grey key
+          broke.detail = L"пропускать нечего";
+          broke.tip = L"За последние 2 минуты фильтры ничего не закрыли: дело не в них";
+          top += kSettingsRow + put(std::move(broke));
+        } else {
+          // The button beside the question, shorter if that's what fits, else on a line of its own under it:
+          // on a narrow window "Пропустить последние 3…" lay over the question (20.11.2026).
+          const float asked = broke.rect.left + 16 + kInstrumentIndent + std::ceil(TextWidth(broke.text, body_.get())) + 12;
+          const auto label = [&](bool brief) {
+            return (brief ? std::wstring(L"Пропустить ") : std::wstring(L"Пропустить последние ")) + std::to_wstring(n) + L"…";
+          };
+          std::wstring pass = label(false);
+          float bw = std::ceil(TextWidth(pass, body_.get())) + 28;
+          if (x1 - 20 - bw < asked) {
+            pass = label(true);
+            bw = std::ceil(TextWidth(pass, body_.get())) + 28;
+          }
+          const bool under = x1 - 20 - bw < asked;
+          l.items.push_back(std::move(broke));
+          if (under) {
+            top += kSettingsRow - 8;
+          }
+          Item button = CommandItem(Kind::Button, {x1 - 20 - bw, top + 4, x1 - 20, top + kSettingsRow - 4}, pass, nullptr,
+                                    UiCommand::PassJustNow);
+          button.quiet = true;
           button.tip = L"Покажет " + std::to_wstring(n) + L" " + Plural(n, L"адрес", L"адреса", L"адресов") + L", " +
                        Plural(n, L"закрытый", L"закрытых", L"закрытых") +
                        L" за последние 2 минуты: пропусти нужный или все сразу";
+          l.items.push_back(std::move(button));
+          top += kSettingsRow;
         }
-        l.items.push_back(std::move(button));
-        top += kSettingsRow;
         // What's let through the filters, the newest first, as many names as fit: a click opens them all,
         // one picked closes again, and what was let through in the last minutes goes back in one go
         // (main.cpp's PassedMenu). The routing's block had them as chips, "Не закрывать:", and this card
@@ -7533,7 +7792,7 @@ class Painter {
     // 17.10.2026).
     if (picked == UiStop::Dns) {
       const std::size_t card = open(y);
-      const std::size_t at = head(y, L"DNS и протоколы",
+      const std::size_t at = head(y, L"Кто отвечает на имена",
                                   DnsTrouble(c) && !DnsOffered(c)
                                       ? DnsTroubleRow(*c.routing.dnsAdvice)  // the first words are of something worse
                                       : L"У кого спрашивать адреса сайтов и чем с ними говорить. Обычно менять не нужно",
@@ -7543,7 +7802,8 @@ class Painter {
 
     // Where the road ends: which way each site and program gets out.
     if (picked == UiStop::Internet) {
-      y = Routes(l, c, x0, x1, y) + kSettingsGap;
+      const std::size_t card = open(y);
+      y = close(card, Routes(l, c, x0 + kSchemeInset, x1 - kSchemeInset, y + 16) + 16);
     }
 
     // The app: its version and the sing-box inside, whether there's newer; how it starts and updates,
@@ -7644,8 +7904,9 @@ class Painter {
       folder.tip = L"Открыть папку данных: настройки, конфиги, их история";
       top += kSettingsRow + put(std::move(folder));
       y = close(card, top);
+      last = l.items.size();
     }
-    if (picked == UiStop::Computer &&
+    if (picked == UiStop::Computer && fold >= 1 &&
         (c.update == UiUpdate::Failed || (c.update == UiUpdate::Available && !c.updateError.empty()))) {
       y = Paragraph(l, Kind::ErrorText, UpdateStatus(c), x0, x1, y) + kSettingsGap;
     }
@@ -7659,6 +7920,11 @@ class Painter {
       }
       y = cut + kSettingsGap;
     }
+    l.road->open = fold;
+    l.road->first = opened;
+    l.road->last = last > 0 ? last : l.items.size();
+    l.road->bottom = l.items[opened].rect.bottom;
+    l.road->verdict = l.items[opened].verdict;
     return y;
   }
 
@@ -7666,12 +7932,12 @@ class Painter {
 
   // `hot`: the way (rail) whose route the pointer is on - a chip, a heading or a "+" of it (Draw);
   // the routing scheme's lines lit for it, the others put back. -1: none.
-  void DrawItem(const Canvas& k, const Item& it, const UiContent& c, bool hovered, bool pressed) const {
+  void DrawItem(const Canvas& k, const Item& it, const UiContent& c, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
     const D2D1_COLOR_F primary = FromColorRef(ui::kPrimaryText);
     const D2D1_COLOR_F secondary = FromColorRef(ui::kSecondaryText);
     const D2D1_COLOR_F lit = FromColorRef(ui::kLit);
-    const float hoverAlpha = pressed ? 0.04f : (hovered ? 0.08f : 0.0f);
+    const float hoverAlpha = hand.At(0.0f, 0.08f, 0.04f);
     switch (it.kind) {
       case Kind::Card:
         // Glass: a breath of white over what's behind, a brighter edge; else the card's own colour.
@@ -7706,7 +7972,7 @@ class Painter {
         k.Line({r.left, r.top + 1.5f}, {r.right, r.top + 1.5f}, Rgb(255, 255, 255, 0.05f));
         break;
       case Kind::Title:  // the page's name in the title bar; a configuration's renames on a click
-        k.Text(it.text, heading_.get(), r, hovered && it.action != ItemAction::None ? lit : primary);
+        k.Text(it.text, heading_.get(), r, it.action != ItemAction::None ? hand.Over(primary, lit) : primary);
         break;
       case Kind::Heading: k.Text(it.text, heading_.get(), r, primary); break;
       case Kind::ModeTrack:  // the mode's groove: the card's plate sunk in a hairline (his "A", 20.11.2026)
@@ -7730,24 +7996,24 @@ class Painter {
           } else {
             k.Round(bar, 1, FromColorRef(ui::kVpn));
           }
-        } else if (pressed) {
-          k.Round(r, 7, Rgb(255, 255, 255, 0.04f));
+        } else if (hand.press > 0) {
+          k.Round(r, 7, Rgb(255, 255, 255, 0.04f * hand.press));
         }
-        k.Text(it.text, mode_.get(), r, it.checked ? primary : hovered ? lit : secondary);
+        k.Text(it.text, mode_.get(), r, it.checked ? primary : hand.Over(secondary, lit));
         break;
       }      case Kind::Route: DrawRoute(k, it); break;
       case Kind::GhostAdd: {
         // A dashed place for one more: its way's colour round it under the pointer.
         const COLORREF tone = BucketColor(it.rail);
         const D2D1_RECT_F in{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f};
-        if (hovered || pressed) {
-          k.Round(r, kRadius, FromColorRef(tone, pressed ? 0.05f : 0.08f));
+        if (hand.On()) {
+          k.Round(r, kRadius, FromColorRef(tone, hand.At(0.0f, 0.08f, 0.05f)));
         }
         k.t->DrawRoundedRectangle(D2D1::RoundedRect(in, kRadius - 0.5f, kRadius - 0.5f),
-                                  k.Color(hovered ? FromColorRef(tone, 0.9f) : Rgb(255, 255, 255, 0.2f)), 1,
+                                  k.Color(hand.Over(Rgb(255, 255, 255, 0.2f), FromColorRef(tone, 0.9f))), 1,
                                   dashed_.get());
         // A "+" of two strokes on its middle.
-        const D2D1_COLOR_F ink = hovered ? primary : secondary;
+        const D2D1_COLOR_F ink = hand.Over(secondary, primary);
         const float cx = (r.left + r.right) / 2;
         const float cy = (r.top + r.bottom) / 2;
         Polyline(k, {{cx - 5, cy}, {cx + 5, cy}}, ink, 1.5f);
@@ -7766,7 +8032,7 @@ class Painter {
           at.left += kMutedLamp;
         }
         D2D1_COLOR_F ink = it.warn ? FromColorRef(ui::kDanger)
-                                   : (hovered && it.action == ItemAction::Command ? primary : secondary);
+                                   : it.action == ItemAction::Command ? hand.Over(secondary, primary) : secondary;
         ink.a *= fade;
         k.Text(it.engraved ? Spaced(it.text) : it.text, it.engraved ? engraved_.get() : caption_.get(), at, ink);
         break;
@@ -7801,7 +8067,7 @@ class Painter {
         k.Text(it.detail, body_.get(), {r.left + 110, r.top, r.right, r.bottom}, primary);
         break;
       case Kind::ServerColumns:  // a column's head, its own words' width: pointed at, it lights for its tip
-        k.Text(Spaced(it.text), columnHead_.get(), r, hovered ? primary : secondary);
+        k.Text(Spaced(it.text), columnHead_.get(), r, hand.Over(secondary, primary));
         break;
       case Kind::Way: DrawWay(k, it, c, hoverAlpha); break;
       case Kind::Rail: k.Round(r, 1.5f, FromColorRef(ui::kVpn, 0.7f)); break;
@@ -7809,16 +8075,15 @@ class Painter {
         // A word-button (wf-spec 49): the text's own white, no blue, no underline - blue keys down a
         // column shouted. quiet (a speed cell's "замерить"): grey at rest, white under the mouse. A
         // figure (sub 1) white. Hint: another run goes - only its tip, nothing lights.
-        const bool live = it.action != ItemAction::Hint && (hovered || pressed);
-        const D2D1_COLOR_F ink = live && pressed                    ? FromColorRef(ui::kPrimaryText, 0.7f)
-                                 : live || it.sub == 1 || !it.quiet ? primary
-                                                                    : secondary;
+        const D2D1_COLOR_F still = it.sub == 1 || !it.quiet ? primary : secondary;
+        const D2D1_COLOR_F ink =
+            it.action == ItemAction::Hint ? still : hand.At(still, primary, FromColorRef(ui::kPrimaryText, 0.7f));
         k.TextNumbers(it.text, trailing_.get(), r, ink);
         break;
       }
-      case Kind::Power: DrawPower(k, it, c, hovered, pressed); break;
+      case Kind::Power: DrawPower(k, it, c, hand); break;
       case Kind::Question: DrawQuestion(k, c); break;
-      case Kind::Day: DrawDay(k, it, hovered, pressed); break;
+      case Kind::Day: DrawDay(k, it, hand); break;
       case Kind::ServerCard: {
         if (hoverAlpha > 0 && it.enabled) {
           k.Round(r, kRadius - 1, Rgb(255, 255, 255, hoverAlpha));
@@ -7840,7 +8105,7 @@ class Painter {
         DrawTick(k, it, cy);
         float textLeft = r.left + 16 + it.indent;
         if (ID2D1Bitmap* logo = it.logo.empty() ? nullptr : Logo(k.t, it.logo); logo != nullptr) {
-          k.t->DrawBitmap(logo, {textLeft, cy - 8, textLeft + 16, cy + 8});
+          k.t->DrawBitmap(logo, {textLeft, cy - 8, textLeft + 16, cy + 8}, k.fade);
           textLeft += 22;
         }
         // The value starts after the title and the "?" that follows it.
@@ -7872,7 +8137,7 @@ class Painter {
           // the right of the title's line, 12.5 white, where a banner's chevron leads on; what it knows under
           // them, grey, wrapped; all of it in the middle of the plate. Lit by the hand only where it acts.
           const bool acts = it.action == ItemAction::Command && it.enabled;
-          k.Round(r, 6, FromColorRef(ui::kLit, acts && pressed ? 0.05f : (acts && hovered ? 0.12f : 0.08f)));
+          k.Round(r, 6, FromColorRef(ui::kLit, acts ? hand.At(0.08f, 0.12f, 0.05f) : 0.08f));
           const float facts = BannerFactsHeight(it, r.right - r.left);
           const float top = r.top + std::floor((r.bottom - r.top - 20 - facts) / 2);
           const float verb = BannerVerbWidth(it);
@@ -7889,7 +8154,7 @@ class Painter {
         }
         // The hand's plate, lit .08, for every banner. Checked: what's wrong (Overview's Issues) - the
         // warning's dot stands where the glyph would, the plate stays; the verdict is never a fill or a glyph.
-        k.Round(r, kRadius, FromColorRef(ui::kLit, pressed ? 0.05f : (hovered ? 0.12f : 0.08f)));
+        k.Round(r, kRadius, FromColorRef(ui::kLit, hand.At(0.08f, 0.12f, 0.05f)));
         const D2D1_COLOR_F ink = it.enabled ? primary : secondary;
         if (it.checked) {
           k.t->FillEllipse(D2D1::Ellipse({r.left + 24, (r.top + r.bottom) / 2}, 4.5f, 4.5f),
@@ -7905,14 +8170,14 @@ class Painter {
       }
       case Kind::Button:
       case Kind::AccentButton:
-      case Kind::DangerButton: DrawButton(k, it, hovered, pressed); break;
+      case Kind::DangerButton: DrawButton(k, it, hand); break;
       case Kind::IconButton:
         if (it.key) {
-          DrawKey(k, it, hovered && it.enabled, pressed && it.enabled);
+          DrawKey(k, it, it.enabled ? hand : Hand{});
           break;
         }
         if (it.chrome) {
-          DrawChrome(k, it, hovered && it.enabled, pressed && it.enabled);
+          DrawChrome(k, it, it.enabled ? hand : Hand{});
           break;
         }
         if (hoverAlpha > 0 && it.enabled) {
@@ -7921,7 +8186,7 @@ class Painter {
         // The head's "+" rests in the bright ink: it is the one key of the card.
         DrawIcon(k, it.glyph, r,
                  !it.enabled ? FromColorRef(ui::kSecondaryText, 0.4f)
-                             : (hovered || it.glyph == kGlyphPlus ? primary : secondary),
+                             : (it.glyph == kGlyphPlus ? primary : hand.Over(secondary, primary)),
                  std::max(it.fold, 0.0f));  // a "+" that opens something turns into a cross by it
         if (it.checked) {
           k.t->FillEllipse(D2D1::Ellipse({r.right - 9, r.top + 9}, 4, 4), k.Color(lit));
@@ -8029,7 +8294,7 @@ class Painter {
                      InkRuns(it.runs, primary));
         }
         const float cy = r.top + 19;
-        DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
+        DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hand.Over(secondary, primary),
                  std::max(it.fold, 0.0f));
         break;
       }
@@ -8050,7 +8315,7 @@ class Painter {
         if (!it.detail.empty()) {
           k.Text(it.detail, captionWrap_.get(), {r.left + kWayLeft, r.top + 29, textRight, r.bottom - 4}, secondary);
         }
-        DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hovered ? primary : secondary,
+        DrawIcon(k, kGlyphChevronDown, {r.right - 38, cy - 10, r.right - 10, cy + 10}, hand.Over(secondary, primary),
                  std::max(it.fold, 0.0f));
         break;
       }
@@ -8151,14 +8416,14 @@ class Painter {
           k.t->FillEllipse(D2D1::Ellipse(dot, 9, 9), k.Color(lit));
           k.t->FillEllipse(D2D1::Ellipse(dot, 4, 4), k.Color(FromColorRef(ui::kLitInk)));
         } else {
-          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(hovered ? primary : secondary), kIconStroke);
+          k.t->DrawEllipse(D2D1::Ellipse(dot, 8.5f, 8.5f), k.Color(hand.Over(secondary, primary)), kIconStroke);
         }
         const float mid = (r.top + r.bottom) / 2;
         k.Text(it.text, body_.get(), {r.left + kLinkText, mid - 19, r.right - 8, mid + 1}, primary);
         k.Text(it.detail, caption_.get(), {r.left + kLinkText, mid + 1, r.right - 8, mid + 19}, secondary);
         break;
       }
-      case Kind::QrCode: DrawQrCode(k, it, c, hovered, pressed); break;
+      case Kind::QrCode: DrawQrCode(k, it, c, hand); break;
       case Kind::FlowLog:  // sub 1: wrapped (the log card's line)
         k.Round(r, 6, Rgb(0, 0, 0, 0.28f));
         k.Text(it.text, it.sub == 1 ? monoWrap_.get() : mono_.get(), {r.left + 10, r.top + 8, r.right - 10, r.bottom - 8},
@@ -8166,7 +8431,7 @@ class Painter {
         break;
       case Kind::Hint: {
         const D2D1_POINT_2F center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-        const D2D1_COLOR_F ink = hovered ? primary : FromColorRef(ui::kSecondaryText, 0.85f);
+        const D2D1_COLOR_F ink = hand.Over(FromColorRef(ui::kSecondaryText, 0.85f), primary);
         k.t->DrawEllipse(D2D1::Ellipse(center, 7.5f, 7.5f), k.Color(ink), kIconStroke);
         k.Text(L"?", hint_.get(), {center.x - 8, center.y - 8.5f, center.x + 8, center.y + 7.5f}, ink);
         break;
@@ -8184,7 +8449,7 @@ class Painter {
         // Picked: a key pressed in and lit - the light's white, not the VPN's
         // blue (ui_style.h); the other a groove, its word dimmer.
         if (it.checked) {
-          k.Round(r, 6, FromColorRef(ui::kLit, pressed ? 0.08f : (hovered ? 0.16f : 0.12f)));
+          k.Round(r, 6, FromColorRef(ui::kLit, hand.At(0.12f, 0.16f, 0.08f)));
           k.Outline(r, 6, FromColorRef(ui::kLit, 0.40f));
         } else {
           k.Round(r, 6, Rgb(0, 0, 0, 0.18f));
@@ -8193,8 +8458,8 @@ class Painter {
         }
         k.Text(it.text, button_.get(), r,
                !it.enabled                ? FromColorRef(ui::kSecondaryText, 0.5f)
-               : it.checked || hovered ? primary
-                                          : secondary);
+               : it.checked            ? primary
+                                       : hand.Over(secondary, primary));
         break;
       }
       case Kind::Chip:
@@ -8203,9 +8468,9 @@ class Painter {
           // "+": `fold` fades them in; `sub` 1: the icon alone).
           const float fade = it.fold >= 0 ? std::clamp(it.fold, 0.0f, 1.0f) : 1.0f;
           const float rad = (r.bottom - r.top) / 2;
-          k.Round(r, rad, Rgb(255, 255, 255, (pressed ? 0.10f : hovered ? 0.08f : 0.03f) * fade));
-          k.Outline(r, rad, Rgb(255, 255, 255, (hovered ? 0.24f : 0.12f) * fade));
-          D2D1_COLOR_F ink = hovered ? primary : secondary;
+          k.Round(r, rad, Rgb(255, 255, 255, hand.At(0.03f, 0.08f, 0.10f) * fade));
+          k.Outline(r, rad, Rgb(255, 255, 255, hand.Over(0.12f, 0.24f) * fade));
+          D2D1_COLOR_F ink = hand.Over(secondary, primary);
           ink.a *= fade;
           const bool rolling = it.fold >= 0 && it.fold < 1;  // the key is still unrolling: its inside is cut to it
           if (rolling) {
@@ -8223,7 +8488,7 @@ class Painter {
           break;
         }
         if (it.checked) {
-          k.Round(r, 15, FromColorRef(ui::kLit, pressed ? 0.08f : (hovered ? 0.16f : 0.12f)));
+          k.Round(r, 15, FromColorRef(ui::kLit, hand.At(0.12f, 0.16f, 0.08f)));
           k.Outline(r, 15, FromColorRef(ui::kLit, 0.40f));
         } else {
           k.Round(r, 15, Rgb(255, 255, 255, hoverAlpha));
@@ -8273,7 +8538,7 @@ class Painter {
         k.Text(it.detail, captionWrap_.get(), {r.left + kVerdictText, r.top + 30, r.right, r.bottom}, secondary);
         break;
       }
-      case Kind::Stop: DrawStop(k, it, hoverAlpha); break;
+      case Kind::Stop: break;  // the six at once, with their card (DrawStops)
       case Kind::Dot: {
         // A category as a thing with its state in it: a hairline rectangle, a dot - filled white when on.
         k.Round(r, 6, Rgb(255, 255, 255, hoverAlpha));
@@ -8327,22 +8592,22 @@ class Painter {
         const float cy = (r.top + r.bottom) / 2;
         const bool clickable = it.action == ItemAction::Command && it.enabled;
         if (it.sub == 3) {
-          k.Round(r, rad, Rgb(255, 255, 255, pressed ? 0.09f : hovered ? 0.06f : 0.02f));
+          k.Round(r, rad, Rgb(255, 255, 255, hand.At(0.02f, 0.06f, 0.09f)));
           const D2D1_RECT_F inner{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f};
           k.t->DrawRoundedRectangle(D2D1::RoundedRect(inner, rad - 0.5f, rad - 0.5f),
-                                    k.Color(Rgb(255, 255, 255, hovered ? 0.45f : 0.22f)), 1, dashed_.get());
-          DrawIcon(k, it.glyph, {r.left + 4, r.top, r.left + 20, r.bottom}, hovered ? primary : secondary);
-          k.Text(it.text, caption_.get(), {r.left + 22, r.top, r.right, r.bottom}, hovered ? primary : secondary);
+                                    k.Color(Rgb(255, 255, 255, hand.Over(0.22f, 0.45f))), 1, dashed_.get());
+          DrawIcon(k, it.glyph, {r.left + 4, r.top, r.left + 20, r.bottom}, hand.Over(secondary, primary));
+          k.Text(it.text, caption_.get(), {r.left + 22, r.top, r.right, r.bottom}, hand.Over(secondary, primary));
           break;
         }
         const COLORREF tone = it.sub >= 2 ? ui::kDanger : it.sub == 1 ? ui::kWarning : ui::kVpn;
-        const bool bright = clickable && (hovered || pressed);
+        const float bright = clickable ? std::max(hand.hover, hand.press) : 0.0f;
         k.Round(r, rad, FromColorRef(tone, 0.07f));
         k.t->PushAxisAlignedClip({r.left, r.top, r.left + (r.right - r.left) * std::clamp(it.fold, 0.0f, 1.0f), r.bottom},
                                  D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        k.Round(r, rad, FromColorRef(tone, bright ? 0.28f : 0.20f));
+        k.Round(r, rad, FromColorRef(tone, Lerp(0.20f, 0.28f, bright)));
         k.t->PopAxisAlignedClip();
-        k.Outline(r, rad, FromColorRef(tone, bright ? 0.80f : 0.45f));
+        k.Outline(r, rad, FromColorRef(tone, Lerp(0.45f, 0.80f, bright)));
         const D2D1_POINT_2F dot{r.left + 11, cy};
         k.t->FillEllipse(D2D1::Ellipse(dot, 6.5f, 6.5f), k.Color(FromColorRef(tone, 0.16f)));  // its glow
         k.t->FillEllipse(D2D1::Ellipse(dot, 3.5f, 3.5f), k.Color(FromColorRef(tone)));
@@ -8353,7 +8618,7 @@ class Painter {
         const float cy = (r.top + r.bottom) / 2;
         float left = r.left;
         if (ID2D1Bitmap* icon = ProgramIcon(k.t, it.text2); icon != nullptr) {
-          k.t->DrawBitmap(icon, {left, cy - 8, left + 16, cy + 8});
+          k.t->DrawBitmap(icon, {left, cy - 8, left + 16, cy + 8}, k.fade);
           left += 24;
         }
         k.Text(it.text, caption_.get(), {left, r.top, r.right, r.bottom}, secondary);
@@ -8362,7 +8627,7 @@ class Painter {
       case Kind::AppRow: {
         const float cy = (r.top + r.bottom) / 2;
         if (ID2D1Bitmap* icon = ProgramIcon(k.t, it.detail); icon != nullptr) {
-          k.t->DrawBitmap(icon, {r.left + 12, cy - kAppIcon / 2, r.left + 12 + kAppIcon, cy + kAppIcon / 2});
+          k.t->DrawBitmap(icon, {r.left + 12, cy - kAppIcon / 2, r.left + 12 + kAppIcon, cy + kAppIcon / 2}, k.fade);
         } else {
           k.Text(it.glyph, glyph_.get(), {r.left + 8, r.top, r.left + 36, r.bottom}, secondary);
         }
@@ -8372,12 +8637,12 @@ class Painter {
       case Kind::Tag: {
         // A thing on a way: a plate a breath lighter than the page, a hairline, its icon 8 in
         // (a program's, a service's logo, else a globe: a site) and its name 8 after it.
-        k.Round(r, kRadius, Rgb(255, 255, 255, 0.045f + (pressed ? 0.02f : (hovered ? 0.035f : 0.0f))));
-        k.Outline(r, kRadius, Rgb(255, 255, 255, hovered ? 0.2f : 0.13f));
+        k.Round(r, kRadius, Rgb(255, 255, 255, 0.045f + hand.At(0.0f, 0.035f, 0.02f)));
+        k.Outline(r, kRadius, Rgb(255, 255, 255, hand.Over(0.13f, 0.2f)));
         const float iconY = it.stacked ? r.top + kTag / 2 : (r.top + r.bottom) / 2;
         const float iconLeft = r.left + 8;
         if (ID2D1Bitmap* icon = it.logo.empty() ? ProgramIcon(k.t, it.text2) : Logo(k.t, it.logo); icon != nullptr) {
-          k.t->DrawBitmap(icon, {iconLeft, iconY - 8, iconLeft + 16, iconY + 8});
+          k.t->DrawBitmap(icon, {iconLeft, iconY - 8, iconLeft + 16, iconY + 8}, k.fade);
         } else {  // a globe of lines: its rim, a meridian, the equator
           const D2D1_POINT_2F mid{iconLeft + 8, iconY};
           const D2D1_COLOR_F ink = FromColorRef(ui::kSecondaryText);
@@ -8599,27 +8864,27 @@ class Painter {
   }
 
   // A calendar key on a question's card: a step (a chevron) or a day.
-  void DrawDay(const Canvas& k, const Item& it, bool hovered, bool pressed) const {
+  void DrawDay(const Canvas& k, const Item& it, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
     if (!it.glyph.empty()) {
-      if (hovered || pressed) {
-        k.Round(r, 6, Rgb(255, 255, 255, pressed ? 0.05f : 0.10f));
+      if (hand.On()) {
+        k.Round(r, 6, Rgb(255, 255, 255, hand.At(0.0f, 0.10f, 0.05f)));
       }
       const float cx = std::floor((r.left + r.right) / 2) + 0.5f;
       const float cy = std::floor((r.top + r.bottom) / 2) + 0.5f;
       const float direction = static_cast<float>(it.sub);
-      const D2D1_COLOR_F ink = FromColorRef(hovered ? ui::kPrimaryText : ui::kSecondaryText);
+      const D2D1_COLOR_F ink = hand.Over(FromColorRef(ui::kSecondaryText), FromColorRef(ui::kPrimaryText));
       k.t->DrawLine({cx - direction * 2, cy - 4}, {cx + direction * 2, cy}, k.Color(ink), 1.3f, roundCaps_.get());
       k.t->DrawLine({cx + direction * 2, cy}, {cx - direction * 2, cy + 4}, k.Color(ink), 1.3f, roundCaps_.get());
       return;
     }
     D2D1_COLOR_F ink = FromColorRef(ui::kPrimaryText);
     if (it.checked) {
-      k.Round(r, 6, FromColorRef(ui::kLit, pressed ? 0.8f : 1.0f));
+      k.Round(r, 6, FromColorRef(ui::kLit, hand.At(1.0f, 1.0f, 0.8f)));
       ink = FromColorRef(ui::kLitInk);
     } else {
-      if (hovered || pressed) {
-        k.Round(r, 6, Rgb(255, 255, 255, pressed ? 0.05f : 0.10f));
+      if (hand.On()) {
+        k.Round(r, 6, Rgb(255, 255, 255, hand.At(0.0f, 0.10f, 0.05f)));
       }
       if (it.sub == 1) {  // today
         k.Outline(r, 6, FromColorRef(ui::kLit, 0.45f));
@@ -8786,29 +9051,29 @@ class Painter {
     k.Round({x, cy - 6, x + 3, cy + 6}, 1.5f, FromColorRef(BucketColor(it.tick), kRailAlpha));
   }
 
-  void DrawButton(const Canvas& k, const Item& it, bool hovered, bool pressed) const {
+  void DrawButton(const Canvas& k, const Item& it, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
-    D2D1_COLOR_F fill = Rgb(255, 255, 255, 0.06f);
+    D2D1_COLOR_F fill{};
     D2D1_COLOR_F ink = FromColorRef(ui::kPrimaryText);
     if (it.kind == Kind::AccentButton) {
-      fill = FromColorRef(ui::kLit, pressed ? 0.8f : (hovered ? 0.9f : 1.0f));
+      fill = FromColorRef(ui::kLit, hand.At(1.0f, 0.9f, 0.8f));
       ink = FromColorRef(ui::kLitInk);
     } else if (it.kind == Kind::DangerButton) {
       // The block's lamp: a glow and a rim, the word stays white - no red fill (law.md, Button).
-      fill = FromColorRef(ui::kDanger, pressed ? 0.08f : (hovered ? 0.18f : 0.12f));
-    } else if (hovered) {
-      fill = Rgb(255, 255, 255, pressed ? 0.05f : 0.10f);
+      fill = FromColorRef(ui::kDanger, hand.At(0.12f, 0.18f, 0.08f));
+    } else {
+      fill = Rgb(255, 255, 255, hand.At(0.06f, 0.10f, 0.05f));
     }
     if (it.action == ItemAction::Answer && it.index == 1) {
       // A question's yes is always the hand's: white. The tone burns as the lamp in the question's head.
-      fill = FromColorRef(ui::kLit, pressed ? 0.8f : (hovered ? 0.9f : 1.0f));
+      fill = FromColorRef(ui::kLit, hand.At(1.0f, 0.9f, 0.8f));
       ink = FromColorRef(ui::kLitInk);
     }
     const bool lamp = it.kind == Kind::DangerButton && !(it.action == ItemAction::Answer && it.index == 1);
     // Quiet: a hairline, no plate - an action at hand that isn't the card's point ("Пропустить последние 7").
     const bool quiet = it.kind == Kind::Button && it.quiet;
     if (quiet) {
-      fill = Rgb(255, 255, 255, hovered ? (pressed ? 0.05f : 0.08f) : 0.0f);
+      fill = Rgb(255, 255, 255, hand.At(0.0f, 0.08f, 0.05f));
     }
     if (!it.enabled) {
       fill = Rgb(255, 255, 255, quiet ? 0.0f : 0.03f);
@@ -8858,14 +9123,14 @@ class Painter {
   // (a ring round the plus looked like a button sewn on - he, 22.10.2026) - the
   // glyph alone, a soft square under it with the pointer. Its text is
   // grayscale: ClearType on the translucent card fringes the glyph red and blue.
-  void DrawKey(const Canvas& k, const Item& it, bool hovered, bool pressed) const {
+  void DrawKey(const Canvas& k, const Item& it, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
-    if (hovered || pressed) {
-      k.Round(r, 8, Rgb(255, 255, 255, pressed ? 0.14f : 0.09f));
+    if (hand.On()) {
+      k.Round(r, 8, Rgb(255, 255, 255, hand.At(0.0f, 0.09f, 0.14f)));
     }
     const D2D1_TEXT_ANTIALIAS_MODE mode = k.t->GetTextAntialiasMode();
     k.t->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    k.Text(it.glyph, glyph_.get(), r, Rgb(242, 244, 248, hovered ? 1.0f : 0.8f));
+    k.Text(it.glyph, glyph_.get(), r, Rgb(242, 244, 248, hand.Over(0.8f, 1.0f)));
     k.t->SetTextAntialiasMode(mode);
   }
   // A title bar key's pill: inset from the bar's top and the window's edge,
@@ -8932,7 +9197,7 @@ class Painter {
     const float x = std::round(cx);
     const float y = std::round(cy);
     if (ID2D1Bitmap* logo = site.logo.empty() ? nullptr : Logo(k.t, site.logo); logo != nullptr) {
-      k.t->DrawBitmap(logo, {x - 8, y - 8, x + 8, y + 8}, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+      k.t->DrawBitmap(logo, {x - 8, y - 8, x + 8, y + 8}, k.fade, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
       k.Text(site.label, caption_.get(), {x - 12, y - 9, x + 12, y + 9}, FromColorRef(ui::kPrimaryText));
     }
@@ -9001,15 +9266,16 @@ class Painter {
     k.t->FillEllipse(D2D1::Ellipse(node, 2.2f, 2.2f), k.Color(FromColorRef(ui::kWindowColor)));
   }
 
-  // The asked site's way from the road's last stop to its branch's end: out past the stop, back along the gap
-  // under the road, down beside the scheme's title into its node, then the trunk and the branch. As points, close
-  // on the turns.
-  static std::vector<D2D1_POINT_2F> TripTail(const Item& last, const Item& trunk, const Item& branch) {
+  // The asked site's way from the road's last stop to its branch's end. It takes the plate's own edge - down the
+  // tab's side, back along the card's top, down its left - so that no line runs beside another; then into the
+  // scheme's node, the trunk and the branch. As points, close on the turns.
+  static std::vector<D2D1_POINT_2F> TripTail(const RoadFigure& road, const Item& last, const Item& trunk,
+                                             const Item& branch) {
     const D2D1_RECT_F tile = TileOf(last);
     const float cy = (tile.top + tile.bottom) / 2;
-    const float out = last.rect.right + 6;
-    const float under = last.rect.bottom + kRoadGap / 2;
-    const float beside = trunk.rect.left - 7;
+    const float out = road.right - 0.5f;
+    const float under = road.base + 0.5f;
+    const float beside = road.left + 0.5f;
     const float line = trunk.rect.left + kLineX;
     const float way = (branch.rect.top + branch.rect.bottom) / 2;
     const float end = branch.rect.left + kBranchEnd - (branch.sub == kRouteEnd ? 10.5f : 0.0f);  // the sign's ring
@@ -9018,10 +9284,10 @@ class Painter {
       float turn;  // how round
     };
     const std::array<Corner, 8> corners = {{{{tile.right, cy}, 0},
-                                            {{out, cy}, 7},
-                                            {{out, under}, 7},
-                                            {{beside, under}, 7},
-                                            {{beside, trunk.rect.top}, 7},
+                                            {{out, cy}, kRadius},
+                                            {{out, under}, kRadius},
+                                            {{beside, under}, kRadius},
+                                            {{beside, trunk.rect.top}, kRadius},
                                             {{line, trunk.rect.top}, 0},
                                             {{line, way}, kLineTurn},
                                             {{end, way}, 0}}};
@@ -9091,7 +9357,8 @@ class Painter {
   // names' and filters' part as it goes for all, its way's colour past the DNS - its dot while it moves, a ring
   // round the stop it waits at; past the road on to its way's end on the scheme, and there a ring round the thing
   // that sent it.
-  void DrawTrip(const Canvas& k, const Layout& l, const UiContent& c, const UiCheck& asked, float pulse) const {
+  void DrawTrip(const Canvas& k, const Layout& l, const UiContent& c, const UiCheck& asked, float pulse,
+                bool sliding) const {
     std::array<const Item*, kUiStops> stops{};
     const Item* trunk = nullptr;
     const Item* branch = nullptr;
@@ -9107,7 +9374,7 @@ class Painter {
     if (std::ranges::find(stops, nullptr) != stops.end()) {
       return;
     }
-    const bool scheme = trunk != nullptr && branch != nullptr && c.settingsFold < 0;
+    const bool scheme = trunk != nullptr && branch != nullptr && l.road && c.settingsFold < 0 && !sliding;
     const auto goal = static_cast<float>(TripGoal(asked.end, scheme));
     const float at = c.siteTrip >= 0 ? std::min(c.siteTrip, goal) : goal;
     const bool known = asked.end == UiCheck::End::Went || asked.end == UiCheck::End::Blocked;
@@ -9115,29 +9382,35 @@ class Painter {
     const auto ink = [&](int stretch) { return stretch < static_cast<int>(UiStop::Dns) - 1 ? ui::kDirect : way; };
     const int passed = std::min(static_cast<int>(at), kTripStops);
     const float along = at - static_cast<float>(passed);
+    // Round a stop's tile; round the light on the one picked, clear of it - on it a ring would be lost.
+    const auto ring = [&](int stop, D2D1_COLOR_F tone) {
+      const Item& it = *stops.at(static_cast<std::size_t>(stop));
+      const float clear = it.checked ? 3.0f : 0.0f;
+      k.Outline(Inflate(TileOf(it), clear), kRadius + clear, tone, 1.5f);
+    };
     for (int i = 0; i <= passed; ++i) {
       const D2D1_RECT_F tile = TileOf(*stops.at(static_cast<std::size_t>(i)));
       const float cy = (tile.top + tile.bottom) / 2;
       if (!stops.at(static_cast<std::size_t>(i))->tone) {
-        k.Outline(tile, 8, FromColorRef(ink(i - 1), 0.55f), 1.5f);
+        ring(i, FromColorRef(ink(i - 1), 0.55f));
       }
       if (i == kTripStops || (i == passed && along <= 0)) {
         continue;
       }
       const float next = TileOf(*stops.at(static_cast<std::size_t>(i) + 1)).left;
       const float to = i < passed ? next : tile.right + (next - tile.right) * along;
-      k.t->DrawLine({tile.right, cy}, {to, cy}, k.Color(FromColorRef(ink(i))), 3);
+      k.Fill({tile.right, k.Pixel(cy - 1), to, k.Pixel(cy - 1) + k.Pixel(2)}, FromColorRef(ink(i)));
       if (i == passed) {
         k.Led({to, cy}, 4.5f, FromColorRef(ink(i)));
       }
     }
     if (asked.status == UiCheck::Status::Running && at >= goal) {  // the core is asked: this stop's ring breathes
-      k.Outline(TileOf(*stops.at(static_cast<std::size_t>(passed))), 8, FromColorRef(ui::kLit, 0.25f + 0.6f * pulse), 1.5f);
+      ring(passed, FromColorRef(ui::kLit, 0.25f + 0.6f * pulse));
     }
     if (!scheme || !known || passed < kTripStops || along <= 0) {
       return;
     }
-    const std::vector<D2D1_POINT_2F> tail = FirstOf(TripTail(*stops.back(), *trunk, *branch), along);
+    const std::vector<D2D1_POINT_2F> tail = FirstOf(TripTail(*l.road, *stops.back(), *trunk, *branch), along);
     wil::com_ptr<ID2D1PathGeometry> path;
     wil::com_ptr<ID2D1GeometrySink> sink;
     if (tail.size() < 2 || FAILED(d2d_->CreatePathGeometry(path.put())) || FAILED(path->Open(sink.put()))) {
@@ -9147,7 +9420,7 @@ class Painter {
     sink->AddLines(tail.data() + 1, static_cast<UINT32>(tail.size() - 1));
     sink->EndFigure(D2D1_FIGURE_END_OPEN);
     if (SUCCEEDED(sink->Close())) {
-      k.t->DrawGeometry(path.get(), k.Color(FromColorRef(way)), 2.5f, roundCaps_.get());
+      k.t->DrawGeometry(path.get(), k.Color(FromColorRef(way)), 2, roundCaps_.get());
     }
     if (!trunk->quiet) {
       DrawNode(k, {trunk->rect.left + kLineX, trunk->rect.top});
@@ -9163,137 +9436,316 @@ class Painter {
     }
   }
 
-  // A stretch of the settings' road between `x0` and `x1`, in what goes along it: a way's colour, both of
-  // them one over the other, or red dashes where nothing gets through.
+  // A stretch of the settings' road between two tiles, `y` their middle, in what goes along it: a way's colour,
+  // both of them one over the other, or red dashes where nothing gets through. On whole pixels: two of its colour,
+  // not three with pale edges.
   // Under a site's way of its own (Canvas::asked) all of it is one faint line.
-  void DrawRoad(const Canvas& k, int fate, float x0, float x1, float y) const {
+  static void DrawRoad(const Canvas& k, int fate, float x0, float x1, float y) {
     if (fate == kRoadNone || x1 <= x0) {
       return;
     }
+    const auto bar = [&](COLORREF tone, float left, float right, float top, float alpha = 1) {
+      const float edge = k.Pixel(top);
+      k.Fill({left, edge, right, edge + k.Pixel(2)}, FromColorRef(tone, alpha));
+    };
     if (k.asked) {
-      k.t->DrawLine({x0, y}, {x1, y}, k.Color(FromColorRef(ui::kDirect, 0.22f)), 3);
-      return;
-    }
-    if (fate == kRoadBoth) {
-      k.t->DrawLine({x0, y - 1.5f}, {x1, y - 1.5f}, k.Color(FromColorRef(ui::kVpn)), 2);
-      k.t->DrawLine({x0, y + 1.5f}, {x1, y + 1.5f}, k.Color(FromColorRef(ui::kDirect)), 2);
-      return;
-    }
-    if (fate == kRoadShut) {
-      // Dashes of 4 with 4 between them, the first one 2 in.
-      const int dashes = static_cast<int>(std::floor((x1 - x0 + 2) / 8));
+      bar(ui::kDirect, x0, x1, y - 1, 0.22f);
+    } else if (fate == kRoadBoth) {
+      bar(ui::kVpn, x0, x1, y - 3);
+      bar(ui::kDirect, x0, x1, y + 1);
+    } else if (fate == kRoadShut) {  // dashes of 4 with 4 between them, as many on the left as on the right
+      const int dashes = std::max(1, static_cast<int>(std::floor((x1 - x0 + 4) / 8)));
+      const float first = std::round(x0 + (x1 - x0 - (8 * static_cast<float>(dashes) - 4)) / 2);
       for (int i = 0; i < dashes; ++i) {
-        const float x = x0 + 2 + 8 * static_cast<float>(i);
-        k.t->DrawLine({x, y}, {x + 4, y}, k.Color(FromColorRef(ui::kDanger)), 3);
+        const float x = first + 8 * static_cast<float>(i);
+        bar(ui::kDanger, x, x + 4, y - 1);
       }
+    } else {
+      bar(BucketColor(fate), x0, x1, y - 1);
+    }
+  }
+
+  // The card of the stop picked and the tab it stands on, one plate with one edge: the tab's foot flows into the
+  // card on either side, and at the road's end goes straight down its side. `tall`: the card under the road.
+  void DrawTab(const Canvas& k, const RoadFigure& road, float mid, float wide, float tall, float share) const {
+    const float left = road.left + 0.5f;
+    const float right = road.right - 0.5f;
+    const float x0 = std::max(left, std::round(mid - wide / 2) + 0.5f);
+    const float x1 = std::min(right, std::round(mid + wide / 2) - 0.5f);
+    const float top = road.top + 0.5f;
+    const float base = road.base + 0.5f;
+    const float bottom = std::max(base, road.base + tall - 0.5f);
+    const float a = std::clamp((x0 - left) / 2, 0.0f, kRadius);
+    const float b = std::clamp((right - x1) / 2, 0.0f, kRadius);
+    const float low = std::min(kRadius, (bottom - base) / 2);
+    wil::com_ptr<ID2D1PathGeometry> path;
+    wil::com_ptr<ID2D1GeometrySink> sink;
+    if (FAILED(d2d_->CreatePathGeometry(path.put())) || FAILED(path->Open(sink.put()))) {
       return;
     }
-    k.t->DrawLine({x0, y}, {x1, y}, k.Color(FromColorRef(BucketColor(fate))), 3);
+    const auto line = [&](float x, float y) { sink->AddLine({x, y}); };
+    const auto turn = [&](float x, float y, float r, bool out = true) {
+      if (r < 0.25f) {
+        sink->AddLine({x, y});
+        return;
+      }
+      sink->AddArc({{x, y}, {r, r}, 0, out ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL});
+    };
+    const float cornerA = std::min(a, low);
+    const float cornerB = std::min(b, low);
+    sink->BeginFigure({left, bottom - low}, D2D1_FIGURE_BEGIN_FILLED);
+    line(left, base + cornerA);
+    turn(left + cornerA, base, cornerA);
+    line(x0 - a, base);
+    turn(x0, base - a, a, false);
+    line(x0, top + kRadius);
+    turn(x0 + kRadius, top, kRadius);
+    line(x1 - kRadius, top);
+    turn(x1, top + kRadius, kRadius);
+    line(x1, base - b);
+    turn(x1 + b, base, b, false);
+    line(right - cornerB, base);
+    turn(right, base + cornerB, cornerB);
+    line(right, bottom - low);
+    turn(right - low, bottom, low);
+    line(left + low, bottom);
+    turn(left, bottom - low, low);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) {
+      return;
+    }
+    k.t->FillGeometry(path.get(), k.Color(FromColorRef(ui::kCardColor, share)));
+    k.t->DrawGeometry(path.get(), k.Color(Rgb(255, 255, 255, 0.12f * share)), 1);
+    if (road.verdict >= 2) {  // a card that went off or is worth fixing says so in its edge
+      k.t->DrawGeometry(path.get(),
+                        k.Color(road.verdict >= 3 ? FromColorRef(ui::kDanger, 0.6f * share)
+                                                  : FromColorRef(ui::kWarning, 0.5f * share)),
+                        1.25f);
+    }
   }
 
-  // Its icon's tile, on the road's line.
-  static D2D1_RECT_F TileOf(const Item& stop) {
-    const float side = StopTile(stop.rect.right - stop.rect.left);
-    const float left = std::round((stop.rect.left + stop.rect.right) / 2) - side / 2;
-    const float top = stop.rect.top + kStopTop;
-    return {left, top, left + side, top + side};
+  // The settings' road (Kind::Stop, the six in a row) and the plate of the one picked: the plate, the line, the
+  // tiles with their icons, the light on the one picked - a tile of solid light, its icon dark, the edge of the
+  // light cutting it as it slides past, or grows from the tile's middle as the card opens - then the lamps and the
+  // words.
+  void DrawStops(const Canvas& k, const Layout& l, const Interaction& in) const {
+    const RoadFigure& road = *l.road;
+    if (road.stops + kUiStops > l.items.size()) {
+      return;
+    }
+    const RoadMotion at = in.road.value_or(RestingRoad(road));
+    if (road.open > 0) {
+      DrawTab(k, road, at.mid, at.wide, at.tall, std::min(1.0f, road.open / 0.35f));
+    }
+    struct Stop {
+      const Item* it = nullptr;
+      Hand hand;
+      D2D1_RECT_F tile{};
+      float lit = 0;  // how much of the light is on it
+    };
+    std::array<Stop, kUiStops> stops;
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+      Stop& stop = stops.at(i);
+      stop.it = &l.items[road.stops + i];
+      stop.hand = in.On(static_cast<int>(road.stops + i));
+      stop.tile = Inflate(TileOf(*stop.it), -1.5f * stop.hand.press);
+      stop.lit = road.open * std::max(0.0f, 1 - std::abs(stop.it->mid - at.mid) / stop.it->side);
+    }
+    for (std::size_t i = 0; i + 1 < stops.size(); ++i) {  // under the tiles' edges: a tile pressed in leaves no gap
+      const D2D1_RECT_F tile = TileOf(*stops.at(i).it);
+      DrawRoad(k, stops.at(i).it->sub, tile.right - 3, TileOf(*stops.at(i + 1).it).left + 3, (tile.top + tile.bottom) / 2);
+    }
+    const auto icon = [&](const Stop& stop, D2D1_COLOR_F ink) {
+      const auto which = static_cast<UiStop>(stop.it->index);
+      const float on = which == UiStop::Drop ? in.shield.value_or(stop.it->lid ? 1.0f : 0.0f) : 1.0f;
+      DrawStopIcon(k, which, stop.it->mid, (stop.tile.top + stop.tile.bottom) / 2, ink, stop.hand.hover, on);
+    };
+    for (const Stop& stop : stops) {
+      k.Round(stop.tile, kRadius, FromColorRef(ui::kCardColor));
+      if (stop.it->tone) {
+        k.Round(stop.tile, kRadius, FromColorRef(*stop.it->tone, 0.14f + 0.06f * stop.hand.hover));
+        k.Outline(stop.tile, kRadius, FromColorRef(*stop.it->tone), 1.5f);
+      } else {
+        k.Round(stop.tile, kRadius, FromColorRef(ui::kLit, 0.10f * stop.hand.hover));
+        k.Outline(stop.tile, kRadius, Rgb(255, 255, 255, 0.16f + 0.26f * stop.hand.hover));
+      }
+      icon(stop, stop.hand.Over(FromColorRef(ui::kLit), FromColorRef(ui::kPrimaryText)));
+    }
+    if (road.open > 0) {
+      const Stop& closest = *std::ranges::min_element(
+          stops, {}, [&](const Stop& stop) { return std::abs(stop.it->mid - at.mid); });
+      const float half = (closest.it->side / 2 - 1.5f * closest.hand.press) * road.open;
+      const float cy = (closest.tile.top + closest.tile.bottom) / 2;
+      const D2D1_RECT_F light{at.mid - half, cy - half, at.mid + half, cy + half};
+      k.Round(light, std::min(kRadius, half), Lerp(FromColorRef(ui::kLit), Rgb(255, 255, 255), 0.6f * closest.hand.hover));
+      if (closest.it->tone && closest.it->checked) {
+        k.Outline(light, kRadius, FromColorRef(*closest.it->tone, road.open), 2);
+      }
+      k.t->PushAxisAlignedClip(light, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      for (const Stop& stop : stops) {
+        if (std::abs(stop.it->mid - at.mid) < stop.it->side) {
+          icon(stop, FromColorRef(ui::kLitInk));
+        }
+      }
+      k.t->PopAxisAlignedClip();
+    }
+    for (const Stop& stop : stops) {
+      const Item& it = *stop.it;
+      if (it.lamp > 0) {  // on the tile's corner, a ring of what's under it round it
+        const COLORREF tone = it.lamp == kLampNews ? ui::kLit : it.lamp >= 3 ? ui::kDanger : ui::kWarning;
+        const D2D1_POINT_2F corner{stop.tile.right - 2, stop.tile.top + 2};
+        k.t->FillEllipse(D2D1::Ellipse(corner, 6, 6),
+                         k.Color(Lerp(FromColorRef(ui::kWindowColor), FromColorRef(ui::kCardColor), stop.lit)));
+        k.t->FillEllipse(D2D1::Ellipse(corner, 4, 4), k.Color(FromColorRef(tone)));
+      }
+      const float name = it.rect.top + kStopTop + it.side + 8;
+      const float left = it.mid - it.wide / 2 - 8;
+      const float right = it.mid + it.wide / 2 + 8;
+      k.Text(it.text, StopName(it.step), {left, name, right, name + kStopName}, FromColorRef(ui::kPrimaryText));
+      k.Text(it.detail, microCenter_.get(), {left, name + kStopName, right, name + kStopName + kStopState},
+             it.tone ? FromColorRef(*it.tone)
+                     : Lerp(FromColorRef(ui::kSecondaryText), FromColorRef(ui::kPrimaryText),
+                            std::max(stop.lit, stop.hand.hover)));
+    }
   }
 
-  // A stop of the settings' road (Kind::Stop): the line through it, its tile on the line, its name and state.
-  void DrawStop(const Canvas& k, const Item& it, float hoverAlpha) const {
-    const D2D1_RECT_F r = it.rect;
-    const D2D1_RECT_F plate{r.left + 1, r.top, r.right - 1, r.bottom};
-    if (it.checked) {
-      k.Round(plate, 8, FromColorRef(ui::kLit, 0.12f));
-      k.Outline(plate, 8, FromColorRef(ui::kLit, 0.40f));
-    } else if (hoverAlpha > 0) {
-      k.Round(plate, 8, Rgb(255, 255, 255, hoverAlpha));
-    }
-    const D2D1_RECT_F tile = TileOf(it);
-    const float cx = (tile.left + tile.right) / 2;
-    const float cy = (tile.top + tile.bottom) / 2;
-    // Each past its own edge by half: two that only met there left a paler seam between the pixels.
-    DrawRoad(k, it.rail, r.left - 0.5f, tile.left, cy);
-    DrawRoad(k, it.sub, tile.right, r.right + 0.5f, cy);
-    k.Round(tile, 8, FromColorRef(ui::kCardColor));
-    if (it.tone) {
-      k.Round(tile, 8, FromColorRef(*it.tone, 0.14f));
-      k.Outline(tile, 8, FromColorRef(*it.tone), 1.5f);
-    } else {
-      k.Outline(tile, 8, it.checked ? FromColorRef(ui::kLit, 0.40f) : Rgb(255, 255, 255, 0.16f));
-    }
-    DrawStopIcon(k, static_cast<UiStop>(it.index), std::floor(cx) + 0.5f, std::floor(cy) + 0.5f,
-                 FromColorRef(it.checked ? ui::kPrimaryText : ui::kLit));
-    if (it.lamp > 0) {  // on the tile's corner, a ring of the page round it
-      const COLORREF tone = it.lamp == kLampNews ? ui::kLit : it.lamp >= 3 ? ui::kDanger : ui::kWarning;
-      const D2D1_POINT_2F corner{tile.right - 2, tile.top + 2};
-      k.t->FillEllipse(D2D1::Ellipse(corner, 6, 6), k.Color(FromColorRef(ui::kWindowColor)));
-      k.t->FillEllipse(D2D1::Ellipse(corner, 4, 4), k.Color(FromColorRef(tone)));
-    }
-    const float name = tile.bottom + 8;
-    k.Text(it.text, StopName(it.step), {r.left, name, r.right, name + kStopName}, FromColorRef(ui::kPrimaryText));
-    k.Text(it.detail, microCenter_.get(), {r.left, name + kStopName, r.right, name + kStopName + kStopState},
-           FromColorRef(it.tone.value_or(ui::kSecondaryText)));
-  }
-
-  // The stops' own icons, 16 across, in the family's line.
-  void DrawStopIcon(const Canvas& k, UiStop stop, float cx, float cy, D2D1_COLOR_F ink) const {
+  // The stops' own icons, 18 across round a whole middle, their lines through the pixels' middles. Pointed at
+  // (`hover`, 0..1) each does what its place does: lines come up on the screen, the router's wave goes further, the
+  // sieve sinks in the funnel, the signs part, the shield fills, the globe turns to its next meridian. `on`: how
+  // much of the shield's check is drawn - the kill switch will shut the internet.
+  void DrawStopIcon(const Canvas& k, UiStop stop, float cx, float cy, D2D1_COLOR_F ink, float hover, float on) const {
+    constexpr float kStroke = 1.4f;
+    const auto p = [&](float x, float y) { return D2D1_POINT_2F{cx + x, cy + y}; };
     const auto line = [&](float x0, float y0, float x1, float y1) {
-      k.t->DrawLine({cx + x0, cy + y0}, {cx + x1, cy + y1}, k.Color(ink), kIconStroke, roundCaps_.get());
+      k.t->DrawLine(p(x0, y0), p(x1, y1), k.Color(ink), kStroke, roundCaps_.get());
     };
     const auto box = [&](float x0, float y0, float x1, float y1) {
-      k.t->DrawRoundedRectangle(D2D1::RoundedRect({cx + x0, cy + y0, cx + x1, cy + y1}, 1.5f, 1.5f), k.Color(ink),
-                                kIconStroke);
+      k.t->DrawRoundedRectangle(D2D1::RoundedRect({cx + x0, cy + y0, cx + x1, cy + y1}, 2, 2), k.Color(ink), kStroke);
     };
-    const auto ellipse = [&](float rx, float ry) {
-      k.t->DrawEllipse(D2D1::Ellipse({cx, cy}, rx, ry), k.Color(ink), kIconStroke);
+    // A figure of its own: `lay` puts its lines in from the point it starts at.
+    const auto shape = [&](D2D1_POINT_2F from, bool closed, const auto& lay) {
+      wil::com_ptr<ID2D1PathGeometry> path;
+      wil::com_ptr<ID2D1GeometrySink> sink;
+      if (FAILED(d2d_->CreatePathGeometry(path.put())) || FAILED(path->Open(sink.put()))) {
+        return wil::com_ptr<ID2D1PathGeometry>();
+      }
+      sink->BeginFigure(from, closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+      lay(sink.get());
+      sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+      return SUCCEEDED(sink->Close()) ? path : wil::com_ptr<ID2D1PathGeometry>();
+    };
+    const auto stroke = [&](const wil::com_ptr<ID2D1PathGeometry>& path, float alpha = 1) {
+      if (path) {
+        k.t->DrawGeometry(path.get(), k.Color(WithAlpha(ink, alpha)), kStroke, roundCaps_.get());
+      }
     };
     switch (stop) {
       case UiStop::None: break;
       case UiStop::Computer:
-        box(-7, -6, 7, 3);
-        line(0, 3, 0, 6);
-        line(-3, 6, 3, 6);
+        box(-8.5f, -7.5f, 8.5f, 4.5f);
+        line(-4.5f, 8.5f, 4.5f, 8.5f);
+        if (hover > 0) {
+          line(-4.5f, -3.5f, -4.5f + 9 * hover, -3.5f);
+        }
+        if (hover > 0.3f) {
+          line(-4.5f, 0.5f, -4.5f + 5 * (hover - 0.3f) / 0.7f, 0.5f);
+        }
         break;
-      case UiStop::Network:  // a router with its aerials
-        box(-6, 1, 6, 6);
-        line(-3.5f, 1, -3.5f, -5);
-        line(3.5f, 1, 3.5f, -5);
-        line(-3, 3.5f, -2.9f, 3.5f);
-        line(0, 3.5f, 0.1f, 3.5f);
-        break;
-      case UiStop::Filters:  // a funnel
-        Polyline(k, {{cx - 6.5f, cy - 5.5f}, {cx + 6.5f, cy - 5.5f}, {cx + 1.6f, cy + 0.5f}, {cx + 1.6f, cy + 6},
-                     {cx - 1.6f, cy + 4.2f}, {cx - 1.6f, cy + 0.5f}, {cx - 6.5f, cy - 5.5f}}, ink, kIconStroke);
-        break;
-      case UiStop::Dns:  // a signpost: the names' two ways
-        line(0, -7, 0, 7);
-        Polyline(k, {{cx, cy - 5}, {cx + 5, cy - 5}, {cx + 7, cy - 3}, {cx + 5, cy - 1}, {cx, cy - 1}}, ink, kIconStroke);
-        Polyline(k, {{cx, cy + 0.5f}, {cx - 5, cy + 0.5f}, {cx - 7, cy + 2.5f}, {cx - 5, cy + 4.5f}, {cx, cy + 4.5f}}, ink,
-                 kIconStroke);
-        break;
-      case UiStop::Drop: {  // a shield
-        wil::com_ptr<ID2D1PathGeometry> shield;
-        wil::com_ptr<ID2D1GeometrySink> sink;
-        if (SUCCEEDED(d2d_->CreatePathGeometry(shield.put())) && SUCCEEDED(shield->Open(sink.put()))) {
-          const auto p = [&](float x, float y) { return D2D1_POINT_2F{cx + x, cy + y}; };
-          sink->BeginFigure(p(0, -7), D2D1_FIGURE_BEGIN_HOLLOW);
-          sink->AddLine(p(5.5f, -4.8f));
-          sink->AddLine(p(5.5f, -0.5f));
-          sink->AddBezier(D2D1::BezierSegment(p(5.5f, 3.2f), p(3, 5.6f), p(0, 7)));
-          sink->AddBezier(D2D1::BezierSegment(p(-3, 5.6f), p(-5.5f, 3.2f), p(-5.5f, -0.5f)));
-          sink->AddLine(p(-5.5f, -4.8f));
-          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-          if (SUCCEEDED(sink->Close())) {
-            k.t->DrawGeometry(shield.get(), k.Color(ink), kIconStroke, roundCaps_.get());
-          }
+      case UiStop::Network: {
+        box(-8.5f, 2.5f, 8.5f, 8.5f);
+        line(1.5f, 5.5f, 2, 5.5f);
+        line(4.5f, 5.5f, 5, 5.5f);
+        for (const float wave : {3.0f, 6.5f}) {
+          const float r = wave + 1.5f * hover;
+          const float x = r * 0.7705f;  // the cosine and sine of 0.22 of a half-turn: how far round it goes
+          const float y = -0.5f - r * 0.6374f;
+          stroke(shape(p(-x, y), false, [&](ID2D1GeometrySink* sink) {
+            sink->AddArc({p(x, y), {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+          }));
         }
         break;
       }
-      case UiStop::Internet:  // a globe
-        ellipse(6.5f, 6.5f);
-        ellipse(2.8f, 6.5f);
-        line(-6.5f, 0, 6.5f, 0);
+      case UiStop::Filters:
+        stroke(shape(p(-8.5f, -7.5f), true, [&](ID2D1GeometrySink* sink) {
+          for (const auto& [x, y] : {std::pair{8.5f, -7.5f}, {2.5f, -0.5f}, {2.5f, 5.5f}, {-2.5f, 8.5f}, {-2.5f, -0.5f}}) {
+            sink->AddLine(p(x, y));
+          }
+        }));
+        if (hover > 0) {
+          const float x = 8.5f - 6 * (4 * hover) / 7;
+          const float y = -7.5f + 4 * hover;
+          line(-x, y, x, y);
+        }
+        break;
+      case UiStop::Dns: {  // a signpost: the names' two ways, its post on a pixel's middle
+        constexpr float kPost = 0.5f;
+        const float apart = 1.5f * hover;
+        line(kPost, -9.5f, kPost, -7.5f);
+        line(kPost, -2.5f, kPost, 0.5f);
+        line(kPost, 5.5f, kPost, 9);
+        const auto sign = [&](float to, float shift, float top) {  // `to`: 1 points right, -1 left
+          const auto at = [&](float x, float y) { return p(kPost + shift + to * x, top + y); };
+          stroke(shape(at(-5, 0), true, [&](ID2D1GeometrySink* sink) {
+            sink->AddLine(at(4, 0));
+            sink->AddLine(at(7, 2.5f));
+            sink->AddLine(at(4, 5));
+            sink->AddLine(at(-5, 5));
+          }));
+        };
+        sign(1, apart, -7.5f);
+        sign(-1, -apart, 0.5f);
+        break;
+      }
+      case UiStop::Drop: {
+        const auto shield = shape(p(0, -8.8f), true, [&](ID2D1GeometrySink* sink) {
+          sink->AddLine(p(7.5f, -6));
+          sink->AddLine(p(7.5f, -0.5f));
+          sink->AddBezier(D2D1::BezierSegment(p(7.5f, 4.2f), p(4, 7.2f), p(0, 8.8f)));
+          sink->AddBezier(D2D1::BezierSegment(p(-4, 7.2f), p(-7.5f, 4.2f), p(-7.5f, -0.5f)));
+          sink->AddLine(p(-7.5f, -6));
+        });
+        if (shield && hover > 0) {  // filling from below
+          k.t->PushAxisAlignedClip({cx - 9, cy + 9 - 18 * hover, cx + 9, cy + 9}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+          k.t->FillGeometry(shield.get(), k.Color(WithAlpha(ink, 0.22f)));
+          k.t->PopAxisAlignedClip();
+        }
+        stroke(shield);
+        if (on > 0) {
+          const float down = std::min(1.0f, on / 0.4f);
+          const float up = std::max(0.0f, (on - 0.4f) / 0.6f);
+          stroke(shape(p(-3.2f, -0.4f), false, [&](ID2D1GeometrySink* sink) {
+            sink->AddLine(p(-3.2f + 2.3f * down, -0.4f + 2.4f * down));
+            if (up > 0) {
+              sink->AddLine(p(-0.9f + 4.3f * up, 2 - 4.6f * up));
+            }
+          }));
+        }
+        break;
+      }
+      case UiStop::Internet:  // turned by one meridian of its four it looks the same: it stops where it started
+        k.t->DrawEllipse(D2D1::Ellipse(p(0, 0), 8.5f, 8.5f), k.Color(ink), kStroke);
+        line(-8.1f, -2.5f, 8.1f, -2.5f);
+        line(-8.1f, 2.5f, 8.1f, 2.5f);
+        for (const float from : {-72.0f, -24.0f, 24.0f, 72.0f}) {
+          const float turned = (from + 48 * hover) * std::numbers::pi_v<float> / 180;
+          const float seen = std::clamp((std::cos(turned) - 0.32f) / 0.4f, 0.0f, 1.0f);  // gone at the globe's edge
+          if (seen <= 0) {
+            continue;
+          }
+          const float x = 8.5f * std::sin(turned);
+          stroke(shape(p(0, -8.5f), false,
+                       [&](ID2D1GeometrySink* sink) {
+                         if (std::abs(x) < 0.05f) {
+                           sink->AddLine(p(0, 8.5f));
+                           return;
+                         }
+                         sink->AddArc({p(0, 8.5f), {std::abs(x), 8.5f}, 0,
+                                       x > 0 ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                       D2D1_ARC_SIZE_SMALL});
+                       }),
+                 seen);
+        }
         break;
     }
   }
@@ -9488,7 +9940,7 @@ class Painter {
   // and the dash drawn as lines of Windows' own size - ChromeClose at the
   // glyphs' 16 DIPs was the biggest thing in the bar, "it doesn't fit in"
   // (24.10.2026). The cross's pill is a soft red, the cross on it red.
-  void DrawChrome(const Canvas& k, const Item& it, bool hovered, bool pressed) const {
+  void DrawChrome(const Canvas& k, const Item& it, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
     const bool cross = it.glyph == kGlyphClose;
     const bool litKey = it.checked && IsToggleKey(it);
@@ -9496,8 +9948,8 @@ class Painter {
       // A bad day (the kill switch closed the internet): "Сообщить о проблеме" said, not only drawn - a
       // quiet button, a hairline and no fill, the bubble before the words (settings-instruments.html, frame 5).
       const D2D1_RECT_F pill = KeyPill(it);
-      if (hovered || pressed) {
-        k.Round(pill, 6, Rgb(255, 255, 255, pressed ? 0.05f : 0.08f));
+      if (hand.On()) {
+        k.Round(pill, 6, Rgb(255, 255, 255, hand.At(0.0f, 0.08f, 0.05f)));
       }
       k.Outline(pill, 6, Rgb(255, 255, 255, 0.16f));
       const D2D1_COLOR_F ink = FromColorRef(ui::kPrimaryText);
@@ -9507,12 +9959,12 @@ class Painter {
       return;
     }
     if (litKey) {  // a toggle that is on: its key pressed in and lit, the white of the hand (not a lamp)
-      k.Round(ChromePill(r), 8, FromColorRef(ui::kLit, pressed ? 0.12f : (hovered ? 0.24f : 0.18f)));
+      k.Round(ChromePill(r), 8, FromColorRef(ui::kLit, hand.At(0.18f, 0.24f, 0.12f)));
     }
-    if (!it.checked && (hovered || pressed)) {
+    if (!it.checked && hand.On()) {
       k.Round(ChromePill(r), 8,
-              cross ? FromColorRef(ui::kDanger, pressed ? 0.14f : 0.22f)
-                    : Rgb(255, 255, 255, pressed ? 0.05f : 0.08f));
+              cross ? FromColorRef(ui::kDanger, hand.At(0.0f, 0.22f, 0.14f))
+                    : Rgb(255, 255, 255, hand.At(0.0f, 0.08f, 0.05f)));
     }
     // Checked (a new version's key, Caption): a solid accent pill with a
     // halo, its number on it where it fits - the one thing on the bar that's
@@ -9527,8 +9979,8 @@ class Painter {
       const COLORREF tone = it.warn ? ui::kWarning : ui::kLit;
       const D2D1_COLOR_F lamp = FromColorRef(tone);
       k.Round(pill, 7, Rgb(0, 0, 0, 0.38f));
-      k.Round(pill, 7, FromColorRef(tone, pressed ? 0.03f : (hovered ? 0.10f : 0.05f)));
-      k.Outline(pill, 7, FromColorRef(tone, hovered ? 0.60f : 0.35f));
+      k.Round(pill, 7, FromColorRef(tone, hand.At(0.05f, 0.10f, 0.03f)));
+      k.Outline(pill, 7, FromColorRef(tone, hand.Over(0.35f, 0.60f)));
       if (it.detail.empty()) {
         k.Text(it.glyph, glyph_.get(), r, FromColorRef(ui::kPrimaryText));
         k.Led({pill.right - 5, pill.top + 5}, 2.0f, lamp);
@@ -9540,9 +9992,8 @@ class Painter {
     }
     const D2D1_COLOR_F ink = !it.enabled ? FromColorRef(ui::kSecondaryText, 0.4f)
                              : litKey     ? FromColorRef(ui::kPrimaryText)
-                             : !hovered   ? FromColorRef(ui::kSecondaryText)
-                             : cross      ? FromColorRef(ui::kDanger)
-                                          : FromColorRef(ui::kPrimaryText);
+                                          : hand.Over(FromColorRef(ui::kSecondaryText),
+                                                      FromColorRef(cross ? ui::kDanger : ui::kPrimaryText));
     // Through pixels' middles: at 100 % lines a pixel thick, not two halves.
     const float cx = std::floor((r.left + r.right) / 2) + 0.5f;
     const float cy = std::floor((r.top + r.bottom) / 2) + 0.5f;
@@ -9584,7 +10035,7 @@ class Painter {
   // (aliased, its corner on a pixel's) - a camera reads crisp squares, not ones smudged by antialiasing -
   // a run of dark modules one rectangle (no hairline seams between them), and at least the quiet zone of 4
   // modules round it. Covered: a dashed well with the code's mark and what a click does.
-  void DrawQrCode(const Canvas& k, const Item& it, const UiContent& c, bool hovered, bool pressed) const {
+  void DrawQrCode(const Canvas& k, const Item& it, const UiContent& c, const Hand& hand) const {
     const D2D1_RECT_F r = it.rect;
     const UiShareLink* link = nullptr;
     if (it.index >= 0 && static_cast<std::size_t>(it.index) < c.profiles.size()) {
@@ -9597,14 +10048,14 @@ class Painter {
     const float cy = (r.top + r.bottom) / 2;
     if (!it.checked || link == nullptr) {
       k.Round(r, kRadius, Rgb(0, 0, 0, 0.22f));
-      if (hovered || pressed) {
-        k.Round(r, kRadius, Rgb(255, 255, 255, pressed ? 0.03f : 0.06f));
+      if (hand.On()) {
+        k.Round(r, kRadius, Rgb(255, 255, 255, hand.At(0.0f, 0.06f, 0.03f)));
       }
       k.t->DrawRoundedRectangle(D2D1::RoundedRect(Inflate(r, -0.5f), kRadius - 0.5f, kRadius - 0.5f),
-                                k.Color(hovered ? Rgb(255, 255, 255, 0.36f) : Rgb(255, 255, 255, 0.16f)), 1,
+                                k.Color(hand.Over(Rgb(255, 255, 255, 0.16f), Rgb(255, 255, 255, 0.36f))), 1,
                                 dashed_.get());
       // The code's mark: its three finder squares, a dot in each, and a scatter of modules.
-      const D2D1_COLOR_F ink = hovered ? FromColorRef(ui::kPrimaryText) : FromColorRef(ui::kSecondaryText);
+      const D2D1_COLOR_F ink = hand.Over(FromColorRef(ui::kSecondaryText), FromColorRef(ui::kPrimaryText));
       const float left = std::floor(cx - 16) + 0.5f;
       const float top = std::floor(cy - 46) + 0.5f;
       for (const auto [dx, dy] : {std::pair{0.0f, 0.0f}, std::pair{20.0f, 0.0f}, std::pair{0.0f, 20.0f}}) {
@@ -9666,13 +10117,13 @@ class Painter {
   }
 
   // at rest. Its button is the hood; the scene round it is placed from it.
-  void DrawPower(const Canvas& k, const Item& it, const UiContent& c, bool hovered, bool pressed) const {
+  void DrawPower(const Canvas& k, const Item& it, const UiContent& c, const Hand& hand) const {
     if (!vitrine_) {
       vitrine_ =
           std::make_unique<VitrineArt>(wic_.get(), ResourceBytes(IDR_VITRINE_BOX), ResourceBytes(IDR_VITRINE_OPEN));
     }
-    vitrine_->Draw(k.t, k.vitrine != nullptr ? *k.vitrine : VitrineRest(c.display), VitrinePlaceFor(it.rect), hovered,
-                   pressed);
+    vitrine_->Draw(k.t, k.vitrine != nullptr ? *k.vitrine : VitrineRest(c.display), VitrinePlaceFor(it.rect),
+                   hand.hover > 0.5f, hand.press > 0.5f);
   }
 
   wil::com_ptr<ID2D1Factory> d2d_;
@@ -10031,6 +10482,141 @@ struct MainWindow::Impl {
   };
   FoldMove stopMove;
   FoldMove addMove;
+  FoldMove shieldMove;  // the check on the kill switch's shield, on the settings' road
+
+  // From one stop of the settings' road to another: the page is laid out for the new one at once, and the light, its
+  // tab and the card's foot go there from where they were (RoadMotion).
+  struct Slide {
+    RoadMotion from;
+    float scroll = 0;
+    std::chrono::steady_clock::time_point at{};
+  };
+  std::optional<Slide> slide;
+
+  std::optional<RoadMotion> RoadNow() const {
+    if (!slide || !layout.road || layout.road->open <= 0) {
+      return std::nullopt;
+    }
+    const float t = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - slide->at).count() /
+                    static_cast<float>(kFoldMs);
+    if (t >= 1) {
+      return std::nullopt;
+    }
+    RoadMotion from = slide->from;
+    from.lift = std::max(0.0f, slide->scroll - scroll);
+    return RoadBetween(from, *layout.road, EaseOut(std::max(t, 0.0f)));
+  }
+
+  // Off to another stop (SetStop): from where the light is now, halfway to a third one or not.
+  void Slip(UiStop to) {
+    const bool still = !Motion() || hwnd == nullptr || IsWindowVisible(hwnd) == FALSE || Blocked();
+    if (still || page != UiPage::Settings || to == UiStop::None || !layout.road || layout.road->open <= 0 ||
+        layout.road->stop == static_cast<int>(to)) {
+      return;
+    }
+    const RoadFigure& road = *layout.road;
+    RoadMotion from = RoadNow().value_or(RestingRoad(road));
+    from.side = static_cast<int>(to) > road.stop ? 1.0f : -1.0f;
+    slide = Slide{from, scroll + from.lift, std::chrono::steady_clock::now()};
+  }
+
+  // A frame of the road: the light on its way, the shield's check drawn or taken off. True while either goes on.
+  bool StepRoad() {
+    in.road = RoadNow();
+    if (!in.road) {
+      slide.reset();
+    }
+    in.shield = shieldMove.Moving() ? std::optional(shieldMove.Now()) : std::nullopt;
+    return page == UiPage::Settings && (in.road || in.shield);
+  }
+
+  // The pointer coming to an item and leaving it, a press going in and let go, a shy key coming in and going
+  // (Interaction::Warmth): each eased from where it was. A press let go at once goes in all the way first.
+  struct Glide {
+    float from = 0;
+    float to = 0;
+    std::chrono::steady_clock::time_point at{};
+    UINT ms = kHandMs;
+    float Progress(std::chrono::steady_clock::time_point now) const {
+      return std::clamp(std::chrono::duration<float, std::milli>(now - at).count() / static_cast<float>(ms), 0.0f, 1.0f);
+    }
+    float Now(std::chrono::steady_clock::time_point now) const { return from + (to - from) * EaseOut(Progress(now)); }
+    bool Moving(std::chrono::steady_clock::time_point now) const { return from != to && Progress(now) < 1; }
+    void Aim(bool on, UINT over, std::chrono::steady_clock::time_point now) {
+      if (const float next = on ? 1.0f : 0.0f; next != to) {
+        *this = {Now(now), next, now, over};
+      }
+    }
+  };
+  struct Warm {
+    int item = -1;
+    Kind kind{};  // what it was: the page laid out anew may have it elsewhere (Follow)
+    ItemAction action{};
+    UiCommand command{};
+    int index = 0;
+    Glide hover;
+    Glide press;
+    Glide shown;
+  };
+  std::vector<Warm> warm;
+
+  static bool Same(const Warm& w, const Item& it) {
+    return w.kind == it.kind && w.action == it.action && w.command == it.command && w.index == it.index;
+  }
+
+  // The page is laid out anew: what was under the hand is found again, nearest to where it stood; what's gone is
+  // let go of.
+  void Follow() {
+    const auto count = static_cast<int>(layout.items.size());
+    for (Warm& w : warm) {
+      const auto is = [&](int at) { return at >= 0 && at < count && Same(w, layout.items[static_cast<std::size_t>(at)]); };
+      int found = -1;
+      for (int away = 0; away < count + w.item && found < 0; ++away) {
+        found = is(w.item - away) ? w.item - away : is(w.item + away) ? w.item + away : -1;
+      }
+      w.item = found;
+    }
+    std::erase_if(warm, [](const Warm& w) { return w.item < 0; });
+  }
+
+  // A frame of it; true while something still changes. With Windows' animations off all of it is at once
+  // (Interaction::On).
+  bool StepWarm() {
+    in.warm.clear();
+    if (!Motion() || IsWindowVisible(hwnd) == FALSE || Blocked()) {
+      warm.clear();
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto count = static_cast<int>(layout.items.size());
+    const auto note = [&](int item) {
+      if (item >= 0 && item < count && std::ranges::find(warm, item, &Warm::item) == warm.end()) {
+        const Item& it = layout.items[static_cast<std::size_t>(item)];
+        warm.push_back({item, it.kind, it.action, it.command, it.index, {}, {}, {}});
+      }
+    };
+    note(in.hover);
+    note(in.pressed);
+    for (int i = 0; i < count; ++i) {
+      if (layout.items[static_cast<std::size_t>(i)].shy && ShyShown(layout, i, in)) {
+        note(i);
+      }
+    }
+    bool more = false;
+    for (Warm& w : warm) {
+      const bool down = w.item == in.pressed || (w.press.to > 0 && w.press.Moving(now));
+      w.hover.Aim(w.item == in.hover, kHandMs, now);
+      w.press.Aim(down, down ? kPressMs : kHandMs, now);
+      w.shown.Aim(layout.items[static_cast<std::size_t>(w.item)].shy && ShyShown(layout, w.item, in), kHandMs, now);
+      in.warm.push_back({w.item, {w.hover.Now(now), w.press.Now(now)}, w.shown.Now(now)});
+      more = more || w.hover.Moving(now) || w.press.Moving(now) || w.shown.Moving(now);
+    }
+    std::erase_if(warm, [&](const Warm& w) {
+      return std::ranges::all_of(std::array{&w.hover, &w.press, &w.shown},
+                                 [&](const Glide* g) { return g->to <= 0 && !g->Moving(now); });
+    });
+    return more;
+  }
 
   // The flag says where the fold goes; if that's new, it moves from where it is - at once with the
   // window away, a modal box up or Windows' animations off.
@@ -10054,6 +10640,7 @@ struct MainWindow::Impl {
   void NoteFolds() {
     Aim(stopMove, stop != UiStop::None);
     Aim(addMove, addOpen);
+    Aim(shieldMove, content.killSwitch && content.killSwitchError.empty());
     SetFolds();
   }
 
@@ -10083,7 +10670,7 @@ struct MainWindow::Impl {
 
   // How far it goes as things stand: the scheme counts once its card is open.
   int TripTo(const UiCheck& asked) const {
-    return TripGoal(asked.end, stop == UiStop::Internet && !stopMove.Moving() && asked.siteWay >= 0);
+    return TripGoal(asked.end, stop == UiStop::Internet && !stopMove.Moving() && !slide && asked.siteWay >= 0);
   }
 
   // What the host says anew about it against what it said before: a new question starts from the computer, the
@@ -10612,6 +11199,7 @@ struct MainWindow::Impl {
       }
     }
     ClampLog();
+    Follow();
     // The same spot may hold another item now (the content refreshes every
     // second under a resting pointer): it is pointed at anew, its tip timed
     // as if the pointer had just come; the same item keeps its tip.
@@ -11065,19 +11653,22 @@ struct MainWindow::Impl {
     KickVitrine();  // back on the overview, the case's idle life starts again
   }
 
-  // The settings' stop whose card is open, or none. Opened from the road alone, it unfolds and folds back; one
-  // stop after another its card takes the other's place at once, and so does one opened from elsewhere (`still`).
+  // The settings' stop whose card is open, or none. Opened from the road alone, it unfolds and folds back; from one
+  // stop to another the light slides over (Slip); opened from elsewhere (`still`), it's there at once.
   // The kill switch's lid is down again: its card was turned away from.
   void SetStop(UiStop to, bool still) {
     if (lidUp) {
       lidUp = false;
       KillTimer(hwnd, kLidTimer);
     }
-    stopLast = to != UiStop::None ? to : stop;
-    stop = to;
     if (still) {
       stopMove.known = false;
+      slide.reset();
+    } else {
+      Slip(to);
     }
+    stopLast = to != UiStop::None ? to : stop;
+    stop = to;
     StampContent();
     NoteFolds();
   }
@@ -12367,12 +12958,14 @@ struct MainWindow::Impl {
         }
         const bool coming = StepQuestion();
         const bool folding = StepFold();
+        const bool sliding = StepRoad();
         const bool riding = StepTrip();
+        const bool warming = StepWarm();
         PAINTSTRUCT ps;
         BeginPaint(w, &ps);
         Paint();
         EndPaint(w, &ps);
-        if (coming || folding || riding) {
+        if (coming || folding || sliding || riding || warming) {
           InvalidateRect(w, nullptr, FALSE);  // the next frame: this one waited for the screen's refresh
         }
         return 0;
@@ -12898,6 +13491,24 @@ struct MainWindow::Impl {
       case VK_PRIOR: scrollBy(-screen); return true;
       case VK_HOME: scrollBy(-total); return true;
       case VK_END: scrollBy(total); return true;
+      case VK_LEFT:
+      case VK_RIGHT: {  // along the settings' road, as from tab to tab; with no card open the last one unfolds
+        if (page != UiPage::Settings || !layout.road) {
+          return false;
+        }
+        const int last = stopLast != UiStop::None ? static_cast<int>(stopLast) : 1;
+        const int to = stop == UiStop::None ? last : static_cast<int>(stop) + (key == VK_LEFT ? -1 : 1);
+        if (to < 1 || to > kUiStops) {
+          return true;
+        }
+        const bool along = IsKind(in.focus, Kind::Stop);
+        SetStop(static_cast<UiStop>(to), false);
+        Relayout();
+        if (along && layout.road) {
+          in.focus = static_cast<int>(layout.road->stops) + to - 1;
+        }
+        return true;
+      }
       default: return false;
     }
   }
@@ -13377,7 +13988,34 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   constexpr std::wstring_view kFindPrefix = L"find:";
   constexpr std::wstring_view kVitrinePrefix = L"vitrine:";
   constexpr std::wstring_view kSecretPrefix = L"secret:";
-  if (tipFor.starts_with(kSecretPrefix)) {
+  constexpr std::wstring_view kRoadPrefix = L"road:";
+  if (tipFor.starts_with(kRoadPrefix)) {
+    // A stop of the settings' road under the hand, "road:hover:DNS", or the light on its way from it, "road:slide:DNS".
+    const std::wstring_view how = tipFor.substr(kRoadPrefix.size(), tipFor.find(L':', kRoadPrefix.size()) - kRoadPrefix.size());
+    const std::wstring_view name = tipFor.substr(kRoadPrefix.size() + how.size() + 1);
+    const auto it = std::find_if(layout.items.begin(), layout.items.end(),
+                                 [&](const Item& item) { return item.kind == Kind::Stop && item.text == name; });
+    THROW_HR_IF(E_INVALIDARG, it == layout.items.end() || !layout.road);
+    const int at = static_cast<int>(it - layout.items.begin());
+    if (how == L"slide") {
+      UiContent before = content;
+      before.settingsStop = static_cast<UiStop>(it->index);
+      float top = 0;
+      const Layout was = painter.Build(before, page, profile, static_cast<float>(width) * scale,
+                                       static_cast<float>(height) * scale, top, state, config);
+      if (!was.road) {
+        THROW_HR(E_INVALIDARG);
+      }
+      RoadMotion from = RestingRoad(*was.road);
+      from.side = it->index < static_cast<int>(content.settingsStop) ? 1.0f : -1.0f;
+      in.road = RoadBetween(from, *layout.road, 0.5f);
+    } else {
+      in.hover = how == L"focus" ? -1 : at;
+      in.pressed = how == L"press" ? at : -1;
+      in.focus = how == L"focus" ? at : -1;
+      in.focusVisible = how == L"focus";
+    }
+  } else if (tipFor.starts_with(kSecretPrefix)) {
     // The own server's password typed in (EditOver): its plate over the keys' row; the box itself is a window.
     const auto it = std::find_if(layout.items.begin(), layout.items.end(), [](const Item& item) {
       return item.action == ItemAction::Command && item.command == UiCommand::OwnPassword;

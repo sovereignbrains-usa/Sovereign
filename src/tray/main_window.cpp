@@ -7920,11 +7920,14 @@ class Painter {
       }
       y = cut + kSettingsGap;
     }
-    l.road->open = fold;
-    l.road->first = opened;
-    l.road->last = last > 0 ? last : l.items.size();
-    l.road->bottom = l.items[opened].rect.bottom;
-    l.road->verdict = l.items[opened].verdict;
+    if (l.road) {
+      RoadFigure& figure = *l.road;
+      figure.open = fold;
+      figure.first = opened;
+      figure.last = last > 0 ? last : l.items.size();
+      figure.bottom = l.items[opened].rect.bottom;
+      figure.verdict = l.items[opened].verdict;
+    }
     return y;
   }
 

@@ -270,6 +270,7 @@ struct UiChip {
   // removes both; -1: none.
   int program = -1;
   std::wstring sites;  // Pass: the names let through, ", "-separated ("login.live.com, config.edge.skype.com")
+  std::vector<std::wstring> programs;  // Rule, Service (not one through a country): the exes that go by it
 };
 inline constexpr int kBucketDirect = 0;
 inline constexpr int kBucketProxy = 1;
@@ -657,6 +658,7 @@ enum class UiCommand : std::uint8_t {
   BoardSiteText,      // index: the bucket; text: sites (or subnets) typed
   ChipMenu,           // index: into the board; anchor: where it goes instead, or away
   ChipTo,             // index: into the board; text: the chip's; sub: the bucket it's dragged to
+  DropProgram,        // index: the bucket; text: an exe's full path, brought from Explorer
   ChipRuleText,       // index: into the board (a rule's chip); text: its sites and programs typed anew
   ChipRuleName,       // index: into the board (a rule's chip); text: its name typed (empty: none)
   // The checks':

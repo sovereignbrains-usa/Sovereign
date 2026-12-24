@@ -47,6 +47,7 @@
 #include "icons.h"
 #include "log_events.h"
 #include "own_flow.h"
+#include "program_drop.h"
 #include "qr_codes.h"
 #include "resource.h"
 #include "ui_style.h"
@@ -1095,6 +1096,9 @@ struct Interaction {
   std::optional<Zones> zones;
 };
 
+// Which way it goes, by bucket, as a sentence has it.
+constexpr std::array<const wchar_t*, 4> kWayWords = {L"напрямую", L"через VPN", L"в блоке", L"через WARP"};
+
 bool Contains(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 
 D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float by) { return {r.left - by, r.top - by, r.right + by, r.bottom + by}; }
@@ -1190,6 +1194,19 @@ class Drift {
     Mover& m = here_[item];
     m.from = m.to = {.rect = at};
     m.at = now;
+    m.over = m.held = true;
+    until_ = std::max(until_, now + std::chrono::milliseconds(kFoldMs));
+  }
+
+  // Item `item`, new in the layout just noted, comes from `at` of the page, not out of nothing: it was let go there.
+  void Land(std::size_t item, const D2D1_RECT_F& at, Time now) {
+    if (item >= here_.size()) {
+      return;
+    }
+    Mover& m = here_[item];
+    m.from = {.rect = at, .mid = m.to.mid};
+    m.at = m.since = now;
+    m.dim = 1;
     m.over = m.held = true;
     until_ = std::max(until_, now + std::chrono::milliseconds(kFoldMs));
   }
@@ -6227,7 +6244,8 @@ class Painter {
         L"не теряются.\n\nЕсли сайт есть в двух списках, срабатывает более точный: сначала сайты, вписанные тобой, "
         L"потом фильтры (реклама, трекеры и прочее — они на остановке «Фильтры»), потом сервисы (Яндекс, YouTube…), "
         L"потом «Российские сайты», последними — программы. Программа в «Блоке» закрыта целиком.\n\nСайт или "
-        L"программу можно перетащить на другой путь. Нажми — перенести, изменить или убрать.");
+        L"программу можно перетащить на другой путь, а новую программу — бросить на него прямо из Проводника. "
+        L"Нажми — перенести, изменить или убрать.");
     // Its pill (32 of the 36) ends on the scheme's right edge.
     Item details = CommandItem(Kind::IconButton, {x1 + 2 - kKey, y, x1 + 2, y + 28}, L"Подробно", kGlyphScheme,
                                UiCommand::ToggleRouteDetails);
@@ -11066,6 +11084,19 @@ struct MainWindow::Impl {
   };
   std::optional<Grab> chipGrab;
   std::optional<Carry> carry;
+  // Programs brought from Explorer (program_drop.h): the ways show themselves as for a chip in the hand, and let go
+  // over one each gets a rule there (UiCommand::DropProgram); over the search well it's asked where it goes. Let go,
+  // the way stays lit until the routing has them.
+  struct Brought {
+    std::vector<BroughtProgram> programs;
+    D2D1_POINT_2F at{};
+    int over = -1;
+    bool dropped = false;
+    std::chrono::steady_clock::time_point since{};  // it came then, or was let go
+    std::chrono::steady_clock::time_point frame{};
+  };
+  std::optional<Brought> brought;
+  wil::com_ptr<IDropTarget> dropTarget;
   Glide zonesShown;
   std::array<Glide, 4> zonesLit;
   int zonesHome = -1;
@@ -11082,17 +11113,139 @@ struct MainWindow::Impl {
     return {x, y, x + chip.rect.right - chip.rect.left, y + chip.rect.bottom - chip.rect.top};
   }
 
-  // The way under the pointer: the one it's over holds on a little past its edge.
-  int WayUnder(const Carry& hand) const {
+  // The way at `at`: the one it's `over` already holds on a little past its edge.
+  int WayAt(D2D1_POINT_2F at, int over) const {
     const auto on = [&](int way, float by) {
       const D2D1_RECT_F& r = layout.ways.at(static_cast<std::size_t>(way));
-      return r.bottom > r.top && Contains(Inflate(r, by), hand.at.x, hand.at.y);
+      return r.bottom > r.top && Contains(Inflate(r, by), at.x, at.y);
     };
-    int way = hand.over >= 0 && on(hand.over, 10) ? hand.over : -1;
+    int way = over >= 0 && on(over, 10) ? over : -1;
     for (int i = 0; i < static_cast<int>(layout.ways.size()) && way < 0; ++i) {
       way = on(i, 4) ? i : -1;
     }
+    return way;
+  }
+  int WayUnder(const Carry& hand) const {
+    const int way = WayAt(hand.at, hand.over);
     return way == hand.grab.way ? -1 : way;
+  }
+
+  // The way a program goes now: by a rule of its own, by its service, else as everything does.
+  int WayOf(const std::wstring& exe) const {
+    for (const UiChip::Kind kind : {UiChip::Kind::Rule, UiChip::Kind::Service}) {
+      for (const UiChip& chip : content.routing.board) {
+        if (chip.kind == kind && std::ranges::any_of(chip.programs, [&](const std::wstring& name) {
+              return CompareStringOrdinal(name.c_str(), -1, exe.c_str(), -1, TRUE) == CSTR_EQUAL;
+            })) {
+          return chip.bucket;
+        }
+      }
+    }
+    return content.routing.finalDirect ? kBucketDirect : kBucketProxy;
+  }
+  // ...all of `programs`: -1 if they go different ways.
+  int WayOf(const std::vector<BroughtProgram>& programs) const {
+    const int way = programs.empty() ? -1 : WayOf(programs.front().name);
+    return std::ranges::all_of(programs, [&](const BroughtProgram& it) { return WayOf(it.name) == way; }) ? way : -1;
+  }
+
+  // The settings' search well with a program over it.
+  int BroughtWell() const {
+    if (!brought || brought->dropped || page != UiPage::Settings || brought->at.y < layout.viewTop ||
+        brought->at.y >= layout.viewBottom) {
+      return -1;
+    }
+    const auto well = std::ranges::find_if(layout.items, [&](const Item& it) {
+      return it.kind == Kind::Find && Contains(it.rect, brought->at.x, brought->at.y);
+    });
+    return well != layout.items.end() ? static_cast<int>(well - layout.items.begin()) : -1;
+  }
+
+  void SendAway() {
+    if (brought && !brought->dropped) {
+      brought.reset();
+      Hover(-1);
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
+
+  // Files over the window: what letting go here does. Elsewhere than on the routes, a moment's wait opens them.
+  DropAnswer Bring(POINT screen, const std::vector<BroughtProgram>& programs) {
+    constexpr std::chrono::milliseconds kSpring{600};
+    if (Blocked() || question || carry || (page != UiPage::Overview && page != UiPage::Settings)) {
+      SendAway();
+      return {};
+    }
+    if (programs.empty()) {
+      SendAway();
+      return {.takes = false, .words = L"Нужна программа или её ярлык", .where = {}};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!brought || brought->dropped) {
+      brought = Brought{.programs = programs, .since = now, .frame = now};
+      mouse.reset();  // the hand is the source's now: nothing under the pointer is pressed
+      in.head = -1;
+    }
+    ScreenToClient(hwnd, &screen);
+    brought->at = {ToDip(screen.x), ToDip(screen.y)};
+    const int held = std::exchange(brought->over, -1);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    const int well = BroughtWell();
+    Hover(well);
+    if (well >= 0) {
+      brought->since = now;
+      return programs.size() == 1 ? DropAnswer{.takes = true, .words = L"Узнать, %1", .where = L"куда пойдёт"}
+                                  : DropAnswer{.takes = false, .words = L"Сюда — по одной программе", .where = {}};
+    }
+    if (!RoutesShown()) {
+      if (edit.box) {
+        return {};  // something's being typed: it isn't taken away
+      }
+      if (now - brought->since < kSpring) {
+        return {.takes = false, .words = L"Задержись — откроются «Маршруты»", .where = {}};
+      }
+      GoStop(UiStop::Internet);
+    }
+    const bool inView = brought->at.y >= layout.viewTop && brought->at.y < layout.viewBottom;
+    const int way = inView ? WayAt(brought->at, held) : -1;
+    zonesHome = WayOf(programs);
+    if (way >= 0 && way == zonesHome) {
+      return {.takes = false, .words = L"Уже %1", .where = kWayWords.at(static_cast<std::size_t>(way))};
+    }
+    brought->over = way;
+    if (way < 0) {
+      return {.takes = false, .words = L"Брось на нужный путь", .where = {}};
+    }
+    return way == kBucketBlock ? DropAnswer{.takes = true, .words = L"Заблокировать", .where = {}}
+                               : DropAnswer{.takes = true, .words = L"Пустить %1", .where = kWayWords.at(static_cast<std::size_t>(way))};
+  }
+
+  void DropBrought(const std::vector<BroughtProgram>& programs) {
+    if (!brought || brought->dropped || programs.empty()) {
+      return;
+    }
+    UiArgs args;
+    args.owner = hwnd;
+    if (BroughtWell() >= 0) {
+      SendAway();
+      EndEdit(false);
+      args.text = programs.front().path;
+      onCommand(UiCommand::CheckRouteText, args);
+      return;
+    }
+    if (brought->over < 0) {
+      SendAway();
+      return;
+    }
+    LeaveEdit();
+    brought->dropped = true;
+    brought->since = std::chrono::steady_clock::now();
+    args.index = brought->over;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    for (const BroughtProgram& program : programs) {
+      args.text = program.path;
+      onCommand(UiCommand::DropProgram, args);
+    }
   }
 
   void TakeChip(const Grab& chip, D2D1_POINT_2F at) {
@@ -11144,11 +11297,23 @@ struct MainWindow::Impl {
     onCommand(UiCommand::ChipTo, args);
   }
 
-  // A frame of the drag: the page goes on by itself at its edges, the way under the pointer lights. True while
+  // The page goes on by itself with the hand at its edges; `frame`: the frame before.
+  void CreepAtEdge(float y, std::chrono::steady_clock::time_point& frame, std::chrono::steady_clock::time_point now) {
+    constexpr float kEdge = 44;   // from the page's edge
+    constexpr float kFast = 640;  // DIPs a second at the very edge
+    const float dt = std::min(0.05f, std::chrono::duration<float>(now - std::exchange(frame, now)).count());
+    const float up = std::clamp((layout.viewTop + kEdge - y) / kEdge, 0.0f, 1.0f);
+    const float down = std::clamp((y - layout.viewBottom + kEdge) / kEdge, 0.0f, 1.0f);
+    const float most = std::max(0.0f, layout.contentHeight - (layout.viewBottom - layout.viewTop));
+    if (const float to = std::clamp(scroll + (down - up) * kFast * dt, 0.0f, most); std::abs(to - scroll) > 0.05f) {
+      scroll = to;
+      Relayout();
+    }
+  }
+
+  // A frame of the drag, of a chip or of a program from Explorer: the way under the pointer lights. True while
   // there's a next one.
   bool StepCarry() {
-    constexpr float kEdge = 44;                          // from the page's edge
-    constexpr float kFast = 640;                         // DIPs a second at the very edge
     constexpr std::chrono::milliseconds kHeldMs{1500};  // no answer in it: home
     const auto now = std::chrono::steady_clock::now();
     if (carry && !carry->dropped && (!RoutesShown() || ChipAt(layout, carry->grab) < 0)) {
@@ -11159,26 +11324,26 @@ struct MainWindow::Impl {
       PutBack();
     }
     if (carry && !carry->dropped) {
-      const float dt = std::min(0.05f, std::chrono::duration<float>(now - carry->frame).count());
-      carry->frame = now;
-      const float up = std::clamp((layout.viewTop + kEdge - carry->at.y) / kEdge, 0.0f, 1.0f);
-      const float down = std::clamp((carry->at.y - layout.viewBottom + kEdge) / kEdge, 0.0f, 1.0f);
-      const float most = std::max(0.0f, layout.contentHeight - (layout.viewBottom - layout.viewTop));
-      if (const float to = std::clamp(scroll + (down - up) * kFast * dt, 0.0f, most); std::abs(to - scroll) > 0.05f) {
-        scroll = to;
-        Relayout();
-      }
+      CreepAtEdge(carry->at.y, carry->frame, now);
     }
     if (carry && !carry->dropped) {
       carry->over = WayUnder(*carry);
     }
+    if (brought && brought->dropped && (!RoutesShown() || now - brought->since > kHeldMs)) {
+      brought.reset();
+    }
+    const bool programs = brought && RoutesShown();
+    if (programs && !brought->dropped) {
+      CreepAtEdge(brought->at.y, brought->frame, now);
+    }
     const UINT ms = Motion() ? kHandMs : 1;
     const bool held = carry && !carry->dropped;
-    zonesShown.Aim(held, ms, now);
+    zonesShown.Aim(held || (programs && !brought->dropped), ms, now);
     Interaction::Zones zones{.shown = zonesShown.Now(now), .lit = {}, .home = zonesHome};
-    bool more = carry.has_value() || zones.shown > 0;
+    bool more = carry.has_value() || programs || zones.shown > 0;
+    const int over = held ? carry->over : programs ? brought->over : -1;
     for (std::size_t i = 0; i < zonesLit.size(); ++i) {
-      zonesLit.at(i).Aim(held && carry->over == static_cast<int>(i), ms, now);
+      zonesLit.at(i).Aim(over == static_cast<int>(i), ms, now);
       zones.lit.at(i) = zonesLit.at(i).Now(now);
       more = more || zones.lit.at(i) > 0;
     }
@@ -11201,11 +11366,33 @@ struct MainWindow::Impl {
       }
       carry.reset();
     }
+    std::optional<Brought> landed;
+    if (brought && brought->dropped && WayOf(brought->programs) == brought->over) {
+      landed = std::exchange(brought, std::nullopt);
+    }
     if (!on) {
       drift.Stop();
       return;
     }
     drift.Note(before, layout, jumped ? *jumped - scroll : std::max(0.0f, std::min(wanted, before.scroll) - scroll), now);
+    if (landed) {
+      LandChips(before, *landed, now);
+    }
+  }
+
+  // The programs let go have their chips: each comes from where it was let go.
+  void LandChips(const Layout& before, const Brought& hand, std::chrono::steady_clock::time_point now) {
+    for (std::size_t i = 0; i < layout.items.size(); ++i) {
+      const Item& chip = layout.items[i];
+      if (!chip.loose || chip.rail != hand.over ||
+          std::ranges::any_of(before.items, [&](const Item& it) { return it.loose && it.who == chip.who; })) {
+        continue;
+      }
+      const float high = chip.rect.bottom - chip.rect.top;
+      const float x = hand.at.x - high / 2;  // its icon under the pointer
+      const float y = hand.at.y - high / 2 + layout.scroll;
+      drift.Land(i, {x, y, x + chip.rect.right - chip.rect.left, y + high}, now);
+    }
   }
 
   // What's painted while it's not the layout itself: that on its way, the chip in the hand over it.
@@ -11406,9 +11593,17 @@ struct MainWindow::Impl {
     smallIcon = LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon.get()));
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon.get()));
+    dropTarget = MakeProgramDrop(
+        hwnd, {.over = [this](POINT at, const std::vector<BroughtProgram>& programs) { return Bring(at, programs); },
+               .leave = [this] { SendAway(); },
+               .drop = [this](POINT, const std::vector<BroughtProgram>& programs) { DropBrought(programs); }});
+    LOG_IF_FAILED(RegisterDragDrop(hwnd, dropTarget.get()));  // without it the window only takes no files
   }
 
   ~Impl() {
+    if (hwnd != nullptr) {
+      RevokeDragDrop(hwnd);
+    }
     // The window goes before the members its procedure uses.
     window.reset();
   }
@@ -11490,8 +11685,9 @@ struct MainWindow::Impl {
 
   // Shows its words after a while: an icon button its name, anything with a
   // tip of its own that. A "?" isn't one: its shows at once.
+  // (With a program over the window the words are by the pointer already.)
   bool HasTip(int index) const {
-    return index >= 0 && static_cast<std::size_t>(index) < layout.items.size() && !IsKind(index, Kind::Hint) &&
+    return !brought && index >= 0 && static_cast<std::size_t>(index) < layout.items.size() && !IsKind(index, Kind::Hint) &&
            !TipText(layout.items[static_cast<std::size_t>(index)]).empty();
   }
 
@@ -11820,7 +12016,9 @@ struct MainWindow::Impl {
     // The same spot may hold another item now (the content refreshes every
     // second under a resting pointer): it is pointed at anew, its tip timed
     // as if the pointer had just come; the same item keeps its tip.
-    const int over = mouse && !(carry && !carry->dropped) ? HitAt(*mouse) : -1;
+    const int over = brought && !brought->dropped              ? BroughtWell()
+                     : mouse && !(carry && !carry->dropped) ? HitAt(*mouse)
+                                                            : -1;
     in.head = mouse ? HeadAt(*mouse) : -1;
     if (over != in.hover) {
       Hover(over);
@@ -12740,10 +12938,9 @@ struct MainWindow::Impl {
       return true;
     }
     const int bucket = static_cast<int>(command - kLogMenuWay);
-    static constexpr std::array<const wchar_t*, 4> kNow = {L"напрямую", L"через VPN", L"в блоке", L"через WARP"};
     const std::wstring name = *site;  // (the command may rebuild the log)
     logNote = std::format(L"Правило добавлено: {} теперь {} («Настройки» → «Интернет»)", name,
-                          kNow.at(static_cast<std::size_t>(bucket)));
+                          kWayWords.at(static_cast<std::size_t>(bucket)));
     logNoteLine = log.Pin();
     UiArgs args;
     args.index = bucket;
@@ -14503,6 +14700,8 @@ void MainWindow::Toggle() {
 }
 
 bool MainWindow::IsVisible() const { return impl_->hwnd != nullptr && IsWindowVisible(impl_->hwnd) != FALSE; }
+
+IDropTarget* MainWindow::DropTarget() const { return impl_->dropTarget.get(); }
 
 bool MainWindow::ShowsSettings() const {
   return IsVisible() && IsIconic(impl_->hwnd) == FALSE && impl_->page == UiPage::Settings;

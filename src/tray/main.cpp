@@ -5619,6 +5619,11 @@ std::vector<sovereign::tray::UiChip> BoardOf(const View& v) {
                 .text = info != nullptr ? Widen(std::string(info->name)) : Widen(s.id), .detail = {}, .icon = {}, .logo = {}};
     if (info != nullptr) {
       chip.logo = info->id;
+      if (s.way != ServiceRoute::Way::Country) {
+        for (const std::string& app : sovereign::tray::ServiceApps(*info)) {
+          chip.programs.push_back(Widen(app));
+        }
+      }
     }
     switch (s.way) {
       case ServiceRoute::Way::Warp: break;
@@ -5646,6 +5651,9 @@ std::vector<sovereign::tray::UiChip> BoardOf(const View& v) {
           chip.icon = Widen(path);
         }
       }
+    }
+    for (const std::string& program : rule.processes) {
+      chip.programs.push_back(Widen(program));
     }
     board.push_back(std::move(chip));
   }
@@ -8690,6 +8698,11 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
+    case UiCommand::DropProgram:
+      RequestRoutingChange({.what = What::AddRule, .on = false, .value = args.index, .index = 0,
+                            .text = Narrow(args.text.substr(args.text.find_last_of(L"\\/") + 1)),
+                            .path = Narrow(args.text)});
+      break;
     case UiCommand::ChipMenu: {
       const std::vector<UiChip> board = BoardOf(view);
       if (args.index < 0 || static_cast<std::size_t>(args.index) >= board.size()) {
@@ -9023,6 +9036,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::BoardSiteText:
     case UiCommand::ChipMenu:
     case UiCommand::ChipTo:
+    case UiCommand::DropProgram:
     case UiCommand::ChipRuleText:
     case UiCommand::ChipRuleName:
       OnRoutingCommand(owner, command, args, view);
@@ -9737,6 +9751,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   DarkMenus();
   // The file dialog ("add exe") is COM, on this thread.
   const auto com = wil::CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  // Programs brought from Explorer to the window (program_drop.h) are OLE's; without it the rest works.
+  const HRESULT ole = OleInitialize(nullptr);
+  LOG_IF_FAILED(ole);
+  const auto oleDone = wil::scope_exit([ole] {
+    if (SUCCEEDED(ole)) {
+      OleUninitialize();
+    }
+  });
   // The whole command line: CommandLineToArgvW expects argv[0] first.
   const bool updated = HasArg(GetCommandLineW(), sovereign::tray::kUpdatedArg);
   const bool background = updated || HasArg(GetCommandLineW(), sovereign::tray::kBackgroundArg);

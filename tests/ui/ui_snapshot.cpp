@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <richedit.h>
+#include <shlobj.h>
 
 #include <wil/com.h>
 #include <wil/resource.h>
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <exception>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <optional>
@@ -2731,6 +2733,199 @@ int DragTest(HINSTANCE instance, const wchar_t* shots) {
   return failures == 0 ? 0 : 1;
 }
 
+// What Explorer has in the hand when `file` is dragged from it.
+wil::com_ptr<IDataObject> InHand(const std::filesystem::path& file) {
+  wil::com_ptr<IShellItem> item;
+  THROW_IF_FAILED(SHCreateItemFromParsingName(file.c_str(), nullptr, IID_PPV_ARGS(&item)));
+  wil::com_ptr<IDataObject> data;
+  THROW_IF_FAILED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)));
+  return data;
+}
+
+// --drop-test [shots]: a program brought from Explorer over the real window, as OLE brings it (the window's own drop
+// target, the shell's own data). Over the settings a moment opens the routes; a way takes it once and its chip lands
+// there; its own way, a file that's no program and the space between the ways take nothing; the well asks of it.
+int DropTest(HINSTANCE instance, const wchar_t* shots) {
+  using sovereign::tray::UiChip;
+  using sovereign::tray::UiCommand;
+  if (!OnDesktop("drop")) {
+    return 0;
+  }
+  const std::filesystem::path home = std::filesystem::temp_directory_path() / std::format("sovereign-drop-ui-{}", GetCurrentProcessId());
+  std::filesystem::create_directories(home);
+  const auto tidy = wil::scope_exit([&] {
+    std::error_code none;
+    std::filesystem::remove_all(home, none);
+  });
+  const std::filesystem::path game = home / L"Game Client.exe";
+  const std::filesystem::path notes = home / L"notes.txt";
+  std::ofstream(game) << "MZ";
+  std::ofstream(notes) << "-";
+
+  std::vector<sovereign::tray::UiArgs> sent;
+  std::vector<std::wstring> asked;
+  sovereign::tray::MainWindow window(instance, [&](UiCommand command, const sovereign::tray::UiArgs& args) {
+    if (command == UiCommand::DropProgram) {
+      sent.push_back(args);
+    } else if (command == UiCommand::CheckRouteText) {
+      asked.push_back(args.text);
+    }
+  });
+  UiContent content = SampleContent();
+  CalmSettings(content);
+  content.routing.board = {
+      {.kind = UiChip::Kind::Russia, .index = 0, .bucket = 0, .text = L"Российские сайты", .detail = {}, .icon = {}, .logo = "russia"},
+      {.kind = UiChip::Kind::Service, .index = 0, .bucket = 0, .text = L"Steam", .detail = {}, .icon = {}, .logo = "steam"},
+      {.kind = UiChip::Kind::Service, .index = 1, .bucket = 3, .text = L"ChatGPT", .detail = {}, .icon = {}, .logo = "chatgpt"},
+      {.kind = UiChip::Kind::Rule, .index = 0, .bucket = 2, .text = L"dota2.exe", .detail = {}, .icon = {}, .logo = {}},
+  };
+  content.routeDetailed = false;
+  content.on = shots != nullptr;
+  const auto still = [&](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) { return content.on || a == b; };
+  window.Update(content);
+  window.Show(UiPage::Settings);
+  const HWND hwnd = OwnWindow();
+  IDropTarget* const target = window.DropTarget();
+  if (hwnd == nullptr || target == nullptr) {
+    std::fputs("drop: no window of this test's own, or it takes nothing\n", stderr);
+    return 1;
+  }
+  Pump();
+  int failures = 0;
+  const auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "drop: %s\n", what);
+      ++failures;
+    }
+  };
+  int frame = 0;
+  const auto shot = [&](const wchar_t* name) {
+    if (shots != nullptr) {
+      check(SaveShown(hwnd, std::format(L"{}\\drop-{:02}-{}.bmp", shots, ++frame, name)), "no frame saved");
+    }
+  };
+  const auto centre = [](const RECT& r) { return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2}; };
+  constexpr DWORD kAny = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+  const auto onScreen = [&](POINT at) {
+    ClientToScreen(hwnd, &at);
+    return POINTL{at.x, at.y};
+  };
+  const auto enter = [&](IDataObject* data, POINT at) {
+    DWORD effect = kAny;
+    THROW_IF_FAILED(target->DragEnter(data, MK_LBUTTON, onScreen(at), &effect));
+    return effect;
+  };
+  const auto over = [&](POINT at) {
+    DWORD effect = kAny;
+    THROW_IF_FAILED(target->DragOver(MK_LBUTTON, onScreen(at), &effect));
+    return effect;
+  };
+  const auto drop = [&](IDataObject* data, POINT at) {
+    DWORD effect = kAny;
+    THROW_IF_FAILED(target->Drop(data, 0, onScreen(at), &effect));
+    return effect;
+  };
+  const wil::com_ptr<IDataObject> program = InHand(game);
+  const wil::com_ptr<IDataObject> text = InHand(notes);
+  const POINT nowhere{4, 4};
+
+  // The well over the settings' road: asked where it goes.
+  const std::optional<RECT> well = BoxOf(hwnd, content, UiPage::Settings, L"Find", L"");
+  if (!well) {
+    std::fputs("drop: no search well on the settings\n", stderr);
+    return 1;
+  }
+  check(enter(program.get(), centre(*well)) == DROPEFFECT_LINK, "the well doesn't take a program");
+  Pump();
+  shot(L"well");
+  check(drop(program.get(), centre(*well)) == DROPEFFECT_LINK && asked.size() == 1 && asked[0] == game.wstring(),
+        "the well didn't ask of the program let go over it");
+
+  // No routes yet: a moment's wait opens them.
+  const POINT road{centre(*well).x, well->bottom + 24};
+  check(enter(program.get(), road) == DROPEFFECT_NONE, "taken with no way in sight");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+  while (std::chrono::steady_clock::now() < until) {
+    over(road);
+    Pump();
+  }
+  Pump();
+  content.settingsStop = sovereign::tray::UiStop::Internet;  // what the boxes below are read off
+  const std::optional<RECT> warp = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"ChatGPT");
+  const std::optional<RECT> direct = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Steam");
+  if (!warp || !direct) {
+    std::fputs("drop: a chip of the scheme isn't there\n", stderr);
+    return 1;
+  }
+  const POINT to{warp->right + 90, centre(*warp).y + 3};
+  shot(L"opened");
+
+  // Out of the window again: all as it was.
+  check(over(to) == DROPEFFECT_LINK, "WARP's way doesn't take a program");
+  Pump();
+  const std::vector<std::uint8_t> held = WindowFrame(hwnd);
+  shot(L"over-warp");
+  THROW_IF_FAILED(target->DragLeave());
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> rest = WindowFrame(hwnd);
+  shot(L"rest");
+  Pump();
+  check(!held.empty() && held != rest, "a program over a way lights nothing");
+  check(still(rest, WindowFrame(hwnd)), "the frames didn't stop with the program gone");
+  check(sent.empty(), "taken without being let go");
+
+  // A file that's no program: nowhere, and nothing lights.
+  check(enter(text.get(), to) == DROPEFFECT_NONE && over(centre(*direct)) == DROPEFFECT_NONE, "a text file is taken");
+  Pump();
+  check(still(rest, WindowFrame(hwnd)), "a text file lights the ways");
+  THROW_IF_FAILED(target->DragLeave());
+
+  // To WARP's; its chip comes there from under the pointer.
+  check(enter(program.get(), nowhere) == DROPEFFECT_NONE, "taken over the title bar");
+  check(over(to) == DROPEFFECT_LINK, "WARP's way doesn't take it the second time");
+  Pump();
+  check(drop(program.get(), to) == DROPEFFECT_LINK && sent.size() == 1 && sent[0].index == 3 && sent[0].text == game.wstring(),
+        "let go over WARP's it isn't sent there");
+  Pump();
+  shot(L"let-go");
+  content.routing.board.push_back({.kind = UiChip::Kind::Rule, .index = 1, .bucket = 3, .text = L"Game Client.exe", .detail = {},
+                                   .icon = {}, .logo = {}, .programs = {L"Game Client.exe"}});
+  window.Update(content);
+  for (int i = 0; i < 4; ++i) {
+    const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+    while (std::chrono::steady_clock::now() < next) {
+      MSG msg;
+      if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      } else {
+        Sleep(3);
+      }
+    }
+    shot(L"lands");
+  }
+  Pump();
+  Pump();
+  const std::vector<std::uint8_t> landed = WindowFrame(hwnd);
+  shot(L"landed");
+  Pump();
+  check(landed != rest, "its chip isn't there");
+  check(still(landed, WindowFrame(hwnd)), "the frames didn't stop once its chip was there");
+
+  // Its own way isn't a place for it, another is.
+  check(enter(program.get(), to) == DROPEFFECT_NONE, "its own way takes it again");
+  Pump();
+  shot(L"its-own");
+  check(over(centre(*direct)) == DROPEFFECT_LINK, "another way doesn't take it");
+  Pump();
+  shot(L"over-direct");
+  THROW_IF_FAILED(target->DragLeave());
+  check(sent.size() == 1, "sent more than once");
+  std::printf("drop: %d failed\n", failures);
+  return failures == 0 ? 0 : 1;
+}
+
 // --ask-test: a question over the real window (MainWindow::Ask), answered as
 // a user would. The page under it takes no click; Esc and "Отмена" drop it,
 // Enter and its yes button answer it, Tab stays on its buttons; hiding the
@@ -3177,7 +3372,7 @@ int LayoutTest(const std::wstring& dir) {
 
 int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - see the catch below
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const HRESULT com = OleInitialize(nullptr);  // COM, and the window's drop target
   if (FAILED(com)) {
     return 3;
   }
@@ -3191,6 +3386,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
              : arg == L"--trip-test" ? TripTest(GetModuleHandleW(nullptr))
              : arg == L"--drag-test" ? DragTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
+             : arg == L"--drop-test" ? DropTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--config-test" ? ConfigTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--layout-test" ? LayoutTest(argc > 2 ? argv[2] : L"ui-layout")
                                      : Snapshots(arg);
@@ -3200,6 +3396,6 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
   } catch (const std::exception& e) {
     std::fprintf(stderr, "ui-snapshot: %s\n", e.what());
   }
-  CoUninitialize();
+  OleUninitialize();
   return result;
 }

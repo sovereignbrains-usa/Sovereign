@@ -28,6 +28,9 @@ add_test(NAME ui-trip COMMAND ui-snapshot --trip-test)
 # A chip of "Маршруты" dragged to another way in the window that shows it: asked for once, home if let go
 # elsewhere, the frames stop once it's there; the other mode's scheme comes in a move (a desktop, as above).
 add_test(NAME ui-drag COMMAND ui-snapshot --drag-test)
+# A program brought from Explorer over the window, as OLE brings it: a way takes it, its own way and a file that's
+# no program don't, the search well asks of it (a desktop, as above).
+add_test(NAME ui-drop COMMAND ui-snapshot --drop-test)
 # A configuration's "Конфиг" page: its text in the editor, Ctrl+S on broken JSON
 # keeps it and shows where, on a config hands it over (a desktop, as above).
 add_test(NAME ui-config COMMAND ui-snapshot --config-test)

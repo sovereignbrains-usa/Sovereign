@@ -169,6 +169,11 @@ target_link_libraries(unit-vitrine PRIVATE sovereign_tray_ui)
 sovereign_copy_asan_runtime(unit-vitrine)
 add_test(NAME unit-vitrine COMMAND unit-vitrine)
 
+add_executable(unit-program-drop program_drop_test.cpp check.h)
+target_link_libraries(unit-program-drop PRIVATE sovereign_tray_ui)
+sovereign_copy_asan_runtime(unit-program-drop)
+add_test(NAME unit-program-drop COMMAND unit-program-drop)
+
 add_executable(unit-ui-style ui_style_test.cpp check.h)
 target_link_libraries(unit-ui-style PRIVATE sovereign_tray_ui)
 target_compile_definitions(unit-ui-style PRIVATE SOV_REPO_DIR="${CMAKE_SOURCE_DIR}")

@@ -14,6 +14,8 @@
 
 #include "ui_content.h"
 
+struct IDropTarget;
+
 namespace sovereign::tray {
 
 // The tray's window: compact, one screen for every day - the state and speed
@@ -80,6 +82,9 @@ class MainWindow {
   // The log page's lines: all of them, or new ones at the bottom.
   void SetLogs(const std::vector<std::wstring>& lines);
   void AppendLogs(const std::vector<std::wstring>& lines);
+
+  // What takes the files dragged over it (program_drop.h) - for tests/ui.
+  IDropTarget* DropTarget() const;
 
  private:
   struct Impl;

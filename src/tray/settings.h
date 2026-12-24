@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "app_rules.h"
 #include "lan.h"
 #include "profiles.h"
@@ -195,6 +197,12 @@ void MoveAppsToRules(TraySettings& settings);
 TraySettings LoadSettings();
 // Atomic (write + rename), so a crash mid-save leaves the old file.
 void SaveSettings(const TraySettings& settings);
+// The settings as tray.json has them, the secrets in the clear - what is still
+// locked isn't there. For the file that takes them to another PC
+// (settings_file.h), never for the disk as it is.
+[[nodiscard]] nlohmann::json SettingsToJson(const TraySettings& settings);
+// And back, read as defensively as tray.json. Nothing of this PC's is looked at.
+[[nodiscard]] TraySettings SettingsFromJson(const nlohmann::json& json);
 
 // The routing's lists (routing.h): rules\<tag>.srs (or another `extension`:
 // AdGuard's, made a source rule-set, is .json) - its path, written

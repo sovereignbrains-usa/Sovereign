@@ -238,6 +238,12 @@ target_link_libraries(unit-settings PRIVATE sovereign_tray_settings)
 sovereign_copy_asan_runtime(unit-settings)
 add_test(NAME unit-settings COMMAND unit-settings)
 
+# The settings in one file under a password, and restoring them.
+add_executable(unit-settings-file settings_file_test.cpp check.h)
+target_link_libraries(unit-settings-file PRIVATE sovereign_tray_settings)
+sovereign_copy_asan_runtime(unit-settings-file)
+add_test(NAME unit-settings-file COMMAND unit-settings-file)
+
 # ZXing's writer draws the codes the reader gets back.
 add_executable(unit-qr-codes qr_codes_test.cpp check.h)
 target_link_libraries(unit-qr-codes PRIVATE sovereign_tray_lib ZXing::ZXing)

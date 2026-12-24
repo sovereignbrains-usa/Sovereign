@@ -214,7 +214,9 @@ constexpr const wchar_t* kGlyphPause = L"\xE769";
 constexpr const wchar_t* kGlyphPlay = L"\xE768";
 constexpr const wchar_t* kGlyphMore = L"\xE712";    // "⋯": what else can be done here
 constexpr const wchar_t* kGlyphSearch = L"\xE721";
-constexpr const wchar_t* kGlyphLock = L"\xE72E";  // a password typed in (Interaction::editSecret)
+constexpr const wchar_t* kGlyphLock = L"\xE72E";  // a password typed in (Interaction::editSecret, UiSecret)
+constexpr const wchar_t* kGlyphSaveAll = L"\xE74E";     // all the settings into a file (Save)
+constexpr const wchar_t* kGlyphRestoreAll = L"\xE777";  // ...and back from one (UpdateRestore)
 constexpr const wchar_t* kGlyphQrCode = L"\xED14";
 constexpr const wchar_t* kGlyphRename = L"\xE8AC";
 constexpr const wchar_t* kGlyphClock = L"\xE917";
@@ -2028,6 +2030,8 @@ class Painter {
     D2D1_RECT_F yes{};
     D2D1_RECT_F other{};
     D2D1_RECT_F no{};
+    std::array<D2D1_RECT_F, 2> fields{};  // a password's plates (UiSecret), and what's said under them
+    D2D1_RECT_F note{};
     D2D1_RECT_F calHead{};  // a calendar's month and year keys; the weekdays' row and the days' grid under it
     D2D1_RECT_F calWeek{};
     D2D1_RECT_F calGrid{};
@@ -2060,6 +2064,12 @@ class Painter {
     const float top = grid.top + kCalCell * static_cast<float>(row);
     return {left + 3, top + 1, left + width - 3, top + kCalCell - 1};
   }
+  static constexpr std::array<const wchar_t*, 2> kSecretNames{L"Пароль", L"Ещё раз"};
+  // Where a password's letters go on its plate: after the lock and the names, one edge for both.
+  D2D1_RECT_F SecretLetters(D2D1_RECT_F plate) const {
+    const float names = std::max(BodyWidth(kSecretNames[0]), BodyWidth(kSecretNames[1]));
+    return {plate.left + 40 + names + 8, plate.top, plate.right - 6, plate.bottom};
+  }
   AskBoxes AskBox(const UiQuestion& q, float width, float height) const {
     constexpr float kAskPad = 22;
     constexpr float kCircle = 38;
@@ -2079,7 +2089,9 @@ class Painter {
     // row (the card has to fit the window's least height).
     const bool rows = !q.other.empty() && !q.calendar;
     const float calendar = q.calendar ? 14 + 30 + 22 + kCalCell * kCalRows : 0.0f;
-    const float h = body + calendar + kAskPad + kBand + (rows ? kAskButton + 8 : 0.0f);
+    constexpr float kSecretStep = kAskButton + 8;
+    const float secret = q.secret ? 14 + kSecretStep * (q.secret->repeat ? 2.0f : 1.0f) + 18 : 0.0f;
+    const float h = body + calendar + secret + kAskPad + kBand + (rows ? kAskButton + 8 : 0.0f);
     const float left = std::round((width - w) / 2);
     const float top = std::round(std::max(kCaption + 8, (height - h) * 0.42f));
     AskBoxes b;
@@ -2094,7 +2106,16 @@ class Painter {
       b.calWeek = {inner, headTop + 30, left + w - kAskPad, headTop + 52};
       b.calGrid = {inner, headTop + 52, left + w - kAskPad, headTop + 52 + kCalCell * kCalRows};
     }
-    b.band = top + body + calendar + kAskPad;
+    if (q.secret) {
+      const float first = top + body + 14;
+      b.fields[0] = {left + kAskPad, first, left + w - kAskPad, first + kAskButton};
+      if (q.secret->repeat) {
+        b.fields[1] = {left + kAskPad, first + kSecretStep, left + w - kAskPad, first + kSecretStep + kAskButton};
+      }
+      const float under = top + body + secret - 18;
+      b.note = {left + kAskPad + 2, under, left + w - kAskPad, under + 18};
+    }
+    b.band = top + body + calendar + secret + kAskPad;
     const float buttonTop = b.band + (kBand - kAskButton) / 2;
     const float half = (w - 2 * kAskPad - 8) / 2;
     // Alone (a note), its one button takes the right half.
@@ -8343,6 +8364,24 @@ class Painter {
       folder.detail = L"настройки и конфиги";
       folder.tip = L"Открыть папку данных: настройки, конфиги, их история";
       top += kSettingsRow + put(std::move(folder));
+
+      line(top);
+      Item keep = CommandItem(Kind::ValueRow, row(top), L"Сохранить в файл", kGlyphSaveAll, UiCommand::SaveAllSettings);
+      keep.detail = L"все настройки";
+      keep.hinted = true;
+      const float keepGrown = put(std::move(keep));
+      HintAfter(l, L"Сохранить в файл", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
+                L"Подписки, конфигурации, маршруты, приложения и защита — одним файлом под паролем: для переустановки "
+                L"Windows или второго компьютера. Копия папки данных для этого не годится: ключи в ней зашифрованы "
+                L"для этой Windows. Журнал и замеры в файл не попадают, ключ управления своим сервером — тоже: он не "
+                L"покидает этот компьютер.");
+      top += kSettingsRow + keepGrown;
+
+      line(top);
+      Item restore =
+          CommandItem(Kind::ValueRow, row(top), L"Восстановить из файла", kGlyphRestoreAll, UiCommand::RestoreAllSettings);
+      restore.tip = L"Сначала покажет, что в файле, — и спросит, заменить всё или добавить";
+      top += kSettingsRow + put(std::move(restore));
       y = close(card, top);
       last = l.items.size();
     }
@@ -9335,6 +9374,22 @@ class Painter {
            b.circle, ToneColor(q.tone));
     k.Text(q.title, ask_.get(), b.title, FromColorRef(ui::kPrimaryText));
     k.Text(q.text, wrap_.get(), b.text, FromColorRef(ui::kSecondaryText));
+    if (q.secret) {
+      // The plates; the letters are in boxes of the system's over them (Impl::PlaceSecrets).
+      const UiSecret& s = *q.secret;
+      for (int i = 0; i < (s.repeat ? 2 : 1); ++i) {
+        const D2D1_RECT_F& plate = b.fields.at(static_cast<std::size_t>(i));
+        const float cy = (plate.top + plate.bottom) / 2;
+        k.Round(plate, kRadius, FromColorRef(ui::kCardColor));
+        k.Outline(plate, kRadius, Rgb(255, 255, 255, s.focused == i ? 0.3f : 0.09f));
+        k.Text(kGlyphLock, glyph_.get(), {plate.left + 12, cy - 10, plate.left + 36, cy + 10},
+               FromColorRef(ui::kSecondaryText));
+        k.Text(kSecretNames.at(static_cast<std::size_t>(i)), body_.get(),
+               {plate.left + 40, cy - 10, plate.right - 8, cy + 10}, FromColorRef(ui::kSecondaryText));
+      }
+      k.Text(s.error.empty() ? s.hint : s.error, caption_.get(), b.note,
+             FromColorRef(s.error.empty() ? ui::kSecondaryText : ui::kDanger));
+    }
     if (q.calendar) {
       // The month and the year between their steps (the keys are items, DrawDay);
       // the weekdays over the grid, a hairline under them.
@@ -10833,6 +10888,7 @@ struct MainWindow::Impl {
   std::function<void()> onYes;
   std::function<void()> onOther;
   std::function<void(const UiCalendar&)> onDate;  // a calendar's yes (AskDate)
+  std::function<void(const std::wstring&)> onSecret;  // a password's yes (AskPassword)
   std::chrono::steady_clock::time_point questionAt{};
   // When the pointer's wait for a tip is over. The timer alone isn't enough:
   // while frames keep a WM_PAINT waiting (a fold, a question), WM_TIMER is never
@@ -12116,6 +12172,7 @@ struct MainWindow::Impl {
     }
     KickFlow();  // the routing scheme's traffic, or stopped
     PlaceCode();
+    PlaceSecrets();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
 
@@ -12126,10 +12183,12 @@ struct MainWindow::Impl {
     StopPan();
     selecting = false;
     barGrab.reset();
+    DropSecrets();
     question = std::move(asked);
     onYes = std::move(yes);
     onOther = std::move(other);
     onDate = nullptr;
+    onSecret = nullptr;
     in.focus = in.pressed = in.tip = -1;
     in.focusVisible = false;
     questionAt = std::chrono::steady_clock::now();
@@ -12159,6 +12218,12 @@ struct MainWindow::Impl {
       Relayout();
       return;
     }
+    std::wstring password;
+    const auto wipe = wil::scope_exit([&] { SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t)); });
+    if (which == 1 && question->secret && !TakeSecret(password)) {
+      return;  // not one yet: the card stays and says why
+    }
+    const std::function<void(const std::wstring&)> secret = std::exchange(onSecret, nullptr);
     const std::function<void()> yes = std::exchange(onYes, nullptr);
     const std::function<void()> other = std::exchange(onOther, nullptr);
     const std::function<void(const UiCalendar&)> picked = std::exchange(onDate, nullptr);
@@ -12168,6 +12233,10 @@ struct MainWindow::Impl {
     Relayout();
     if (which == 1 && date && picked) {
       picked(*date);
+      return;
+    }
+    if (which == 1 && secret) {
+      secret(password);
       return;
     }
     const std::function<void()>& then = which == 1 ? yes : other;
@@ -12181,6 +12250,227 @@ struct MainWindow::Impl {
   void AskDate(UiQuestion asked, std::function<void(const UiCalendar&)> picked, std::function<void()> other) {
     Ask(std::move(asked), nullptr, std::move(other));
     onDate = std::move(picked);
+  }
+
+  /* ---- a password on a question's card ---- */
+
+  // The fields' boxes: the system's own (dots, the caret, the layout's hint
+  // of Caps Lock), over the plates DrawQuestion draws, there while the card is.
+  struct Secrets {
+    std::array<wil::unique_hwnd, 2> box;
+    wil::unique_hfont font;
+    TEXTMETRICW letters{};  // the font's, at `dpi`
+    UINT dpi = 0;
+    int last = 0;        // the one the caret was in: back in it with the window
+    bool shown = false;  // out of sight till the card has come in
+  };
+  Secrets secrets;
+
+  void AskPassword(UiQuestion asked, std::function<void(const std::wstring&)> typed) {
+    Ask(std::move(asked), nullptr);
+    onSecret = std::move(typed);
+    FocusSecret(0);
+  }
+
+  int SecretCount() const { return !question || !question->secret ? 0 : question->secret->repeat ? 2 : 1; }
+
+  // Which of the fields a window is; -1: none.
+  int SecretOf(HWND box) const {
+    for (std::size_t i = 0; i < secrets.box.size(); ++i) {
+      if (box != nullptr && secrets.box.at(i).get() == box) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  void FocusSecret(int which) {
+    const HWND box = secrets.box.at(static_cast<std::size_t>(which)).get();
+    if (box != nullptr) {
+      SetFocus(box);
+      SendMessageW(box, EM_SETSEL, 0, -1);
+    }
+  }
+
+  // Under the pointer: a field's plate, its lock and name too. -1: none.
+  int SecretAt(POINT px) const {
+    const int count = SecretCount();
+    if (count == 0) {
+      return -1;
+    }
+    const D2D1_SIZE_F size = ClientDip();
+    const Painter::AskBoxes b = painter.AskBox(*question, size.width, size.height);
+    for (int i = 0; i < count; ++i) {
+      if (Contains(b.fields.at(static_cast<std::size_t>(i)), ToDip(px.x), ToDip(px.y))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  // Made with the card, put over its plates, gone with it.
+  void PlaceSecrets() {
+    const int count = SecretCount();
+    if (count == 0) {
+      DropSecrets();
+      return;
+    }
+    const UINT dpi = Dpi();
+    constexpr float kLetters = 14;
+    const bool geist = GeistForBoxes();
+    const bool refont = !secrets.font || secrets.dpi != dpi;  // (the content comes every second: not each time)
+    wil::unique_hfont before;  // in use by the boxes until they have the new one
+    if (refont) {
+      before = std::exchange(secrets.font, wil::unique_hfont(CreateFontW(
+          -Scale(kLetters, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH, geist ? L"Geist" : L"Segoe UI")));
+      secrets.dpi = dpi;
+      const wil::unique_hdc_window dc = wil::GetDC(hwnd);
+      const auto selected = wil::SelectObject(dc.get(), secrets.font.get());
+      GetTextMetricsW(dc.get(), &secrets.letters);
+    }
+    const TEXTMETRICW& letters = secrets.letters;
+    if (!editBrush) {
+      editBrush.reset(CreateSolidBrush(ui::kCardColor));
+    }
+    secrets.shown = painter.questionShown >= 1;
+    const D2D1_SIZE_F size = ClientDip();
+    const Painter::AskBoxes b = painter.AskBox(*question, size.width, size.height);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+      wil::unique_hwnd& box = secrets.box.at(i);
+      const bool made = !box;
+      if (made) {
+        box.reset(CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_PASSWORD, 0, 0, 0, 0, hwnd, nullptr,
+                                  instance, nullptr));
+        if (!box) {
+          continue;
+        }
+        SendMessageW(box.get(), EM_LIMITTEXT, 256, 0);
+        SetWindowSubclass(box.get(), SecretProc, 1, reinterpret_cast<DWORD_PTR>(this));
+      }
+      if (made || refont) {
+        SendMessageW(box.get(), WM_SETFONT, reinterpret_cast<WPARAM>(secrets.font.get()), TRUE);
+        SendMessageW(box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(Scale(kTypedIn, dpi), Scale(kTypedIn, dpi)));
+      }
+      const D2D1_RECT_F at = painter.SecretLetters(b.fields.at(i));
+      const float middle = (at.top + at.bottom) / 2;
+      const int left = Scale(at.left, dpi);
+      const int top = geist ? Scale(middle + kLetters * kGeistMiddle, dpi) - letters.tmAscent
+                            : Scale(middle, dpi) - letters.tmHeight / 2;
+      SetWindowPos(box.get(), nullptr, left, top, Scale(at.right, dpi) - left, letters.tmHeight + Scale(2, dpi),
+                   SWP_NOZORDER | SWP_NOACTIVATE | (secrets.shown ? SWP_SHOWWINDOW : 0U));
+    }
+  }
+
+  // The boxes gone, what was typed in them wiped first.
+  void DropSecrets() {
+    std::array<wil::unique_hwnd, 2> gone;
+    std::swap(gone, secrets.box);  // not ours any more: what they say while going isn't listened to
+    secrets.last = 0;
+    secrets.shown = false;
+    for (const wil::unique_hwnd& box : gone) {
+      if (box) {
+        if (GetFocus() == box.get()) {
+          SetFocus(hwnd);
+        }
+        SetWindowTextW(box.get(), L"");
+      }
+    }
+  }
+
+  static std::wstring Typed(HWND box) {
+    std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(box)) + 1, L'\0');
+    text.resize(static_cast<std::size_t>(GetWindowTextW(box, text.data(), static_cast<int>(text.size()))));
+    return text;
+  }
+
+  // The password typed, if it's one to take; else the card says what's wrong with it.
+  bool TakeSecret(std::wstring& password) {
+    if (!question || !question->secret || !secrets.box[0]) {
+      return false;
+    }
+    UiSecret& s = *question->secret;
+    password = Typed(secrets.box[0].get());
+    int wrong = -1;
+    if (password.empty()) {
+      s.error = L"Введи пароль";
+      wrong = 0;
+    } else if (password.size() < s.least) {
+      s.error = L"Коротко: нужно не меньше " + std::to_wstring(s.least) + L" знаков";
+      wrong = 0;
+    } else if (s.repeat) {
+      std::wstring again = Typed(secrets.box[1].get());
+      if (again != password) {
+        s.error = again.empty() ? L"Введи его ещё раз — чтобы не ошибиться" : L"Пароли не совпали";
+        wrong = 1;
+      }
+      SecureZeroMemory(again.data(), again.size() * sizeof(wchar_t));
+    }
+    if (wrong < 0) {
+      return true;
+    }
+    FocusSecret(wrong);
+    Relayout();
+    return false;
+  }
+
+  static LRESULT CALLBACK SecretProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
+    auto* self = reinterpret_cast<Impl*>(data);  // NOLINT(performance-no-int-to-ptr) - the subclass's reference data
+    switch (message) {
+      case WM_KEYDOWN:
+        if (wParam == VK_RETURN) {
+          if (self->SecretOf(box) == 0 && self->SecretCount() == 2 && GetWindowTextLengthW(self->secrets.box[1].get()) == 0 &&
+              GetWindowTextLengthW(box) > 0) {
+            self->FocusSecret(1);
+          } else {
+            self->Answer(1);
+          }
+          return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+          self->Answer(0);
+          return 0;
+        }
+        if (wParam == VK_TAB) {
+          const bool back = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+          const int next = self->SecretOf(box) + (back ? -1 : 1);
+          if (next >= 0 && next < self->SecretCount()) {
+            self->FocusSecret(next);
+          } else {  // on to the card's buttons
+            SetFocus(self->hwnd);
+            self->in.focus = -1;
+            self->MoveFocus(back);
+          }
+          return 0;
+        }
+        break;
+      case WM_CHAR:
+        if (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB) {
+          return 0;  // no beep
+        }
+        break;
+      case WM_SETFOCUS:
+      case WM_KILLFOCUS:
+        if (const int which = self->SecretOf(box); which >= 0 && self->question && self->question->secret) {
+          const bool came = message == WM_SETFOCUS;
+          if (came) {
+            self->secrets.last = which;
+            self->in.focus = -1;
+            self->in.focusVisible = false;
+          }
+          self->question->secret->focused = came ? which : -1;
+          self->content.question = self->question;
+          InvalidateRect(self->hwnd, nullptr, FALSE);
+        }
+        break;
+      case WM_NCDESTROY:
+        RemoveWindowSubclass(box, SecretProc, 1);
+        break;
+      default:
+        break;
+    }
+    return DefSubclassProc(box, message, wParam, lParam);
   }
 
   // A key on a calendar's card: false if the question has none or the key
@@ -13170,6 +13460,10 @@ struct MainWindow::Impl {
       return;
     }
     auto at = std::find(order.begin(), order.end(), in.focus);
+    if (const int fields = SecretCount(); fields > 0 && at != order.end() && at == (back ? order.begin() : order.end() - 1)) {
+      FocusSecret(back ? fields - 1 : 0);  // round to a password's fields
+      return;
+    }
     if (at == order.end()) {
       in.focus = back ? order.back() : order.front();
     } else if (back) {
@@ -13913,6 +14207,9 @@ struct MainWindow::Impl {
         BeginPaint(w, &ps);
         Paint();
         EndPaint(w, &ps);
+        if (!coming && secrets.box[0] && !secrets.shown) {
+          PlaceSecrets();  // the card has come in
+        }
         if (coming || folding || sliding || riding || warming || carrying || drifting) {
           InvalidateRect(w, nullptr, FALSE);  // the next frame: this one waited for the screen's refresh
         }
@@ -14135,7 +14432,13 @@ struct MainWindow::Impl {
           SetFocus(edit.box.get());
           return 0;
         }
-        SetFocus(w);
+        if (const int field = SecretAt(at); field >= 0) {
+          SetFocus(secrets.box.at(static_cast<std::size_t>(field)).get());
+          return 0;
+        }
+        if (SecretOf(GetFocus()) < 0) {  // the caret stays in a password's field through a click past it
+          SetFocus(w);
+        }
         SetCapture(w);
         in.focusVisible = false;
         // A press puts a tip away (a "?"'s stays: it's what it's for), and it
@@ -14291,6 +14594,9 @@ struct MainWindow::Impl {
           StopPan();
           deactivatedAt = GetTickCount64();
           code.hadFocus = code.box && GetFocus() == code.box.get();
+        } else if (HIWORD(wParam) == 0 && secrets.box[0]) {
+          SetFocus(secrets.box.at(static_cast<std::size_t>(secrets.last)).get());
+          return 0;
         } else if (HIWORD(wParam) == 0 && code.hadFocus && code.shown) {
           SetFocus(code.box.get());  // back to the window: back in the config's text, where the caret was
           return 0;
@@ -14305,6 +14611,14 @@ struct MainWindow::Impl {
         if (HIWORD(wParam) == EN_CHANGE && code.box &&
             reinterpret_cast<HWND>(lParam) == code.box.get()) {  // NOLINT(performance-no-int-to-ptr) - the control's window
           CodeChanged();
+          return 0;
+        }
+        if (HIWORD(wParam) == EN_CHANGE &&
+            SecretOf(reinterpret_cast<HWND>(lParam)) >= 0) {  // NOLINT(performance-no-int-to-ptr) - the control's window
+          if (question && question->secret && !question->secret->error.empty()) {
+            question->secret->error.clear();  // it was about what was typed before
+            Relayout();
+          }
           return 0;
         }
         // The log's search box: the rows follow what's typed.
@@ -14322,7 +14636,8 @@ struct MainWindow::Impl {
         }
         return 0;
       case WM_CTLCOLOREDIT:
-        if (edit.box && reinterpret_cast<HWND>(lParam) == edit.box.get()) {  // NOLINT(performance-no-int-to-ptr)
+        if ((edit.box && reinterpret_cast<HWND>(lParam) == edit.box.get()) ||  // NOLINT(performance-no-int-to-ptr)
+            SecretOf(reinterpret_cast<HWND>(lParam)) >= 0) {                   // NOLINT(performance-no-int-to-ptr)
           const auto dc = reinterpret_cast<HDC>(wParam);  // NOLINT(performance-no-int-to-ptr)
           SetTextColor(dc, ui::kPrimaryText);
           SetBkColor(dc, ui::kCardColor);
@@ -14872,6 +15187,13 @@ void MainWindow::AskDate(UiQuestion question, std::function<void(const UiCalenda
     Show(impl_->page);
   }
   impl_->AskDate(std::move(question), std::move(onDate), std::move(onOther));
+}
+
+void MainWindow::AskPassword(UiQuestion question, std::function<void(const std::wstring&)> onPassword) {
+  if (!IsVisible()) {
+    Show(impl_->page);
+  }
+  impl_->AskPassword(std::move(question), std::move(onPassword));
 }
 
 void MainWindow::SetLogs(const std::vector<std::wstring>& lines) { impl_->AddLogs(lines, true); }

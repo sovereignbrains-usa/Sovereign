@@ -13,6 +13,9 @@ add_test(NAME ui-edit-in-place COMMAND ui-snapshot --edit-test)
 # A question over the real window (MainWindow::Ask) answered by keys and
 # clicks, the page under it taking none (a desktop, as above).
 add_test(NAME ui-ask COMMAND ui-snapshot --ask-test)
+# The settings file's password typed into the question over the real window: a short one, two that differ, then one
+# taken; Esc hands over none (a desktop, as above).
+add_test(NAME ui-password COMMAND ui-snapshot --password-test)
 # Every page's layout as text: no clickable items overlapping, nothing past
 # the window's edge, at the default width and the narrowest.
 add_test(NAME ui-layout COMMAND ui-snapshot --layout-test "${CMAKE_CURRENT_BINARY_DIR}/layout")

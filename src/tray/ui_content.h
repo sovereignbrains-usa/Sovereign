@@ -374,6 +374,17 @@ struct UiCalendar {
   int todayDay = 0;
 };
 
+// A password typed on a question's card (MainWindow::AskPassword): one field,
+// or two of them for a password being made. What's typed is never here - only
+// what the card says about it.
+struct UiSecret {
+  bool repeat = false;    // twice: the second has to be the same
+  std::size_t least = 1;  // characters; shorter isn't taken
+  std::wstring hint{};    // under the fields
+  std::wstring error{};   // in the hint's place, red, until something is typed
+  int focused = -1;       // the field with the caret, for its ring
+};
+
 // A question the window asks over itself (MainWindow::Ask) - its own dark
 // card in place of the system's light MessageBox. no empty: a note with one
 // button (yes).
@@ -388,6 +399,7 @@ struct UiQuestion {
   // A date to pick on the card (MainWindow::AskDate): a month's grid under the
   // title, the day chosen in it; yes takes it, in this field's own place.
   std::optional<UiCalendar> calendar{};
+  std::optional<UiSecret> secret{};
   std::wstring glyph{};  // a Segoe Fluent Icons character, in a circle before the title; empty: a "!"
 };
 
@@ -612,6 +624,8 @@ enum class UiCommand : std::uint8_t {
   Toggle,
   PasteSubscription,
   ImportFile,        // a config, keys or a QR code's picture from a file
+  SaveAllSettings,     // all of Sovereign's settings into one file, under a password (settings_file.h)
+  RestoreAllSettings,  // ...and back from one
   ScanScreen,        // QR codes on the screen
   AddMenu,           // anchor: the three ways to add one - the clipboard, a QR code on the screen, a file
   AddOwnServer,      // a server of the user's own: its address typed over the key

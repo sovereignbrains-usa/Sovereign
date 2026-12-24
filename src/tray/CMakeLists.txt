@@ -116,9 +116,11 @@ target_link_libraries(sovereign_tray_capture PUBLIC sovereign_tray_lib sovereign
 add_library(sovereign_tray_settings STATIC
   settings.cpp
   settings.h
+  settings_file.cpp
+  settings_file.h
 )
 target_include_directories(sovereign_tray_settings PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(sovereign_tray_settings PUBLIC sovereign_tray_lib sovereign_common crypt32)
+target_link_libraries(sovereign_tray_settings PUBLIC sovereign_tray_lib sovereign_common crypt32 bcrypt)
 
 # The tray's requests over the network: subscriptions, downloads, the checks;
 # the devices of the local network (lan.h) - linked by the tray and by

@@ -228,6 +228,23 @@ std::vector<std::string> CodesIn(const std::wstring& png) {
        .stride = static_cast<int>(width * 4)});
 }
 
+// The settings' file (main.cpp SaveAllSettings, AskFilePassword): its password made up, and asked for after a wrong one.
+UiQuestion MadeUpPassword() {
+  return {.title = L"Придумай пароль для файла",
+          .text = L"В нём ключи ко всем серверам, поэтому он зашифрован. Забудешь пароль — файл не открыть, "
+                  L"восстановить его нельзя.",
+          .yes = L"Сохранить",
+          .secret = sovereign::tray::UiSecret{.repeat = true, .least = 8},
+          .glyph = L"\xE72E"};
+}
+
+UiQuestion AskedPassword() {
+  return {.title = L"Пароль от файла",
+          .text = L"Тот, что придуман при сохранении. Сначала покажу, что внутри, — пока ничего не изменится.",
+          .yes = L"Открыть",
+          .secret = sovereign::tray::UiSecret{.error = L"Не подошёл. Или файл повреждён"},
+          .glyph = L"\xE72E"};
+}
 UiContent SampleContent() {
   UiContent c;
   c.display = sovereign::tray::Display::On;
@@ -1684,6 +1701,33 @@ int Snapshots(const std::wstring& dir) {
                                 .glyph = L"\xE787"};
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Profile, logs, 360, 440, 96,
                                               dir + L"\\question-date.png");
+    // The password of the settings' file: made up, twice; asked for, the last one wrong.
+    asked.question = MadeUpPassword();
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 400, 620, 96,
+                                              dir + L"\\question-password-new.png");
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 360, 440, 96,
+                                              dir + L"\\question-password-narrow.png");
+    asked.question = AskedPassword();
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 400, 620, 96,
+                                              dir + L"\\question-password-wrong.png");
+    asked.question = UiQuestion{.title = L"Восстановить настройки?",
+                                .text = L"Файл от 24.12.2026. Внутри: 3 конфигурации, 12 правил, 8 приложений, 2 сервиса. "
+                                        L"Замена сделает всё как в файле, а твои нынешние конфиги уйдут в папку history. "
+                                        L"Добавление ничего твоего не тронет, только принесёт чего нет.",
+                                .yes = L"Заменить всё",
+                                .other = L"Добавить к моим",
+                                .glyph = L"\xE777"};
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 400, 620, 96,
+                                              dir + L"\\question-restore.png");
+    asked.question = UiQuestion{.title = L"Переезд или второй ПК?",
+                                .text = L"По номеру устройства подписки считают лимит, а WARP узнаёт свой аккаунт. При "
+                                        L"переезде они остаются прежними, и лишнее место в лимите не займётся. Если тот "
+                                        L"ПК продолжит работать, этому нужны новые: с одинаковыми они мешали бы друг другу.",
+                                .yes = L"Переезд",
+                                .other = L"Второй ПК",
+                                .glyph = L"\xE977"};
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 400, 620, 96,
+                                              dir + L"\\question-which-pc.png");
     asked.question.reset();
     asked.sharedRelay = true;
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Subscription, logs, 400, 620, 96,
@@ -3061,6 +3105,125 @@ int DropTest(HINSTANCE instance, const wchar_t* shots) {
   return failures == 0 ? 0 : 1;
 }
 
+// --password-test: the settings file's password over the real window
+// (MainWindow::AskPassword), typed into its boxes as a user would. A short
+// one, a slip in the second and an empty one keep the card; Enter goes from
+// the first box to the second and then answers; Esc, "Отмена" and hiding the
+// window drop it, the boxes and what was typed with them. Needs a desktop.
+int PasswordTest(HINSTANCE instance) {
+  if (!OnDesktop("password")) {
+    return 0;
+  }
+  sovereign::tray::MainWindow window(instance, [](sovereign::tray::UiCommand, const sovereign::tray::UiArgs&) {});
+  window.Update(SampleContent());
+  window.Show(UiPage::Settings);
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("password: no window of this test's own\n", stderr);
+    return 1;
+  }
+  Pump();
+  int failures = 0;
+  const auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "password: %s\n", what);
+      ++failures;
+    }
+  };
+  // The card's boxes, those with the password's style, in the order they stand.
+  const auto boxes = [&] {
+    std::vector<HWND> found;
+    for (HWND box = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr); box != nullptr;
+         box = FindWindowExW(hwnd, box, L"EDIT", nullptr)) {
+      if ((GetWindowLongPtrW(box, GWL_STYLE) & ES_PASSWORD) != 0) {
+        found.push_back(box);
+      }
+    }
+    std::sort(found.begin(), found.end(), [](HWND a, HWND b) {
+      RECT ra{};
+      RECT rb{};
+      GetWindowRect(a, &ra);
+      GetWindowRect(b, &rb);
+      return ra.top < rb.top;
+    });
+    return found;
+  };
+  const auto type = [&](HWND box, const wchar_t* text) {
+    SendMessageW(box, EM_SETSEL, 0, -1);
+    SendMessageW(box, WM_CLEAR, 0, 0);
+    for (const wchar_t* c = text; *c != L'\0'; ++c) {
+      SendMessageW(box, WM_CHAR, static_cast<WPARAM>(*c), 1);
+    }
+    Pump();
+  };
+  const auto key = [&](HWND box, WPARAM vk) {
+    SendMessageW(box, WM_KEYDOWN, vk, 0);
+    Pump();
+  };
+  std::vector<std::wstring> answers;
+  const auto ask = [&](const UiQuestion& question) {
+    window.AskPassword(question, [&](const std::wstring& typed) { answers.push_back(typed); });
+    // The card comes in first; the boxes are over it once it stands.
+    for (int i = 0; i < 40 && (boxes().empty() || !IsWindowVisible(boxes().front())); ++i) {
+      Sleep(20);
+      Pump();
+    }
+    return boxes();
+  };
+
+  std::vector<HWND> two = ask(MadeUpPassword());
+  check(two.size() == 2 && IsWindowVisible(two[0]) && IsWindowVisible(two[1]), "a new password hasn't its two boxes");
+  if (two.size() == 2) {
+    check(GetFocus() == two[0], "the first box isn't typed into at once");
+    key(two[0], VK_RETURN);
+    check(boxes().size() == 2 && answers.empty(), "an empty password was taken");
+    type(two[0], L"short");
+    type(two[1], L"short");
+    key(two[1], VK_RETURN);
+    check(boxes().size() == 2 && answers.empty(), "a short password was taken");
+    type(two[0], L"длинный пароль");
+    type(two[1], L"длинный пороль");
+    key(two[1], VK_RETURN);
+    check(boxes().size() == 2 && answers.empty(), "a slip in the second box was taken");
+    check(GetFocus() == two[1], "the slip isn't there to correct");
+    type(two[1], L"");
+    SetFocus(two[0]);
+    key(two[0], VK_RETURN);
+    check(answers.empty() && GetFocus() == two[1], "Enter in the first box didn't go to the second");
+    key(two[1], VK_TAB);
+    check(GetFocus() != two[1], "Tab stayed in the box");
+    type(two[1], L"длинный пароль");
+    key(two[1], VK_RETURN);
+    check(answers.size() == 1 && answers[0] == L"длинный пароль", "the password didn't come as typed");
+    check(boxes().empty(), "the boxes stayed after the answer");
+  }
+  answers.clear();
+
+  std::vector<HWND> one = ask(AskedPassword());
+  check(one.size() == 1, "asked for a password: not one box");
+  if (one.size() == 1) {
+    type(one[0], L"x");  // no least length here: an old file's is what it is
+    key(one[0], VK_ESCAPE);
+    check(answers.empty() && boxes().empty(), "Esc took the password or left its box");
+  }
+  one = ask(AskedPassword());
+  if (one.size() == 1) {
+    type(one[0], L"x");
+    window.Hide();
+    Pump();
+    window.Show(UiPage::Settings);
+    Pump();
+    check(answers.empty() && boxes().empty(), "hiding the window took the password or left its box");
+  }
+  one = ask(AskedPassword());
+  check(one.size() == 1 && GetWindowTextLengthW(one[0]) == 0, "a password asked for again isn't an empty box");
+  window.Ask(UiQuestion{.title = L"Другой вопрос", .yes = L"Да"}, [] {});
+  Pump();
+  check(boxes().empty(), "another question left the password's box");
+  window.Hide();
+  return failures == 0 ? 0 : 1;
+}
+
 // --ask-test: a question over the real window (MainWindow::Ask), answered as
 // a user would. The page under it takes no click; Esc and "Отмена" drop it,
 // Enter and its yes button answer it, Tab stays on its buttons; hiding the
@@ -3196,7 +3359,7 @@ int LayoutTest(const std::wstring& dir) {
   UiContent content = SampleContent();
   content.checks = SampleChecks();
   // The variants live on the heap: fifteen UiContents on the stack pass /analyze's 16 KB (C6262).
-  std::vector<UiContent> variants(37, content);
+  std::vector<UiContent> variants(39, content);
   UiContent& routed = variants[0];
   // WARP on, with a site of its own: its card lists it, "Свои правила" doesn't.
   routed.routing.rules = {{L"qwen.ai, qwenlm.ai, alicdn.com, aliyun.com", L"напрямую"},
@@ -3363,12 +3526,16 @@ int LayoutTest(const std::wstring& dir) {
   FoldedPick(foldedAuto, true);
   UiContent& foldedWay = variants[36];
   FoldedPick(foldedWay, false);
+  UiContent& newPassword = variants[37];
+  newPassword.question = MadeUpPassword();
+  UiContent& wrongPassword = variants[38];
+  wrongPassword.question = AskedPassword();
   struct Page {
     UiPage page;
     const wchar_t* name;
     const UiContent* content;
   };
-  const std::array<Page, 48> pages = {{{UiPage::Overview, L"overview", &content},
+  const std::array<Page, 50> pages = {{{UiPage::Overview, L"overview", &content},
                                       {UiPage::Share, L"share", &shared},
                                       {UiPage::Share, L"share-reading", &shareReading},
                                       {UiPage::Share, L"share-failed", &shareFailed},
@@ -3383,6 +3550,8 @@ int LayoutTest(const std::wstring& dir) {
                                       {UiPage::Settings, L"routing-off", &routedOff},
                                       {UiPage::Overview, L"question", &asked},
                                       {UiPage::Profile, L"question-date", &dated},
+                                      {UiPage::Settings, L"question-password-new", &newPassword},
+                                      {UiPage::Settings, L"question-password-wrong", &wrongPassword},
                                       {UiPage::Subscription, L"relay-shared", &relayShared},
                                       {UiPage::Settings, L"settings-install", &installing},
                                       {UiPage::Settings, L"settings-idle", &idle},
@@ -3516,6 +3685,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
     const std::wstring arg = argc > 1 ? argv[1] : L"ui-snapshots";
     result = arg == L"--window"      ? Window(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : L"")
              : arg == L"--edit-test" ? EditTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
+             : arg == L"--password-test" ? PasswordTest(GetModuleHandleW(nullptr))
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))

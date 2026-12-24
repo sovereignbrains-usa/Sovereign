@@ -79,6 +79,12 @@ class MainWindow {
   // Enter, calls onDate with the day chosen; onOther is the other button's.
   void AskDate(UiQuestion question, std::function<void(const UiCalendar&)> onDate, std::function<void()> onOther = {});
 
+  // The same with a password's field, or two (question.secret): yes, or
+  // Enter, calls onPassword with what's typed once it's long enough and, of
+  // two, the same in both - till then the card stays and says what's wrong.
+  // The window's own copies are wiped; what onPassword keeps is its own to wipe.
+  void AskPassword(UiQuestion question, std::function<void(const std::wstring&)> onPassword);
+
   // The log page's lines: all of them, or new ones at the bottom.
   void SetLogs(const std::vector<std::wstring>& lines);
   void AppendLogs(const std::vector<std::wstring>& lines);

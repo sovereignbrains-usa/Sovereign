@@ -44,6 +44,8 @@ std::optional<std::string> ReadText(const std::filesystem::path& path) {
 
 void WriteTextAtomically(const std::filesystem::path& path, const std::string& text) {
   const std::filesystem::path temp = path.wstring() + L".tmp";
+  // Not left behind by a failure: nothing would seal what's in it (SealLeftovers looks at the files themselves).
+  auto drop = wil::scope_exit([&] { DeleteFileW(temp.c_str()); });
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     THROW_HR_IF(E_FAIL, !out);
@@ -52,6 +54,7 @@ void WriteTextAtomically(const std::filesystem::path& path, const std::string& t
     THROW_HR_IF(E_FAIL, !out);
   }
   THROW_IF_WIN32_BOOL_FALSE(MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING));
+  drop.release();
 }
 
 // Sealing (settings.h). A file: the header, base64 of the service's blob, a
@@ -415,61 +418,9 @@ std::string UnprotectSecret(std::string_view stored) {
   return {reinterpret_cast<const char*>(out.pbData), out.cbData};
 }
 
-}  // namespace
-
-TraySettings LoadSettings() {
-  TraySettings settings;
-  const auto text = ReadText(DataDir() / L"tray.json");
-  const auto json = text ? nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
-  if (!json.is_object()) {
-    AdoptRootConfig(settings, nlohmann::json());
-    return settings;
-  }
-  // Field by field: one wrong type doesn't cost the others.
-  if (const auto v = json.find("wantOn"); v != json.end() && v->is_boolean()) {
-    settings.wantOn = v->get<bool>();
-  }
-  // 0.4.3 had one configuration in use ("activeProfile") and the server
-  // pick in it; now all that are on run together, and the pick is one.
-  std::string legacyActive;
-  if (const auto v = json.find("activeProfile"); v != json.end() && v->is_string()) {
-    legacyActive = v->get<std::string>();
-  }
-  const auto profiles = json.find("profiles");
-  if (profiles != json.end()) {
-    settings.profiles = ProfilesFromJson(*profiles, legacyActive);
-  }
-  // A subscription's address is its servers to anyone who has it: sealed.
-  bool away = false;  // the service didn't answer for one: the rest aren't asked either
-  for (Profile& profile : settings.profiles) {
-    if (!profile.url.starts_with(kSealedField)) {
-      if (!profile.url.empty()) {
-        MarkPlain();  // from before sealing: the next save seals it
-      }
-      continue;
-    }
-    std::string stored = std::exchange(profile.url, {});
-    std::expected<std::string, SealError> opened = std::unexpected(SealError::Unavailable);
-    if (!away) {
-      opened = OpenField(stored);
-    }
-    if (opened) {
-      profile.url = std::move(*opened);
-    } else if (opened.error() == SealError::Unavailable) {
-      away = true;
-      settings.locked.emplace_back(LockedUrlKey(profile.id), std::move(stored));
-    }
-  }
-  if (const auto v = json.find("protocol"); v != json.end() && v->is_string()) {
-    settings.protocol = v->get<std::string>();
-  } else if (profiles != json.end() && profiles->is_array()) {
-    for (const auto& entry : *profiles) {
-      if (entry.is_object() && entry.value("id", nlohmann::json()) == legacyActive && entry.contains("protocol") &&
-          entry["protocol"].is_string()) {
-        settings.protocol = entry["protocol"].get<std::string>();
-      }
-    }
-  }
+// tray.json's fields that are neither a configuration nor a secret. Field by
+// field: one wrong type doesn't cost the others.
+void ReadSimpleFields(TraySettings& settings, const nlohmann::json& json) {
   if (const auto v = json.find("appsMode"); v != json.end() && v->is_string()) {
     settings.appsMode = ParseAppsMode(v->get<std::string>());
   }
@@ -559,6 +510,64 @@ TraySettings LoadSettings() {
   if (const auto v = json.find("sharedRelay"); v != json.end() && v->is_boolean()) {
     settings.sharedRelay = v->get<bool>();
   }
+}
+
+}  // namespace
+
+TraySettings LoadSettings() {
+  TraySettings settings;
+  const auto text = ReadText(DataDir() / L"tray.json");
+  const auto json = text ? nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
+  if (!json.is_object()) {
+    AdoptRootConfig(settings, nlohmann::json());
+    return settings;
+  }
+  // Field by field: one wrong type doesn't cost the others.
+  if (const auto v = json.find("wantOn"); v != json.end() && v->is_boolean()) {
+    settings.wantOn = v->get<bool>();
+  }
+  // 0.4.3 had one configuration in use ("activeProfile") and the server
+  // pick in it; now all that are on run together, and the pick is one.
+  std::string legacyActive;
+  if (const auto v = json.find("activeProfile"); v != json.end() && v->is_string()) {
+    legacyActive = v->get<std::string>();
+  }
+  const auto profiles = json.find("profiles");
+  if (profiles != json.end()) {
+    settings.profiles = ProfilesFromJson(*profiles, legacyActive);
+  }
+  // A subscription's address is its servers to anyone who has it: sealed.
+  bool away = false;  // the service didn't answer for one: the rest aren't asked either
+  for (Profile& profile : settings.profiles) {
+    if (!profile.url.starts_with(kSealedField)) {
+      if (!profile.url.empty()) {
+        MarkPlain();  // from before sealing: the next save seals it
+      }
+      continue;
+    }
+    std::string stored = std::exchange(profile.url, {});
+    std::expected<std::string, SealError> opened = std::unexpected(SealError::Unavailable);
+    if (!away) {
+      opened = OpenField(stored);
+    }
+    if (opened) {
+      profile.url = std::move(*opened);
+    } else if (opened.error() == SealError::Unavailable) {
+      away = true;
+      settings.locked.emplace_back(LockedUrlKey(profile.id), std::move(stored));
+    }
+  }
+  if (const auto v = json.find("protocol"); v != json.end() && v->is_string()) {
+    settings.protocol = v->get<std::string>();
+  } else if (profiles != json.end() && profiles->is_array()) {
+    for (const auto& entry : *profiles) {
+      if (entry.is_object() && entry.value("id", nlohmann::json()) == legacyActive && entry.contains("protocol") &&
+          entry["protocol"].is_string()) {
+        settings.protocol = entry["protocol"].get<std::string>();
+      }
+    }
+  }
+  ReadSimpleFields(settings, json);
   if (const auto v = json.find("relay"); v != json.end() && v->is_object()) {
     const std::string url = Field<std::string>(*v, "url", {});
     const std::string stored = Field<std::string>(*v, "key", {});
@@ -625,33 +634,12 @@ void MoveAppsToRules(TraySettings& settings) {
   settings.apps.clear();
 }
 
-void SaveSettings(const TraySettings& settings) {
+nlohmann::json SettingsToJson(const TraySettings& settings) {
   nlohmann::json json;
   json["wantOn"] = settings.wantOn;
   json["profiles"] = ProfilesToJson(settings.profiles);
-  for (auto& entry : json["profiles"]) {
-    const std::string url = Field<std::string>(entry, "url", {});
-    if (url.empty()) {
-      if (const std::string* locked = LockedValue(settings, LockedUrlKey(Field<std::string>(entry, "id", {})))) {
-        entry["url"] = *locked;  // as it was: the service will open it
-      }
-    } else if (auto sealed = SealField(url)) {
-      entry["url"] = std::move(*sealed);
-    } else {
-      MarkPlain();
-    }
-  }
   json["protocol"] = settings.protocol;
   json["routing"] = RoutingToJson(settings.routing);
-  if (settings.routing.warpAccount) {
-    if (auto sealed = SealField(json["routing"]["warpAccount"].dump())) {
-      json["routing"]["warpAccount"] = std::move(*sealed);
-    } else {
-      MarkPlain();
-    }
-  } else if (const std::string* locked = LockedValue(settings, kLockedWarpAccount)) {
-    json["routing"]["warpAccount"] = *locked;  // as it was: the service will open it
-  }
   json["appsMode"] = std::string(AppsModeName(settings.appsMode));
   json["apps"] = settings.apps;
   json["appPaths"] = nlohmann::json::object();
@@ -684,12 +672,70 @@ void SaveSettings(const TraySettings& settings) {
     json["sharedRelay"] = true;
   }
   if (!settings.relayUrl.empty() && !settings.relayKey.empty()) {
+    json["relay"] = {{"url", settings.relayUrl}, {"key", settings.relayKey}};
+  }
+  return json;
+}
+
+TraySettings SettingsFromJson(const nlohmann::json& json) {
+  TraySettings settings;
+  if (!json.is_object()) {
+    return settings;
+  }
+  if (const auto v = json.find("wantOn"); v != json.end() && v->is_boolean()) {
+    settings.wantOn = v->get<bool>();
+  }
+  if (const auto v = json.find("profiles"); v != json.end()) {
+    settings.profiles = ProfilesFromJson(*v, {});
+  }
+  settings.protocol = Field<std::string>(json, "protocol", {});
+  ReadSimpleFields(settings, json);
+  settings.killSwitchTurnedOn = false;  // an update's doing: only a load of this PC's own says it
+  if (const auto v = json.find("relay"); v != json.end() && v->is_object()) {
+    std::string url = Field<std::string>(*v, "url", {});
+    std::string key = Field<std::string>(*v, "key", {});
+    if (IsRelayUrl(url) && IsRelayKey(key)) {
+      settings.relayUrl = std::move(url);
+      settings.relayKey = std::move(key);
+    }
+  }
+  if (const auto v = json.find("routing"); v != json.end()) {
+    settings.routing = RoutingFromJson(*v);
+  }
+  MoveAppsToRules(settings);
+  return settings;
+}
+
+void SaveSettings(const TraySettings& settings) {
+  nlohmann::json json = SettingsToJson(settings);
+  for (auto& entry : json["profiles"]) {
+    const std::string url = Field<std::string>(entry, "url", {});
+    if (url.empty()) {
+      if (const std::string* locked = LockedValue(settings, LockedUrlKey(Field<std::string>(entry, "id", {})))) {
+        entry["url"] = *locked;  // as it was: the service will open it
+      }
+    } else if (auto sealed = SealField(url)) {
+      entry["url"] = std::move(*sealed);
+    } else {
+      MarkPlain();
+    }
+  }
+  if (settings.routing.warpAccount) {
+    if (auto sealed = SealField(json["routing"]["warpAccount"].dump())) {
+      json["routing"]["warpAccount"] = std::move(*sealed);
+    } else {
+      MarkPlain();
+    }
+  } else if (const std::string* locked = LockedValue(settings, kLockedWarpAccount)) {
+    json["routing"]["warpAccount"] = *locked;  // as it was: the service will open it
+  }
+  if (!settings.relayUrl.empty() && !settings.relayKey.empty()) {
     auto key = SealField(settings.relayKey);
     if (!key) {
       key = ProtectSecret(settings.relayKey);  // this user's DPAPI meanwhile
       MarkPlain();
     }
-    json["relay"] = {{"url", settings.relayUrl}, {"key", std::move(*key)}};
+    json["relay"]["key"] = std::move(*key);
   } else if (const std::string* locked = LockedValue(settings, kLockedRelayKey);
              locked != nullptr && !settings.relayUrl.empty()) {
     json["relay"] = {{"url", settings.relayUrl}, {"key", *locked}};

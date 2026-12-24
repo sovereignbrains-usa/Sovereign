@@ -89,6 +89,7 @@
 #include "relay.h"
 #include "sealing.h"
 #include "settings.h"
+#include "settings_file.h"
 #include "share_links.h"
 #include "sha256.h"
 #include "sni_scan.h"
@@ -127,6 +128,8 @@ constexpr WPARAM kAutoCheckExposure = 1;  // kAutoCheckMessage's wParam: the exp
 constexpr UINT kUpdateLaunchedMessage = WM_APP + 5;
 // "Свой сервер": a flow moved on (OwnFlows) - one queued at a time, however many lines the install says.
 constexpr UINT kOwnChangedMessage = WM_APP + 6;
+// "Восстановить из файла": the file is opened, or isn't (SettingsFileSlot).
+constexpr UINT kSettingsFileMessage = WM_APP + 7;
 // While an install runs: its clocks move once a second.
 constexpr UINT_PTR kOwnTimer = 2;
 // While a downloaded update waits for the computer to be quiet: a look a minute.
@@ -396,6 +399,7 @@ struct View {
     std::uint64_t trafficTotal = 0;
     std::int64_t expire = 0;
     std::int64_t paidTill = 0;     // the user's own say (profiles.h)
+    std::string hwid;              // for TellsDevice (settings_file.h); never shown
     std::string ownHost;           // set: a server of the user's own (profiles.h OwnServer), at this host
     std::optional<sovereign::tray::OwnServer> own;  // ...and how to get in; its flow is the UI thread's (OwnFlows)
     std::string configError;       // why the Config page's text didn't get written
@@ -561,6 +565,17 @@ struct AppsChange {
   std::vector<std::pair<std::string, std::string>> paths;
 };
 
+// "Сохранить в файл" and "Восстановить из файла" (settings_file.h).
+struct SettingsExport {
+  std::wstring path;
+  std::string password;  // UTF-8; wiped once the file is sealed
+};
+struct SettingsRestore {
+  sovereign::tray::SettingsFile file;
+  sovereign::tray::RestoreMode mode = sovereign::tray::RestoreMode::Add;
+  bool secondPc = false;
+};
+
 // How often the worker looks among running processes for listed apps whose
 // exe it hasn't seen yet (their icons).
 constexpr std::chrono::seconds kAppPathLookup{30};
@@ -623,6 +638,8 @@ struct Shared {
   std::optional<AppsChange> pendingApps;
   std::optional<std::string> pendingProtocol;  // a selector option; "" = the config's own default
   std::optional<std::pair<std::string, ConfigChoice>> pendingChoice;  // a profile id and what to do
+  std::optional<SettingsExport> pendingExport;
+  std::optional<SettingsRestore> pendingRestore;
   View view;
   HWND window = nullptr;
   // The log window's lines, newest last, and how many were ever added (the
@@ -636,7 +653,7 @@ struct Shared {
            pendingRefresh || pendingRelay ||
            pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingDns || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
            pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
-           pendingChoice;
+           pendingChoice || pendingExport || pendingRestore;
   }
 };
 
@@ -717,6 +734,22 @@ bool AnyInstalling() {
   return std::any_of(Flows().flows.begin(), Flows().flows.end(), [](const auto& entry) {
     return entry.second.stage == sovereign::tray::OwnStage::Installing;
   });
+}
+
+// "Восстановить из файла": what a thread of its own made of the file - the
+// password's key takes half a second to make - for the window to ask about.
+struct SettingsFileAnswer {
+  std::wstring path;
+  // nullopt: it couldn't be read.
+  std::optional<std::expected<sovereign::tray::SettingsFile, sovereign::tray::SettingsFileTrouble>> file;
+};
+struct SettingsFileSlot {
+  std::mutex mutex;
+  std::optional<SettingsFileAnswer> answer;
+};
+SettingsFileSlot& OpenedFile() {
+  static SettingsFileSlot slot;
+  return slot;
 }
 
 // "Поделиться" (UiPage::Share), a configuration's own server's links: read over ssh as the page
@@ -1016,6 +1049,8 @@ class Worker {
       std::optional<std::wstring> protectionAlert;
       bool toggleLanClosed = false;
       std::vector<std::pair<sovereign::tray::LanHost, bool>> lan;
+      std::optional<SettingsExport> saveAll;
+      std::optional<SettingsRestore> restoreAll;
       {
         const std::scoped_lock lock(shared.mutex);
         want = std::exchange(shared.pendingWant, std::nullopt);
@@ -1049,6 +1084,8 @@ class Worker {
         protectionAlert = std::exchange(shared.pendingProtectionAlert, std::nullopt);
         toggleLanClosed = std::exchange(shared.pendingToggleLanClosed, false);
         lan = std::exchange(shared.pendingLan, {});
+        saveAll = std::exchange(shared.pendingExport, std::nullopt);
+        restoreAll = std::exchange(shared.pendingRestore, std::nullopt);
       }
       if (want) {
         settings_.wantOn = *want;
@@ -1056,6 +1093,12 @@ class Worker {
         PublishToggle();  // the window turns now; the service's stop or start may take a moment
         Save();
         Execute(model_, action, EffectiveConfig(), AtBoot());
+      }
+      if (restoreAll) {
+        RestoreSettings(std::move(*restoreAll));
+      }
+      if (saveAll) {
+        ExportSettings(*saveAll);
       }
       if (local) {
         AddLocal(local->text, local->name);
@@ -2547,6 +2590,168 @@ class Worker {
     Save();
   }
 
+  // Every configuration's config.json and subscription.json, opened. Throws
+  // SealedLocked while the service isn't answering.
+  std::vector<sovereign::tray::ProfileFiles> AllFiles() const {
+    std::vector<sovereign::tray::ProfileFiles> files;
+    files.reserve(settings_.profiles.size());
+    for (const Profile& profile : settings_.profiles) {
+      const std::filesystem::path dir = sovereign::tray::ProfileDir(profile.id);
+      files.push_back({.id = profile.id,
+                       .config = sovereign::tray::LoadConfig(dir),
+                       .original = sovereign::tray::LoadOriginal(dir)});
+    }
+    return files;
+  }
+
+  // "Сохранить в файл": all there is, in one file under the user's password (settings_file.h).
+  void ExportSettings(SettingsExport& to) {
+    constexpr const wchar_t* kFailed = L"Sovereign: настройки не сохранены";
+    const auto wipe = wil::scope_exit([&] { SecureZeroMemory(to.password.data(), to.password.size()); });
+    if (!settings_.locked.empty()) {
+      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+      return;
+    }
+    std::wstring unopened;  // a config of the user's own that this Windows won't open: not in the file
+    try {
+      sovereign::tray::SettingsFile file{.version = Narrow(SOVEREIGN_VERSION_W),
+                                         .saved = std::time(nullptr),
+                                         .autostart = sovereign::tray::AutostartEnabled(),
+                                         .settings = settings_,
+                                         .configs = AllFiles()};
+      for (std::size_t i = 0; i < file.configs.size(); ++i) {
+        const Profile& profile = settings_.profiles[i];
+        if (!file.configs[i].config && profile.url.empty()) {
+          unopened += (unopened.empty() ? L"«" : L", «") + Widen(profile.name) + L"»";
+        }
+      }
+      if (!WriteWhole(to.path, sovereign::tray::SealSettingsFile(file, to.password))) {
+        Notify(kFailed, L"Не удалось записать " + to.path + L".", true, UiPage::Settings);
+        return;
+      }
+    } catch (const sovereign::tray::SealedLocked&) {
+      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+      return;
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("saving the settings to a file failed");
+      Notify(kFailed, L"Windows не дала собрать файл. Подробности в журнале.", true, UiPage::Settings);
+      return;
+    }
+    if (!unopened.empty()) {
+      Notify(L"Sovereign: сохранено не всё", L"Настройки в файле, но без конфигов, которые здесь не открываются: " + unopened + L".",
+             true, UiPage::Subscription);
+      return;
+    }
+    Notify(L"Sovereign: настройки сохранены", L"Без пароля файл не открыть, а восстановить пароль нельзя.", false,
+           UiPage::Settings);
+  }
+
+  // The file there whole or not at all: one from before stays if this one fails.
+  static bool WriteWhole(const std::wstring& path, const std::string& bytes) {
+    const std::wstring part = path + L".part";
+    std::ofstream out(std::filesystem::path(part), std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out.fail() && MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+      return true;
+    }
+    LOG_LAST_ERROR_MSG("the settings' file wasn't written");
+    DeleteFileW(part.c_str());
+    return false;
+  }
+
+  // "Восстановить из файла", asked about by the window already. The new
+  // configurations' folders are written first and tray.json over them, so a
+  // failure on the way leaves all as it was; what's replaced goes last, each
+  // config kept in history\ like any removed.
+  void RestoreSettings(SettingsRestore asked) {
+    constexpr const wchar_t* kFailed = L"Sovereign: настройки не восстановлены";
+    if (!settings_.locked.empty()) {
+      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+      return;
+    }
+    if (AnyInstalling()) {
+      Notify(kFailed, L"Идёт установка на сервер. Дождись её и повтори.", true, UiPage::Settings);
+      return;
+    }
+    const bool replace = asked.mode == sovereign::tray::RestoreMode::Replace;
+    const bool autostart = asked.file.autostart;
+    sovereign::tray::RestorePlan plan;
+    try {
+      std::vector<sovereign::tray::ProfileFiles> here;
+      if (!replace) {
+        here = AllFiles();  // to know what's here already
+      }
+      plan = sovereign::tray::PlanRestore(settings_, here, std::move(asked.file), asked.mode, asked.secondPc,
+                                          std::time(nullptr));
+    } catch (const sovereign::tray::SealedLocked&) {
+      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+      return;
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("reading what is here failed");
+      Notify(kFailed, L"Не открывается папка %LOCALAPPDATA%\\Sovereign.", true, UiPage::Settings);
+      return;
+    }
+    try {
+      for (const sovereign::tray::ProfileFiles& files : plan.files) {
+        const std::filesystem::path dir = sovereign::tray::ProfileDir(files.id);
+        if (files.config) {
+          sovereign::tray::SaveConfig(dir, *files.config);
+        }
+        if (files.original) {
+          sovereign::tray::SaveOriginal(dir, *files.original);
+        }
+      }
+      sovereign::tray::SaveSettings(plan.settings);
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("writing the settings from a file failed");
+      for (const sovereign::tray::ProfileFiles& files : plan.files) {
+        DropFolder(files.id);
+      }
+      Save();  // whatever got written, tray.json is what it was
+      Notify(kFailed, L"Не удалось записать их в %LOCALAPPDATA%\\Sovereign. Всё осталось как было.", true,
+             UiPage::Settings);
+      return;
+    }
+    settings_ = std::move(plan.settings);
+    for (const std::string& id : plan.removed) {
+      try {
+        sovereign::tray::ArchiveConfig(sovereign::tray::ProfileDir(id));
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("keeping the replaced configuration failed");
+      }
+      runtime_.erase(id);
+      DropFolder(id);
+    }
+    // As after a change of each of these by hand; the box itself follows its config's hash.
+    rulesDirty_ = true;
+    killSwitchError_.clear();
+    lastKillSwitchTry_.reset();
+    ForgetWarpRefusal();
+    delays_.clear();
+    lastDelays_.clear();
+    autoPick_ = {};
+    if (replace && autostart != sovereign::tray::AutostartEnabled() && !sovereign::tray::SetAutostart(autostart)) {
+      Notify(L"Sovereign: настройки восстановлены", L"Кроме автозапуска: реестр отказал. Его можно включить в настройках.",
+             true, UiPage::Settings);
+      return;
+    }
+    std::wstring said = L"Всё как в файле.";
+    if (!replace) {
+      said = plan.added == 0 ? std::wstring(L"Конфигурации из файла здесь уже были, остальное сведено.")
+                             : std::format(L"Новых конфигураций: {}. Твоё осталось как было.", plan.added);
+    }
+    Notify(L"Sovereign: настройки восстановлены", std::move(said), false, UiPage::Subscription);
+  }
+
+  static void DropFolder(const std::string& id) {
+    try {
+      sovereign::tray::RemoveProfileDir(id);
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("removing the profile's folder failed");  // a leftover folder, nothing more
+    }
+  }
+
   // A configuration out of the list and its folder gone - its config.json
   // kept in the data folder's history\ first, in case it was a mistake.
   void RemoveProfile(const std::string& id) {
@@ -2570,11 +2775,7 @@ class Worker {
   void ForgetProfile(const std::string& id) {
     std::erase_if(settings_.profiles, [&](const Profile& p) { return p.id == id; });
     runtime_.erase(id);
-    try {
-      sovereign::tray::RemoveProfileDir(id);
-    } catch (...) {
-      LOG_CAUGHT_EXCEPTION_MSG("removing the profile's folder failed");  // a leftover folder, nothing more
-    }
+    DropFolder(id);
     Save();
   }
 
@@ -4043,6 +4244,7 @@ class Worker {
                                 .trafficTotal = profile.trafficTotal,
                                 .expire = profile.expire,
                                 .paidTill = profile.paidTill,
+                                .hwid = profile.hwid,
                                 .ownHost = profile.own ? profile.own->host : std::string(),
                                 .own = profile.own,
                                 .configError = state.configError,
@@ -4627,7 +4829,10 @@ bool ImportQrCodes(const std::vector<std::string>& codes, bool quiet) {
   return false;
 }
 
-// A file: a picture's QR codes, or a text (a config, keys, YAML, a link).
+void AskFilePassword(const std::wstring& path, const std::wstring& error = {});  // below
+
+// A file: a picture's QR codes, a text (a config, keys, YAML, a link), or all
+// the settings from "Сохранить в файл".
 bool ImportPath(const std::wstring& path, bool quiet) {
   if (sovereign::tray::IsImageFile(path)) {
     const auto codes = sovereign::tray::ImageFileQrCodes(path);
@@ -4651,6 +4856,15 @@ bool ImportPath(const std::wstring& path, bool quiet) {
       ImportBalloon(L"Не удалось прочитать файл.");
     }
     return false;
+  }
+  const auto trouble = sovereign::tray::LooksLikeSettingsFile(text);
+  if (!trouble) {
+    AskFilePassword(path);
+    return true;
+  }
+  if (*trouble == sovereign::tray::SettingsFileTrouble::Newer) {
+    ImportBalloon(L"Файл сохранён более новым Sovereign. Обнови этот и повтори.");
+    return true;
   }
   return ImportText(text, quiet, Narrow(std::filesystem::path(path).stem().wstring()));
 }
@@ -6984,6 +7198,239 @@ void Ask(HWND owner, sovereign::tray::UiQuestion question, std::function<void()>
   }
 }
 
+// "Сохранить в файл": where to, then the password it's to open with; the
+// worker writes it (ExportSettings).
+void SaveAllSettings(HWND owner) {
+  std::wstring path;
+  try {
+    const auto dialog = wil::CoCreateInstance<IFileSaveDialog>(CLSID_FileSaveDialog);
+    const std::array<COMDLG_FILTERSPEC, 1> filters{{{L"Настройки Sovereign", L"*.sovereign"}}};
+    THROW_IF_FAILED(dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data()));
+    THROW_IF_FAILED(dialog->SetDefaultExtension(L"sovereign"));
+    THROW_IF_FAILED(dialog->SetTitle(L"Сохранить все настройки Sovereign"));
+    const std::wstring name = L"Sovereign " + Widen(sovereign::tray::DateText(std::time(nullptr), UtcOffsetMinutes()));
+    THROW_IF_FAILED(dialog->SetFileName((name + L".sovereign").c_str()));
+    wil::com_ptr<IShellItem> desktop;
+    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&desktop)))) {
+      dialog->SetDefaultFolder(desktop.get());
+    }
+    const HRESULT shown = dialog->Show(owner);
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+      return;
+    }
+    THROW_IF_FAILED(shown);
+    wil::com_ptr<IShellItem> item;
+    THROW_IF_FAILED(dialog->GetResult(&item));
+    wil::unique_cotaskmem_string chosen;
+    THROW_IF_FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen));
+    path = chosen.get();
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("the save dialog failed");
+    return;
+  }
+  if (g_mainWindow == nullptr) {
+    return;
+  }
+  g_mainWindow->AskPassword(
+      {.title = L"Придумай пароль для файла",
+       .text = L"В нём ключи ко всем серверам, поэтому он зашифрован. Забудешь пароль — файл не открыть, "
+               L"восстановить его нельзя.",
+       .yes = L"Сохранить",
+       .secret = sovereign::tray::UiSecret{.repeat = true, .least = sovereign::tray::kMinFilePassword},
+       .glyph = L"\xE72E"},  // Lock
+      [path](const std::wstring& password) {
+        {
+          const std::scoped_lock lock(State().mutex);
+          State().pendingExport = SettingsExport{.path = path, .password = Narrow(password)};
+        }
+        Wake();
+      });
+}
+
+// The file read and opened off the window's thread; the answer in OpenedFile.
+void OpenSettingsFileBehind(const std::wstring& path, std::string password) {
+  std::thread([path = path, password = std::move(password)]() mutable {
+    SettingsFileAnswer answer;
+    try {
+      answer.path = path;
+      std::error_code error;
+      const auto size = std::filesystem::file_size(std::filesystem::path(path), error);
+      std::ifstream in(std::filesystem::path(path), std::ios::binary);
+      if (!error && in && size <= sovereign::tray::kMaxSettingsFile) {
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        bytes.resize(static_cast<std::size_t>(in.gcount()));
+        answer.file = sovereign::tray::OpenSettingsFile(bytes, password);
+      }
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("opening the settings' file failed");
+      answer.file.reset();
+    }
+    SecureZeroMemory(password.data(), password.size());
+    {
+      const std::scoped_lock lock(OpenedFile().mutex);
+      OpenedFile().answer = std::move(answer);
+    }
+    HWND window = nullptr;
+    {
+      const std::scoped_lock lock(State().mutex);
+      window = State().window;
+    }
+    if (window != nullptr) {
+      PostMessageW(window, kSettingsFileMessage, 0, 0);
+    }
+  }).detach();
+}
+
+// The password of a file from "Сохранить в файл"; `error`: what was wrong with the last one.
+void AskFilePassword(const std::wstring& path, const std::wstring& error) {
+  if (g_mainWindow == nullptr) {
+    return;
+  }
+  g_mainWindow->AskPassword(
+      {.title = L"Пароль от файла",
+       .text = L"Тот, что придуман при сохранении. Сначала покажу, что внутри, — пока ничего не изменится.",
+       .yes = L"Открыть",
+       .secret = sovereign::tray::UiSecret{.error = error},
+       .glyph = L"\xE72E"},  // Lock
+      [path = path](const std::wstring& password) { OpenSettingsFileBehind(path, Narrow(password)); });
+}
+
+// "Восстановить из файла": which one.
+void RestoreAllSettings(HWND owner) {
+  std::wstring path;
+  try {
+    const auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
+    const std::array<COMDLG_FILTERSPEC, 2> filters{
+        {{L"Настройки Sovereign", L"*.sovereign"}, {L"Все файлы", L"*.*"}}};
+    THROW_IF_FAILED(dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data()));
+    THROW_IF_FAILED(dialog->SetTitle(L"Файл с настройками Sovereign"));
+    const HRESULT shown = dialog->Show(owner);
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+      return;
+    }
+    THROW_IF_FAILED(shown);
+    wil::com_ptr<IShellItem> item;
+    THROW_IF_FAILED(dialog->GetResult(&item));
+    wil::unique_cotaskmem_string name;
+    THROW_IF_FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name));
+    path = name.get();
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("the file dialog failed");
+    return;
+  }
+  std::ifstream in(std::filesystem::path(path), std::ios::binary);
+  std::string first(64, '\0');
+  in.read(first.data(), static_cast<std::streamsize>(first.size()));
+  first.resize(static_cast<std::size_t>(std::max<std::streamsize>(in.gcount(), 0)));
+  if (first.empty()) {
+    ImportBalloon(L"Не удалось прочитать файл.");
+    return;
+  }
+  const auto trouble = sovereign::tray::LooksLikeSettingsFile(first);
+  if (!trouble) {
+    AskFilePassword(path);
+  } else if (*trouble == sovereign::tray::SettingsFileTrouble::Newer) {
+    ImportBalloon(L"Файл сохранён более новым Sovereign. Обнови этот и повтори.");
+  } else {
+    ImportBalloon(L"Это не файл настроек Sovereign. Конфиг или ключи добавляются на странице «Подписки».");
+  }
+}
+
+// How it's to be restored is settled but for whose device it is: asked only
+// when that says something (TellsDevice).
+void AskWhichPc(HWND owner, sovereign::tray::SettingsFile file, sovereign::tray::RestoreMode mode) {
+  using sovereign::tray::RestoreMode;
+  TraySettings here;
+  {
+    const View view = CurrentView();
+    here.routing = view.routing;
+    for (const View::ProfileView& profile : view.profiles) {
+      Profile& p = here.profiles.emplace_back();
+      p.id = profile.id;
+      p.hwid = profile.hwid;
+    }
+  }
+  if (mode == RestoreMode::Add && here.routing.warpAccount) {
+    file.settings.routing.warpAccount.reset();  // the one here stays whatever the answer
+  }
+  const bool ask = sovereign::tray::TellsDevice(file, here);
+  // Shared: std::function copies what it holds, and both answers have it.
+  const auto held = std::make_shared<sovereign::tray::SettingsFile>(std::move(file));
+  const auto go = [held, mode](bool secondPc) {
+    {
+      const std::scoped_lock lock(State().mutex);
+      State().pendingRestore = SettingsRestore{.file = std::move(*held), .mode = mode, .secondPc = secondPc};
+    }
+    Wake();
+  };
+  if (!ask) {
+    go(false);
+    return;
+  }
+  Ask(owner,
+      {.title = L"Переезд или второй ПК?",
+       .text = L"По номеру устройства подписки считают лимит, а WARP узнаёт свой аккаунт. При переезде они остаются "
+               L"прежними, и лишнее место в лимите не займётся. Если тот ПК продолжит работать, этому нужны новые: "
+               L"с одинаковыми они мешали бы друг другу.",
+       .yes = L"Переезд",
+       .other = L"Второй ПК",
+       .glyph = L"\xE977"},  // PC1
+      [go] { go(false); }, [go] { go(true); });
+}
+
+// The file is open, or isn't: what's in it, and what to do with it.
+void OnSettingsFile(HWND owner) {
+  using sovereign::tray::RestoreMode;
+  using sovereign::tray::SettingsFileTrouble;
+  std::optional<SettingsFileAnswer> answer;
+  {
+    const std::scoped_lock lock(OpenedFile().mutex);
+    answer = std::exchange(OpenedFile().answer, std::nullopt);
+  }
+  if (!answer) {
+    return;
+  }
+  if (!answer->file) {
+    ImportBalloon(L"Не удалось прочитать файл.");
+    return;
+  }
+  auto& opened = *answer->file;
+  if (!opened) {
+    switch (opened.error()) {
+      case SettingsFileTrouble::Password:
+        AskFilePassword(answer->path, L"Не подошёл. Или файл повреждён");
+        break;
+      case SettingsFileTrouble::Newer:
+        ImportBalloon(L"Файл сохранён более новым Sovereign. Обнови этот и повтори.");
+        break;
+      default:
+        ImportBalloon(L"Пароль подошёл, но внутри не настройки: файл повреждён.");
+        break;
+    }
+    return;
+  }
+  const std::string inside = sovereign::tray::WhatsInside(*opened);
+  std::wstring text = L"Файл от " + Widen(sovereign::tray::DateText(opened->saved, UtcOffsetMinutes())) + L". Внутри: " +
+                      (inside.empty() ? std::wstring(L"настройки, без конфигураций и правил") : Widen(inside)) + L".";
+  const auto held = std::make_shared<sovereign::tray::SettingsFile>(std::move(*opened));
+  const auto take = [owner, held](RestoreMode mode) { AskWhichPc(owner, std::move(*held), mode); };
+  if (CurrentView().profiles.empty()) {  // nothing here to keep
+    Ask(owner, {.title = L"Восстановить настройки?", .text = std::move(text), .yes = L"Восстановить", .glyph = L"\xE777"},
+        [take] { take(RestoreMode::Replace); });
+    return;
+  }
+  text += L" Замена сделает всё как в файле, а твои нынешние конфиги уйдут в папку history. Добавление ничего твоего не "
+          L"тронет, только принесёт чего нет.";
+  Ask(owner,
+      {.title = L"Восстановить настройки?",
+       .text = std::move(text),
+       .yes = L"Заменить всё",
+       .other = L"Добавить к моим",
+       .glyph = L"\xE777"},  // UpdateRestore
+      [take] { take(RestoreMode::Replace); }, [take] { take(RestoreMode::Add); });
+}
+
 // The log lines added since the main window's log was last updated. The
 // window keeps them whether it's shown or not, so opening it is instant.
 void UpdateLogs() {
@@ -9010,6 +9457,12 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::ImportFile:
       ImportFile(owner);
       break;
+    case UiCommand::SaveAllSettings:
+      SaveAllSettings(owner);
+      break;
+    case UiCommand::RestoreAllSettings:
+      RestoreAllSettings(owner);
+      break;
     case UiCommand::ScanScreen:
       ScanScreen();
       break;
@@ -9723,6 +10176,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       } else {
         KillTimer(window, kOwnTimer);
       }
+      return 0;
+    case kSettingsFileMessage:
+      OnSettingsFile(window);
       return 0;
     case WM_TIMER:
       if (wParam == kUpdateTimer) {

@@ -179,7 +179,7 @@ bool UnlockSettings(TraySettings& settings);
 const std::string* AppPath(const TraySettings& settings, const std::string& app);
 void SetAppPath(TraySettings& settings, const std::string& app, std::string path);
 // The programs typed in another case than their exe's ("telegram.exe") spelled as it is ("Telegram.exe"):
-// the core compares names letter by letter, and such a rule never worked. True: something changed.
+// one program, one name (before sing-box 1.14.11 such a rule never worked). True: something changed.
 bool SpellPrograms(TraySettings& settings);
 
 // The apps sent around the proxy (AppsMode::Exclude) as routing rules, one a

@@ -3825,7 +3825,7 @@ class Worker {
 
   // Listed apps whose exe hasn't been seen: looked for among the running
   // processes now and then, so their icons show once they've run - and their
-  // names are the exe's own, letter by letter, as the core compares them.
+  // names are the exe's own, letter by letter, as Windows shows them.
   void FindAppPaths() {
     const auto now = TrayModel::Clock::now();
     if (lastPathLookup_ && now - *lastPathLookup_ < kAppPathLookup) {

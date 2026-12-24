@@ -567,6 +567,7 @@ struct UiContent {
   int sharePick = 0;                    // UiPage::Share: the link its QR code is of (the window's own)
   bool shareShown = false;              // ...and the code shown, not under its cover (the window's own)
   bool addOpen = false;                 // the configurations' add keys rolled out of the "+" (the window's own)
+  bool smartOpen = false;               // the scheme's chip of UiRouting::smartVpn unfolded, each on its own (the window's)
   // The names the box's connections went to in the last minutes, newest first (kBucketDirect,
   // kBucketProxy, kBucketWarp): off the box's tracker, one per name and way.
   std::vector<UiSeen> routeSeen;
@@ -659,6 +660,8 @@ enum class UiCommand : std::uint8_t {
   ChipMenu,           // index: into the board; anchor: where it goes instead, or away
   ChipTo,             // index: into the board; text: the chip's; sub: the bucket it's dragged to
   DropProgram,        // index: the bucket; text: an exe's full path, brought from Explorer
+  SmartMenu,          // index: into UiRouting::smartVpn; anchor: a way of its own for what the client sends itself
+  SmartTo,            // index: into UiRouting::smartVpn; text: its name; sub: the bucket it's dragged to
   ChipRuleText,       // index: into the board (a rule's chip); text: its sites and programs typed anew
   ChipRuleName,       // index: into the board (a rule's chip); text: its name typed (empty: none)
   // The checks':

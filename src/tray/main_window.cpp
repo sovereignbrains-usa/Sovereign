@@ -97,6 +97,7 @@ constexpr float kWellRound = 6;  // a search well's corners (Kind::Find), and it
 constexpr float kWheelStep = 64;
 constexpr float kAppIcon = 20;     // a program's icon in the per-app list
 constexpr float kTag = 32;         // a thing on the routing scheme, and its "+"
+constexpr float kFoldKey = 32;     // ...after the words of one that unfolds: 8, its chevron's 16, 8
 constexpr float kBarePlus = 28;    // the "+" on the name's own line, where the way has nothing: the line's height
 constexpr float kTypeRoom = 160;   // from a "+" to the scheme's right: less is too little to type an address in
 // The routing scheme (Routing): its lines down a strip at the page's left, the words and things
@@ -402,6 +403,7 @@ enum class ItemAction : std::uint8_t {
   ToggleAdd,   // the configurations' "+": the add keys rolled out or put away (the window's own)
   ProfileTab,  // the configurations' tab (index: 0 subscriptions, 1 own servers; the window's own)
   ToggleServer,  // a server's card opened or folded (text2: its key, index: open now; the window's own)
+  ToggleSmart,  // the scheme's chip of what the client sends through the VPN itself: unfolded or not (the window's own)
   Hide,        // our title bar's cross: the window away to the tray
   Hint,
   Answer,      // a question's button (index: 1 yes, 0 no); while one is open, the only ones that take a click
@@ -1233,7 +1235,8 @@ class Drift {
       const Place at = Where(m, now);
       const D2D1_RECT_F by{whole(at.rect.left - m.to.rect.left), whole(at.rect.top - m.to.rect.top),
                            whole(at.rect.right - m.to.rect.right), whole(at.rect.bottom - m.to.rect.bottom)};
-      const bool grows = it.kind == Kind::Card || it.kind == Kind::Route || it.kind == Kind::ModePlate;
+      const bool grows = it.kind == Kind::Card || it.kind == Kind::Route || it.kind == Kind::ModePlate ||
+                         it.action == ItemAction::ToggleSmart;
       it.rect.left += by.left;
       it.rect.top += by.top - lift;
       it.rect.right += grows ? by.right : by.left;
@@ -3113,6 +3116,10 @@ class Painter {
       return Who(Who(Who(kWhoSeed, static_cast<std::uint64_t>(part)), static_cast<std::uint64_t>(way)),
                  swaps ? static_cast<std::uint64_t>(mode) + 1 : std::uint64_t{0});
     };
+    const auto chipWho = [](UiChip::Kind kind, std::wstring_view text, std::wstring_view icon) {
+      return Who(Who(Who(Who(kWhoSeed, static_cast<std::uint64_t>(Part::Chip)), static_cast<std::uint64_t>(kind)), text),
+                 icon);
+    };
 
     // The mode: two keys in a groove, the one on raised, its way's colour under its word, and a line
     // under them of what it means (20.11.2026, his "A": the sentence "Всё идёт [через VPN ▾]" and its
@@ -3357,16 +3364,17 @@ class Painter {
         tag.logo = chip.logo;
         tag.quiet = chip.idle || (id == kBucketWarp && !r.warp);  // (WARP off: they don't go through it)
         tag.rail = id;
-        tag.who = Who(Who(Who(Who(kWhoSeed, static_cast<std::uint64_t>(Part::Chip)), static_cast<std::uint64_t>(chip.kind)),
-                          std::wstring_view(chip.text)),
-                      std::wstring_view(chip.icon));
+        tag.who = chipWho(chip.kind, chip.text, chip.icon);
         tag.loose = true;
         l.items.push_back(std::move(tag));
       }
       // «В обход блокировок»: what the client sends through the VPN by itself, a race can't
       // see shut (routing.h SmartViaVpnServices) - one quiet chip, the first two named, all
-      // of them in its tip. They went there unseen before 0.6.19 (15.11.2026).
-      if (byItself) {
+      // of them in its tip. They went there unseen before 0.6.19 (15.11.2026). Pressed, it unfolds: each
+      // on its own, to be sent another way as any other thing here (24.12.2026, his "делаем"; till then
+      // that took the other way's "+" and its list). One alone needs no fold.
+      const bool folds = byItself && r.smartVpn.size() > 1;
+      if (folds) {
         const std::size_t named = std::min<std::size_t>(2, r.smartVpn.size());
         std::wstring text;
         std::wstring all;
@@ -3379,18 +3387,46 @@ class Painter {
         if (r.smartVpn.size() > named) {
           text += std::format(L" и ещё {}", r.smartVpn.size() - named);
         }
-        const float w = std::min(x1 - left, 32 + std::ceil(TextWidth(text, body_.get())) + 12);
-        Item tag = Make(Kind::Tag, place(w, kTag), text);
-        tag.action = ItemAction::Hint;
-        tag.tip = L"Клиент сам пускает их через VPN: " + all +
-                  L".\n\nНапрямую их не проверить: Telegram и WhatsApp закрыты по адресам, YouTube замедлен, а "
-                  L"TikTok, ИИ и стриминги сами не пускают из России.\n\nЧтобы пустить сервис иначе, добавь его "
-                  L"в другой список через «+».";
+        const std::wstring title = L"Клиент пускает сам";
+        const float shut = std::min(x1 - left, 32 + std::ceil(TextWidth(text, body_.get())) + kFoldKey);
+        const float open = std::min(x1 - left, 12 + std::ceil(TextWidth(title, body_.get())) + kFoldKey);
+        // Its place is found by the wider of the two: pressed again without moving the hand, it folds.
+        D2D1_RECT_F at = place(std::max(shut, open), kTag);
+        at.right = at.left + (c.smartOpen ? open : shut);
+        cx = at.right + 8;
+        Item tag = Make(Kind::Tag, at, c.smartOpen ? title : text);
+        tag.text2 = c.smartOpen ? text : title;  // what it says the other way round: one gives way to the other
+        tag.checked = c.smartOpen;
+        tag.mid = c.smartOpen ? 1.0f : 0.0f;  // (how open it is as it goes, Drift)
+        tag.action = ItemAction::ToggleSmart;
+        tag.tip = (c.smartOpen ? std::wstring(L"Эти сервисы клиент сам пускает через VPN.")
+                               : L"Клиент сам пускает их через VPN: " + all + L".") +
+                  L"\n\nНапрямую их не проверить: Telegram и WhatsApp закрыты по адресам, YouTube замедлен, а "
+                  L"TikTok, ИИ и стриминги сами не пускают из России.\n\n" +
+                  (c.smartOpen ? L"Нажми, чтобы свернуть." : L"Нажми, чтобы увидеть каждый и выбрать ему другой путь.");
         tag.logo = r.smartVpn.front().first;
         tag.who = whose(Part::Own, id);
         tag.quiet = true;
         tag.rail = id;
         l.items.push_back(std::move(tag));
+      }
+      if (byItself && (c.smartOpen || !folds)) {
+        for (std::size_t n = 0; n < r.smartVpn.size(); ++n) {
+          const auto& [service, name] = r.smartVpn[n];
+          const float w = std::min(x1 - left, 32 + std::ceil(TextWidth(name, body_.get())) + 12);
+          Item tag = CommandItem(Kind::Tag, place(w, kTag), name, nullptr, UiCommand::SmartMenu, static_cast<int>(n));
+          tag.tip = std::format(L"{} — через VPN: так решил сам клиент.\nНужно иначе — нажми или перетащи на другой путь.",
+                                name);
+          if (off) {
+            tag.tip += L"\nСейчас VPN выключен: всё идёт напрямую.";
+          }
+          tag.logo = service;
+          tag.quiet = true;
+          tag.rail = id;
+          tag.who = chipWho(UiChip::Kind::Service, name, {});  // the same thing once it has a way of its own
+          tag.loose = true;
+          l.items.push_back(std::move(tag));
+        }
       }
       // The "+": a square after the things; with none, on the name's own line while that has the room.
       // The way everything else goes to has it too (20.11.2026, the routing page's second audit): what's
@@ -9047,6 +9083,29 @@ class Painter {
                                : Rgb(255, 255, 255, hand.Over(0.13f, 0.2f)));
         const float iconY = it.stacked ? r.top + kTag / 2 : (r.top + r.bottom) / 2;
         const float iconLeft = r.left + 8;
+        if (it.action == ItemAction::ToggleSmart) {
+          // What the client sends itself: folded its first one's logo and names, open a title; a chevron at the
+          // right. On its way from one to the other the first half has the old words go, the second the new ones come.
+          const float open = std::clamp(it.mid, 0.0f, 1.0f);
+          const float end = r.right - kFoldKey + 2;  // 2 of slack: see Board
+          k.t->PushAxisAlignedClip({r.left, r.top, end, r.bottom}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+          Canvas half = k;
+          half.fade *= std::abs(1 - 2 * open);
+          const std::wstring& says = (open >= 0.5f) == it.checked ? it.text : it.text2;
+          const bool whole = open <= 0 || open >= 1;  // cut to "…" at rest only
+          if (open < 0.5f) {
+            if (ID2D1Bitmap* icon = Logo(k.t, it.logo); icon != nullptr) {
+              k.t->DrawBitmap(icon, {iconLeft, iconY - 8, iconLeft + 16, iconY + 8}, half.fade);
+            }
+          }
+          const float from = r.left + (open < 0.5f ? 32.0f : 12.0f);
+          const float to = whole ? end : std::max(end, from + std::ceil(TextWidth(says, body_.get())) + 2);
+          half.Text(says, body_.get(), {from, r.top, to, r.bottom}, hand.Over(secondary, primary));
+          k.t->PopAxisAlignedClip();
+          DrawIcon(k, kGlyphChevronDown, {r.right - 24, iconY - 8, r.right - 8, iconY + 8}, hand.Over(secondary, primary),
+                   open);
+          break;
+        }
         if (ID2D1Bitmap* icon = it.logo.empty() ? ProgramIcon(k.t, it.text2) : Logo(k.t, it.logo); icon != nullptr) {
           k.t->DrawBitmap(icon, {iconLeft, iconY - 8, iconLeft + 16, iconY + 8}, k.fade);
         } else {  // a globe of lines: its rim, a meridian, the equator
@@ -9864,7 +9923,13 @@ class Painter {
       return;
     }
     for (const Item& it : l.items) {
-      if (it.kind == Kind::Tag && it.rail == asked.siteWay && SentBy(it.text, asked)) {
+      // (Folded together, what the client sends itself: one of them.)
+      const bool sent = it.action == ItemAction::ToggleSmart
+                            ? !it.checked && std::ranges::any_of(c.routing.smartVpn, [&](const auto& service) {
+                                return SentBy(service.second, asked);
+                              })
+                            : SentBy(it.text, asked);
+      if (it.kind == Kind::Tag && it.rail == asked.siteWay && sent) {
         k.Outline(it.rect, kRadius, FromColorRef(way), 1.5f);
       }
     }
@@ -10736,6 +10801,7 @@ struct MainWindow::Impl {
   int logNoteLine = -1;
   bool selecting = false;      // dragging a selection over the log
   bool addOpen = false;        // the configurations' add keys rolled out (UiContent::addOpen)
+  bool smartOpen = false;      // what the client sends itself, each on its own (UiContent::smartOpen); folded with the card
   int profileTab = 0;          // the configurations' tab (UiContent::profileTab)
   int sharePick = 0;           // the Share page's link its code is of (UiContent::sharePick)
   bool shareShown = false;     // ...and the code out from under its cover; both forgotten leaving the page
@@ -11289,14 +11355,16 @@ struct MainWindow::Impl {
     }
     carry->dropped = true;
     carry->since = std::chrono::steady_clock::now();
+    const Item& chip = layout.items[static_cast<std::size_t>(i)];
+    const UiCommand to = chip.command == UiCommand::SmartMenu ? UiCommand::SmartTo : UiCommand::ChipTo;
     UiArgs args;
     args.owner = hwnd;
-    args.index = layout.items[static_cast<std::size_t>(i)].index;
+    args.index = chip.index;
     args.sub = carry->over;
-    args.text = layout.items[static_cast<std::size_t>(i)].text;
+    args.text = chip.text;
     ReleaseCapture();
     InvalidateRect(hwnd, nullptr, FALSE);
-    onCommand(UiCommand::ChipTo, args);
+    onCommand(to, args);
   }
 
   // The page goes on by itself with the hand at its edges; `frame`: the frame before.
@@ -11925,6 +11993,7 @@ struct MainWindow::Impl {
   // The window's own of what the page shows, into the content it's built from.
   void StampContent() {
     content.addOpen = addOpen;
+    content.smartOpen = smartOpen;
     content.profileTab = profileTab;
     content.sharePick = sharePick;
     content.shareShown = shareShown;
@@ -12485,6 +12554,7 @@ struct MainWindow::Impl {
     } else {
       Slip(to);
     }
+    smartOpen = smartOpen && !still && to == UiStop::None;  // the scheme opened anew: folded (not while it folds away)
     stopLast = to != UiStop::None ? to : stop;
     stop = to;
     StampContent();
@@ -12586,6 +12656,10 @@ struct MainWindow::Impl {
       case ItemAction::ToggleAdd:
         addOpen = !addOpen;
         NoteFolds();
+        Relayout();
+        return;
+      case ItemAction::ToggleSmart:
+        smartOpen = !smartOpen;
         Relayout();
         return;
       case ItemAction::ToggleServer: {

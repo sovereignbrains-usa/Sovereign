@@ -997,6 +997,30 @@ int Snapshots(const std::wstring& dir) {
     routed.routeNowMore = {7, 0, 12, 0};
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1440, 96,
                                               dir + L"\\routing-smart.png");
+    // The quiet chip unfolded: each of what the client sends itself, on its own; one of them in the hand.
+    {
+      UiContent open = routed;
+      open.routeDetailed = false;
+      open.smartOpen = true;
+      open.routing.smartVpn = {{"telegram", L"Telegram"},     {"youtube", L"YouTube"},     {"whatsapp", L"WhatsApp"},
+                               {"tiktok", L"TikTok"},         {"instagram", L"Instagram"}, {"facebook", L"Facebook"},
+                               {"x", L"X"},                   {"discord", L"Discord"},     {"linkedin", L"LinkedIn"},
+                               {"chatgpt", L"ChatGPT"},       {"gemini", L"Gemini"},       {"claude", L"Claude"},
+                               {"grok", L"Grok"},             {"groq", L"Groq"},           {"perplexity", L"Perplexity"},
+                               {"netflix", L"Netflix"},       {"spotify", L"Spotify"},     {"disney", L"Disney+"}};
+      for (const auto& [width, name] :
+           std::initializer_list<std::pair<int, const wchar_t*>>{{350, L"narrow"}, {420, L"usual"}, {760, L"wide"}}) {
+        open.smartOpen = true;
+        sovereign::tray::RenderMainWindowSnapshot(open, UiPage::Settings, logs, width, 1240, 96,
+                                                  dir + L"\\routing-own-" + name + L".png");
+        open.smartOpen = false;
+        sovereign::tray::RenderMainWindowSnapshot(open, UiPage::Settings, logs, width, 1240, 96,
+                                                  dir + L"\\routing-own-folded-" + name + L".png");
+      }
+      open.smartOpen = true;
+      sovereign::tray::RenderMainWindowSnapshot(open, UiPage::Settings, logs, 420, 1240, 96,
+                                                dir + L"\\routing-own-carry.png", L"carry:0:Spotify");
+    }
     // Nothing named on the way the rest goes to: it is the line's end, a name and "всё
     // остальное", no list and no "+" (his: 'нижняя ветка не нужна').
     std::erase_if(routed.routing.board, [](const sovereign::tray::UiChip& chip) { return chip.bucket == 0; });
@@ -2546,11 +2570,16 @@ int DragTest(HINSTANCE instance, const wchar_t* shots) {
   }
   std::vector<sovereign::tray::UiArgs> sent;
   int menus = 0;
+  std::vector<sovereign::tray::UiArgs> smart;  // what the client sends itself, dragged and pressed
+  int smartMenus = 0;
   sovereign::tray::MainWindow window(instance, [&](UiCommand command, const sovereign::tray::UiArgs& args) {
     if (command == UiCommand::ChipTo) {
       sent.push_back(args);
+    } else if (command == UiCommand::SmartTo) {
+      smart.push_back(args);
     }
     menus += command == UiCommand::ChipMenu ? 1 : 0;
+    smartMenus += command == UiCommand::SmartMenu ? 1 : 0;
   });
   UiContent content = SampleContent();
   CalmSettings(content);
@@ -2729,6 +2758,89 @@ int DragTest(HINSTANCE instance, const wchar_t* shots) {
     Pump();
     check(runs != WindowFrame(hwnd), "the traffic doesn't run down the scheme");
   }
+
+  // What the client sends itself: one chip, unfolded by a press; one of them pressed, one dragged; folded where it was.
+  const std::size_t before = sent.size();
+  const int pressed = menus;
+  content.on = shots != nullptr;
+  content.routing.smartVpn = {{"telegram", L"Telegram"}, {"youtube", L"YouTube"}, {"spotify", L"Spotify"}};
+  window.Update(content);
+  Pump();
+  Pump();
+  const auto click = [&](POINT at) {
+    send(WM_MOUSEMOVE, 0, at);
+    send(WM_LBUTTONDOWN, MK_LBUTTON, at);
+    send(WM_LBUTTONUP, 0, at);
+  };
+  const std::optional<RECT> folded = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Telegram, YouTube и ещё 1");
+  if (!folded) {
+    std::fputs("drag: the chip of what the client sends itself isn't there\n", stderr);
+    return 1;
+  }
+  click(centre(*folded));
+  for (int i = 0; i < 4; ++i) {
+    part(45);
+    shot(L"unfolds");
+  }
+  Pump();
+  Pump();
+  shot(L"unfolded");
+  content.smartOpen = true;
+  const std::optional<RECT> title = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Клиент пускает сам");
+  const std::optional<RECT> spotify = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Spotify");
+  const std::optional<RECT> other_way = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"ChatGPT");  // (in sight, WARP's)
+  if (!title || !spotify || !other_way) {
+    std::fputs("drag: unfolded it doesn't show each on its own\n", stderr);
+    return 1;
+  }
+  check(title->left == folded->left && title->top == folded->top, "unfolded its head isn't where it was");
+  click(centre(*spotify));
+  check(smartMenus == 1 && smart.empty(), "a press on one the client sends itself opens no menu");
+  Pump();
+  const POINT hold = centre(*spotify);
+  const POINT there{other_way->right + 60, other_way->top - 16};  // by its name: clear of the edge the page goes on at
+  send(WM_MOUSEMOVE, 0, hold);
+  send(WM_LBUTTONDOWN, MK_LBUTTON, hold);
+  for (int i = 1; i <= 8; ++i) {
+    send(WM_MOUSEMOVE, MK_LBUTTON, {hold.x + (there.x - hold.x) * i / 8, hold.y + (there.y - hold.y) * i / 8});
+    part(24);
+  }
+  shot(L"own-held");
+  send(WM_LBUTTONUP, 0, there);
+  check(smart.size() == 1 && smart[0].index == 2 && smart[0].sub == 3 && smart[0].text == L"Spotify",
+        "one the client sends itself let go over another way isn't sent there");
+  content.routing.smartVpn.erase(content.routing.smartVpn.begin() + 2);
+  content.routing.board.push_back({.kind = UiChip::Kind::Service, .index = 2, .bucket = 3, .text = L"Spotify", .detail = {},
+                                   .icon = {}, .logo = "spotify"});
+  window.Update(content);
+  for (int i = 0; i < 4; ++i) {
+    part(45);
+    shot(L"own-lands");
+  }
+  Pump();
+  Pump();
+  shot(L"own-landed");
+  const std::optional<RECT> head = BoxOf(hwnd, content, UiPage::Settings, L"Tag", L"Клиент пускает сам");
+  if (!head) {
+    std::fputs("drag: its head is gone with one of them\n", stderr);
+    return 1;
+  }
+  const std::vector<std::uint8_t> unfolded = WindowFrame(hwnd);
+  click(centre(*head));
+  for (int i = 0; i < 4; ++i) {
+    part(45);
+    shot(L"folds");
+  }
+  Pump();
+  Pump();
+  shot(L"folded");
+  check(unfolded != WindowFrame(hwnd), "a press on its head doesn't fold it");
+  click(centre(*head));  // the hand where it was
+  send(WM_MOUSEMOVE, 0, centre(*head));
+  Pump();
+  Pump();
+  check(still(unfolded, WindowFrame(hwnd)), "pressed twice on the same spot it isn't as it was");
+  check(sent.size() == before && menus == pressed && smart.size() == 1 && smartMenus == 1, "its fold asked for something");
   std::printf("drag: animations %s, %d failed\n", animations != FALSE ? "on" : "off", failures);
   return failures == 0 ? 0 : 1;
 }

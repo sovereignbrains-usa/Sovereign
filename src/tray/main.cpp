@@ -1632,6 +1632,10 @@ class Worker {
           break;
         }
         r.services.push_back({.id = change.text, .way = way, .country = {}});
+        if (sovereign::tray::IsCountryCode(change.path)) {
+          r.services.back().way = ServiceRoute::Way::Country;
+          r.services.back().country = change.path;
+        }
         break;
       }
       case RoutingChange::What::RemoveService:
@@ -8106,6 +8110,8 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       case UiChip::Kind::Pass: break;
     }
   };
+  static constexpr std::array<const wchar_t*, 4> kWayNames = {L"Напрямую", L"Через VPN", L"Блок",
+                                                              L"Через WARP"};  // by bucket
   POINT cursor{};
   GetCursorPos(&cursor);
   switch (command) {
@@ -8698,6 +8704,64 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
+    case UiCommand::SmartTo: {
+      // What the client sends itself, dragged to a way of the user's own. By its name too: the list may have changed.
+      const std::vector<std::string_view> own = sovereign::tray::SmartViaVpnServices(r);
+      if (args.index < 0 || static_cast<std::size_t>(args.index) >= own.size() || args.sub < 0 || args.sub > 3) {
+        break;
+      }
+      const auto* info = sovereign::tray::FindService(own[static_cast<std::size_t>(args.index)]);
+      if (info != nullptr && Widen(std::string(info->name)) == args.text) {
+        send(What::AddService, false, args.sub, 0, std::string(info->id));
+      }
+      break;
+    }
+    case UiCommand::SmartMenu: {
+      // ...or pressed: what it takes in, the ways in the scheme's order, the countries. It goes through the VPN as
+      // it is: that picked again changes nothing, and there's nothing of the user's to take away.
+      using sovereign::tray::kBucketBlock, sovereign::tray::kBucketDirect, sovereign::tray::kBucketProxy,
+          sovereign::tray::kBucketWarp;
+      const std::vector<std::string_view> own = sovereign::tray::SmartViaVpnServices(r);
+      if (args.index < 0 || static_cast<std::size_t>(args.index) >= own.size()) {
+        break;
+      }
+      const auto* info = sovereign::tray::FindService(own[static_cast<std::size_t>(args.index)]);
+      if (info == nullptr) {
+        break;
+      }
+      const std::string id(info->id);
+      std::vector<std::wstring> items;
+      std::vector<std::size_t> labels;
+      std::wstring appNames;
+      for (const std::string& app : sovereign::tray::ServiceApps(*info)) {
+        appNames += (appNames.empty() ? L"" : L", ") + Widen(app);
+      }
+      if (!appNames.empty()) {
+        labels.push_back(0);
+        items.push_back(L"Сайт и приложение (" + appNames + L")");
+        items.emplace_back();
+      }
+      const std::size_t first = items.size();
+      static constexpr std::array<int, 4> kOrder = {kBucketProxy, kBucketWarp, kBucketBlock, kBucketDirect};
+      for (const int way : kOrder) {
+        items.emplace_back(kWayNames.at(static_cast<std::size_t>(way)));
+      }
+      const std::vector<std::string> countries = KnownExitCountries(view);
+      for (const std::string& country : countries) {
+        items.push_back(L"Через " + Widen(sovereign::tray::CountryNameVia(country)));
+      }
+      const auto picked = PickFromMenu(owner, cursor, items, static_cast<int>(first), {}, labels);
+      if (!picked || *picked <= first) {
+        break;
+      }
+      if (const std::size_t at = *picked - first; at < kOrder.size()) {
+        send(What::AddService, false, kOrder.at(at), 0, id);
+      } else {
+        RequestRoutingChange({.what = What::AddService, .on = false, .value = kBucketProxy, .index = 0, .text = id,
+                              .path = countries.at(at - kOrder.size())});
+      }
+      break;
+    }
     case UiCommand::DropProgram:
       RequestRoutingChange({.what = What::AddRule, .on = false, .value = args.index, .index = 0,
                             .text = Narrow(args.text.substr(args.text.find_last_of(L"\\/") + 1)),
@@ -8716,8 +8780,6 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       const std::array<int, 4> wayOrder =
           r.finalDirect ? std::array<int, 4>{kBucketProxy, kBucketWarp, kBucketBlock, kBucketDirect}
                         : std::array<int, 4>{kBucketDirect, kBucketWarp, kBucketBlock, kBucketProxy};
-      static constexpr std::array<const wchar_t*, 4> kWayNames = {L"Напрямую", L"Через VPN", L"Блок",
-                                                                  L"Через WARP"};  // by bucket
       std::array<const wchar_t*, 4> wayNames{};
       for (std::size_t i = 0; i < wayOrder.size(); ++i) {
         wayNames.at(i) = kWayNames.at(static_cast<std::size_t>(wayOrder.at(i)));
@@ -9037,6 +9099,8 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::ChipMenu:
     case UiCommand::ChipTo:
     case UiCommand::DropProgram:
+    case UiCommand::SmartMenu:
+    case UiCommand::SmartTo:
     case UiCommand::ChipRuleText:
     case UiCommand::ChipRuleName:
       OnRoutingCommand(owner, command, args, view);

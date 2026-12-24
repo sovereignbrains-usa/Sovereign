@@ -12218,6 +12218,7 @@ struct MainWindow::Impl {
       Relayout();
       return;
     }
+    const std::optional<UiCalendar> date = question->calendar;
     std::wstring password;
     const auto wipe = wil::scope_exit([&] { SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t)); });
     if (which == 1 && question->secret && !TakeSecret(password)) {
@@ -12227,7 +12228,6 @@ struct MainWindow::Impl {
     const std::function<void()> yes = std::exchange(onYes, nullptr);
     const std::function<void()> other = std::exchange(onOther, nullptr);
     const std::function<void(const UiCalendar&)> picked = std::exchange(onDate, nullptr);
-    const std::optional<UiCalendar> date = question->calendar;
     question.reset();
     in.focus = in.pressed = -1;
     Relayout();

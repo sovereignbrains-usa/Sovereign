@@ -100,6 +100,7 @@
 #include "update.h"
 #include "updater.h"
 #include "warp.h"
+#include "warp_watch.h"
 #include "x25519.h"
 
 namespace {
@@ -223,7 +224,7 @@ constexpr std::int64_t kDnsTimesMenuSeconds = 60;
 constexpr std::chrono::seconds kSelectRetry{5};
 
 // WARP's tunnel (WatchWarp) is checked this long after a box starts, then
-// this often; a server just switched to after the wait (WireGuard's next
+// this often; a way just switched to after the wait (WireGuard's next
 // handshake goes through it); on the core's log saying it stalls, at once -
 // but not again sooner than the gap. A check with no answer is given up on.
 constexpr std::chrono::seconds kWarpFirstCheck{10};
@@ -335,11 +336,13 @@ struct View {
   std::int64_t dnsAskedAt = 0;
   bool dnsWanted = false;  // one is to start once the box has settled: not asked for over and over
   // WARP's tunnel (WatchWarp): whether its last check got through (none yet:
-  // nullopt), the server it goes through, and whether it goes directly
-  // instead of over the proxy - no server got it through.
+  // nullopt), whether it goes directly - it answers there and through no
+  // server - and whether that's the servers carrying no UDP. Its device not
+  // given (RegisterWarpDue): why.
   std::optional<bool> warpAnswers;
-  std::string warpServer;
   bool warpDirect = false;
+  bool warpNoUdp = false;
+  std::string warpRefusal;
   std::vector<sovereign::tray::SmartSeen> smartLearned;  // what the smart mode decided itself, newest first
   std::vector<sovereign::tray::RecentSite> recentSites;  // the names the box's connections went to lately (Stats::recent)
   bool quicBlocked = true;  // RoutingSettings::quic as it came to with the servers (QuicBlocked)
@@ -1093,6 +1096,7 @@ class Worker {
         Refresh(*refresh, refreshDirect ? RefreshReason::Direct : RefreshReason::Asked);
       }
       RefreshDue();
+      RegisterWarpDue();
       if (choice) {
         Choose(choice->first, choice->second);
       }
@@ -1377,9 +1381,6 @@ class Worker {
     routing.lanClosed = LanClosedNow();
     routing.appsMode = settings_.appsMode;  // their rule in its place among the routing's (routing.h)
     routing.apps = settings_.apps;
-    if (warpDirect_) {
-      routing.warpViaProxy = false;  // no server got it through (WatchWarp)
-    }
     auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing));
     combineError_ = combined.error;
     rulesFrom_ = std::move(rulesFrom);
@@ -1389,8 +1390,11 @@ class Worker {
       // The subscription servers through the proxy, ahead of every rule - a
       // Russian one too, and one the user sends directly: a panel sees the
       // proxy's address, not the user's. (With the box off a fetch goes
-      // directly; nothing to route it through then.)
-      const auto hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
+      // directly; nothing to route it through then.) Where WARP's devices are
+      // registered too: directly Cloudflare may be blocked, and it would see
+      // the user (RegisterWarpDue).
+      auto hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
+      hosts.emplace_back(sovereign::tray::kWarpRegisterHost);
       combinedHosts_ = hosts;
       std::string list;
       for (const std::string& host : hosts) {
@@ -1552,9 +1556,9 @@ class Worker {
     using sovereign::tray::RoutingSettings;
     using sovereign::tray::ServiceRoute;
     RoutingSettings& r = settings_.routing;
-    // Something sent through WARP: WARP on - a device registered first, if there's none.
-    // The device there is, sealed, and the service not answering to open it:
-    // not a second device at Cloudflare for it.
+    // Something sent through WARP: WARP on - its device registered by itself, if there's none
+    // (RegisterWarpDue: now, or once the VPN is up). The device there is, sealed, and the service
+    // not answering to open it: not a second device at Cloudflare for it.
     const auto warpLocked = [&] {
       if (r.warpAccount || !sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
         return false;
@@ -1567,12 +1571,7 @@ class Worker {
         return false;
       }
       if (!r.warpAccount) {
-        auto account = RegisterWarp();
-        if (!account) {
-          Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, sovereign::tray::kRoutesPlace);
-          return false;
-        }
-        r.warpAccount = std::move(*account);
+        ForgetWarpRefusal();  // asked for again: tried at once
       }
       r.warp = true;
       return true;
@@ -1608,17 +1607,10 @@ class Worker {
         if (change.on && warpLocked()) {
           break;
         }
-        if (change.on && !r.warpAccount) {
-          // The first time: a device of its own at Cloudflare.
-          auto account = RegisterWarp();
-          if (!account) {
-            Notify(L"Sovereign: WARP не включился", Widen(account.error()), true, sovereign::tray::kRoutesPlace);
-            break;
-          }
-          r.warpAccount = std::move(*account);
-        }
         r.warp = change.on;
-        warpDirect_ = false;  // turned off and on: over the proxy again, if that's the pick
+        ForgetWarpRefusal();
+        warpWatch_ = {};  // turned off and on: over the VPN again, nothing learned
+        warpToldDirect_ = false;
         break;
       case RoutingChange::What::AddService: {
         const bool known = sovereign::tray::FindService(change.text) != nullptr;
@@ -2068,11 +2060,55 @@ class Worker {
     return hwid;
   }
 
+  void ForgetWarpRefusal() {
+    warpRefusal_.clear();
+    warpRefusals_ = 0;
+    warpRefusalTold_ = false;
+    warpRegisterAt_.reset();
+  }
+
+  // WARP on without a device: one registered, and only through the VPN - the
+  // box runs a config that sends Cloudflare's API there. Directly it's blocked
+  // for many in Russia, and Cloudflare would see the user (24.12.2026; till
+  // then it was asked at the press, whichever way was open, and with the VPN
+  // off the press was for nothing). In vain - again after a while, rarer.
+  void RegisterWarpDue() {
+    sovereign::tray::RoutingSettings& r = settings_.routing;
+    if (!r.warp || r.warpAccount || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
+      return;
+    }
+    if (model_.GetDisplay() != Display::On ||
+        std::find(runningHosts_.begin(), runningHosts_.end(), sovereign::tray::kWarpRegisterHost) == runningHosts_.end()) {
+      warpRegisterAt_.reset();  // once it's back, at once
+      return;
+    }
+    if (warpRegisterAt_ && TrayModel::Clock::now() < *warpRegisterAt_) {
+      return;
+    }
+    auto account = RegisterWarp();
+    if (account) {
+      r.warpAccount = std::move(*account);
+      ForgetWarpRefusal();
+      Save();  // the effective config changes: the model restarts the box
+      return;
+    }
+    const int status = account.error();
+    ++warpRefusals_;
+    warpRefusal_ = sovereign::tray::WarpRefusal(status);
+    warpRegisterAt_ = TrayModel::Clock::now() + std::chrono::minutes(sovereign::tray::WarpRetryMinutes(warpRefusals_));
+    if (!warpRefusalTold_ && (status != 0 || warpRefusals_ > 1)) {  // (no answer once: the VPN has only just come up)
+      warpRefusalTold_ = true;
+      Notify(L"Sovereign: WARP не включился",
+             Widen(warpRefusal_) + L". Sovereign попробует ещё сам, а пока всё, что ждёт WARP, идёт как остальное.", true,
+             sovereign::tray::kRoutesPlace);
+    }
+  }
+
   // A WARP device of the user's own (warp.h): a WireGuard key made here, its
   // public half registered with Cloudflare as the official client does, the
-  // device then switched on. The request goes the way the tray's traffic
-  // goes - through the proxy while the box runs.
-  static std::expected<sovereign::tray::WarpAccount, std::string> RegisterWarp() {
+  // device then switched on. In vain: the status it answered with, 0 - no
+  // answer (WarpRefusal says it).
+  static std::expected<sovereign::tray::WarpAccount, int> RegisterWarp() {
     std::random_device random;  // the system's CSPRNG with MSVC (rand_s)
     sovereign::tray::X25519Key privateKey{};
     for (std::size_t i = 0; i < privateKey.size(); i += 4) {
@@ -2096,11 +2132,13 @@ class Worker {
     const auto answer = sovereign::tray::HttpsSend(url, agent, L"POST",
                                                    sovereign::tray::WarpRegisterBody(publicKey, tos), headers, std::size_t{64} * 1024);
     if (!answer) {
-      return std::unexpected("Cloudflare: " + answer.error());
+      return std::unexpected(0);
     }
-    auto account = sovereign::tray::ParseWarpRegistration(*answer, sovereign::tray::EncodeBase64(bytes(privateKey)));
+    auto account = answer->status == 200 ? sovereign::tray::ParseWarpRegistration(
+                                               answer->body, sovereign::tray::EncodeBase64(bytes(privateKey)))
+                                         : std::nullopt;
     if (!account) {
-      return std::unexpected(std::string("Cloudflare ответил не так, как ждали"));
+      return std::unexpected(answer->status);
     }
     // Switched on, as the official client does next; a failure here isn't
     // fatal (a new device works without it too).
@@ -3387,7 +3425,7 @@ class Worker {
     if (auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt) {
       const std::int64_t now = std::time(nullptr);
       for (auto& [tag, delay] : *results) {
-        if (tag == sovereign::tray::kWarpTag) {  // WARP's own check (WatchWarp), not a server
+        if (warpTunnel_ && tag == warpTunnel_->tag) {  // WARP's own check (WatchWarp), not a server
           continue;
         }
         sovereign::tray::Delay& kept = delays_[tag];
@@ -3442,15 +3480,6 @@ class Worker {
     }
   }
 
-  // WARP's tunnel checked through itself - a request through the endpoint,
-  // not the speed of the server it goes over: a server can carry TCP well and
-  // drop WireGuard's UDP to Cloudflare, and WARP's sites then hang for minutes
-  // (07.10.2026). Over the proxy, the server is checked alongside; WARP silent
-  // moves it to the next server (NextWarpServer). Every server tried: directly
-  // instead, the box restarted with it, the user told - if one of them
-  // answered itself while WARP didn't; none answering is no internet, not
-  // WARP, and the round starts over. A box of its own starts on the first of
-  // its servers.
   // What the core's smart outbound decided itself ("в обход блокировок"), asked of
   // the service every few seconds while the mode runs: the Routing page lists it.
   void WatchSmart(const std::optional<sovereign::tray::Stats>& stats) {
@@ -3586,32 +3615,56 @@ class Worker {
     return static_cast<std::size_t>(std::clamp<long long>(minute - blockedFromMinute_ + 1, 1, 60));
   }
 
+  // WARP's tunnel checked through itself - a request through the endpoint,
+  // not the speed of the server it goes over: a server can carry TCP well and
+  // drop WireGuard's UDP to Cloudflare, and WARP's sites then hang for minutes
+  // (07.10.2026). The way it goes through is checked alongside; WARP silent
+  // moves it to the next one, a server or, all of them tried, directly - what
+  // it's to be is warp_watch.h's to say, the box switched to it here.
   void WatchWarp(const std::optional<sovereign::tray::Stats>& stats) {
     const auto now = TrayModel::Clock::now();
-    if (!stats || !stats->running || !combined_ || !sovereign::tray::WarpReady(settings_.routing)) {
+    const sovereign::tray::RoutingSettings& r = settings_.routing;
+    if (!stats || !stats->running || !combined_ || !r.warpAccount || !sovereign::tray::WarpReady(r)) {
       warpGeneration_ = -1;
       warpTestStarted_.reset();
-      warpAnswers_.reset();
-      warpServer_.clear();
+      warpWatch_.answers.reset();
       return;
     }
     if (stats->generation != warpGeneration_) {
       warpGeneration_ = stats->generation;
-      warpServers_ = sovereign::tray::WarpViaServers(*combined_);
-      warpServer_ = warpServers_.empty() ? std::string() : warpServers_.front();
-      warpTried_.clear();
-      warpBlamed_ = false;
+      warpTunnel_ = sovereign::tray::FindWarp(*combined_, r.warpAccount->privateKey);
+      warpWatch_ = warpTunnel_ ? sovereign::tray::StartWarpWatch(warpWatch_, warpTunnel_->servers, warpTunnel_->direct, delays_)
+                               : sovereign::tray::WarpWatch{};
+      warpSelected_.clear();  // the box remembers a pick of its own: ours is said anew
+      warpSelectAt_.reset();
       warpTestStarted_.reset();
-      warpAnswers_.reset();
       warpCheckAt_ = now + kWarpFirstCheck;
+    }
+    if (!warpTunnel_) {
+      return;
     }
     if (warpTestStarted_) {
       PollWarp(now);
-    } else if (warpCheckAt_ && now >= *warpCheckAt_) {
+    }
+    if (warpWatch_.way != warpSelected_) {
+      if (warpSelectAt_ && now < *warpSelectAt_) {
+        return;
+      }
+      if (!ServiceCall(nlohmann::json{{"cmd", "box_select"}, {"selector", warpTunnel_->via}, {"outbound", warpWatch_.way}},
+                       "box_selected")
+               .empty()) {
+        warpSelectAt_ = now + kWarpAfterSwitch;
+        return;
+      }
+      warpSelectAt_.reset();
+      warpSelected_ = warpWatch_.way;
+      warpCheckAt_ = (std::max)(warpCheckAt_.value_or(now), now + kWarpAfterSwitch);
+    }
+    if (!warpTestStarted_ && warpCheckAt_ && now >= *warpCheckAt_) {
       warpCheckAt_.reset();
-      auto tags = nlohmann::json::array({std::string(sovereign::tray::kWarpTag)});
-      if (!warpServer_.empty()) {
-        tags.push_back(warpServer_);
+      auto tags = nlohmann::json::array({warpTunnel_->tag});
+      if (!warpWatch_.way.empty()) {
+        tags.push_back(warpWatch_.way);
       }
       if (ServiceCall(nlohmann::json{{"cmd", "box_urltest"}, {"tags", tags}, {"timeout_ms", kWarpTimeoutMs}},
                       "box_urltest_started")
@@ -3635,43 +3688,26 @@ class Worker {
       }
       return Delay::State::Pending;
     };
-    const Delay::State warp = state(std::string(sovereign::tray::kWarpTag));
-    const Delay::State server = warpServer_.empty() ? Delay::State::Ok : state(warpServer_);
-    const bool over = warp != Delay::State::Pending && server != Delay::State::Pending;
+    const Delay::State warp = state(warpTunnel_->tag);
+    const Delay::State way = warpWatch_.way.empty() ? Delay::State::Ok : state(warpWatch_.way);
+    const bool over = warp != Delay::State::Pending && way != Delay::State::Pending;
     if (!over && now - *warpTestStarted_ < kWarpGiveUp) {
       return;
     }
     warpTestStarted_.reset();
     warpLastCheck_ = now;
-    warpAnswers_ = warp == Delay::State::Ok;
-    warpCheckAt_ = now + kWarpRecheck;
-    if (*warpAnswers_ || warpServer_.empty()) {
-      return;  // through, or directly: nothing to switch
+    const auto step = sovereign::tray::JudgeWarp(warpWatch_, warp == Delay::State::Ok, way == Delay::State::Ok, delays_);
+    warpCheckAt_ = now + (step.soon ? kWarpAfterSwitch : std::chrono::seconds(kWarpRecheck));
+    if (step.wentDirect && !warpToldDirect_) {
+      warpToldDirect_ = true;
+      Notify(L"Sovereign: WARP пока идёт напрямую",
+             std::wstring(warpWatch_.noUdp ? L"Серверы VPN не пропускают UDP, а WARP без него не работает."
+                                           : L"Через VPN он не отвечает ни на одном сервере.") +
+                 L" Напрямую отвечает. Когда снова пройдёт через VPN, Sovereign вернёт его сам.",
+             false, sovereign::tray::kRoutesPlace);
     }
-    warpBlamed_ = warpBlamed_ || server == Delay::State::Ok;
-    warpTried_.push_back(warpServer_);
-    if (const std::string next = sovereign::tray::NextWarpServer(warpServers_, warpTried_, delays_); !next.empty()) {
-      if (ServiceCall(nlohmann::json{{"cmd", "box_select"},
-                                     {"selector", std::string(sovereign::tray::kWarpViaTag)},
-                                     {"outbound", next}},
-                      "box_selected")
-              .empty()) {
-        warpServer_ = next;
-      }
-      warpCheckAt_ = now + kWarpAfterSwitch;
-      return;
-    }
-    if (!warpBlamed_) {
-      warpTried_.clear();  // no server answered either: the internet, not WARP
-      return;
-    }
-    warpDirect_ = true;  // the config changes: the model restarts the box
-    Notify(L"Sovereign: WARP не проходит через VPN",
-           L"Ни один сервер не пропустил WARP - теперь он идёт напрямую. Вернуть: «Настройки» → «Интернет» → WARP.", false,
-           sovereign::tray::kRoutesPlace);
   }
 
-  // The core's log says WARP stalls: checked at once, unless just checked.
   // "ads: blocked ads.example.com" (gocore/blocked.go, a name once in ten
   // minutes): the newest first, each once, the last kBlockedKeep.
   // `times`: the line stands for that many (repeats the service folded).
@@ -3696,8 +3732,12 @@ class Worker {
     }
   }
 
+  // The core's log says WARP stalls: checked at once, unless just checked or
+  // known to be silent (every connection to it says so: the next round is at
+  // its time, not on each).
   void WatchWarpLog(std::string_view line) {
-    if (warpGeneration_ < 0 || warpTestStarted_ || !sovereign::tray::WarpStalled(line)) {
+    if (warpGeneration_ < 0 || !warpTunnel_ || warpTestStarted_ || warpWatch_.answers == false ||
+        !sovereign::tray::WarpStalled(line, warpTunnel_->tag)) {
       return;
     }
     const auto now = TrayModel::Clock::now();
@@ -3992,9 +4032,10 @@ class Worker {
       v.dnsFresh = dnsFresh_;
       v.dnsAskedAt = dnsAskedAt_;
       v.dnsWanted = dnsWanted_;
-      v.warpAnswers = warpAnswers_;
-      v.warpServer = warpServer_;
-      v.warpDirect = warpDirect_;
+      v.warpAnswers = warpWatch_.answers;
+      v.warpDirect = warpWatch_.directWorks;
+      v.warpNoUdp = warpWatch_.noUdp;
+      v.warpRefusal = warpRefusal_;
       v.smartLearned = smartLearned_;
       v.recentSites = recentSites_;
       v.blockCounts = blockCounts_;
@@ -4247,21 +4288,24 @@ class Worker {
   std::optional<sovereign::tray::RoutingSettings::LocalDns> dnsInstead_;
   std::vector<TrayModel::Clock::time_point> dnsFailures_;
   std::optional<TrayModel::Clock::time_point> lastDnsSwitch_;
-  // WARP's tunnel (WatchWarp): the box it's watched in; the servers it may go
-  // through there, the one it goes through, those it was silent through; whether
-  // one of those answered itself (WARP's fault, not the internet's); the check
-  // that runs, the next one, the last one over and what it said; and whether it
-  // goes directly instead of over the proxy.
+  // WARP's tunnel (WatchWarp): the box it's watched in, its tags there, which
+  // way it's to go and which the box has been told, and when it's told again
+  // after refusing; the check that runs, the next one, the last one over;
+  // whether the user was told it goes directly (once).
   std::int64_t warpGeneration_ = -1;
-  std::vector<std::string> warpServers_;
-  std::string warpServer_;
-  std::vector<std::string> warpTried_;
-  bool warpBlamed_ = false;
+  std::optional<sovereign::tray::WarpTunnel> warpTunnel_;
+  sovereign::tray::WarpWatch warpWatch_;
+  std::string warpSelected_;
+  std::optional<TrayModel::Clock::time_point> warpSelectAt_;
   std::optional<TrayModel::Clock::time_point> warpTestStarted_;
   std::optional<TrayModel::Clock::time_point> warpCheckAt_;
   std::optional<TrayModel::Clock::time_point> warpLastCheck_;
-  std::optional<bool> warpAnswers_;
-  bool warpDirect_ = false;
+  bool warpToldDirect_ = false;
+  // Its device not given (RegisterWarpDue): why, how many times in a row, whether the user was told, the next try.
+  std::string warpRefusal_;
+  int warpRefusals_ = 0;
+  bool warpRefusalTold_ = false;
+  std::optional<TrayModel::Clock::time_point> warpRegisterAt_;
   std::vector<sovereign::tray::SmartSeen> smartLearned_;  // View::smartLearned
   std::vector<sovereign::tray::RecentSite> recentSites_;  // View::recentSites
   std::optional<TrayModel::Clock::time_point> smartAsked_;
@@ -6612,14 +6656,22 @@ UiContent ContentFrom(const View& v) {
   // The WARP bucket's note: how it goes. Over the VPN, and where that gets
   // nothing through - directly, by itself (WatchWarp); there's no pick of the
   // way (30.10.2026, his: "хз у кого прямо он работать будет").
-  if (r.warp) {
+  if (r.warp && !r.warpAccount) {  // on, its device not there yet (RegisterWarpDue)
+    const bool refused = v.display == Display::On && !v.warpRefusal.empty();
+    c.routing.warpState = refused                    ? L"не включился: " + Widen(v.warpRefusal)
+                          : v.display == Display::On ? std::wstring(L"включается")
+                                                     : std::wstring(L"включится, когда подключишься");
+    c.routing.warpTone = refused ? -1 : 0;
+  } else if (r.warp) {
     // Not the server's name (12.11.2026: "поверх «VLESS + Vision + REALITY»" said nothing): whether it works.
     const bool answers = v.warpAnswers && *v.warpAnswers;
     const bool silent = v.warpAnswers && !*v.warpAnswers;
-    c.routing.warpState = v.warpDirect ? L"напрямую: через VPN не прошёл"
-                          : silent     ? L"не отвечает"
-                          : answers    ? L"поверх VPN, работает"
-                                       : L"поверх VPN";
+    c.routing.warpState = silent && v.warpNoUdp         ? L"не отвечает: серверы не пропускают UDP"
+                          : silent                      ? L"не отвечает"
+                          : v.warpDirect && v.warpNoUdp ? L"напрямую: серверы не пропускают UDP"
+                          : v.warpDirect                ? L"напрямую: через VPN не прошёл"
+                          : answers                     ? L"поверх VPN, работает"
+                                                        : L"поверх VPN";
     c.routing.warpTone = (silent || v.warpDirect) ? -1 : (answers ? 1 : 0);
   }
   // The DNS rows: auto says what it is on now; a typed one its server's name
@@ -6695,7 +6747,9 @@ UiContent ContentFrom(const View& v) {
   const std::vector<std::string> countries = KnownExitCountries(v);
   for (const auto& s : r.services) {
     const auto* info = sovereign::tray::FindService(s.id);
-    std::wstring way = r.warp ? L"через WARP" : L"через WARP · WARP выключен";
+    std::wstring way = !r.warp          ? L"через WARP · WARP выключен"
+                       : !r.warpAccount ? L"через WARP · ещё не включился"
+                                        : L"через WARP";
     if (s.way == sovereign::tray::ServiceRoute::Way::Country) {
       way = L"через " + Widen(sovereign::tray::CountryNameVia(s.country));
       const auto via = v.serviceVia.find(s.id);

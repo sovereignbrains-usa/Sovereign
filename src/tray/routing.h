@@ -212,32 +212,34 @@ struct RoutingSettings {
   // Cloudflare WARP (warp.h): an endpoint the box has while warp is on and
   // there's an account; only rules with Action::Warp go to it (IPv6 of
   // everything through it made WARP the way out for most sites - dropped).
+  // On without an account: one is registered once the VPN is up (main.cpp
+  // RegisterWarpDue), till then its rules wait.
   bool warp = false;
-  // WireGuard to Cloudflare over the proxy (else directly). Not a setting and
-  // not kept: the tray turns it off for a while where no server gets WARP
-  // through (main.cpp WatchWarp); there is no pick of it (30.10.2026).
-  bool warpViaProxy = true;
   std::optional<WarpAccount> warpAccount;
 };
 
-// The WARP endpoint's tag in the config.
+// The WARP endpoint's tag in the config - "warp 2" where a server of the
+// configurations has taken it: FindWarp says which.
 inline constexpr std::string_view kWarpTag = "warp";
 // "В обход блокировок": the core's sov-smart outbound everything else goes to.
 inline constexpr std::string_view kSmartTag = "sov-smart";
-// Over the proxy, WARP goes out through this selector of the proxy's servers;
-// which one is the tray's to pick (main.cpp WatchWarp).
+// WARP goes out through this selector of the proxy's servers, the direct
+// outbound last; which one is the tray's to pick (warp_watch.h).
 inline constexpr std::string_view kWarpViaTag = "warp-via";
 
-// Whether the box gets the WARP endpoint: on, registered, and some rule
-// sends sites to it - an endpoint nobody uses only keeps a tunnel up for
-// nothing (and over the proxy it broke every 5 min idle, filling the log).
-inline bool WarpReady(const RoutingSettings& s) {
-  return s.warp && s.warpAccount.has_value() &&
+// Whether WARP has work: on, and some rule sends sites to it.
+inline bool WarpWanted(const RoutingSettings& s) {
+  return s.warp &&
          (s.russia == RouteRule::Action::Warp ||
           std::any_of(s.rules.begin(), s.rules.end(), [](const RouteRule& r) { return r.action == RouteRule::Action::Warp; }) ||
           std::any_of(s.services.begin(), s.services.end(),
                       [](const ServiceRoute& r) { return r.way == ServiceRoute::Way::Warp; }));
 }
+
+// Whether the box gets the WARP endpoint: wanted and registered - an endpoint
+// nobody uses only keeps a tunnel up for nothing (and over the proxy it broke
+// every 5 min idle, filling the log).
+inline bool WarpReady(const RoutingSettings& s) { return WarpWanted(s) && s.warpAccount.has_value(); }
 
 // tray.json's "routing", read defensively (a wrong field keeps its default).
 nlohmann::json RoutingToJson(const RoutingSettings& settings);
@@ -425,12 +427,22 @@ std::string LocalDnsId(RoutingSettings::LocalDns dns);
 // a typed one's name goes by them.
 std::string DnsProbes(const RoutingSettings& settings, const std::string& selector);
 
-// The servers WARP may go out through (kWarpViaTag in `config`), in their
-// order - the first is the one it starts on; empty when it goes directly.
-std::vector<std::string> WarpViaServers(std::string_view config);
+// WARP's own endpoint in a config, told by the account's key: a server of the
+// configurations may be named "warp" too, and ours is then "warp 2" (till
+// 24.12.2026 the tray watched theirs). With the selector it goes through and
+// that one's members: the servers in their order, the direct outbound apart;
+// no selector (`via` empty) - it goes directly, there's no server.
+struct WarpTunnel {
+  std::string tag;
+  std::string via;
+  std::vector<std::string> servers;
+  std::string direct;
+};
+std::optional<WarpTunnel> FindWarp(std::string_view config, std::string_view privateKey);
 
-// Whether a core log line says WARP's tunnel isn't getting through: a
-// connection through it timed out, or WireGuard couldn't reach its server.
-bool WarpStalled(std::string_view line);
+// Whether a core log line says WARP's tunnel (the endpoint `tag`) isn't
+// getting through: a connection through it timed out, or WireGuard couldn't
+// reach its server.
+bool WarpStalled(std::string_view line, std::string_view tag);
 
 }  // namespace sovereign::tray

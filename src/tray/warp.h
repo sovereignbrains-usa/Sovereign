@@ -30,6 +30,7 @@ struct WarpAccount {
 
 // Where a device is registered, and as what client.
 inline constexpr std::string_view kWarpRegisterUrl = "https://api.cloudflareclient.com/v0a2158/reg";
+inline constexpr std::string_view kWarpRegisterHost = "api.cloudflareclient.com";
 inline constexpr std::string_view kWarpUserAgent = "okhttp/3.12.1";
 inline constexpr std::string_view kWarpClientVersion = "a-6.10-2158";  // CF-Client-Version
 inline constexpr int kWarpKeepaliveSeconds = 25;  // WireGuard's usual behind NAT (WarpEndpoint)
@@ -41,6 +42,13 @@ std::string WarpRegisterBody(std::string_view publicKey, std::string_view tos);
 // The account in the API's answer, with the private key it was asked with;
 // nullopt if something it needs isn't there or isn't what it should be.
 std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std::string privateKey);
+
+// Why there's no device, for the user: Cloudflare's answer was `status` - a
+// refusal, a failure of its own, or a 200 that isn't a device; 0: no answer.
+std::string WarpRefusal(int status);
+
+// How long to wait after the `failures`th try in vain (from 1), in minutes.
+int WarpRetryMinutes(int failures);
 
 // tray.json's "warpAccount", read defensively.
 nlohmann::json WarpToJson(const WarpAccount& account);

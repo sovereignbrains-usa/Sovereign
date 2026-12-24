@@ -3226,9 +3226,10 @@ class Painter {
          L"в этот список входят GitHub, Windows Update, OneDrive и Office."},
         {L"Через WARP", L"через WARP",
          L"Через Cloudflare WARP поверх VPN. Для сайтов, которые не пускают с адреса VPN: сайт видит адрес "
-         L"Cloudflare.\n\nGoogle его адреса не любит: Gemini и поиск через WARP упрутся в капчу. Не проходит поверх "
-         L"VPN — Sovereign сам пустит WARP напрямую."},
+         L"Cloudflare.\n\nGoogle его адреса не любит: Gemini и поиск через WARP упрутся в капчу. Не отвечает поверх "
+         L"VPN — Sovereign проверит его напрямую и, если там отвечает, пустит так, пока через VPN не пройдёт снова."},
     }};
+    const bool warpUp = r.warp && r.warpRegistered;  // else its things go as the rest does
     // The exceptions first, the mode's own way last: the spine runs down to it.
     const std::array<int, 4> order = r.finalDirect
                                          ? std::array<int, 4>{kBucketProxy, kBucketWarp, kBucketBlock, kBucketDirect}
@@ -3254,6 +3255,9 @@ class Painter {
       head.tip = rest && idle > 0 ? way.hint + L"\n\n" + RestHint(idle) : way.hint;
       if (id == kBucketWarp && !r.warp) {
         head.tip += L"\n\nСейчас WARP выключен: то, что здесь, идёт как всё остальное.";
+      } else if (id == kBucketWarp && !warpUp) {
+        head.tip += L"\n\nWARP ещё не включился: ему нужен ключ от Cloudflare, Sovereign берёт его сам и только через "
+                    L"VPN. До тех пор то, что здесь, идёт как всё остальное.";
       }
       l.items.push_back(std::move(head));
       float top = y + 28;
@@ -3265,7 +3269,7 @@ class Painter {
       // WARP with nothing on it: how it goes is no one's concern, unless it doesn't.
       const std::wstring aside = rest && r.smart ? std::wstring(L"всё остальное; что не открывается — через VPN")
                                  : rest           ? std::wstring(L"всё остальное")
-                                 : id == kBucketWarp && (!bare || !r.warp || r.warpTone < 0) ? r.warpState
+                                 : id == kBucketWarp && (!bare || !warpUp || r.warpTone < 0) ? r.warpState
                                                                                              : std::wstring();
       // WARP off with things on it (turned off in the JSON): they go as the rest does, and a key turns it
       // back on - nothing else on the page did (20.11.2026, the routing page's audit).
@@ -3295,6 +3299,12 @@ class Painter {
             turnOnKey(after, y + 3);
             after += turnOnWidth + 12;
           }
+        } else if (lamp > 0 && !warpIdle && left + asideWidth <= x1) {  // under the name on one line: the lamp stays
+          Item note = Make(Kind::Muted, {left, top, x1, top + 18}, aside);
+          note.lamp = lamp;
+          note.who = whose(Part::Aside, id);
+          l.items.push_back(std::move(note));
+          top += 18;
         } else {
           const float h = TextHeight(aside, captionWrap_.get(), x1 - left);
           l.items.push_back(Make(Kind::Caption, {left, top, x1, top + h}, aside));
@@ -3349,6 +3359,8 @@ class Painter {
         // services go before them (routing.cpp): Яндекс through WARP while they go directly.
         tag.tip = id == kBucketWarp && !r.warp  // (WARP off: it doesn't, it goes as the rest does)
                       ? std::format(L"{} — через WARP, но он выключен: пока как всё остальное", chip.text)
+                  : id == kBucketWarp && !warpUp
+                      ? std::format(L"{} — через WARP, но он ещё не включился: пока как всё остальное", chip.text)
                   : chip.kind == UiChip::Kind::Russia
                       ? std::format(L"{} — {}, кроме сайтов и сервисов со своим путём{}", chip.text, way.where,
                                     id == kBucketBlock ? L"" : L" и того, что закрывают «Блок» и фильтры")
@@ -3362,7 +3374,7 @@ class Painter {
         tag.stacked = at.bottom - at.top > kTag + 0.5f;
         tag.text2 = chip.icon;
         tag.logo = chip.logo;
-        tag.quiet = chip.idle || (id == kBucketWarp && !r.warp);  // (WARP off: they don't go through it)
+        tag.quiet = chip.idle || (id == kBucketWarp && !warpUp);  // (WARP off: they don't go through it)
         tag.rail = id;
         tag.who = chipWho(chip.kind, chip.text, chip.icon);
         tag.loose = true;

@@ -1364,8 +1364,14 @@ void TestWarp() {
     selector = out["tag"] == "proxy" ? out : selector;
   }
   CHECK(via["type"] == "selector");  // the tray picks its server by WARP answering
-  CHECK(via["outbounds"] == json::array({"NL", "DE"}));  // the servers, "auto" expanded, each once
-  CHECK(WarpViaServers(text) == std::vector<std::string>({"NL", "DE"}));
+  // The servers, "auto" expanded, each once; the way around them last: gone to
+  // with no restart, once a check has shown WARP to answer there.
+  const std::string direct = DirectOutboundTag(text);
+  CHECK(!direct.empty() && via["outbounds"] == json::array({"NL", "DE", direct}));
+  const auto tunnel = FindWarp(text, account.privateKey);
+  CHECK(tunnel && tunnel->tag == "warp" && tunnel->via == "warp-via" && tunnel->direct == direct &&
+        tunnel->servers == std::vector<std::string>({"NL", "DE"}));
+  CHECK(!FindWarp(text, account.peerKey) && !FindWarp(text, ""));
   CHECK(selector["outbounds"].dump().find("warp-via") == std::string::npos);  // not a choice for the user
   // Only its sites go to WARP - no IPv6 of everything (that made WARP global).
   bool rule = false;
@@ -1383,15 +1389,30 @@ void TestWarp() {
   const json idle = json::parse(ApplyRouting(on.config.value_or("{}"), unused, Files()));
   CHECK(!idle.contains("endpoints") || idle["endpoints"].empty());
 
-  // Directly: no detour.
-  s.warpViaProxy = false;
-  const json d = json::parse(ApplyRouting(on.config.value_or("{}"), s, Files()));
-  CHECK(!d["endpoints"][0].contains("detour"));
+  // Servers of the user's own named as ours are: theirs keep the names, ours
+  // is found by its key, not taken for theirs.
+  json taken = json::parse(on.config.value_or("{}"));
+  taken["endpoints"] = json::array({json{{"type", "wireguard"}, {"tag", "warp"}, {"private_key", account.peerKey}}});
+  taken["outbounds"].push_back(
+      json{{"type", "socks"}, {"tag", "warp-via"}, {"server", "198.51.100.7"}, {"server_port", 1080}});
+  const auto ours = FindWarp(ApplyRouting(taken.dump(), s, Files()), account.privateKey);
+  CHECK(ours && ours->tag == "warp 2" && ours->via == "warp-via 2" &&
+        ours->servers == std::vector<std::string>({"NL", "DE"}) && !ours->direct.empty());
 
-  // tray.json keeps it all - but not the way: over the proxy again on the next start.
+  // tray.json keeps it all.
   const RoutingSettings back = RoutingFromJson(json::parse(RoutingToJson(s).dump()));
-  CHECK(back.warp && back.warpViaProxy && back.warpAccount.has_value() &&
-        back.rules.size() == 1 && back.rules[0].action == RouteRule::Action::Warp);
+  CHECK(back.warp && back.warpAccount.has_value() && back.rules.size() == 1 &&
+        back.rules[0].action == RouteRule::Action::Warp);
+
+  // Wanted, not registered yet (the VPN is off): kept so, its rule waits and
+  // the box gets no endpoint.
+  s.warpAccount.reset();
+  CHECK(WarpWanted(s) && !WarpReady(s));
+  const RoutingSettings waits = RoutingFromJson(json::parse(RoutingToJson(s).dump()));
+  CHECK(waits.warp && !waits.warpAccount && WarpWanted(waits));
+  const json without = json::parse(ApplyRouting(on.config.value_or("{}"), s, Files()));
+  CHECK(!without.contains("endpoints") || without["endpoints"].empty());
+  CHECK(without["route"]["rules"].dump().find("chatgpt.com") == std::string::npos);
 }
 
 // The Russian sites' way (23.10.2026: through WARP or blocked, not only
@@ -1701,21 +1722,28 @@ void TestDnsProbes() {
         LocalDnsId(RoutingSettings::LocalDns::System) == "local:system");
 }
 
-// WARP's tunnel not getting through, as the core logs it; its servers when it
-// goes directly - none.
+// WARP's tunnel not getting through, as the core logs it; ours in a config
+// that isn't as expected.
 void TestWarpWatch() {
   CHECK(WarpStalled("ERROR[0412] [1234 30.0s] connection: open connection to github.com:443 using "
-                    "endpoint/wireguard[warp]: connect tcp 140.82.121.3:443: operation timed out"));
+                    "endpoint/wireguard[warp]: connect tcp 140.82.121.3:443: operation timed out", "warp"));
   CHECK(WarpStalled("ERROR endpoint/wireguard[warp]: peer(bmXO.fgyo) - failed to send handshake initiation: "
-                    "no known endpoint for peer"));
-  CHECK(WarpStalled("ERROR endpoint/wireguard[warp]: connect to server: failed to create session: dial tcp "
-                    "198.51.100.210:443: i/o timeout"));
-  CHECK(!WarpStalled("ERROR endpoint/wireguard[warp]: read packet: use of closed network connection"));
-  CHECK(!WarpStalled("ERROR outbound/vless[NL]: dial tcp 1.2.3.4:443: i/o timeout"));
-  CHECK(WarpViaServers(R"({"outbounds":[{"type":"direct","tag":"direct"}]})").empty());
-  CHECK(WarpViaServers("not json").empty());
-  CHECK(WarpViaServers(R"({"outbounds":[5,{"tag":7},{"tag":"warp-via","outbounds":["a",3,"b"]}]})") ==
-        std::vector<std::string>({"a", "b"}));
+                    "no known endpoint for peer", "warp"));
+  constexpr std::string_view kSession =
+      "ERROR endpoint/wireguard[warp]: connect to server: failed to create session: dial tcp 198.51.100.210:443: "
+      "i/o timeout";
+  CHECK(WarpStalled(kSession, "warp") && !WarpStalled(kSession, "warp 2") && !WarpStalled(kSession, ""));
+  CHECK(!WarpStalled("ERROR endpoint/wireguard[warp]: read packet: use of closed network connection", "warp"));
+  CHECK(!WarpStalled("ERROR outbound/vless[NL]: dial tcp 1.2.3.4:443: i/o timeout", "warp"));
+  CHECK(!FindWarp(R"({"outbounds":[{"type":"direct","tag":"direct"}]})", "k"));
+  CHECK(!FindWarp("not json", "k"));
+  const auto odd = FindWarp(
+      R"({"endpoints":[7,{"type":"wireguard","tag":"w","private_key":"k","detour":"v"}],"outbounds":[5,{"tag":7},)"
+      R"({"type":"direct","tag":"d"},{"tag":"v","outbounds":["a",3,"d","b"]}]})",
+      "k");
+  CHECK(odd && odd->tag == "w" && odd->direct == "d" && odd->servers == std::vector<std::string>({"a", "b"}));
+  const auto alone = FindWarp(R"({"endpoints":[{"type":"wireguard","tag":"w","private_key":"k"}]})", "k");
+  CHECK(alone && alone->via.empty() && alone->servers.empty() && alone->direct.empty());
 }
 
 // What the core says it learned: read in order, a wrong-shaped entry skipped.

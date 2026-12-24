@@ -45,9 +45,13 @@ struct FetchResult {
                                                  const std::function<void(std::size_t)>& progress = {});
 
 // Any request over https with `headers` ("Name: value", CRLF between),
-// same client; the answer's body, an error for anything but a 200.
-// Blocking: call it off the UI thread.
-[[nodiscard]] std::expected<std::string, std::string> HttpsSend(const std::wstring& url, const std::wstring& userAgent,
+// same client; the answer, whatever its status (the body only of a 200), an
+// error when there's none. Blocking: call it off the UI thread.
+struct HttpsAnswer {
+  int status = 0;
+  std::string body;
+};
+[[nodiscard]] std::expected<HttpsAnswer, std::string> HttpsSend(const std::wstring& url, const std::wstring& userAgent,
                                                   const wchar_t* method, std::string_view body,
                                                   const std::wstring& headers, std::size_t maxBytes);
 

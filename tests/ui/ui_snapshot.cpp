@@ -971,6 +971,27 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
                                               dir + L"\\routing-warp-off-narrow.png");
     routed.routing.warp = true;
+    // On, its device not there yet (24.12.2026): its things quiet; the VPN off, Cloudflare's refusal; then
+    // up again and told why it goes the way it does.
+    routed.routing.warpRegistered = false;
+    routed.routing.warpTone = 0;
+    routed.routing.warpState = L"включится, когда подключишься";
+    routed.on = false;
+    routed.display = sovereign::tray::Display::Off;
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
+                                              dir + L"\\routing-warp-waits.png", L"Через Cloudflare WARP");
+    routed.on = true;
+    routed.display = sovereign::tray::Display::On;
+    routed.routing.warpTone = -1;
+    routed.routing.warpState = L"не включился: Cloudflare не ответил через VPN";
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
+                                              dir + L"\\routing-warp-refused.png", L"Netflix — через WARP, но он ещё");
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 350, 1140, 96,
+                                              dir + L"\\routing-warp-refused-narrow.png");
+    routed.routing.warpRegistered = true;
+    routed.routing.warpState = L"не отвечает: серверы не пропускают UDP";
+    sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1140, 96,
+                                              dir + L"\\routing-warp-udp.png");
     routed.routing.warpState = L"напрямую: через VPN не прошёл, пробуем «AnyTLS-Reality | Frankfurt №1»";
     // The VPN off (20.11.2026): an amber line over the scheme and a key to turn it on, the lines faint,
     // the node an empty ring, nothing "сейчас:" and no counts though "Подробно" is on.

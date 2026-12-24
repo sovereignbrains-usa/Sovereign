@@ -65,6 +65,8 @@ add_library(sovereign_tray_lib STATIC
   flags.h
   warp.cpp
   warp.h
+  warp_watch.cpp
+  warp_watch.h
   relay.cpp
   relay.h
   x25519.cpp

@@ -322,10 +322,11 @@ struct UiRouting {
   std::wstring lists;      // "списки обновлены 01.10 14:00", "скачиваются: 2 из 4"
   bool listsFailed = false;
   // Cloudflare WARP (warp.h).
-  bool warp = false;          // on (registered, or being registered)
-  bool warpRegistered = false;
+  bool warp = false;  // on
+  bool warpRegistered = false;  // its device is there; on without one: it waits for the VPN, its things go as the rest
   // How its tunnel is (main.cpp WatchWarp): "поверх VPN, работает", "не отвечает",
-  // "напрямую: через VPN не прошёл"; empty: off. Its tone: 1 green (answers), -1 amber, 0 grey.
+  // "напрямую: через VPN не прошёл", "включится, когда подключишься"; empty: off.
+  // Its tone: 1 green (answers), -1 amber, 0 grey.
   std::wstring warpState;
   int warpTone = 0;
   std::vector<UiService> services;  // sent their own way, in order

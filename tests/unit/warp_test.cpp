@@ -1,18 +1,23 @@
 // Cloudflare WARP (src/tray/warp.h, x25519.h): the key against RFC 7748's
 // vectors, the API's answer read (a real one, its keys and token swapped),
-// the account kept in tray.json and the endpoint sing-box gets.
+// the account kept in tray.json and the endpoint sing-box gets; which way its
+// tunnel goes by what the checks say (warp_watch.h).
 
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "check.h"
+#include "delays.h"
 #include "share_links.h"
 #include "warp.h"
+#include "warp_watch.h"
 #include "x25519.h"
 
 namespace {
@@ -106,12 +111,129 @@ void TestRegistration() {
   CHECK(!WarpFromJson(nlohmann::json()));
 }
 
+// Why there's no device: a refusal isn't silence; the tries get rarer.
+void TestRefusal() {
+  CHECK(kWarpRegisterUrl.starts_with("https://" + std::string(kWarpRegisterHost) + "/"));
+  CHECK(WarpRefusal(0).contains("не ответил"));
+  CHECK(WarpRefusal(403) == "Cloudflare отказал (403)");
+  CHECK(WarpRefusal(429).contains("подождать"));
+  CHECK(WarpRefusal(502) == "у Cloudflare сбой (502)");
+  CHECK(WarpRefusal(200).contains("не так"));
+  CHECK(WarpRetryMinutes(1) == 1 && WarpRetryMinutes(2) == 5 && WarpRetryMinutes(4) == 30 && WarpRetryMinutes(90) == 30);
+}
+
+using Delays = std::map<std::string, Delay>;
+
+Delays Measured() {
+  Delays delays;
+  delays["nl"].state = Delay::State::Ok;
+  delays["nl"].ms = 80;
+  delays["de"].state = Delay::State::Ok;
+  delays["de"].ms = 40;
+  return delays;
+}
+
+// Over the VPN: the best server first, the next one on silence, and the one it
+// answered through again in the next box.
+void TestWatchServers() {
+  const Delays delays = Measured();
+  WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  CHECK(w.way == "de" && !w.answers);
+  CHECK(JudgeWarp(w, false, true, delays).soon && w.way == "nl" && w.answers == false);
+  const WarpStep ok = JudgeWarp(w, true, true, delays);
+  CHECK(!ok.soon && !ok.wentDirect && w.way == "nl" && w.answers == true && w.tried.empty() && !w.directWorks);
+  CHECK(StartWarpWatch(w, {"de", "nl"}, "direct", delays).way == "nl");
+  CHECK(StartWarpWatch(w, {"de"}, "direct", delays).way == "de");  // gone from the servers
+  // No server at all: directly, nothing to choose.
+  WarpWatch alone = StartWarpWatch({}, {}, "", {});
+  CHECK(!JudgeWarp(alone, false, true, {}).soon && alone.answers == false && alone.way.empty());
+  CHECK(!JudgeWarp(alone, true, true, {}).wentDirect && alone.answers == true && !alone.directWorks);
+}
+
+// Directly, answering, till a server is asked again; how many checks it took.
+int ToProbe(WarpWatch& w, const Delays& delays) {
+  int checks = 0;
+  while (w.way == w.direct && checks < 500) {
+    JudgeWarp(w, true, true, delays);
+    ++checks;
+  }
+  return checks;
+}
+
+// Directly only once it's seen to work there.
+void TestWatchDirect() {
+  const Delays delays = Measured();
+  WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  // The internet is down: no server answered itself - not a reason to go directly.
+  JudgeWarp(w, false, false, delays);
+  CHECK(!JudgeWarp(w, false, false, delays).soon && w.way == "de" && !w.directWorks);
+  // WARP silent through both, one of them well: directly is tried, still silent for the user.
+  JudgeWarp(w, false, true, delays);
+  CHECK(JudgeWarp(w, false, true, delays).soon && w.way == "direct" && !w.directWorks && w.answers == false);
+  // Blocked there too: back over the VPN, the round again at its time.
+  WarpWatch blocked = w;
+  CHECK(!JudgeWarp(blocked, false, true, delays).soon && blocked.way == "de" && !blocked.directWorks &&
+        blocked.answers == false && blocked.tried.empty());
+  // Answers: said once, and it stays; a new box starts there.
+  CHECK(JudgeWarp(w, true, true, delays).wentDirect && w.directWorks && w.way == "direct" && w.answers == true);
+  CHECK(!JudgeWarp(w, true, true, delays).wentDirect && w.way == "direct");
+  CHECK(StartWarpWatch(w, {"nl", "de"}, "direct", delays).way == "direct");
+
+  // In an hour a server is asked again: in vain - directly at once, nothing
+  // new for the user; another server, later.
+  CHECK(ToProbe(w, delays) == 11 && w.way == "de" && w.probing);
+  CHECK(JudgeWarp(w, false, true, delays).soon && w.way == "direct" && w.answers == true && w.directWorks);
+  CHECK(ToProbe(w, delays) == 24 && w.way == "nl");
+  // It answers there: over the VPN again.
+  CHECK(!JudgeWarp(w, true, true, delays).wentDirect && w.way == "nl" && !w.directWorks && w.answers == true);
+
+  // Directly stops: a round of the servers at once; with no internet - not till the third silence.
+  WarpWatch gone;
+  gone.directWorks = true;
+  gone = StartWarpWatch(gone, {"nl", "de"}, "direct", delays);
+  WarpWatch offline = gone;
+  CHECK(JudgeWarp(gone, false, true, delays).soon && gone.way == "de" && !gone.directWorks);
+  CHECK(JudgeWarp(offline, false, false, delays).soon && offline.way == "direct" && offline.directWorks);
+  CHECK(JudgeWarp(offline, false, false, delays).soon && offline.way == "direct");
+  CHECK(JudgeWarp(offline, false, false, delays).soon && offline.way == "de" && !offline.directWorks);
+}
+
+// WARP silent through both servers, both well themselves.
+WarpWatch SilentRound(const Delays& delays) {
+  WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  JudgeWarp(w, false, true, delays);
+  JudgeWarp(w, false, true, delays);
+  return w;
+}
+
+// The servers carry no UDP: said so - of those that answer, all, and measured.
+void TestWatchUdp() {
+  Delays delays = Measured();
+  CHECK(!SilentRound(delays).noUdp);  // not measured
+  delays["nl"].udpError = "no udp";
+  CHECK(!SilentRound(delays).noUdp);
+  delays["de"].udpLoss = 100;
+  WarpWatch w = SilentRound(delays);
+  CHECK(w.noUdp);
+  delays["de"] = Delay{};
+  delays["de"].state = Delay::State::Failed;
+  CHECK(SilentRound(delays).noUdp);
+  JudgeWarp(w, false, true, delays);
+  CHECK(w.noUdp && w.way == "nl");  // the reason stands while it's silent
+  JudgeWarp(w, true, true, delays);
+  CHECK(!w.noUdp);
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestX25519();
     TestRegistration();
+    TestRefusal();
+    TestWatchServers();
+    TestWatchDirect();
+    TestWatchUdp();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

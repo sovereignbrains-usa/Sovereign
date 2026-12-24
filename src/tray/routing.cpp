@@ -1901,7 +1901,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
   }
   const std::string proxy = MainSelector(config);
 
-  // WARP: its endpoint, over the proxy unless the user said directly.
+  // WARP: its endpoint, over the proxy.
   std::string warp;
   if (WarpReady(settings)) {
     std::set<std::string> taken = Tags(outbounds);
@@ -1914,14 +1914,17 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     // proxy's selector (the tray picks its server a second after every start)
     // moved WireGuard's UDP to another server, and Cloudflare took nothing from
     // the new address until WireGuard's next handshake - 15-25 s without WARP
-    // (06.10.2026). Its server is the tray's to pick (main.cpp WatchWarp), by
+    // (06.10.2026). Its server is the tray's to pick (warp_watch.h), by
     // WARP answering through it - not by the server's own speed: one can carry
-    // TCP well and drop WireGuard's UDP (07.10.2026).
+    // TCP well and drop WireGuard's UDP (07.10.2026). Directly is its last
+    // member: tried, and gone to, without the box restarted (24.12.2026).
     std::string via;
-    if (settings.warpViaProxy && !proxy.empty()) {
+    if (!proxy.empty()) {
       std::vector<std::string> servers;
       GroupServers(outbounds, proxy, servers);
+      std::erase(servers, direct);
       if (!servers.empty()) {
+        servers.push_back(direct);
         via = std::string(kWarpViaTag);
         for (int n = 2; taken.contains(via); ++n) {
           via = std::format("{} {}", kWarpViaTag, n);
@@ -2578,32 +2581,52 @@ std::optional<CustomDns> ParseCustomDns(std::string_view text) {
   return dns;
 }
 
-std::vector<std::string> WarpViaServers(std::string_view config) {
+std::optional<WarpTunnel> FindWarp(std::string_view config, std::string_view privateKey) {
   const Json c = Json::parse(config, nullptr, false);
-  if (!c.is_object() || !c.contains("outbounds") || !c["outbounds"].is_array()) {
-    return {};
+  if (privateKey.empty() || !c.is_object() || !c.contains("endpoints") || !c["endpoints"].is_array()) {
+    return std::nullopt;
   }
-  for (const Json& o : c["outbounds"]) {
-    const auto tag = o.is_object() ? o.find("tag") : o.end();
-    if (tag != o.end() && tag->is_string() && tag->get<std::string>() == kWarpViaTag && o.contains("outbounds") &&
-        o["outbounds"].is_array()) {
-      std::vector<std::string> servers;
-      for (const Json& server : o["outbounds"]) {
-        if (server.is_string()) {
-          servers.push_back(server.get<std::string>());
-        }
-      }
-      return servers;
+  std::optional<WarpTunnel> found;
+  for (const Json& e : c["endpoints"]) {
+    if (e.is_object() && Str(e, "type") == "wireguard" && Str(e, "private_key") == privateKey) {
+      found = WarpTunnel{.tag = Str(e, "tag"), .via = Str(e, "detour"), .servers = {}, .direct = {}};
     }
   }
-  return {};
+  if (!found || found->via.empty() || !c.contains("outbounds") || !c["outbounds"].is_array()) {
+    return found;
+  }
+  std::vector<std::string> members;
+  std::set<std::string> directs;
+  for (const Json& o : c["outbounds"]) {
+    if (!o.is_object()) {
+      continue;
+    }
+    if (Str(o, "type") == "direct") {
+      directs.insert(Str(o, "tag"));
+    }
+    if (Str(o, "tag") == found->via && o.contains("outbounds") && o["outbounds"].is_array()) {
+      for (const Json& member : o["outbounds"]) {
+        if (member.is_string()) {
+          members.push_back(member.get<std::string>());
+        }
+      }
+    }
+  }
+  for (std::string& member : members) {
+    if (directs.contains(member)) {
+      found->direct = std::move(member);
+    } else {
+      found->servers.push_back(std::move(member));
+    }
+  }
+  return found;
 }
 
-bool WarpStalled(std::string_view line) {
+bool WarpStalled(std::string_view line, std::string_view tag) {
   // "wireguard[warp]: connect tcp 140.82.121.3:443: operation timed out",
   // "... - failed to send handshake initiation: no known endpoint for peer",
   // "... connect to server: failed to create session: dial tcp ..." (07.10.2026).
-  if (line.find(std::format("wireguard[{}]", kWarpTag)) == std::string_view::npos) {
+  if (tag.empty() || line.find(std::format("wireguard[{}]", tag)) == std::string_view::npos) {
     return false;
   }
   return std::ranges::any_of(std::initializer_list<std::string_view>{"timed out", "i/o timeout", "deadline exceeded",

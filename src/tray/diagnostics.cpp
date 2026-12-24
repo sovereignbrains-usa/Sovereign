@@ -651,7 +651,8 @@ CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routi
       way = other->action;
       why = byRule(*other) + ".";
     } else {
-      why = byRule(*other) + " она ждёт WARP, а он выключен. Пока идёт, как всё остальное.";
+      why = byRule(*other) + " она ждёт WARP, а он " + (routing.warp ? "ещё не включился" : "выключен") +
+            ". Пока идёт, как всё остальное.";
     }
   } else {
     // A service sent its own way takes its programs along, and its games by where they lie.
@@ -688,7 +689,8 @@ CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routi
         way = Action::Proxy;
         why = part + ": в режиме «В обход блокировок» он идёт через VPN.";
       } else if (chosen->way == ServiceRoute::Way::Warp && !warp) {
-        why = part + ", а он ждёт выключенный WARP. Пока идёт, как всё остальное.";
+        why = part + (routing.warp ? ", а он ждёт, когда включится WARP" : ", а он ждёт выключенный WARP") +
+              ". Пока идёт, как всё остальное.";
       } else if (chosen->way == ServiceRoute::Way::Block) {
         way = Action::Block;
         why = part + ", а он у тебя закрыт.";

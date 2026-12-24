@@ -1,8 +1,10 @@
 #include "warp.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <string>
 #include <utility>
 #include <vector>
@@ -108,6 +110,24 @@ std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std:
     return std::nullopt;
   }
   return account;
+}
+
+std::string WarpRefusal(int status) {
+  if (status == 0) {
+    return "Cloudflare не ответил через VPN";
+  }
+  if (status == 200) {
+    return "Cloudflare ответил не так, как раньше";
+  }
+  if (status == 429) {
+    return "Cloudflare просит подождать (429)";
+  }
+  return status >= 500 ? std::format("у Cloudflare сбой ({})", status) : std::format("Cloudflare отказал ({})", status);
+}
+
+int WarpRetryMinutes(int failures) {
+  static constexpr std::array<int, 4> kMinutes = {1, 5, 15, 30};
+  return kMinutes.at(static_cast<std::size_t>(std::clamp(failures, 1, 4)) - 1);
 }
 
 nlohmann::json WarpToJson(const WarpAccount& account) {

@@ -2751,7 +2751,9 @@ int DropTest(HINSTANCE instance, const wchar_t* shots) {
   if (!OnDesktop("drop")) {
     return 0;
   }
-  const std::filesystem::path home = std::filesystem::temp_directory_path() / std::format("sovereign-drop-ui-{}", GetCurrentProcessId());
+  // canonical: the temp folder may be given by its short name (RUNNER~1), and the shell hands over the long one.
+  const std::filesystem::path home = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+                                     std::format("sovereign-drop-ui-{}", GetCurrentProcessId());
   std::filesystem::create_directories(home);
   const auto tidy = wil::scope_exit([&] {
     std::error_code none;

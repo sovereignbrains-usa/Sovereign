@@ -11186,14 +11186,15 @@ struct MainWindow::Impl {
       mouse.reset();  // the hand is the source's now: nothing under the pointer is pressed
       in.head = -1;
     }
+    Brought& hand = *brought;
     ScreenToClient(hwnd, &screen);
-    brought->at = {ToDip(screen.x), ToDip(screen.y)};
-    const int held = std::exchange(brought->over, -1);
+    hand.at = {ToDip(screen.x), ToDip(screen.y)};
+    const int held = std::exchange(hand.over, -1);
     InvalidateRect(hwnd, nullptr, FALSE);
     const int well = BroughtWell();
     Hover(well);
     if (well >= 0) {
-      brought->since = now;
+      hand.since = now;
       return programs.size() == 1 ? DropAnswer{.takes = true, .words = L"Узнать, %1", .where = L"куда пойдёт"}
                                   : DropAnswer{.takes = false, .words = L"Сюда — по одной программе", .where = {}};
     }
@@ -11201,18 +11202,18 @@ struct MainWindow::Impl {
       if (edit.box) {
         return {};  // something's being typed: it isn't taken away
       }
-      if (now - brought->since < kSpring) {
+      if (now - hand.since < kSpring) {
         return {.takes = false, .words = L"Задержись — откроются «Маршруты»", .where = {}};
       }
       GoStop(UiStop::Internet);
     }
-    const bool inView = brought->at.y >= layout.viewTop && brought->at.y < layout.viewBottom;
-    const int way = inView ? WayAt(brought->at, held) : -1;
+    const bool inView = hand.at.y >= layout.viewTop && hand.at.y < layout.viewBottom;
+    const int way = inView ? WayAt(hand.at, held) : -1;
     zonesHome = WayOf(programs);
     if (way >= 0 && way == zonesHome) {
       return {.takes = false, .words = L"Уже %1", .where = kWayWords.at(static_cast<std::size_t>(way))};
     }
-    brought->over = way;
+    hand.over = way;
     if (way < 0) {
       return {.takes = false, .words = L"Брось на нужный путь", .where = {}};
     }
@@ -11224,6 +11225,7 @@ struct MainWindow::Impl {
     if (!brought || brought->dropped || programs.empty()) {
       return;
     }
+    Brought& hand = *brought;
     UiArgs args;
     args.owner = hwnd;
     if (BroughtWell() >= 0) {
@@ -11233,14 +11235,14 @@ struct MainWindow::Impl {
       onCommand(UiCommand::CheckRouteText, args);
       return;
     }
-    if (brought->over < 0) {
+    if (hand.over < 0) {
       SendAway();
       return;
     }
     LeaveEdit();
-    brought->dropped = true;
-    brought->since = std::chrono::steady_clock::now();
-    args.index = brought->over;
+    hand.dropped = true;
+    hand.since = std::chrono::steady_clock::now();
+    args.index = hand.over;
     InvalidateRect(hwnd, nullptr, FALSE);
     for (const BroughtProgram& program : programs) {
       args.text = program.path;
@@ -11332,16 +11334,17 @@ struct MainWindow::Impl {
     if (brought && brought->dropped && (!RoutesShown() || now - brought->since > kHeldMs)) {
       brought.reset();
     }
-    const bool programs = brought && RoutesShown();
-    if (programs && !brought->dropped) {
-      CreepAtEdge(brought->at.y, brought->frame, now);
+    Brought* const programs = brought && RoutesShown() ? &*brought : nullptr;
+    const bool hovers = programs != nullptr && !programs->dropped;
+    if (hovers) {
+      CreepAtEdge(programs->at.y, programs->frame, now);
     }
     const UINT ms = Motion() ? kHandMs : 1;
     const bool held = carry && !carry->dropped;
-    zonesShown.Aim(held || (programs && !brought->dropped), ms, now);
+    zonesShown.Aim(held || hovers, ms, now);
     Interaction::Zones zones{.shown = zonesShown.Now(now), .lit = {}, .home = zonesHome};
-    bool more = carry.has_value() || programs || zones.shown > 0;
-    const int over = held ? carry->over : programs ? brought->over : -1;
+    bool more = carry.has_value() || programs != nullptr || zones.shown > 0;
+    const int over = held ? carry->over : programs != nullptr ? programs->over : -1;
     for (std::size_t i = 0; i < zonesLit.size(); ++i) {
       zonesLit.at(i).Aim(over == static_cast<int>(i), ms, now);
       zones.lit.at(i) = zonesLit.at(i).Now(now);

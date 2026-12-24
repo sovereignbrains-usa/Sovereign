@@ -65,7 +65,7 @@ constexpr std::string_view kAnswer = R"({
   "token": "made-up-token", "warp_enabled": false, "tos": "2026-10-02T11:14:54.22Z", "enabled": true
 })";
 
-const std::string kPrivate = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+constexpr const char* kPrivate = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
 
 void TestRegistration() {
   const std::string body = WarpRegisterBody("QHSV2GnFL/oLe8xls4gu5GEnH0nF6PqRAwkL8zuIEJ4=", "2026-10-02T11:14:54.220Z");

@@ -3643,14 +3643,15 @@ class Worker {
     if (!warpTunnel_) {
       return;
     }
+    const sovereign::tray::WarpTunnel& tunnel = *warpTunnel_;
     if (warpTestStarted_) {
-      PollWarp(now);
+      PollWarp(now, *warpTestStarted_, tunnel.tag);
     }
     if (warpWatch_.way != warpSelected_) {
       if (warpSelectAt_ && now < *warpSelectAt_) {
         return;
       }
-      if (!ServiceCall(nlohmann::json{{"cmd", "box_select"}, {"selector", warpTunnel_->via}, {"outbound", warpWatch_.way}},
+      if (!ServiceCall(nlohmann::json{{"cmd", "box_select"}, {"selector", tunnel.via}, {"outbound", warpWatch_.way}},
                        "box_selected")
                .empty()) {
         warpSelectAt_ = now + kWarpAfterSwitch;
@@ -3662,7 +3663,7 @@ class Worker {
     }
     if (!warpTestStarted_ && warpCheckAt_ && now >= *warpCheckAt_) {
       warpCheckAt_.reset();
-      auto tags = nlohmann::json::array({warpTunnel_->tag});
+      auto tags = nlohmann::json::array({tunnel.tag});
       if (!warpWatch_.way.empty()) {
         tags.push_back(warpWatch_.way);
       }
@@ -3676,7 +3677,7 @@ class Worker {
     }
   }
 
-  void PollWarp(TrayModel::Clock::time_point now) {
+  void PollWarp(TrayModel::Clock::time_point now, TrayModel::Clock::time_point started, const std::string& tunnel) {
     using sovereign::tray::Delay;
     const auto response = sovereign::tray::RequestService(R"({"cmd":"box_delays"})");
     const auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt;
@@ -3688,10 +3689,10 @@ class Worker {
       }
       return Delay::State::Pending;
     };
-    const Delay::State warp = state(warpTunnel_->tag);
+    const Delay::State warp = state(tunnel);
     const Delay::State way = warpWatch_.way.empty() ? Delay::State::Ok : state(warpWatch_.way);
     const bool over = warp != Delay::State::Pending && way != Delay::State::Pending;
-    if (!over && now - *warpTestStarted_ < kWarpGiveUp) {
+    if (!over && now - started < kWarpGiveUp) {
       return;
     }
     warpTestStarted_.reset();

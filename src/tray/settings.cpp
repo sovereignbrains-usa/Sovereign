@@ -8,6 +8,9 @@
 #include "share_links.h"
 #include "warp.h"
 
+#ifndef NOMINMAX  // clang-tidy reads this file without the target's own
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <dpapi.h>
 

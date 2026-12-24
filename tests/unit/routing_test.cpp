@@ -1734,6 +1734,10 @@ void TestWarpWatch() {
       "i/o timeout";
   CHECK(WarpStalled(kSession, "warp") && !WarpStalled(kSession, "warp 2") && !WarpStalled(kSession, ""));
   CHECK(!WarpStalled("ERROR endpoint/wireguard[warp]: read packet: use of closed network connection", "warp"));
+  CHECK(!WarpStalled("ERROR endpoint/wireguard[warp]: peer(bmXO.fgyo) - failed to send handshake initiation: "
+                     "failed to create session: dial tcp 198.51.100.210:443: operation was canceled", "warp"));
+  CHECK(WarpStalled("ERROR connection: open connection to github.com:443 using endpoint/wireguard[warp]: "
+                    "WireGuard is still starting: timed out", "warp"));
   CHECK(!WarpStalled("ERROR outbound/vless[NL]: dial tcp 1.2.3.4:443: i/o timeout", "warp"));
   CHECK(!FindWarp(R"({"outbounds":[{"type":"direct","tag":"direct"}]})", "k"));
   CHECK(!FindWarp("not json", "k"));

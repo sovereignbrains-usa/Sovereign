@@ -87,7 +87,8 @@ func registerSmart(registry *outbound.Registry) {
 }
 
 // coreContext is include.Context with two outbound types more, "sov-smart"
-// and "sov-auto" (auto.go), and the DNS guard:
+// and "sov-auto" (auto.go), the DNS guard, and a WireGuard behind a detour that
+// doesn't hold the start (warpstart.go):
 // a config without it parses and runs exactly as `sing-box run` would.
 func coreContext(ctx context.Context) context.Context {
 	smartLiveMu.Lock()
@@ -101,7 +102,9 @@ func coreContext(ctx context.Context) context.Context {
 	registerAuto(outbounds)
 	transports := include.DNSTransportRegistry()
 	registerGuard(transports)
-	return box.Context(ctx, include.InboundRegistry(), outbounds, include.EndpointRegistry(),
+	endpoints := include.EndpointRegistry()
+	registerLateWireGuard(endpoints)
+	return box.Context(ctx, include.InboundRegistry(), outbounds, endpoints,
 		transports, include.ServiceRegistry(), include.CertificateProviderRegistry())
 }
 

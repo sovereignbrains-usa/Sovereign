@@ -2626,7 +2626,9 @@ bool WarpStalled(std::string_view line, std::string_view tag) {
   // "wireguard[warp]: connect tcp 140.82.121.3:443: operation timed out",
   // "... - failed to send handshake initiation: no known endpoint for peer",
   // "... connect to server: failed to create session: dial tcp ..." (07.10.2026).
-  if (tag.empty() || line.find(std::format("wireguard[{}]", tag)) == std::string_view::npos) {
+  // "canceled" is a box being closed (gocore/warpstart.go gives up what it sends).
+  if (tag.empty() || line.find(std::format("wireguard[{}]", tag)) == std::string_view::npos ||
+      line.find("canceled") != std::string_view::npos) {
     return false;
   }
   return std::ranges::any_of(std::initializer_list<std::string_view>{"timed out", "i/o timeout", "deadline exceeded",

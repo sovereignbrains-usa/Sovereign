@@ -125,7 +125,8 @@ void Say(IDataObject* data, const DropAnswer& answer, bool none) {
     }
     GlobalUnlock(memory.get());
   }
-  static const auto kDescription = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION));
+  // CFSTR_DROPDESCRIPTION, wide whether or not UNICODE is seen (the CI's clang-tidy reads this file without it).
+  static const auto kDescription = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"DropDescription"));
   FORMATETC format{kDescription, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
   STGMEDIUM medium{};
   medium.tymed = TYMED_HGLOBAL;
@@ -138,7 +139,7 @@ class ProgramDrop final : public IDropTarget {
  public:
   ProgramDrop(HWND window, DropHooks hooks)
       : window_(window), hooks_(std::move(hooks)), picture_(wil::CoCreateInstanceNoThrow<IDropTargetHelper>(CLSID_DragDropHelper)) {}
-  virtual ~ProgramDrop() = default;
+  ~ProgramDrop() = default;
   ProgramDrop(const ProgramDrop&) = delete;
   ProgramDrop& operator=(const ProgramDrop&) = delete;
   ProgramDrop(ProgramDrop&&) = delete;

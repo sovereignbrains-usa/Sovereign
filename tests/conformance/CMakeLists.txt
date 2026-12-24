@@ -17,8 +17,16 @@ add_test(NAME conformance-quic-initial
          COMMAND conformance-quic-initial "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
                                           "${CMAKE_CURRENT_SOURCE_DIR}/golden")
 
+# WireGuard's first packet: BLAKE2s vectors, mac1, the golden WARP handshake.
+add_executable(conformance-wireguard-initiation wireguard_initiation_test.cpp "${CMAKE_SOURCE_DIR}/tests/unit/check.h")
+target_include_directories(conformance-wireguard-initiation PRIVATE "${CMAKE_SOURCE_DIR}/tests/unit")
+target_link_libraries(conformance-wireguard-initiation PRIVATE sovereign_conformance)
+sovereign_copy_asan_runtime(conformance-wireguard-initiation)
+add_test(NAME conformance-wireguard-initiation COMMAND conformance-wireguard-initiation)
+
 # The harness (harness.cpp): what a client puts on the wire for each case,
-# compared with golden/<case>.hex - one ClientHello of the pinned reference.
+# compared with golden/<case>.hex - one ClientHello of the pinned reference
+# (WARP's: one WireGuard handshake).
 # Our side is the real sovereign-gocore.dll, hosted in-process; the reference
 # side runs only when the release binary is configured (CI downloads it,
 # sha256-pinned). Neither runs under ASan: issue #9.
@@ -30,7 +38,7 @@ add_dependencies(conformance-harness sovereign_gocore_dll)
 set(SOVEREIGN_REFERENCE_SINGBOX "" CACHE FILEPATH
     "The pinned official sing-box release binary, the conformance reference; empty skips its tests")
 set(conformanceCases anytls-reality-chrome anytls-tls-chrome vless-reality-firefox vless-tls-chrome-http11
-    hysteria2 hysteria2-salamander hysteria2-hop tuic)
+    hysteria2 hysteria2-salamander hysteria2-hop tuic warp)
 if (NOT SOVEREIGN_ENABLE_ASAN)
   foreach(case IN LISTS conformanceCases)
     add_test(NAME conformance-gocore-${case}
@@ -64,4 +72,19 @@ if (NOT SOVEREIGN_ENABLE_ASAN)
   set_tests_properties(conformance-gocore-alpn-drops-alps PROPERTIES
                        PASS_REGULAR_EXPRESSION
                        "ours 0908687474702f31.*application_settings: missing in ours.*FAIL: 5 of 5 ClientHellos differ")
+  # WARP's handshake against one without the device's bytes (the golden one,
+  # them zeroed), and one that passes the VPN by.
+  add_test(NAME conformance-gocore-warp-knows-the-device
+           COMMAND conformance-harness warp
+                   --gocore "${CMAKE_BINARY_DIR}/src/service/sovereign-gocore.dll"
+                   --golden "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/warp-no-device.hex")
+  set_tests_properties(conformance-gocore-warp-knows-the-device PROPERTIES
+                       PASS_REGULAR_EXPRESSION
+                       "reference reserved 000000.*ours      reserved 21ee10.*FAIL: 5 of 5 handshakes differ")
+  add_test(NAME conformance-gocore-warp-past-the-vpn
+           COMMAND conformance-harness warp-past-the-vpn
+                   --gocore "${CMAKE_BINARY_DIR}/src/service/sovereign-gocore.dll"
+                   --golden "${CMAKE_CURRENT_SOURCE_DIR}/golden/warp.hex")
+  set_tests_properties(conformance-gocore-warp-past-the-vpn PROPERTIES
+                       PASS_REGULAR_EXPRESSION "run 1: WARP's packet went to Cloudflare past the VPN")
 endif()

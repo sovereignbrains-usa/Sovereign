@@ -113,6 +113,16 @@ with the Go release upstream's build workflow names (go1.26.11), not with go.mod
 go1.27.0). `hysteria2-hop` gives the link a range of 16 ports: each of five connections goes whole
 to one port of the range, never to the link's own, and the five don't all share one.
 
+WARP (24.12.2026): `warp`, WireGuard's handshake initiation. Most of it is drawn or encrypted anew
+each time, so what's compared is what stays: its size and type, the three reserved bytes Cloudflare
+knows the device by, mac1 (BLAKE2s, made for the peer's key), no cookie. Our side starts from
+Cloudflare's answer to a registration and goes through `ApplyRouting`; the VPN's server is a SOCKS5
+one of the harness's, and a packet that comes to WARP's address past it fails the run. Two tests
+hold the harness to it: a handshake without the device's bytes, and WARP's selector on "direct".
+Not compared: the client's own key, encrypted in the packet - `gocore/warpvia_test.go` has a real
+tunnel up with it. The registration itself needs Cloudflare, so it's by hand, ahead of a release:
+`warp-probe` registers a device with the tray's code and deletes it.
+
 Also P3's: the fuzz job (libFuzzer, on every push and nightly, the corpus kept in the repository)
 and the tsan job (the control plane and the tray's logic raced on Linux under ThreadSanitizer).
 Left for later: the hop itself - a connection kept past the hop interval (5 s at least, as long as

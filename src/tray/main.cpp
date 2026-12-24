@@ -100,8 +100,8 @@
 #include "update.h"
 #include "updater.h"
 #include "warp.h"
+#include "warp_register.h"
 #include "warp_watch.h"
-#include "x25519.h"
 
 namespace {
 
@@ -2085,7 +2085,7 @@ class Worker {
     if (warpRegisterAt_ && TrayModel::Clock::now() < *warpRegisterAt_) {
       return;
     }
-    auto account = RegisterWarp();
+    auto account = sovereign::tray::RegisterWarpDevice();
     if (account) {
       r.warpAccount = std::move(*account);
       ForgetWarpRefusal();
@@ -2102,52 +2102,6 @@ class Worker {
              Widen(warpRefusal_) + L". Sovereign попробует ещё сам, а пока всё, что ждёт WARP, идёт как остальное.", true,
              sovereign::tray::kRoutesPlace);
     }
-  }
-
-  // A WARP device of the user's own (warp.h): a WireGuard key made here, its
-  // public half registered with Cloudflare as the official client does, the
-  // device then switched on. In vain: the status it answered with, 0 - no
-  // answer (WarpRefusal says it).
-  static std::expected<sovereign::tray::WarpAccount, int> RegisterWarp() {
-    std::random_device random;  // the system's CSPRNG with MSVC (rand_s)
-    sovereign::tray::X25519Key privateKey{};
-    for (std::size_t i = 0; i < privateKey.size(); i += 4) {
-      const unsigned int word = random();
-      for (std::size_t b = 0; b < 4; ++b) {
-        privateKey[i + b] = static_cast<std::uint8_t>(word >> (8 * b));
-      }
-    }
-    const auto bytes = [](const sovereign::tray::X25519Key& key) {
-      return std::string(reinterpret_cast<const char*>(key.data()), key.size());  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-    };
-    const std::string publicKey = sovereign::tray::EncodeBase64(bytes(sovereign::tray::X25519Public(privateKey)));
-    SYSTEMTIME now{};
-    GetSystemTime(&now);
-    const std::string tos = std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", now.wYear, now.wMonth, now.wDay,
-                                        now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
-    const std::wstring url = Widen(std::string(sovereign::tray::kWarpRegisterUrl));
-    const std::wstring agent = Widen(std::string(sovereign::tray::kWarpUserAgent));
-    const std::wstring headers = L"Content-Type: application/json; charset=UTF-8\r\nCF-Client-Version: " +
-                                 Widen(std::string(sovereign::tray::kWarpClientVersion));
-    const auto answer = sovereign::tray::HttpsSend(url, agent, L"POST",
-                                                   sovereign::tray::WarpRegisterBody(publicKey, tos), headers, std::size_t{64} * 1024);
-    if (!answer) {
-      return std::unexpected(0);
-    }
-    auto account = answer->status == 200 ? sovereign::tray::ParseWarpRegistration(
-                                               answer->body, sovereign::tray::EncodeBase64(bytes(privateKey)))
-                                         : std::nullopt;
-    if (!account) {
-      return std::unexpected(answer->status);
-    }
-    // Switched on, as the official client does next; a failure here isn't
-    // fatal (a new device works without it too).
-    if (!account->id.empty() && !account->token.empty()) {
-      [[maybe_unused]] const auto enabled = sovereign::tray::HttpsSend(
-          url + L"/" + Widen(account->id), agent, L"PATCH", R"({"warp_enabled":true})",
-          headers + L"\r\nAuthorization: Bearer " + Widen(account->token), std::size_t{64} * 1024);
-    }
-    return std::move(*account);
   }
 
   // Fetches configuration `id`'s subscription into its folder. False, with

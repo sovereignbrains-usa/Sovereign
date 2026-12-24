@@ -5,13 +5,13 @@
 // keys anyone can derive from the packet itself (RFC 9001 5.2) - HKDF over
 // SHA-256, AES-128 for header protection, AES-128-GCM for the payload - and
 // Hysteria 2's salamander obfuscation XORs every datagram with a BLAKE2b-256
-// keystream.
+// keystream. And BLAKE2s for WireGuard's mac1 (wireguard_initiation.h).
 //
 // Plain textbook implementations, not constant-time: they only ever see test
 // traffic on loopback. Written here rather than taken from CNG so that the
 // library stays platform-independent (the fuzz and TSan jobs build it), and
 // checked against the RFC 9001 appendix A and BLAKE2 vectors
-// (tests/conformance/quic_initial_test.cpp).
+// (tests/conformance/quic_initial_test.cpp, wireguard_initiation_test.cpp).
 
 #include <array>
 #include <cstddef>
@@ -50,5 +50,10 @@ std::optional<std::vector<std::uint8_t>> Aes128GcmOpen(std::span<const std::uint
 
 // RFC 7693, unkeyed, a 32-byte digest.
 Digest Blake2b256(std::span<const std::uint8_t> data);
+
+// RFC 7693's BLAKE2s: unkeyed with a 32-byte digest, and keyed with a 16-byte
+// one - WireGuard's Hash and Mac.
+Digest Blake2s256(std::span<const std::uint8_t> data);
+Block Blake2s128Keyed(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t> data);
 
 }  // namespace sovereign::conformance::crypto

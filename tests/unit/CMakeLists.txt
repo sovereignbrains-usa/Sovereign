@@ -295,3 +295,8 @@ sovereign_copy_asan_runtime(relay-probe)
 add_executable(sni-probe sni_probe.cpp)
 target_link_libraries(sni-probe PRIVATE sovereign_tray_net sovereign_tray_lib)
 sovereign_copy_asan_runtime(sni-probe)
+
+# A WARP device registered at Cloudflare as the tray does it, and deleted right after: by hand.
+add_executable(warp-probe warp_probe.cpp)
+target_link_libraries(warp-probe PRIVATE sovereign_tray_net sovereign_tray_lib)
+sovereign_copy_asan_runtime(warp-probe)

@@ -50,9 +50,18 @@
 // Not the hop itself: a port changes on a timer, 5 s at the shortest, while
 // a handshake into silence gives up after 5 s.
 //
+// WARP is a WireGuard endpoint over the VPN, not a server of its own: what's
+// compared is its handshake initiation (wireguard_initiation.h) - its size,
+// the bytes Cloudflare knows the device by, the peer's key it's built for. On
+// our side it starts from Cloudflare's answer to a registration, goes through
+// tray.json's form and into the config by ApplyRouting, as in the tray. The
+// VPN's server is a SOCKS5 one of the harness's: the packet has to come
+// through it, and one that comes to WARP's address by itself is a failure -
+// that way the provider would see WARP, and Cloudflare the user.
+//
 // --record writes one raw capture as the golden file (after checking that all
-// captures agree with each other): a TLS record, or a QUIC flight's datagrams
-// one per line. --save also writes every capture's ClientHello record as
+// captures agree with each other): a TLS record, a QUIC flight's datagrams
+// one per line, or WARP's packet. --save also writes every capture's ClientHello record as
 // <dir>/<case>.<n>.hex - the fixtures of conformance-client-hello.
 //
 // Not under ASan: the Go runtime and ASan's interceptors can't share a process
@@ -77,6 +86,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -96,7 +106,11 @@
 #include "go_core.h"
 #include "log_ring.h"
 #include "quic_initial.h"
+#include "routing.h"
 #include "share_links.h"
+#include "warp.h"
+#include "wireguard_initiation.h"
+#include "x25519.h"
 
 namespace {
 
@@ -109,6 +123,7 @@ using sovereign::conformance::Diff;
 using sovereign::conformance::FlightOptions;
 using sovereign::conformance::ParseClientHello;
 using sovereign::conformance::ReadFirstFlight;
+using sovereign::conformance::ReadWireGuardInitiation;
 using AnyTLSOutbound = sovereign::adapters::Outbound<sovereign::codegen::option::AnyTLSOutboundOptions>;
 using Bytes = std::vector<std::uint8_t>;
 using Json = nlohmann::json;
@@ -124,7 +139,7 @@ constexpr std::string_view kServerName = "www.ebay.com";
 constexpr std::string_view kShortId = "0123abcd";
 constexpr std::string_view kVlessUuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-enum class Protocol : std::uint8_t { AnyTLS, Vless, Hysteria2, Tuic };
+enum class Protocol : std::uint8_t { AnyTLS, Vless, Hysteria2, Tuic, Warp };
 
 struct Case {
   std::string_view name;
@@ -139,6 +154,8 @@ struct Case {
   std::string_view obfs{};
   // Hysteria 2 over a port range (server_ports), from a link's mport.
   bool hopping = false;
+  // WARP with its selector on "direct": the packet passes the VPN by.
+  bool pastVpn = false;
 };
 
 bool OverQuic(const Case& c) { return c.protocol == Protocol::Hysteria2 || c.protocol == Protocol::Tuic; }
@@ -214,7 +231,30 @@ constexpr std::array kCases{
          .canonical = {.quicGreaseParameterIdMax = kQuicGoGreaseParameterIdMax},
          .flight = {.dcidLengthRandomized = true},
          .alpn = "h3"},
+    Case{.name = "warp", .protocol = Protocol::Warp},
+    // Not a case of its own: the harness has to notice (CMakeLists.txt).
+    Case{.name = "warp-past-the-vpn", .protocol = Protocol::Warp, .pastVpn = true},
 };
+
+// WARP's keys, throwaway and fixed: the golden packet is for this peer.
+constexpr sovereign::tray::X25519Key kWarpPrivateKey{0x10, 0x53, 0x6f, 0x76, 0x65, 0x72, 0x65, 0x69, 0x67, 0x6e, 0x57,
+                                                     0x41, 0x52, 0x50, 0x43, 0x6c, 0x69, 0x65, 0x6e, 0x74, 0x54, 0x65,
+                                                     0x73, 0x74, 0x4b, 0x65, 0x79, 0x30, 0x30, 0x30, 0x31, 0x41};
+constexpr sovereign::tray::X25519Key kWarpPeerPrivateKey{
+    0x18, 0x53, 0x6f, 0x76, 0x65, 0x72, 0x65, 0x69, 0x67, 0x6e, 0x57, 0x41, 0x52, 0x50, 0x50, 0x65,
+    0x65, 0x72, 0x54, 0x65, 0x73, 0x74, 0x4b, 0x65, 0x79, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x42};
+// A registration's client_id: 21 ee 10.
+constexpr std::string_view kWarpClientId = "Ie4Q";
+constexpr std::array<int, 3> kWarpReserved{0x21, 0xEE, 0x10};
+constexpr std::string_view kWarpAddress4 = "172.16.0.2";
+constexpr std::string_view kWarpAddress6 = "2606:4700:110:8a1f:c1a7:3b42:9d0e:5f61";
+// What goes through WARP (RFC 5737's addresses): nothing does, but without a
+// rule for it the tray leaves WARP out of the config.
+constexpr std::string_view kWarpSites = "192.0.2.0/24";
+
+std::string Base64(const sovereign::tray::X25519Key& key) {
+  return sovereign::tray::EncodeBase64(std::string(key.begin(), key.end()));
+}
 
 class Winsock {
  public:
@@ -456,6 +496,124 @@ Flight QuicFlight(const std::vector<UdpListener>& listeners, const Case& c, int 
   }
 }
 
+// Exactly `size` bytes; an error is the peer gone or silent.
+Bytes ReceiveExactly(SOCKET s, std::size_t size) {
+  const DWORD timeout = kWaitMs;
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+  Bytes data(size);
+  std::size_t have = 0;
+  while (have < size) {
+    const int n = recv(s, reinterpret_cast<char*>(data.data() + have), static_cast<int>(size - have), 0);
+    if (n <= 0) {
+      throw std::runtime_error(std::format("the SOCKS5 client stopped after {} of {} bytes", have, size));
+    }
+    have += static_cast<std::size_t>(n);
+  }
+  return data;
+}
+
+void Send(SOCKET s, const Bytes& data) {
+  send(s, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), 0);
+}
+
+constexpr std::uint8_t kSocksVersion = 5;
+constexpr std::uint8_t kSocksUdpAssociate = 3;
+constexpr std::uint8_t kSocksIpv4 = 1;
+constexpr std::uint8_t kSocksIpv6 = 4;
+
+// The VPN's server in WARP's case: SOCKS5 (RFC 1928) without a password, UDP
+// ASSOCIATE only - all that WireGuard over it asks for.
+class SocksServer {
+ public:
+  SocksServer() : listener_(Listen(port_)), relay_(std::move(ListenUdp(1).front())) {}
+
+  std::uint16_t Port() const { return port_; }
+  SOCKET Listener() const { return listener_.get(); }
+  SOCKET Relay() const { return relay_.socket.get(); }
+
+  // A client at the listener, through to its association - which lasts while
+  // its connection does.
+  void Associate() {
+    wil::unique_socket client(accept(listener_.get(), nullptr, nullptr));
+    const Bytes greeting = ReceiveExactly(client.get(), 2);
+    ReceiveExactly(client.get(), greeting[1]);  // the ways to sign in: none is taken
+    Send(client.get(), {kSocksVersion, 0});
+    const Bytes request = ReceiveExactly(client.get(), 4);
+    if (request[0] != kSocksVersion || request[1] != kSocksUdpAssociate ||
+        (request[3] != kSocksIpv4 && request[3] != kSocksIpv6)) {
+      throw std::runtime_error(std::format("asked of the VPN's server: command {}, address type {}, not a UDP association",
+                                           request[1], request[3]));
+    }
+    // Where it means to send from, and the port: "anywhere", and of no use here.
+    ReceiveExactly(client.get(), (request[3] == kSocksIpv4 ? std::size_t{4} : std::size_t{16}) + 2);
+    Send(client.get(), {kSocksVersion, 0, 0, kSocksIpv4, 127, 0, 0, 1, static_cast<std::uint8_t>(relay_.port >> 8U),
+                        static_cast<std::uint8_t>(relay_.port & 0xFFU)});
+    clients_.push_back(std::move(client));
+  }
+
+  // Whoever waits for an answer gets a refusal instead.
+  void Close() {
+    clients_.clear();
+    listener_.reset();
+  }
+
+ private:
+  std::uint16_t port_ = 0;  // set by listener_'s initializer
+  wil::unique_socket listener_;
+  UdpListener relay_;
+  std::vector<wil::unique_socket> clients_;
+};
+
+Bytes ReceiveDatagram(SOCKET s) {
+  Bytes buffer(kMaxDatagram);
+  const int n = recv(s, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+  if (n < 0) {
+    throw std::runtime_error(std::format("recv failed: {}", WSAGetLastError()));
+  }
+  buffer.resize(static_cast<std::size_t>(n));
+  return buffer;
+}
+
+// WARP's packet, read against the peer's key.
+Flight WarpFlight(Bytes packet) {
+  auto shape = ReadWireGuardInitiation(packet, sovereign::tray::X25519Public(kWarpPeerPrivateKey));
+  if (!shape) {
+    throw std::runtime_error(shape.error());
+  }
+  return {.wire = {std::move(packet)}, .shape = std::move(*shape), .record = {}, .port = 0};
+}
+
+// The first packet for `peer`, WARP's address, as it came to the VPN's server.
+Flight CaptureWarp(SocksServer& vpn, const UdpListener& peer, int run) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWaitMs);
+  for (;;) {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    std::array<WSAPOLLFD, 3> polls{{{.fd = peer.socket.get(), .events = POLLRDNORM, .revents = 0},
+                                    {.fd = vpn.Listener(), .events = POLLRDNORM, .revents = 0},
+                                    {.fd = vpn.Relay(), .events = POLLRDNORM, .revents = 0}}};
+    if (left <= 0 || WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), static_cast<int>(left)) <= 0) {
+      throw std::runtime_error(std::format("run {}: WARP sent nothing", run));
+    }
+    if (polls[0].revents != 0) {
+      throw std::runtime_error(std::format("run {}: WARP's packet went to Cloudflare past the VPN", run));
+    }
+    if (polls[1].revents != 0) {
+      vpn.Associate();
+    }
+    if (polls[2].revents == 0) {
+      continue;
+    }
+    const Bytes datagram = ReceiveDatagram(vpn.Relay());
+    const Bytes header{0, 0, 0, kSocksIpv4, 127, 0, 0, 1, static_cast<std::uint8_t>(peer.port >> 8U),
+                       static_cast<std::uint8_t>(peer.port & 0xFFU)};
+    if (datagram.size() < header.size() || !std::equal(header.begin(), header.end(), datagram.begin())) {
+      throw std::runtime_error(std::format("run {}: a datagram through the VPN isn't for WARP's address", run));
+    }
+    return WarpFlight(Bytes(datagram.begin() + static_cast<std::ptrdiff_t>(header.size()), datagram.end()));
+  }
+}
+
 std::string Utf8(const fs::path& path) {
   const std::u8string text = path.u8string();
   return {text.begin(), text.end()};
@@ -577,6 +735,76 @@ std::string SovereignConfig(const Case& c, std::uint16_t capturePort, std::uint1
                                            .appsMode = sovereign::tray::AppsMode::Exclude,
                                            .apps = {"not-this-harness.exe"},
                                            .cacheFile = Utf8(cacheFile)});
+}
+
+// WARP's configs: the loopback ports of its peer, the VPN's server and the
+// inbound.
+struct WarpPorts {
+  std::uint16_t peer = 0;
+  std::uint16_t vpn = 0;
+  std::uint16_t inbound = 0;
+};
+
+Json WarpVpn(const WarpPorts& ports) {
+  return Json{{"type", "socks"}, {"tag", "out"}, {"server", "127.0.0.1"}, {"server_port", ports.vpn}, {"version", "5"}};
+}
+
+// WARP over the VPN as one would write it for sing-box by hand.
+std::string PlainWarpConfig(const WarpPorts& ports) {
+  Json peer = Json::object();
+  peer["address"] = "127.0.0.1";
+  peer["port"] = ports.peer;
+  peer["public_key"] = Base64(sovereign::tray::X25519Public(kWarpPeerPrivateKey));
+  peer["allowed_ips"] = Json::array({"0.0.0.0/0", "::/0"});
+  peer["persistent_keepalive_interval"] = sovereign::tray::kWarpKeepaliveSeconds;
+  peer["reserved"] = kWarpReserved;
+  Json endpoint = Json::object();
+  endpoint["type"] = "wireguard";
+  endpoint["tag"] = "warp";
+  endpoint["detour"] = "out";
+  endpoint["mtu"] = 1280;
+  endpoint["address"] = Json::array({std::format("{}/32", kWarpAddress4), std::format("{}/128", kWarpAddress6)});
+  endpoint["private_key"] = Base64(kWarpPrivateKey);
+  endpoint["peers"] = Json::array({std::move(peer)});
+  Json config = Config(WarpVpn(ports), ports.inbound);
+  config["endpoints"] = Json::array({std::move(endpoint)});
+  config["route"]["rules"] = Json::array({Json{{"ip_cidr", Json::array({kWarpSites})}, {"outbound", "warp"}}});
+  return config.dump();
+}
+
+// The same from Cloudflare's answer to a registration, the tray's way.
+std::string SovereignWarpConfig(const Case& c, const WarpPorts& ports, const fs::path& cacheFile) {
+  Json peer = Json::object();
+  peer["public_key"] = Base64(sovereign::tray::X25519Public(kWarpPeerPrivateKey));
+  peer["endpoint"] = {{"host", std::format("127.0.0.1:{}", ports.peer)}};
+  Json answer = Json::object();
+  answer["id"] = "conformance";
+  answer["token"] = "conformance";
+  answer["config"] = {{"client_id", kWarpClientId},
+                      {"peers", Json::array({std::move(peer)})},
+                      {"interface", {{"addresses", {{"v4", kWarpAddress4}, {"v6", kWarpAddress6}}}}}};
+  const auto registered = sovereign::tray::ParseWarpRegistration(answer.dump(), Base64(kWarpPrivateKey));
+  if (!registered) {
+    throw std::runtime_error("the registration's answer wasn't taken");
+  }
+  sovereign::tray::RoutingSettings routing;
+  routing.warp = true;
+  routing.warpAccount = sovereign::tray::WarpFromJson(sovereign::tray::WarpToJson(*registered));
+  sovereign::tray::RouteRule rule;
+  rule.ips = {std::string(kWarpSites)};
+  rule.action = sovereign::tray::RouteRule::Action::Warp;
+  routing.rules.push_back(std::move(rule));
+  std::string config = sovereign::tray::ApplyRouting(Config(WarpVpn(ports), ports.inbound).dump(), routing, {});
+  if (c.pastVpn) {
+    Json picked = Json::parse(config);
+    for (Json& outbound : picked["outbounds"]) {
+      if (outbound.value("tag", "") == sovereign::tray::kWarpViaTag) {
+        outbound["default"] = "direct";
+      }
+    }
+    config = picked.dump();
+  }
+  return sovereign::tray::EffectiveConfig(config, {.cacheFile = Utf8(cacheFile)});
 }
 
 class Driver {
@@ -712,6 +940,9 @@ Flight GoldenFlight(const fs::path& path, const Case& c) {
     if (wire.size() != 1) {
       throw std::runtime_error("more than one record in " + path.string());
     }
+    if (c.protocol == Protocol::Warp) {
+      return WarpFlight(std::move(wire.front()));
+    }
     Bytes record = wire.front();
     return {.wire = std::move(wire), .shape = {}, .record = std::move(record), .port = 0};
   }
@@ -726,6 +957,9 @@ Flight GoldenFlight(const fs::path& path, const Case& c) {
 }
 
 Canonical CanonicalOf(const Bytes& record, const Case& c) {
+  if (c.protocol == Protocol::Warp) {
+    return {};  // no ClientHello: its shape is all there is
+  }
   const auto hello = ParseClientHello(record);
   if (!hello) {
     throw std::runtime_error("unparsable ClientHello: " + hello.error());
@@ -733,7 +967,7 @@ Canonical CanonicalOf(const Bytes& record, const Case& c) {
   return Canonicalize(*hello, c.canonical);
 }
 
-// The QUIC flights' shapes, line by line.
+// The QUIC flights' or WARP's packets' shapes, line by line.
 std::vector<std::string> ShapeDiff(const std::vector<std::string>& reference, const std::vector<std::string>& ours) {
   std::vector<std::string> out;
   for (std::size_t i = 0; i < std::max(reference.size(), ours.size()); ++i) {
@@ -805,6 +1039,33 @@ std::vector<Flight> Capture(Driver& driver, const ConfigFor& configFor, const Ca
   return flights;
 }
 
+using WarpConfigFor = std::function<std::string(const WarpPorts& ports)>;
+
+// WireGuard starts a handshake while the box starts (the keepalive), and the
+// box waits for the VPN's server to take it - so that one answers from a
+// thread of its own, before the core is there. A fresh core, VPN and peer for
+// each run.
+std::vector<Flight> CaptureWarpRuns(Driver& driver, const WarpConfigFor& configFor, int runs) {
+  std::vector<Flight> flights;
+  for (int n = 0; n < runs; ++n) {
+    const std::vector<UdpListener> peer = ListenUdp(1);
+    SocksServer vpn;
+    const WarpPorts ports{.peer = peer.front().port, .vpn = vpn.Port(), .inbound = FreePort()};
+    std::future<Flight> caught = std::async(std::launch::async, [&vpn, &peer, n] {
+      try {
+        return CaptureWarp(vpn, peer.front(), n + 1);
+      } catch (...) {
+        vpn.Close();  // or the core's start would wait for it
+        throw;
+      }
+    });
+    driver.Start(configFor(ports));
+    flights.push_back(caught.get());
+    driver.Stop();
+  }
+  return flights;
+}
+
 // A hopping client draws a port per connection: the runs can't all have
 // found the same one. Empty if they didn't (or too few runs to tell).
 std::string SamePortEveryRun(const Case& c, const std::vector<Flight>& flights) {
@@ -870,8 +1131,10 @@ int Run(const Options& o) {
   const fs::path cacheFile = fs::temp_directory_path() / std::format("sovereign-conformance-{}.db", GetCurrentProcessId());
   std::unique_ptr<Driver> driver;
   ConfigFor configFor;
+  WarpConfigFor warpConfigFor = PlainWarpConfig;
   if (o.gocore) {
     driver = std::make_unique<GoCoreDriver>(*o.gocore);
+    warpConfigFor = [&](const WarpPorts& ports) { return SovereignWarpConfig(c, ports, cacheFile); };
     configFor = [&](std::uint16_t capturePort, std::uint16_t inboundPort) {
       return SovereignConfig(c, capturePort, inboundPort, cacheFile);
     };
@@ -881,10 +1144,13 @@ int Run(const Options& o) {
       return Config(PlainOutbound(c, capturePort), inboundPort).dump();
     };
   }
-  const std::vector<Flight> flights = Capture(*driver, configFor, c, o.runs);
+  const bool warp = c.protocol == Protocol::Warp;
+  const std::string_view what = warp ? "handshake" : "ClientHello";
+  const std::vector<Flight> flights =
+      warp ? CaptureWarpRuns(*driver, warpConfigFor, o.runs) : Capture(*driver, configFor, c, o.runs);
   std::error_code ignored;
   fs::remove(cacheFile, ignored);
-  std::cout << std::format("{} ({}): {} ClientHellos captured\n", c.name, driver->Name(), flights.size());
+  std::cout << std::format("{} ({}): {} {}s captured\n", c.name, driver->Name(), flights.size(), what);
 
   // The captures agree with each other first: otherwise the canonical form is
   // missing a mask and no comparison with anything else means much.
@@ -912,12 +1178,12 @@ int Run(const Options& o) {
     return 0;
   }
 
-  const int failed = Report(GoldenFlight(*o.golden, c), flights, c, "the golden ClientHello");
+  const int failed = Report(GoldenFlight(*o.golden, c), flights, c, std::format("the golden {}", what));
   if (failed != 0) {
-    std::cout << std::format("FAIL: {} of {} ClientHellos differ from the golden one\n", failed, flights.size());
+    std::cout << std::format("FAIL: {} of {} {}s differ from the golden one\n", failed, flights.size(), what);
     return 1;
   }
-  std::cout << "OK: every ClientHello equals the golden one, byte for byte outside the masks\n";
+  std::cout << std::format("OK: every {} equals the golden one, byte for byte outside the masks\n", what);
   return 0;
 }
 

@@ -247,7 +247,8 @@ constexpr std::array<std::uint64_t, 8> kBlake2bIv{0x6a09e667f3bcc908ULL, 0xbb67a
                                                   0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
                                                   0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
 
-constexpr std::array<std::array<std::uint8_t, 16>, 10> kBlake2bSigma{{
+// BLAKE2s's too.
+constexpr std::array<std::array<std::uint8_t, 16>, 10> kBlake2Sigma{{
     {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
     {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
     {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
@@ -289,7 +290,7 @@ void Blake2bCompress(std::array<std::uint64_t, 8>& h, std::span<const std::uint8
     v[b] = std::rotr(v[b] ^ v[c], 63);
   };
   for (std::size_t round = 0; round < kBlake2bRounds; ++round) {
-    const auto& s = kBlake2bSigma[round % kBlake2bSigma.size()];
+    const auto& s = kBlake2Sigma[round % kBlake2Sigma.size()];
     g(0, 4, 8, 12, m[s[0]], m[s[1]]);
     g(1, 5, 9, 13, m[s[2]], m[s[3]]);
     g(2, 6, 10, 14, m[s[4]], m[s[5]]);
@@ -302,6 +303,81 @@ void Blake2bCompress(std::array<std::uint64_t, 8>& h, std::span<const std::uint8
   for (std::size_t i = 0; i < 8; ++i) {
     h[i] ^= v[i] ^ v[i + 8];
   }
+}
+
+// ---- BLAKE2s (RFC 7693) ----
+
+// SHA-256's initial hash values.
+constexpr std::array<std::uint32_t, 8> kBlake2sIv{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+constexpr std::size_t kBlake2sBlock = 64;
+
+void Blake2sCompress(std::array<std::uint32_t, 8>& h, std::span<const std::uint8_t> block, std::uint32_t counter,
+                     bool last) {
+  std::array<std::uint32_t, 16> m{};
+  for (std::size_t i = 0; i < 16; ++i) {
+    for (std::size_t j = 0; j < 4; ++j) {
+      m[i] |= static_cast<std::uint32_t>(block[4 * i + j]) << (8U * j);
+    }
+  }
+  std::array<std::uint32_t, 16> v{};
+  std::ranges::copy(h, v.begin());
+  std::ranges::copy(kBlake2sIv, v.begin() + 8);
+  v[12] ^= counter;  // the counter's high word stays 0: inputs here are far below 2^32 bytes
+  if (last) {
+    v[14] = ~v[14];
+  }
+  const auto g = [&v](std::size_t a, std::size_t b, std::size_t c, std::size_t d, std::uint32_t x, std::uint32_t y) {
+    v[a] = v[a] + v[b] + x;
+    v[d] = std::rotr(v[d] ^ v[a], 16);
+    v[c] = v[c] + v[d];
+    v[b] = std::rotr(v[b] ^ v[c], 12);
+    v[a] = v[a] + v[b] + y;
+    v[d] = std::rotr(v[d] ^ v[a], 8);
+    v[c] = v[c] + v[d];
+    v[b] = std::rotr(v[b] ^ v[c], 7);
+  };
+  for (const auto& s : kBlake2Sigma) {  // ten rounds
+    g(0, 4, 8, 12, m[s[0]], m[s[1]]);
+    g(1, 5, 9, 13, m[s[2]], m[s[3]]);
+    g(2, 6, 10, 14, m[s[4]], m[s[5]]);
+    g(3, 7, 11, 15, m[s[6]], m[s[7]]);
+    g(0, 5, 10, 15, m[s[8]], m[s[9]]);
+    g(1, 6, 11, 12, m[s[10]], m[s[11]]);
+    g(2, 7, 8, 13, m[s[12]], m[s[13]]);
+    g(3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  for (std::size_t i = 0; i < 8; ++i) {
+    h[i] ^= v[i] ^ v[i + 8];
+  }
+}
+
+// `Out` bytes of digest; an empty key is none.
+template <std::size_t Out>
+std::array<std::uint8_t, Out> Blake2s(std::span<const std::uint8_t> key, std::span<const std::uint8_t> data) {
+  std::array<std::uint32_t, 8> h = kBlake2sIv;
+  h[0] ^= 0x01010000U ^ (static_cast<std::uint32_t>(key.size()) << 8U) ^ static_cast<std::uint32_t>(Out);
+  // A key is a block of its own, padded, ahead of the data.
+  Bytes message(key.begin(), key.end());
+  message.resize(key.empty() ? 0 : kBlake2sBlock);
+  message.insert(message.end(), data.begin(), data.end());
+  std::uint32_t counter = 0;
+  std::size_t at = 0;
+  while (message.size() - at > kBlake2sBlock) {
+    counter += static_cast<std::uint32_t>(kBlake2sBlock);
+    Blake2sCompress(h, std::span(message).subspan(at, kBlake2sBlock), counter, false);
+    at += kBlake2sBlock;
+  }
+  std::array<std::uint8_t, kBlake2sBlock> last{};
+  std::ranges::copy(std::span(message).subspan(at), last.begin());
+  counter += static_cast<std::uint32_t>(message.size() - at);
+  Blake2sCompress(h, last, counter, true);
+
+  std::array<std::uint8_t, Out> digest{};
+  for (std::size_t i = 0; i < Out; ++i) {
+    digest[i] = static_cast<std::uint8_t>((h[i / 4] >> (8U * (i % 4))) & 0xFFU);
+  }
+  return digest;
 }
 
 }  // namespace
@@ -450,6 +526,12 @@ Digest Blake2b256(std::span<const std::uint8_t> data) {
     digest[i] = static_cast<std::uint8_t>((h[i / 8] >> (8U * (i % 8))) & 0xFFU);
   }
   return digest;
+}
+
+Digest Blake2s256(std::span<const std::uint8_t> data) { return Blake2s<32>({}, data); }
+
+Block Blake2s128Keyed(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t> data) {
+  return Blake2s<16>(key, data);
 }
 
 }  // namespace sovereign::conformance::crypto

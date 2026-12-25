@@ -231,6 +231,42 @@ void TestOffShownBeforeTheStopAnswers() {
   CHECK(restart.GetDisplay() == Display::On);
 }
 
+// The computer restarted right after the user turned the VPN off: the service
+// hadn't heard yet and started it at boot. The tray said "on" over a box it
+// didn't look after (25.12.2026). Off stays off: that box goes, once or as
+// often as it takes; one the user or somebody else started stays theirs.
+void TestOffStopsTheBoxFromTheBoot() {
+  Stats boot = Running(0, 0);
+  boot.atBoot = true;
+
+  TrayModel m(false);
+  CHECK(m.OnPoll(boot, t0) == Action::Stop);
+  CHECK(m.GetDisplay() == Display::Off);  // never shown on
+  m.OnStopResult("", t0);
+  CHECK(m.GetDisplay() == Display::Off);
+  CHECK(m.OnPoll(Stopped(), t0 + 1s) == Action::None);
+
+  TrayModel busy(false);
+  CHECK(busy.OnPoll(boot, t0) == Action::Stop);
+  busy.OnStopResult("pipe busy", t0);
+  CHECK(busy.GetDisplay() == Display::On);  // it does run
+  CHECK(busy.OnPoll(boot, t0 + 1s) == Action::None);  // not every poll
+  CHECK(busy.OnPoll(boot, t0 + TrayModel::kRetryAfter) == Action::Stop);
+  // Turned on meanwhile: it runs already, there's nothing left to do.
+  busy.OnStopResult("pipe busy", t0 + TrayModel::kRetryAfter);
+  CHECK(busy.SetWantOn(true, t0 + TrayModel::kRetryAfter + 1s) == Action::None);
+  CHECK(busy.GetDisplay() == Display::On);
+  CHECK(busy.OnPoll(boot, t0 + 3 * TrayModel::kRetryAfter) == Action::None);
+
+  // Wanted on: the boot's box is what the user wants.
+  TrayModel on(true);
+  CHECK(on.OnPoll(boot, t0) == Action::None);
+  CHECK(on.GetDisplay() == Display::On);
+
+  TrayModel other(false);
+  CHECK(other.OnPoll(Running(0, 0), t0) == Action::None);
+}
+
 void TestCutHostStart() {
   using sovereign::tray::CutHostStart;
   CHECK(CutHostStart(L"mc.yandex.ru", 26) == L"mc.yandex.ru");
@@ -285,6 +321,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestOffStopsOnceAndStaysOff();
     TestOffShownBeforeTheStopAnswers();
     TestOffWhileServiceDownDoesNothing();
+    TestOffStopsTheBoxFromTheBoot();
     TestAlreadyStartedElsewhereCountsAsOn();
     TestStartsOffAndStaysOff();
     TestFlowStreams();

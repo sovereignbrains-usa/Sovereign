@@ -122,6 +122,9 @@ void TrayModel::OnStopResult(const std::string& error, Clock::time_point now) {
   stopping_ = false;
   if (!error.empty()) {
     lastError_ = error;
+    if (!wantOn_) {
+      retryAt_ = now + kRetryAfter;  // a box from the boot is stopped again then (Decide)
+    }
     if (!restartedFor_.empty()) {
       restartedFor_.clear();  // the restart for the new config didn't happen: owed still
       restartRetryAt_ = now + kRetryAfter;
@@ -160,7 +163,14 @@ Display TrayModel::GetDisplay() const {
 }
 
 Action TrayModel::Decide(Clock::time_point now) {
-  if (!wantOn_ || !serviceUp_ || startInFlight_ || !last_) {
+  if (!serviceUp_ || startInFlight_ || !last_) {
+    return Action::None;
+  }
+  if (!wantOn_) {
+    if (last_->running && last_->atBoot && (!retryAt_ || now >= *retryAt_)) {
+      stopping_ = true;
+      return Action::Stop;
+    }
     return Action::None;
   }
   if (!last_->running) {

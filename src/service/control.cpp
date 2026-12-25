@@ -279,6 +279,7 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
   outcome.error = core_->Start(*config);
   if (outcome.error.empty()) {
     lastConfig_ = *config;  // replayed after sleep, reported by box_stats - as if the tray had started it
+    startedAtBoot_ = true;  // but said: a tray that wants it off stops it
     heldBoxUp_ = heldSince_.has_value();
     bootDone_ = true;
   }
@@ -409,6 +410,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       return fail(error);
     }
     lastConfig_ = configJson;
+    startedAtBoot_ = false;
     heldBoxUp_ = heldSince_.has_value();
     Json response;
     response["cmd"] = "box_started";
@@ -441,6 +443,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       return fail(error);
     }
     lastConfig_.reset();
+    startedAtBoot_ = false;
     Json response;
     response["cmd"] = "box_stopped";
     return Dump(response);
@@ -471,6 +474,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     if (lastConfig_) {
       response["config_sha256"] = Sha256Hex(*lastConfig_);
     }
+    response["at_boot"] = startedAtBoot_;
     // Filters found in place by a service that just started are taken for
     // the kill switch's (killSettings_ from the constructor): the tray tells
     // it what it wants either way.

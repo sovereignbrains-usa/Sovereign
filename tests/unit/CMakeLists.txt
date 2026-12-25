@@ -66,6 +66,11 @@ target_link_libraries(unit-tray-model PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-tray-model)
 add_test(NAME unit-tray-model COMMAND unit-tray-model)
 
+add_executable(unit-errand errand_test.cpp check.h)
+target_link_libraries(unit-errand PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-errand)
+add_test(NAME unit-errand COMMAND unit-errand)
+
 add_executable(unit-subscription subscription_test.cpp check.h)
 target_link_libraries(unit-subscription PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-subscription)

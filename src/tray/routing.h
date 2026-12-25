@@ -331,8 +331,8 @@ struct BlockedPrograms {
 };
 BlockedPrograms ParseBlockedPrograms(std::string_view response);
 // A check of the lists as it goes (the tray's UpdateRuleSets): one download
-// a poll, each list tried once a round - one that fails isn't fetched again
-// every second, nor does it hold back the ones after it - and the box gets
+// after another, each list tried once a round - one that fails isn't fetched
+// again every second, nor does it hold back the ones after it - and the box gets
 // the lists only when the round is over: one restart for them all, not one a
 // list.
 class RuleSetRound {

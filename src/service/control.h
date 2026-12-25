@@ -154,7 +154,9 @@ class ControlHandler {
   // started, if there is one and the tray hasn't started or stopped the box
   // since the service came up (its box_start/box_stop wins). The kill
   // switch's persistent filters stay: they were built over this config's
-  // tunnel before the reboot.
+  // tunnel before the reboot. box_stats says "at_boot" of that box till the
+  // tray starts or stops one: it was started by what the service was told
+  // last, and the user may have turned it off since (tray_model.h).
   BootOutcome StartAtBoot();
 
  private:
@@ -181,12 +183,13 @@ class ControlHandler {
   KillSwitchSettings killSettings_;  // as last applied
   bool killActive_ = false;          // filters in place
   bool bootDone_ = false;            // StartAtBoot started it, or the tray took over
+  bool startedAtBoot_ = false;       // the box is StartAtBoot's
   // The kill switch held for an update (kUpdateHold), and whether a box has
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
   // Guards lastConfig_, lanGuard_'s calls, guardAllowed_, killSettings_, killActive_,
-  // bootDone_, heldSince_, the boot store and the core's start/stop sequence -
+  // bootDone_, startedAtBoot_, heldSince_, the boot store and the core's start/stop sequence -
   // between Handle(), ResumeAfterSleep()
   // and StartAtBoot() (see the constructor).
   std::mutex stateMutex_;

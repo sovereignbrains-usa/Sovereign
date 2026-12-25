@@ -71,6 +71,7 @@
 #include "dns_times.h"
 #include "effective_config.h"
 #include "exit_ip.h"
+#include "errand.h"
 #include "fetch.h"
 #include "own_flow.h"
 #include "ssh_agent.h"
@@ -612,6 +613,7 @@ struct Shared {
   std::mutex mutex;
   std::condition_variable_any wake;
   std::optional<bool> pendingWant;
+  bool listFetched = false;  // a list's download is over (Worker::listFetch_): the worker takes it
   std::optional<std::string> pendingImport;  // a subscription URL to add (UTF-8)
   bool pendingImportDirect = false;          // ...fetched directly: the user said so, its server sees their IP
   std::optional<LocalImport> pendingLocalConfig;  // a config of the user's own to add (a file, the clipboard)
@@ -656,7 +658,8 @@ struct Shared {
   std::uint64_t logsAdded = 0;
 
   bool HasRequests() const {
-    return pendingWant || pendingImport || pendingLocalConfig || !pendingChanges.empty() || !pendingRouting.empty() ||
+    return pendingWant || listFetched || pendingImport || pendingLocalConfig || !pendingChanges.empty() ||
+           !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
            pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingDns || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
@@ -668,6 +671,17 @@ struct Shared {
 Shared& State() {
   static Shared shared;
   return shared;
+}
+
+// The toggle turned, the worker not told yet: "connecting" or off, as it will
+// say itself once it carries that out. (Under the lock.)
+void ShowAsked(View& view, bool on) {
+  view.wantOn = on;
+  if (view.display != Display::ServiceDown) {  // nobody to carry it out: that stays said
+    view.display = on ? Display::Starting : Display::Off;
+  }
+  view.onSince = 0;
+  view.error.clear();
 }
 
 // "Свой сервер" (own_flow.h), a flow per configuration: the UI thread starts them, ssh threads move
@@ -960,6 +974,7 @@ std::optional<sovereign::tray::Stats> PollStats() {
       .lanAllowed = std::move(lanAllowed),
       .flows = std::move(flows),
       .recent = std::move(recent),
+      .atBoot = sovereign::tray::Field<bool>(json, "at_boot", false),
   };
 }
 
@@ -1031,6 +1046,8 @@ class Worker {
              L"Выключить можно в настройках.",
              false, UiPage::Settings);
     }
+    TakeRuleFiles();  // the lists there are, before the first config is made
+    PublishToggle();  // what the user left it at: a click before the first poll is over goes by it
     while (!stop.stop_requested()) {
       std::optional<bool> want;
       std::optional<std::string> import;
@@ -1069,6 +1086,7 @@ class Worker {
       {
         const std::scoped_lock lock(shared.mutex);
         want = std::exchange(shared.pendingWant, std::nullopt);
+        shared.listFetched = false;  // UpdateRuleSets takes it
         apps = std::exchange(shared.pendingApps, std::nullopt);
         protocol = std::exchange(shared.pendingProtocol, std::nullopt);
         choice = std::exchange(shared.pendingChoice, std::nullopt);
@@ -1108,7 +1126,19 @@ class Worker {
         const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
         PublishToggle();  // the window turns now; the service's stop or start may take a moment
         Save();
+        // All of the click, not its half: what followed at the round's end waited there as long as
+        // the rest of it took. The computer restarted five seconds after the user turned the VPN off
+        // - the service hadn't been told yet and turned it on at boot (25.12.2026).
+        if (!*want) {
+          SyncBoot();
+        }
+        if (action == Action::Start) {
+          UpdateKillSwitch(PollStats());  // before the box, as below
+        }
         Execute(model_, action, EffectiveConfig(), AtBoot());
+        if (action == Action::Stop) {
+          UpdateKillSwitch(PollStats());  // off: the internet is back with the stop
+        }
       }
       if (restoreAll) {
         RestoreSettings(std::move(*restoreAll));
@@ -1510,16 +1540,82 @@ class Worker {
     return broken != brokenLists_.end() && broken->second > 1;
   }
 
+  static std::string_view ListExtension(const sovereign::tray::RuleSetSource& source) {
+    return source.adguard ? ".json" : ".srs";
+  }
+
+  // The lists the box gets: the ones on disk, however old - a day-old list is a list. Before, a tray
+  // that just started had none till its first round was over, and the round waited for the box: the
+  // box went up without them - in the smart mode everything blocked went directly - and the service
+  // kept that config for the boot (25.12.2026).
+  void TakeRuleFiles() {
+    std::map<std::string, std::string> files;
+    for (const sovereign::tray::RuleSetSource& source : sovereign::tray::NeededRuleSets(settings_.routing)) {
+      if (Shunned(source.tag)) {
+        continue;
+      }
+      try {
+        if (sovereign::tray::RuleSetAge(source.tag, ListExtension(source))) {
+          files[source.tag] = Narrow(sovereign::tray::RuleSetPath(source.tag, ListExtension(source)).wstring());
+        }
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
+      }
+    }
+    ruleFiles_ = std::move(files);
+  }
+
+  // What a list's download brought (listFetch_), on its thread.
+  struct FetchedList {
+    std::string tag;
+    std::string_view extension;
+    std::optional<std::string> list;  // none: why
+    std::string error;
+  };
+
+  static FetchedList FetchList(const sovereign::tray::RuleSetSource& source) {
+    FetchedList fetched{.tag = std::string(source.tag), .extension = ListExtension(source), .list = {}, .error = {}};
+    auto got = sovereign::tray::Download(Widen(source.url), kUserAgent, std::size_t{16} * 1024 * 1024);
+    if (!got) {
+      fetched.error = got.error();
+      return fetched;
+    }
+    if (source.adguard) {
+      fetched.list = sovereign::tray::AdGuardRuleSet(*got);  // text: made a source rule-set here
+    } else if (sovereign::tray::IsRuleSetFile(*got)) {
+      fetched.list = std::move(*got);
+    }
+    if (!fetched.list) {
+      fetched.error = "ответ — не список правил";
+    }
+    return fetched;
+  }
+
   // The routing's lists: downloaded when missing or a day old, checked every
-  // ten minutes (at once after the routing changed), one download a poll so
-  // the window stays answered (the missing ones: for up to two seconds). The
-  // box gets them as local files - a list that can't be fetched never keeps it
-  // from starting - once the round is over
-  // (RuleSetRound): one restart for them all. No download while the box is
-  // wanted on but down: under the kill switch the tray can't reach out, the
-  // download would hang until its timeout and hold the start back.
+  // ten minutes (at once after the routing changed), one after another on a
+  // thread of their own (listFetch_), the missing ones first: a download that
+  // hangs keeps neither the window nor a click waiting. The box gets them as
+  // local files - a list that can't be fetched never keeps it from starting -
+  // the new ones once the round is over (RuleSetRound): one restart for them
+  // all. No download while the box is wanted on but down: under the kill
+  // switch the tray can't reach out, it would hang until its timeout.
   void UpdateRuleSets() {
     using sovereign::tray::RuleSetSource;
+    if (const auto fetched = listFetch_.Take()) {
+      try {
+        if (fetched->list) {
+          sovereign::tray::SaveRuleSet(fetched->tag, *fetched->list, fetched->extension);
+          rulesUpdated_ = std::time(nullptr);
+        } else {
+          rulesRoundError_ = fetched->error;
+        }
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
+      }
+    }
+    if (listFetch_.Busy()) {
+      return;  // the round goes on once it's here; the box keeps the lists it has till then
+    }
     const auto now = TrayModel::Clock::now();
     if (!rulesRound_) {
       if (lastRuleCheck_ && now - *lastRuleCheck_ < std::chrono::minutes(10) && !rulesDirty_) {
@@ -1529,18 +1625,18 @@ class Worker {
       rulesRound_.emplace();
       rulesRoundError_.clear();
     }
-    const auto extension = [](const RuleSetSource& source) -> std::string_view {
-      return source.adguard ? ".json" : ".srs";
-    };
     const auto sources = sovereign::tray::NeededRuleSets(settings_.routing);
     std::vector<std::string> due;
     std::vector<std::string> missing;  // of them, the ones not there at all
     for (const RuleSetSource& source : sources) {
       if (Shunned(source.tag)) {
+        if (rulesRoundError_.empty()) {
+          rulesRoundError_ = "список " + source.tag + " не читается ядром — пропущен";
+        }
         continue;
       }
       try {
-        const auto age = sovereign::tray::RuleSetAge(source.tag, extension(source));
+        const auto age = sovereign::tray::RuleSetAge(source.tag, ListExtension(source));
         if (!age || *age >= std::chrono::hours(24)) {
           due.push_back(source.tag);
         }
@@ -1556,52 +1652,19 @@ class Worker {
       if (model_.WantOn() && !(stats && stats->running)) {
         return;  // once the box is up
       }
-      // One a poll; the missing ones - the first start, a list just turned on - for two seconds
-      // more: the smart mode's 17 lists took 17 polls and more, the box going without them
-      // (11.11.2026, review). A download that hangs holds no more than one did.
-      const auto until = TrayModel::Clock::now() + std::chrono::seconds(2);
-      for (auto tag = rulesRound_->Next(due); tag;
-           tag = TrayModel::Clock::now() < until ? rulesRound_->Next(missing) : std::nullopt) {
-        const auto source = std::find_if(sources.begin(), sources.end(), [&](const RuleSetSource& s) { return s.tag == tag; });
-        try {
-          auto got = sovereign::tray::Download(Widen(source->url), kUserAgent, std::size_t{16} * 1024 * 1024);
-          // AdGuard's filter is text: made a source rule-set here.
-          const std::optional<std::string> list =
-              !got                                      ? std::nullopt
-              : source->adguard                         ? sovereign::tray::AdGuardRuleSet(*got)
-              : sovereign::tray::IsRuleSetFile(*got) ? std::optional<std::string>(std::move(*got))
-                                                        : std::nullopt;
-          if (list) {
-            sovereign::tray::SaveRuleSet(source->tag, *list, extension(*source));
-            rulesUpdated_ = std::time(nullptr);
-          } else {
-            rulesRoundError_ = got ? std::string("ответ — не список правил") : got.error();
-          }
-        } catch (...) {
-          LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
-        }
+      auto tag = rulesRound_->Next(missing);
+      if (!tag) {
+        tag = rulesRound_->Next(due);
       }
-      if (!rulesRound_->Over(due)) {
-        return;  // the next poll goes on; the box keeps the lists it has till then
-      }
-    }
-    std::map<std::string, std::string> files;
-    for (const RuleSetSource& source : sources) {
-      if (Shunned(source.tag)) {
-        if (rulesRoundError_.empty()) {
-          rulesRoundError_ = "список " + source.tag + " не читается ядром — пропущен";
-        }
-        continue;
-      }
+      const auto source = std::find_if(sources.begin(), sources.end(), [&](const RuleSetSource& s) { return s.tag == tag; });
       try {
-        if (sovereign::tray::RuleSetAge(source.tag, extension(source))) {
-          files[source.tag] = Narrow(sovereign::tray::RuleSetPath(source.tag, extension(source)).wstring());
-        }
+        listFetch_.Start([wanted = *source] { return FetchList(wanted); });
       } catch (...) {
-        LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
+        LOG_CAUGHT_EXCEPTION_MSG("a list's download didn't start");  // tried: the next round's
       }
+      return;
     }
-    ruleFiles_ = std::move(files);
+    TakeRuleFiles();
     rulesError_ = std::move(rulesRoundError_);
     rulesRound_.reset();
     lastRuleCheck_ = now;  // ten minutes' rest
@@ -1872,6 +1935,7 @@ class Worker {
         break;
     }
     rulesDirty_ = true;  // a list may be wanted now
+    TakeRuleFiles();     // the box gets it at once if it's here already
     Save();
   }
 
@@ -2739,6 +2803,7 @@ class Worker {
     }
     // As after a change of each of these by hand; the box itself follows its config's hash.
     rulesDirty_ = true;
+    TakeRuleFiles();
     killSwitchError_.clear();
     lanGuardError_.clear();
     lastKillSwitchTry_.reset();
@@ -3867,7 +3932,10 @@ class Worker {
                             .count();
     for (std::size_t i = 0; i < 60; ++i) {
       const auto m = minute - 59 + static_cast<long long>(i);
-      if (m <= blockedLastMinute_ && m > blockedLastMinute_ - 60) {
+      // Not before the count began: the clock starts with the computer, and in
+      // its first hour the minutes before that are below zero, off the array
+      // (26.12: an assert in the debug build).
+      if (m >= blockedFromMinute_ && m <= blockedLastMinute_ && m > blockedLastMinute_ - 60) {
         out[i] = blockedPerMinute_[static_cast<std::size_t>(m % 60)];
       }
     }
@@ -4515,6 +4583,10 @@ class Worker {
     v.onSince = onSince_;
     v.wantOn = model_.WantOn();
     v.error = model_.LastError();
+    // A click made meanwhile stays shown: this round began before it.
+    if (const auto& asked = State().pendingWant; asked && *asked != v.wantOn) {
+      ShowAsked(v, *asked);
+    }
   }
 
   TraySettings settings_;
@@ -4545,6 +4617,14 @@ class Worker {
   std::string brokenChecked_;   // the start error DropBrokenRuleSet looked at last
   std::map<std::string, int> brokenLists_;  // tag -> the starts it failed (DropBrokenRuleSet)
   std::int64_t rulesUpdated_ = 0;  // unix seconds of the last list downloaded
+  // The list being downloaded (UpdateRuleSets); over, it wakes the worker.
+  sovereign::tray::Errand<FetchedList> listFetch_{[] {
+    {
+      const std::scoped_lock lock(State().mutex);
+      State().listFetched = true;
+    }
+    State().wake.notify_all();
+  }};
   std::string combineError_;             // why there's none
   bool configsLocked_ = false;  // a sealed config waits for the service (Combined)
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
@@ -4755,13 +4835,28 @@ void RequestLanAlways(bool always) {
   Wake();
 }
 
-void RequestToggle() {
+// The VPN on or off, as `on` says it from what's asked now. The window turns
+// at once, whatever the worker is busy with: a click that shows nothing is
+// made again (25.12.2026: "кнопки не работали").
+void RequestWant(const std::function<bool(bool)>& on) {
+  HWND window = nullptr;
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingWant = !(shared.pendingWant ? *shared.pendingWant : shared.view.wantOn);
+    const bool now = shared.pendingWant ? *shared.pendingWant : shared.view.wantOn;
+    const bool want = on(now);
+    shared.pendingWant = want;
+    if (want != now) {
+      ShowAsked(shared.view, want);
+    }
+    window = shared.window;
   }
   Wake();
+  PostMessageW(window, kViewChangedMessage, 0, 0);
+}
+
+void RequestToggle() {
+  RequestWant([](bool now) { return !now; });
 }
 
 std::wstring ClipboardText(HWND window) {
@@ -9807,11 +9902,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     }
     case UiCommand::OpenWithoutVpn:
-      {
-        const std::scoped_lock lock(State().mutex);
-        State().pendingWant = false;
-      }
-      Wake();
+      RequestWant([](bool) { return false; });
       break;
     case UiCommand::EditRelayUrl:  // typed over its row; the key over its own
     case UiCommand::EditRelayKey:

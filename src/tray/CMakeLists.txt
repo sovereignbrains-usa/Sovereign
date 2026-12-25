@@ -10,6 +10,7 @@ enable_language(RC)
 add_library(sovereign_tray_lib STATIC
   tray_model.cpp
   tray_model.h
+  errand.h
   subscription.cpp
   subscription.h
   app_rules.cpp

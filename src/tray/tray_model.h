@@ -49,6 +49,7 @@ struct Stats {
   // The names the box's connections went to lately, newest first ("recent":
   // the routing board's "сейчас:").
   std::vector<RecentSite> recent;
+  bool atBoot = false;  // the service started this box itself, at boot; nobody has started one since
 };
 
 // Which of the window's streams an outbound a rule picked is: the config's
@@ -74,7 +75,11 @@ enum class Action : std::uint8_t { None, Start, Stop };
 // service answers but the box isn't running - the service restarted, the
 // machine rebooted and the tray just started, or the previous start failed -
 // the model asks for a start again, failed starts no more often than
-// kRetryAfter. "Off" stops the box once and then leaves it alone.
+// kRetryAfter. "Off" stops the box once and then leaves it alone - but for one
+// the service started by itself at boot: it goes by what it was told last, and
+// a computer that restarts right after the click may not have let that through
+// (25.12.2026: off before the restart, the VPN shown on after it, through a
+// config of an hour before). Off means off: that box is stopped.
 //
 // While on, the box must run the tray's config: when the service reports a
 // different config hash (config.json changed - a subscription refresh, or while

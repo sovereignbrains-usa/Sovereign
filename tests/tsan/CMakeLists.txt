@@ -52,7 +52,7 @@ add_library(tray_logic STATIC
 target_include_directories(tray_logic PUBLIC "${root}/src/tray" "${root}/tests/unit")
 target_link_libraries(tray_logic PUBLIC nlohmann_json::nlohmann_json)
 
-foreach(test IN ITEMS tray_model_test log_lines_test app_rules_test)
+foreach(test IN ITEMS tray_model_test log_lines_test app_rules_test errand_test)
   add_executable(tsan-${test} "${root}/tests/unit/${test}.cpp")
   target_link_libraries(tsan-${test} PRIVATE tray_logic)
   add_test(NAME tsan-${test} COMMAND tsan-${test})
@@ -64,5 +64,5 @@ add_test(NAME tsan-tray-stress COMMAND tsan-tray-stress)
 
 # Any report fails the test, not just a crash.
 set_tests_properties(tsan-control_test tsan-log_ring_test tsan-stress
-  tsan-tray_model_test tsan-log_lines_test tsan-app_rules_test tsan-tray-stress PROPERTIES
+  tsan-tray_model_test tsan-log_lines_test tsan-app_rules_test tsan-errand_test tsan-tray-stress PROPERTIES
   ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1 exitcode=66 second_deadlock_stack=1")

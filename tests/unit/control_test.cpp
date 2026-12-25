@@ -557,6 +557,12 @@ void TestBoot() {
     CHECK(outcome.tried && outcome.error.empty() && bootCore.running && bootCore.startedWith == R"({"b":1})");
     CHECK(fresh == std::optional<std::string>(R"({"b":1})"));
     CHECK(!service.StartAtBoot().tried);  // once
+    // Said to be the boot's till the tray stops it or starts its own.
+    CHECK(Send(service, R"({"cmd":"box_stats"})").value("at_boot", false));
+    Send(service, R"({"cmd":"box_stop"})");
+    CHECK(!Send(service, R"({"cmd":"box_stats"})").value("at_boot", true));
+    Send(service, R"({"cmd":"box_start","config":{"b":2}})");
+    CHECK(!Send(service, R"({"cmd":"box_stats"})").value("at_boot", true));
   }
   // The tray came first: its start or stop wins over the kept config.
   {

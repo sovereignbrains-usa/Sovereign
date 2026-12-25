@@ -70,6 +70,22 @@ std::uint64_t SortKey(const std::string& address) {
   return v ? (static_cast<std::uint64_t>(*v) << 8) | (slash == std::string_view::npos ? 32 : 0) : ~std::uint64_t{0};
 }
 
+// Whether `subnet` ("192.168.31.0/24") has `address` in it; a lone address has nobody else.
+bool Covers(std::string_view subnet, std::string_view address) {
+  const std::size_t slash = subnet.find('/');
+  if (slash == std::string_view::npos) {
+    return false;
+  }
+  const std::string_view suffix = subnet.substr(slash + 1);
+  int bits = 0;
+  if (std::from_chars(suffix.data(), suffix.data() + suffix.size(), bits).ec != std::errc{} || bits < 1 || bits > 32) {
+    return false;
+  }
+  const auto network = ParseV4(subnet.substr(0, slash));
+  const auto one = ParseV4(address);
+  return network && one && ((*network ^ *one) & (0xFFFFFFFFU << (32 - bits))) == 0;
+}
+
 }  // namespace
 
 std::optional<std::string> LanAddress(std::string_view text) {
@@ -100,26 +116,61 @@ std::optional<std::string> LanAddress(std::string_view text) {
   return bits == 32 ? FormatV4(network) : std::format("{}/{}", FormatV4(network), bits);
 }
 
+void ApplyLanChange(std::vector<LanHost>& allowed, LanChange change) {
+  const auto it = std::find_if(allowed.begin(), allowed.end(),
+                               [&](const LanHost& h) { return h.address == change.host.address; });
+  switch (change.what) {
+    case LanChange::What::LetIn:
+      if (it == allowed.end() && allowed.size() < kMaxLanAllowed) {
+        allowed.push_back(std::move(change.host));
+      }
+      break;
+    case LanChange::What::Shut:
+      if (it != allowed.end()) {
+        allowed.erase(it);
+      }
+      break;
+    case LanChange::What::Name:
+      if (it != allowed.end()) {
+        it->name = std::move(change.host.name);
+      }
+      break;
+  }
+}
+
 std::vector<LanEntry> LanEntries(const std::vector<LanDevice>& seen, const std::vector<LanHost>& allowed) {
   std::vector<LanEntry> entries;
   for (const LanDevice& device : seen) {
     if (std::any_of(entries.begin(), entries.end(), [&](const LanEntry& e) { return e.address == device.address; })) {
       continue;
     }
-    LanEntry entry{
-        .address = device.address, .name = {}, .mac = device.mac, .router = device.router, .allowed = false, .seen = true};
+    LanEntry entry{.address = device.address,
+                   .name = {},
+                   .mac = device.mac,
+                   .router = device.router,
+                   .allowed = false,
+                   .covered = false,
+                   .seen = true};
     if (const auto it = std::find_if(allowed.begin(), allowed.end(),
                                      [&](const LanHost& h) { return h.address == device.address; });
         it != allowed.end()) {
       entry.allowed = true;
       entry.name = it->name;
+    } else {
+      entry.covered = std::any_of(allowed.begin(), allowed.end(),
+                                  [&](const LanHost& h) { return Covers(h.address, device.address); });
     }
     entries.push_back(std::move(entry));
   }
   for (const LanHost& host : allowed) {
     if (std::none_of(entries.begin(), entries.end(), [&](const LanEntry& e) { return e.address == host.address; })) {
-      entries.push_back(
-          {.address = host.address, .name = host.name, .mac = {}, .router = false, .allowed = true, .seen = false});
+      entries.push_back({.address = host.address,
+                         .name = host.name,
+                         .mac = {},
+                         .router = false,
+                         .allowed = true,
+                         .covered = false,
+                         .seen = false});
     }
   }
   std::stable_sort(entries.begin(), entries.end(), [](const LanEntry& a, const LanEntry& b) {

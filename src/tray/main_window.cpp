@@ -1088,6 +1088,8 @@ struct Interaction {
   // The own server's root password typed in: the plate is the keys' whole row, a lock and kSecretLabel on it
   // before the box (SecretPlate).
   bool editSecret = false;
+  // A row typed over whole (a device of the local network, EditRow): as it was, for its sign on the plate.
+  std::optional<Item> editRow;
   std::optional<VitrineFrame> vitrine;  // the switch mid-motion (vitrine.h); none: at rest in its state's pose
   float flow = 0;  // the routing scheme's traffic: seconds on a clock, its dots' place along their lines (DrawRoute)
   float pulse = 1;  // the stop the asked site waits at: its ring's light, 0..1 (DrawTrip)
@@ -1403,6 +1405,17 @@ D2D1_RECT_F SecretPlate(const std::vector<Item>& items, const Item& key) {
     }
   }
   return plate;
+}
+
+// Where a ValueRow's words start: past its sign, if it has one.
+constexpr float kRowPad = 16;
+constexpr float kRowSign = 22;  // the sign's 16 and the air after it
+float RowWords(const Item& row) { return row.rect.left + kRowPad + row.indent + (row.logo.empty() ? 0 : kRowSign); }
+
+// A ValueRow typed over (EditRow): the plate from just before its sign, or its words, to its arrow's far side.
+// The whole row put a ring right at the card's own.
+D2D1_RECT_F RowPlate(const Item& row) {
+  return {row.rect.left + kRowPad + row.indent - 10, row.rect.top + 2, row.rect.right - 8, row.rect.bottom - 2};
 }
 
 // A shy item (a ↻, a "?" of an instrument) is seen while the pointer is on it or on what it lies on.
@@ -2214,6 +2227,9 @@ class Painter {
           it.rect.right > in.edit->left && it.rect.top < in.edit->bottom && it.rect.bottom > in.edit->top) {
         return;  // under the line being typed
       }
+      if (in.editRow && it.kind == in.editRow->kind && it.command == in.editRow->command && it.index == in.editRow->index) {
+        return;  // the row typed over: its light would show around the plate
+      }
       if (it.kind == Kind::Question) {
         k.Fill({0, 0, size.width, size.height}, Rgb(0, 0, 0, 0.58f * shown));  // the page dimmed under it
       }
@@ -2277,7 +2293,7 @@ class Painter {
       draw(i);
     }
     const auto plate = [&] {
-      const float round = in.editFind ? kWellRound : kRadius;
+      const float round = in.editFind || in.editRow ? kWellRound : kRadius;
       k.Round(*in.edit, round, FromColorRef(ui::kCardColor));
       k.Outline(*in.edit, round,
                 in.editWay >= 0 ? FromColorRef(BucketColor(in.editWay), 0.7f) : Rgb(255, 255, 255, 0.3f));
@@ -2285,6 +2301,14 @@ class Painter {
         const float cy = (in.edit->top + in.edit->bottom) / 2;
         k.Text(kGlyphSearch, glyph_.get(), {in.edit->left + 6, cy - 10, in.edit->left + 30, cy + 10},
                FromColorRef(ui::kSecondaryText));
+      }
+      if (in.editRow) {
+        const Item& row = *in.editRow;
+        const float cy = (in.edit->top + in.edit->bottom) / 2;
+        const float sign = RowWords(row) - kRowSign;
+        if (ID2D1Bitmap* logo = row.logo.empty() ? nullptr : Logo(k.t, row.logo); logo != nullptr) {
+          k.t->DrawBitmap(logo, {sign, cy - 8, sign + 16, cy + 8}, k.fade);
+        }
       }
       if (in.editSecret) {
         const float cy = (in.edit->top + in.edit->bottom) / 2;
@@ -3949,7 +3973,7 @@ class Painter {
       Item shut = CommandItem(Kind::Banner, {x0, y, x1, y + kLatencyRow}, L"Локальная сеть закрыта", nullptr,
                               UiCommand::OpenLan);
       shut.text2 = L"открыть";
-      shut.detail = L"Роутер, принтер и вход в чужой Wi-Fi не откроются";
+      shut.detail = ShutOut(c);
       shut.tip = L"Открыть локальную сеть, пока VPN выключен\n\nС включённым VPN она закроется снова. Держать её "
                  L"закрытой и без VPN: Настройки → Сеть";
       shut.rect.bottom = y + BannerHeight(shut, x1 - x0);
@@ -7328,6 +7352,21 @@ class Painter {
     }
     return (what.find(L',') != std::wstring::npos ? L"Из сети открыты: " : L"Из сети открыт ") + what;
   }
+  // The shut network's plate: what doesn't open, by what's let in. The router named among it while it was let in
+  // told an untruth (his, 25.12.2026).
+  static std::wstring ShutOut(const UiContent& c) {
+    bool router = false;
+    bool others = false;
+    for (const UiLanHost& h : c.lanHosts) {
+      if (h.allowed || h.covered) {
+        (h.router ? router : others) = true;
+      }
+    }
+    if (router) {
+      return others ? L"Открыты только разрешённые устройства" : L"Открыт только роутер";
+    }
+    return others ? L"Роутер и вход в чужой Wi-Fi не откроются" : L"Роутер, принтер и вход в чужой Wi-Fi не откроются";
+  }
 
   // The settings' first words: how it all is, and the one thing to do about it, if there's any.
   struct Verdict {
@@ -7957,7 +7996,7 @@ class Painter {
       for (const UiLanHost& h : c.lanHosts) {
         if (h.allowed) {
           ++allowed;
-        } else if (h.seen) {
+        } else if (h.seen && !h.covered) {
           ++others;
         }
       }
@@ -8633,10 +8672,10 @@ class Painter {
         }
         const float cy = (r.top + r.bottom) / 2;
         DrawTick(k, it, cy);
-        float textLeft = r.left + 16 + it.indent;
+        float textLeft = r.left + kRowPad + it.indent;
         if (ID2D1Bitmap* logo = it.logo.empty() ? nullptr : Logo(k.t, it.logo); logo != nullptr) {
           k.t->DrawBitmap(logo, {textLeft, cy - 8, textLeft + 16, cy + 8}, k.fade);
-          textLeft += 22;
+          textLeft += kRowSign;
         }
         // The value starts after the title and the "?" that follows it.
         const float valueLeft = textLeft + TextWidth(it.text, body_.get()) + 12 + (it.hinted ? kHint + 6 : 0.0f);
@@ -12586,6 +12625,8 @@ struct MainWindow::Impl {
         const bool onScheme = anchor == UiCommand::BoardAdd || anchor == UiCommand::ChipMenu;
         if (it.kind == Kind::Find) {
           EditInWell(it, onEnter, index, initial);
+        } else if (anchor == UiCommand::LanChipMenu || anchor == UiCommand::LanAdd) {
+          EditRow(it, onEnter, index, initial);
         } else if (anchor == UiCommand::OwnPassword) {  // the box after the plate's lock and kSecretLabel
           const D2D1_RECT_F plate = SecretPlate(layout.items, it);
           const float label = plate.left + 40 + painter.BodyWidth(kSecretLabel) + 8;
@@ -13590,9 +13631,26 @@ struct MainWindow::Impl {
     }
   }
 
+  // A device of the local network typed in, its name or its address: on a plate over the row (RowPlate), the
+  // row's sign on it and the letters where the row's words were. A bare box over the row lay on its light as a patch,
+  // and an address had nothing but a caret in an empty line (25.12.2026).
+  void EditRow(const Item& row, UiCommand onEnter, int index, const std::wstring& initial) {
+    Item over = row;
+    const D2D1_RECT_F plate = RowPlate(over);
+    const float left = RowWords(over) - (over.logo.empty() ? kTypedIn : kRowSign - 16);
+    BeginEdit({left, plate.top, plate.right - 6, plate.bottom}, onEnter, index, initial, false);
+    if (edit.box) {
+      in.edit = plate;
+      in.editScrolls = over.scrolls;
+      in.editRow = std::move(over);
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
+
   void BeginEdit(D2D1_RECT_F rect, UiCommand onEnter, int index, const std::wstring& initial, bool digitsOnly) {
     EndEdit(false);
     in.edit.reset();
+    in.editRow.reset();
     in.editFind = false;
     in.editSecret = false;
     in.editScrolls = true;
@@ -13640,7 +13698,8 @@ struct MainWindow::Impl {
     SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(kTypedIn, dpi), Scale(kTypedIn, dpi)));
     // A name is short; a rule's sites, a DNS server's URL may be long (64 cut
     // them silently before 0.4.85).
-    const bool name = onEnter == UiCommand::RenameProfile || onEnter == UiCommand::ChipRuleName;
+    const bool name = onEnter == UiCommand::RenameProfile || onEnter == UiCommand::ChipRuleName ||
+                      onEnter == UiCommand::LanHostName;
     SendMessageW(edit.box.get(), EM_LIMITTEXT, digitsOnly || name ? 64 : 300, 0);
     // The own server's "root@" is a start to type on, not a value to type over: the caret after it. Selected,
     // a pasted address took it away (09.12.2026: "приходится вручную двигать курсор правее").
@@ -13688,6 +13747,7 @@ struct MainWindow::Impl {
     }
     edit.box.reset();  // its WM_KILLFOCUS finds no box: nothing twice
     in.edit.reset();
+    in.editRow.reset();
     in.editFind = false;
     in.editSecret = false;
     in.editScrolls = true;
@@ -13721,6 +13781,8 @@ struct MainWindow::Impl {
     if (first == std::wstring::npos) {
       if (command == UiCommand::CheckRouteText && !edit.initial.empty()) {
         onCommand(UiCommand::ForgetSite, args);  // the asked site wiped out: its answer goes, as by the "×"
+      } else if ((command == UiCommand::ChipRuleName || command == UiCommand::LanHostName) && !edit.initial.empty()) {
+        onCommand(command, args);  // a name wiped out: what it was over is called by itself again
       }
       return;
     }
@@ -15352,6 +15414,7 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   constexpr std::wstring_view kFindPrefix = L"find:";
   constexpr std::wstring_view kVitrinePrefix = L"vitrine:";
   constexpr std::wstring_view kSecretPrefix = L"secret:";
+  constexpr std::wstring_view kDevicePrefix = L"device:";
   constexpr std::wstring_view kRoadPrefix = L"road:";
   constexpr std::wstring_view kCarryPrefix = L"carry:";
   Layout held;  // the scheme with a chip in the hand
@@ -15408,6 +15471,19 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
     THROW_HR_IF(E_INVALIDARG, it == layout.items.end());
     in.edit = SecretPlate(layout.items, *it);
     in.editSecret = true;
+    in.editScrolls = it->scrolls;
+  } else if (tipFor.starts_with(kDevicePrefix)) {
+    // A device of the local network typed in (EditRow), "device:Принтер", the pointer still on its row; the box
+    // itself is a window.
+    const auto it = std::find_if(layout.items.begin(), layout.items.end(), [&](const Item& item) {
+      return item.action == ItemAction::Command &&
+             (item.command == UiCommand::LanChipMenu || item.command == UiCommand::LanAdd) &&
+             item.text.starts_with(tipFor.substr(kDevicePrefix.size()));
+    });
+    THROW_HR_IF(E_INVALIDARG, it == layout.items.end());
+    in.hover = static_cast<int>(it - layout.items.begin());
+    in.edit = RowPlate(*it);
+    in.editRow = *it;
     in.editScrolls = it->scrolls;
   } else if (tipFor.starts_with(kVitrinePrefix)) {
     in.vitrine = VitrineScript(tipFor.substr(kVitrinePrefix.size()));

@@ -910,6 +910,15 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 400, 700, 96, dir + L"\\overview-lan-shut.png");
     sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 350, 620, 96,
                                               dir + L"\\overview-lan-shut-narrow.png");
+    // The router let in: the plate doesn't name it among what's shut, alone or not.
+    const std::vector<sovereign::tray::UiLanHost> hosts = shut.lanHosts;
+    shut.lanHosts[0].allowed = true;
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 350, 620, 96,
+                                              dir + L"\\overview-lan-shut-some.png");
+    shut.lanHosts.resize(1);
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 400, 700, 96,
+                                              dir + L"\\overview-lan-shut-router.png");
+    shut.lanHosts = hosts;
     CalmSettings(shut);
     shut.settingsStop = UiStop::Network;
     sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Settings, logs, 400, 900, 96, dir + L"\\stop-network-always.png");
@@ -1139,6 +1148,15 @@ int Snapshots(const std::wstring& dir) {
     narrow.settingsStop = UiStop::Filters;
     sovereign::tray::RenderMainWindowSnapshot(narrow, UiPage::Settings, logs, 360, 900, 96,
                                               dir + L"\\settings-360-filters.png");
+  });
+  // A device let into the closed network named, another's address typed (EditRow): the plate over the
+  // row, its sign on it.
+  variant([&](UiContent& typed) {
+    typed.settingsStop = UiStop::Network;
+    sovereign::tray::RenderMainWindowSnapshot(typed, UiPage::Settings, logs, 400, 700, 96,
+                                              dir + L"\\settings-lan-naming.png", L"device:Принтер");
+    sovereign::tray::RenderMainWindowSnapshot(typed, UiPage::Settings, logs, 360, 700, 96,
+                                              dir + L"\\settings-lan-address.png", L"device:Ещё");
   });
   // A configuration's page: the first one's.
   sovereign::tray::RenderMainWindowSnapshot(content, UiPage::Profile, logs, 400, 620, 96, dir + L"\\profile.png");
@@ -2354,6 +2372,47 @@ int EditTest(HINSTANCE instance, const wchar_t* shots) {
     SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
     Pump();
     check(command == UiCommand::ForgetSite, "the site wiped out, its answer stayed");
+  }
+
+  // A device let into the closed local network is named over its row (25.12.2026); the name wiped out goes too.
+  content = SampleContent();
+  CalmSettings(content);
+  window.Update(content);
+  window.Show(sovereign::tray::UiPlace(UiStop::Network));
+  for (int i = 0; i < 40; ++i) {
+    Pump();  // its card is open
+    Sleep(10);
+  }
+  const auto nameDevice = [&] {
+    window.EditInPlace(UiCommand::LanChipMenu, 1, UiCommand::LanHostName, L"Принтер", false);
+    Pump();
+    return FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+  };
+  if (shots != nullptr) {
+    check(SaveShown(hwnd, std::wstring(shots) + L"\\edit-live-device-rest.bmp"), "no frame");
+  }
+  box = nameDevice();
+  check(box != nullptr, "no edit box over a device's name");
+  if (box != nullptr) {
+    if (shots != nullptr) {
+      SendMessageW(box, EM_SETSEL, 7, 7);
+      HideCaret(box);
+      Pump();
+      check(SaveShown(hwnd, std::wstring(shots) + L"\\edit-live-device-typed.bmp"), "no frame");
+    }
+    SetWindowTextW(box, L" HP в коридоре ");
+    SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+    Pump();
+    check(command == UiCommand::LanHostName && got.text == L"HP в коридоре", "the device's name wasn't sent");
+  }
+  box = nameDevice();
+  if (box != nullptr) {
+    const int before = commands;
+    SetWindowTextW(box, L"");
+    SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+    Pump();
+    check(commands == before + 1 && command == UiCommand::LanHostName && got.text.empty(),
+          "the name wiped out stayed");
   }
   window.Hide();
   return failures == 0 ? 0 : 1;

@@ -118,11 +118,12 @@ inline std::wstring SiteName(const std::string& site) {
 // settings list them (lan.h LanEntry).
 struct UiLanHost {
   std::wstring address;
-  std::wstring name;  // what it was let in under; may be empty
+  std::wstring name;  // what it was let in under, or the user's own; may be empty
   std::wstring mac;
   bool router = false;
   bool allowed = false;
-  bool seen = false;  // around now
+  bool covered = false;  // not let in itself, but in a subnet that is
+  bool seen = false;     // around now
 };
 
 // A server of a configuration, as its page lists it.
@@ -704,7 +705,8 @@ enum class UiCommand : std::uint8_t {
   ToggleLanClosed,
   ToggleLanClosedAlways,  // the closed network shut with the VPN off too, or open then
   OpenLan,                // ...open then, whatever it was: a second click doesn't shut it again
-  LanChipMenu,        // index into lanHosts: a device let in; anchor: shut again
+  LanChipMenu,        // index into lanHosts: a device let in; anchor: named, shut again
+  LanHostName,        // text: the name of the device whose menu asked for it; empty: just its address again
   LanAdd,             // anchor: who to let into the closed network - a device around, an address typed
   AddLanHostText,     // text: the address
   PaidMenu,           // index: a configuration; what the user paid its server till - typed, a month more, none

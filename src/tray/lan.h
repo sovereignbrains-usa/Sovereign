@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,9 +16,9 @@
 
 namespace sovereign::tray {
 
-// An address let into a closed local network, and what the window called it
-// then ("Роутер"; empty: just the address) - it may not be around later to
-// be named again.
+// An address let into a closed local network, and what the window calls it:
+// "Роутер" as it was let in, or the user's own name for it (empty: just the
+// address) - it may not be around later to be named again.
 struct LanHost {
   std::string address;  // "192.168.31.1", "192.168.31.0/24"
   std::string name;
@@ -26,6 +27,18 @@ struct LanHost {
 
 // At most this many are let in: the service's limit (kill_switch.h).
 inline constexpr std::size_t kMaxLanAllowed = 12;
+
+// What the user did to the list of what's let in.
+struct LanChange {
+  enum class What : std::uint8_t {
+    LetIn,  // in already: nothing, its name stays
+    Shut,
+    Name,  // host.name: its new name; empty: just the address again. Not let in (any more): nothing
+  };
+  What what = What::LetIn;
+  LanHost host;
+};
+void ApplyLanChange(std::vector<LanHost>& allowed, LanChange change);
 
 // A device the PC has seen on its own network lately.
 struct LanDevice {
@@ -47,7 +60,8 @@ struct LanEntry {
   std::string mac;
   bool router = false;
   bool allowed = false;
-  bool seen = false;  // among the devices around now
+  bool covered = false;  // not let in itself, but in a subnet that is: open all the same
+  bool seen = false;     // among the devices around now
 };
 
 // The router first, then what's let in, then the rest - by address.

@@ -1,9 +1,12 @@
 // The closed local network's addresses (src/tray/lan.h): what may be let in,
 // and the list the window shows.
 
+#include <algorithm>
 #include <exception>
+#include <format>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "lan.h"
@@ -49,6 +52,49 @@ void TestLanEntries() {
     CHECK(entries[3].address == "192.168.31.9" && !entries[3].allowed && entries[3].mac == "aa:bb:cc:dd:ee:02");
   }
   CHECK(LanEntries({}, {}).empty());
+
+  // A subnet let in opens who's in it, and nobody else; an address of its own opens itself only.
+  const auto covered = LanEntries(seen, {{.address = "192.168.31.0/28", .name = ""}});
+  CHECK(covered.size() == 4);
+  for (const auto& e : covered) {
+    CHECK(e.covered == (e.address == "192.168.31.1" || e.address == "192.168.31.9"));
+    CHECK(e.allowed == (e.address == "192.168.31.0/28"));
+  }
+  const auto itself = LanEntries(seen, {{.address = "192.168.31.0/24", .name = ""}, {.address = "192.168.31.9", .name = ""}});
+  for (const auto& e : itself) {
+    CHECK(!(e.allowed && e.covered));
+  }
+  const auto lone = LanEntries(seen, {{.address = "192.168.31.1", .name = ""}});
+  CHECK(std::none_of(lone.begin(), lone.end(), [](const auto& e) { return e.covered; }));
+}
+
+void TestLanChanges() {
+  using sovereign::tray::ApplyLanChange;
+  using What = sovereign::tray::LanChange::What;
+  std::vector<LanHost> allowed;
+  const auto change = [&](What what, const char* address, const char* name) {
+    ApplyLanChange(allowed, {.what = what, .host = {.address = address, .name = name}});
+  };
+  change(What::LetIn, "192.168.31.1", "Роутер");
+  change(What::LetIn, "192.168.31.45", "");
+  change(What::LetIn, "192.168.31.200", "");
+  change(What::Name, "192.168.31.45", "Samsung");
+  // Named where it stood; let in again, it keeps its name.
+  change(What::LetIn, "192.168.31.45", "");
+  CHECK(allowed.size() == 3 && allowed[1] == (LanHost{.address = "192.168.31.45", .name = "Samsung"}));
+  change(What::Name, "192.168.31.45", "");
+  CHECK(allowed[1].name.empty());
+  // Nobody is let in by a name: the device shut again while it was typed.
+  change(What::Shut, "192.168.31.200", "");
+  change(What::Name, "192.168.31.200", "Принтер");
+  CHECK(allowed.size() == 2 && allowed[0].name == "Роутер");
+  // Full: another isn't let in, a name is still taken.
+  for (int i = 0; i < 20; ++i) {
+    change(What::LetIn, std::format("10.0.0.{}", i + 1).c_str(), "");
+  }
+  CHECK(allowed.size() == sovereign::tray::kMaxLanAllowed);
+  change(What::Name, "10.0.0.1", "NAS");
+  CHECK(allowed[2].name == "NAS" && allowed.size() == sovereign::tray::kMaxLanAllowed);
 }
 
 }  // namespace
@@ -57,6 +103,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestLanAddress();
     TestLanEntries();
+    TestLanChanges();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

@@ -639,7 +639,7 @@ struct Shared {
   std::wstring protectionTrouble;  // what the last quiet check found failed (said once, not every round)
   bool pendingToggleLanClosed = false;
   std::optional<bool> pendingLanAlways;  // lanClosedAlways to be
-  std::vector<std::pair<sovereign::tray::LanHost, bool>> pendingLan;  // an address let in (true) or not, in order
+  std::vector<sovereign::tray::LanChange> pendingLan;  // addresses let in, shut out again, named - in order
   std::optional<AppsChange> pendingApps;
   std::optional<std::string> pendingProtocol;  // a selector option; "" = the config's own default
   std::optional<std::pair<std::string, ConfigChoice>> pendingChoice;  // a profile id and what to do
@@ -1055,7 +1055,7 @@ class Worker {
       std::optional<std::wstring> protectionAlert;
       bool toggleLanClosed = false;
       std::optional<bool> lanAlways;
-      std::vector<std::pair<sovereign::tray::LanHost, bool>> lan;
+      std::vector<sovereign::tray::LanChange> lan;
       std::optional<SettingsExport> saveAll;
       std::optional<SettingsRestore> restoreAll;
       {
@@ -1301,14 +1301,8 @@ class Worker {
         if (lanAlways) {
           settings_.lanClosedAlways = *lanAlways;
         }
-        for (auto& [host, allow] : lan) {
-          auto& list = settings_.lanAllowed;
-          const auto same = [&](const sovereign::tray::LanHost& h) { return h.address == host.address; };
-          if (!allow) {
-            std::erase_if(list, same);
-          } else if (std::none_of(list.begin(), list.end(), same) && list.size() < sovereign::tray::kMaxLanAllowed) {
-            list.push_back(std::move(host));
-          }
+        for (sovereign::tray::LanChange& change : lan) {
+          sovereign::tray::ApplyLanChange(settings_.lanAllowed, std::move(change));
         }
         killSwitchError_.clear();
         lanGuardError_.clear();
@@ -7174,6 +7168,7 @@ UiContent ContentFrom(const View& v) {
                           .mac = Widen(e.mac),
                           .router = e.router,
                           .allowed = e.allowed,
+                          .covered = e.covered,
                           .seen = e.seen});
   }
   c.relayHost = v.relayUrl.empty() ? std::wstring() : sovereign::tray::UrlHost(Widen(v.relayUrl));
@@ -7510,15 +7505,18 @@ void ShowMainWindow(UiPlace place) {
   }
 }
 
-// An address let into the closed local network (true) or shut out again.
-void RequestLan(sovereign::tray::LanHost host, bool allow) {
+// An address let into the closed local network, shut out again, or named.
+void RequestLan(sovereign::tray::LanChange::What what, sovereign::tray::LanHost host) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingLan.emplace_back(std::move(host), allow);
+    shared.pendingLan.push_back({.what = what, .host = std::move(host)});
   }
   Wake();
 }
+
+// The device being named: by its address - while the name is typed the list may change its order.
+std::string g_lanNamed;
 
 // Why an address can't be let in: a balloon, like the routing's typed rules.
 void TellLan(const std::wstring& text) {
@@ -9767,7 +9765,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     }
     case UiCommand::ToggleLanClosedAlways: RequestLanAlways(!view.lanClosedAlways); break;
     case UiCommand::OpenLan: RequestLanAlways(false); break;
-    case UiCommand::LanChipMenu: {  // a device let in: closed again
+    case UiCommand::LanChipMenu: {  // a device let in: named, or closed again
       const auto entries = LanEntriesOf(view);
       if (args.index < 0 || static_cast<std::size_t>(args.index) >= entries.size()) {
         break;
@@ -9781,12 +9779,27 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       if (!e.seen) {
         said += L" · не в сети";
       }
-      const std::vector<std::wstring> items = {said, L"", L"Больше не разрешать"};
-      if (const auto picked = PickFromMenu(owner, args.anchor, items, -1, {}, {0}); picked && *picked == 2) {
-        RequestLan({.address = e.address, .name = e.name}, false);
+      std::vector<std::wstring> items = {said, L""};
+      if (!e.router) {  // the router is called so by itself
+        items.emplace_back(e.name.empty() ? L"Назвать…" : L"Переименовать…");
+      }
+      items.emplace_back(L"Больше не разрешать");
+      const auto picked = PickFromMenu(owner, args.anchor, items, -1, {}, {0});
+      if (!picked || *picked < 2) {
+        break;
+      }
+      if (*picked + 1 == items.size()) {
+        RequestLan(sovereign::tray::LanChange::What::Shut, {.address = e.address, .name = {}});
+      } else if (g_mainWindow != nullptr) {
+        g_lanNamed = e.address;
+        g_mainWindow->EditInPlace(UiCommand::LanChipMenu, args.index, UiCommand::LanHostName, Widen(e.name), false);
       }
       break;
     }
+    case UiCommand::LanHostName:
+      RequestLan(sovereign::tray::LanChange::What::Name,
+                 {.address = g_lanNamed, .name = sovereign::tray::CleanRuleName(Narrow(args.text))});
+      break;
     case UiCommand::LanAdd: {
       if (!view.lanClosed) {  // its row is the closed network's: open, everyone's in already
         break;
@@ -9798,7 +9811,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       std::vector<std::size_t> labels;
       for (std::size_t i = 0; i < entries.size(); ++i) {
         const sovereign::tray::LanEntry& e = entries[i];
-        if (e.allowed || !e.seen) {
+        if (e.allowed || e.covered || !e.seen) {
           continue;
         }
         std::wstring item = e.router ? L"Роутер · " + Widen(e.address) : Widen(e.address);
@@ -9832,7 +9845,8 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
         break;
       }
       const sovereign::tray::LanEntry& e = entries[static_cast<std::size_t>(which[*picked])];
-      RequestLan({.address = e.address, .name = e.router ? "Роутер" : e.name}, true);
+      RequestLan(sovereign::tray::LanChange::What::LetIn,
+                 {.address = e.address, .name = e.router ? "Роутер" : e.name});
       break;
     }
     case UiCommand::AddLanHostText: {
@@ -9851,7 +9865,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
         TellLan(std::format(L"Открыть можно не больше {} адресов.", sovereign::tray::kMaxLanAllowed));
         break;
       }
-      RequestLan({.address = *address, .name = {}}, true);
+      RequestLan(sovereign::tray::LanChange::What::LetIn, {.address = *address, .name = {}});
       break;
     }
     case UiCommand::ChooseLogLevel:

@@ -1455,6 +1455,7 @@ int Snapshots(const std::wstring& dir) {
     HisBox(stream);
     stream.delays[2].udpWay = false;
     stream.delays[4].udpWay = true;
+    stream.delays[4].udpJitter = 24;  // news of its own (GamesNews): not said beside the note
     sovereign::tray::RenderMainWindowSnapshot(stream, UiPage::Servers, logs, 360, 860, 96,
                                               dir + L"\\servers-ways-stream-360.png");
   });

@@ -5724,7 +5724,7 @@ class Painter {
                                            : tone == WayTone::Warn ? UiInk::Warn
                                                                    : UiInk::Plain});
     }
-    if (note.find(L"игры и звонки") == std::wstring::npos) {
+    if (!delay.udpWay || !c.delaysDetailed) {  // its note is of the games already (WayNote)
       AddFact(said, GamesNews(delay));
     }
     // Pinned to a way with no UDP, its games all go nowhere (05.12.2026, review).

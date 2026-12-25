@@ -16,7 +16,6 @@ using namespace sovereign::tray;
 
 constexpr std::int64_t kDay = std::int64_t{24} * 60 * 60;
 constexpr std::int64_t kNow = 20'000 * kDay + 3600;
-const std::vector<std::string> kProfiles = {"p1", "p2"};
 
 WayRound Ok(const char* tag, int openMs, int loss = 0) {
   return {.profile = "p1", .tag = tag, .failed = false, .openMs = openMs, .loss = loss};
@@ -24,7 +23,7 @@ WayRound Ok(const char* tag, int openMs, int loss = 0) {
 WayRound Failed(const char* tag) { return {.profile = "p1", .tag = tag, .failed = true, .openMs = 0, .loss = 0}; }
 
 void Keep(WayHistory& history, const std::vector<WayRound>& round, std::int64_t now) {
-  KeepRound(history, round, kProfiles, now);
+  KeepRound(history, round, {"p1", "p2"}, now);
 }
 
 void TestKeepsAndAverages() {

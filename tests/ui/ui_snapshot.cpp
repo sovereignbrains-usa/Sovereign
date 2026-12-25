@@ -1321,6 +1321,20 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(wrong, UiPage::Settings, logs, 420, 660, 96,
                                               dir + L"\\settings-locked.png");
   });
+  // Windows' location on: said over the road, on the computer's stop and its card, the row's "?" open; the Store's
+  // apps only, at the narrowest.
+  variant([&](UiContent& seen) {
+    CalmSettings(seen);
+    seen.location = sovereign::tray::LocationAccess::Everyone;
+    sovereign::tray::RenderMainWindowSnapshot(seen, UiPage::Settings, logs, 420, 660, 96,
+                                              dir + L"\\settings-location.png");
+    seen.settingsStop = UiStop::Computer;
+    sovereign::tray::RenderMainWindowSnapshot(seen, UiPage::Settings, logs, 420, 760, 96,
+                                              dir + L"\\settings-location-open.png", L"VPN меняет адрес");
+    seen.location = sovereign::tray::LocationAccess::StoreApps;
+    sovereign::tray::RenderMainWindowSnapshot(seen, UiPage::Settings, logs, 350, 800, 96,
+                                              dir + L"\\settings-location-narrow.png");
+  });
   // The DNS server in use silent while another answers: folded, and its stop open under a worse trouble.
   variant([&](UiContent& dns) {
     CalmSettings(dns);
@@ -3701,6 +3715,14 @@ int LayoutTest(const std::wstring& dir) {
     stops[i].settingsStop = kStopNames.at(i).first;
     shown.push_back({UiPage::Settings, kStopNames.at(i).second, &stops[i]});
   }
+  UiContent located = content;
+  CalmSettings(located);
+  located.location = sovereign::tray::LocationAccess::Everyone;
+  shown.push_back({UiPage::Settings, L"road-location", &located});
+  UiContent locatedOpen = located;
+  locatedOpen.location = sovereign::tray::LocationAccess::StoreApps;
+  locatedOpen.settingsStop = UiStop::Computer;
+  shown.push_back({UiPage::Settings, L"road-location-open", &locatedOpen});
   std::vector<UiContent> roads(9, content);
   CalmSettings(roads[0]);
   shown.push_back({UiPage::Settings, L"road-calm", &roads[0]});

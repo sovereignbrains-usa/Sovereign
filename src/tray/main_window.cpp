@@ -7527,10 +7527,26 @@ class Painter {
               .command = UiCommand::ToggleKillSwitch,
               .stop = UiStop::Drop};
     }
+    if (LocationSeen(c)) {
+      return {.lamp = 2,
+              .title = L"Геолокация включена",
+              .detail = c.location == LocationAccess::StoreApps
+                            ? L"Приложения из Microsoft Store могут узнать, где ты на самом деле."
+                            : L"Сайты и программы могут узнать, где ты на самом деле.",
+              .verb = L"Настройки Windows",
+              .command = UiCommand::OpenLocationSettings,
+              .stop = UiStop::Computer};
+    }
     return {.lamp = 1,
             .title = L"Всё в порядке",
             .detail = FiltersOn(c.routing) ? L"Менять ничего не нужно."
                                            : L"Менять ничего не нужно. Фильтры выключены: реклама проходит."};
+  }
+
+  // Windows' location on: the VPN hides the address, not the place. Told while the VPN is on - without it the address
+  // tells enough by itself.
+  static bool LocationSeen(const UiContent& c) {
+    return c.display == Display::On && c.location != LocationAccess::Off;
   }
 
   // Whether the first words are the DNS server's.
@@ -7590,9 +7606,11 @@ class Painter {
                                                            : Words{std::to_wstring(c.updateProgress) + L"%"})
          : c.update == UiUpdate::Available || c.update == UiUpdate::Waiting
              ? Words{L"вышла " + c.updateVersion, L"новая " + c.updateVersion, L"новая"}
+         : LocationSeen(c) ? Words{L"геолокация", L"гео"}
              : Words{L"версия " + c.version, c.version},
          c.update == UiUpdate::Available && !c.updateError.empty()                ? 2
          : c.update == UiUpdate::Available || c.update == UiUpdate::Waiting ? kLampNews
+         : c.update != UiUpdate::Downloading && LocationSeen(c)                   ? 2
                                                                                   : 0,
          L"Sovereign на этом компьютере: версия и обновления, автозапуск, папка данных"},
         {UiStop::Network, L"Сеть",
@@ -8441,6 +8459,19 @@ class Painter {
           check.tip = L"Поискать новую версию сейчас";
           l.items.push_back(std::move(check));
         }
+      }
+
+      if (LocationSeen(c)) {  // only while there's something to switch off
+        line(top);
+        Item place = CommandItem(Kind::ValueRow, row(top), L"Геолокация Windows", nullptr, UiCommand::OpenLocationSettings);
+        place.detail = c.location == LocationAccess::StoreApps ? L"для приложений Store" : L"включена";
+        place.hinted = true;
+        const float placeGrown = put(std::move(place));
+        HintAfter(l, L"Геолокация Windows", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
+                  L"VPN меняет адрес, но не место: Windows находит компьютер по сетям Wi-Fi вокруг. Сайт сначала "
+                  L"спросит разрешения в браузере, программа может и не спросить.\n\nНажми на строку — откроются "
+                  L"настройки Windows. Выключи там верхний переключатель, и строка исчезнет.");
+        top += kSettingsRow + placeGrown;
       }
 
       line(top);

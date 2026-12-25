@@ -149,6 +149,8 @@ add_executable(sovereign-tray WIN32
   main.cpp
   autostart.cpp
   autostart.h
+  location.cpp
+  location.h
   pipe_client.cpp
   pipe_client.h
   updater.cpp

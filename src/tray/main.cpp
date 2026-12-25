@@ -82,6 +82,7 @@
 #include "other_vpn.h"
 #include "json_field.h"
 #include "lan.h"
+#include "location.h"
 #include "log_lines.h"
 #include "main_window.h"
 #include "pipe_client.h"
@@ -7281,6 +7282,7 @@ UiContent ContentFrom(const View& v) {
   c.killSwitchActive = v.killSwitchActive;
   c.killSwitchError = Widen(v.killSwitchError);
   c.autostart = sovereign::tray::AutostartEnabled();
+  c.location = sovereign::tray::ReadLocationAccess();
   c.version = SOVEREIGN_VERSION_W;
   c.boxVersion = SOVEREIGN_SINGBOX_VERSION_W;
   if (g_updater != nullptr) {
@@ -10084,6 +10086,9 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     case UiCommand::OpenFirewall:  // the settings' exposure line failed: Windows' own firewall, where it's switched back on
       ShellExecuteW(nullptr, L"open", L"control.exe", L"firewall.cpl", nullptr, SW_SHOWNORMAL);
+      break;
+    case UiCommand::OpenLocationSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-location", nullptr, nullptr, SW_SHOWNORMAL);
       break;
     case UiCommand::Exit:  // the window's cross; the tray menu's «Выход» doesn't come this way
       Ask(owner,

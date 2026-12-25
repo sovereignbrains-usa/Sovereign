@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "delays.h"
+#include "location.h"
 #include "tray_model.h"
 #include "update.h"
 #include "way_history.h"
@@ -579,6 +580,7 @@ struct UiContent {
   bool killSwitchActive = false;        // the filters are in place
   std::wstring killSwitchError;         // why the service couldn't apply it
   bool autostart = false;               // the tray starts when the user signs in
+  LocationAccess location = LocationAccess::Off;  // who may learn from Windows where the computer is
   bool connectAtStartup = true;         // and connects (if it was on), else starts turned off
   UiStop settingsStop = UiStop::None;   // the settings' stop whose card is open (the window's own)
   UiStop settingsLast = UiStop::None;   // ...and the one whose card is still folding away, none being open
@@ -756,6 +758,7 @@ enum class UiCommand : std::uint8_t {
   OpenWindow,    // index: the UiPage to show
   OpenFolder,
   OpenFirewall,  // Windows Defender Firewall's panel (the exposure line: it's off, or lets everything in)
+  OpenLocationSettings,  // Windows' settings of the location, where it's switched off
   Exit,
   Reconnect,     // the connection stopped and started again with the config as it is (the checks' way out)
   ReportProblem, // a GitHub issue opened with the client's report filled in (problem_report.h)

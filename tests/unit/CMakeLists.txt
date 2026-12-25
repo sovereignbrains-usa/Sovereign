@@ -199,6 +199,11 @@ target_link_libraries(unit-autostart PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-autostart)
 add_test(NAME unit-autostart COMMAND unit-autostart)
 
+add_executable(unit-location location_test.cpp check.h)
+target_link_libraries(unit-location PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-location)
+add_test(NAME unit-location COMMAND unit-location)
+
 add_executable(unit-lan lan_test.cpp check.h)
 target_link_libraries(unit-lan PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-lan)

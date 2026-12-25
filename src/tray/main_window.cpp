@@ -5183,6 +5183,10 @@ class Painter {
                      : c.canTestDelays                                      ? L"\nЗамер в " + when + L", идёт новый"
                                                                             : L"\nЗамер в " + when + L", VPN выключен");
       }
+      if (const std::wstring week = lone && first < c.weeks.size() ? WeekTip(c.weeks[first]) : std::wstring();
+          !week.empty()) {
+        head.tip += L"\n" + week;
+      }
       if (placed) {
         head.tip += L"\n\nГде: " + (loc->countryName.empty() ? loc->country : loc->countryName) +
                     (loc->city.empty() ? L"" : L", " + (loc->cityName.empty() ? loc->city : loc->cityName));
@@ -5335,7 +5339,29 @@ class Painter {
       l.items[card].rect.bottom = top;
       y = top + (s + 1 < sections.size() ? kGap : 0.0f);
     }
-    return detailed ? DirectWay(l, c, x0, x1, y + 2 * kGap) : y;
+    if (!detailed) {
+      return y;
+    }
+    const float under = y + 2 * kGap;
+    const float direct = WeekBestLine(l, c, x0, x1, under);
+    const float bottom = DirectWay(l, c, x0, x1, direct);
+    // With nothing to say of the line without the VPN the week's words are the last there.
+    return direct > under ? (std::max)(bottom, direct - kGap) : bottom;
+  }
+
+  // The way that did best over the week (way_history.h), under the servers: the figures above are of this
+  // minute. Where the next line goes.
+  float WeekBestLine(Layout& l, const UiContent& c, float x0, float x1, float y) const {
+    const std::wstring said = WithoutFlagEmoji(WeekLine(c));
+    if (said.empty()) {
+      return y;
+    }
+    const float bottom = Paragraph(l, Kind::Caption, said, x0, x1, y);
+    l.items.back().action = ItemAction::Hint;
+    l.items.back().tip = L"По проверкам раз в два часа, пока VPN включён: сколько в среднем ждать первого ответа нового "
+                         L"сайта, сколько запросов потерялось и сколько раз способ не ответил. По каждому способу — в "
+                         L"его подсказке";
+    return bottom + kGap;
   }
 
   // The line itself, without the VPN, under the servers: its figures beside theirs tell a slow server
@@ -5787,6 +5813,9 @@ class Painter {
                            : L"Закрепить этот способ";
     if (noUdp) {
       way.tip += L". Он не возит UDP: игры и звонки через него не пойдут";
+    }
+    if (const std::wstring week = i < c.weeks.size() ? WeekTip(c.weeks[i]) : std::wstring(); !week.empty()) {
+      way.tip += L"\n\n" + week;
     }
     // A failing way's short note ("не прошёл TLS") can't tell whose fault it is; the core's own
     // words can, and the log has none of them (11.12.2026: he hovered for them and found only

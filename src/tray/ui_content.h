@@ -23,6 +23,7 @@
 #include "delays.h"
 #include "tray_model.h"
 #include "update.h"
+#include "way_history.h"
 #include "way_trace.h"
 
 namespace sovereign::tray {
@@ -524,6 +525,7 @@ struct UiContent {
   int protocol = -1;                    // index of the one in use
   std::vector<UiDelay> delays;          // one per protocol (may be shorter: untested)
   std::vector<WayTrace> traces;         // one per protocol (may be shorter): what "где режут?" found, if asked
+  std::vector<WayWeek> weeks;           // one per protocol (may be shorter): how it did over the last week
   // The line without the VPN, for comparison (Servers' last line): its opening and UDP from the
   // latency round, its speed run.
   UiDelay directSpeed;
@@ -1382,6 +1384,78 @@ inline std::wstring DiagnosisWayText(const UiContent& c, std::size_t i) {
     return title;
   }
   return title + (c.protocolAddresses[i].udp ? L" · UDP" : L" · TCP");
+}
+
+// The days a WayWeek is of: "за неделю", "за 3 дня".
+inline std::wstring WeekPeriod(int days) {
+  return days >= kHistoryDays ? std::wstring(L"за неделю")
+         : days <= 1          ? std::wstring(L"за сутки")
+                              : std::format(L"за {} {}", days, DaysWord(days));
+}
+
+// The same at a sentence's start.
+inline std::wstring WeekPeriodFirst(int days) {
+  std::wstring text = WeekPeriod(days);
+  text.front() = L'З';
+  return text;
+}
+
+inline std::wstring WeekFailures(const WayWeek& week) {
+  return week.failed == 0 ? std::wstring(L"без сбоев") : std::format(L"сбоев {} из {}", week.failed, week.rounds);
+}
+
+// How a way did, for its tip: "За неделю: открытие в среднем 180 мс, сбоев 3 из 84"; empty: not known.
+inline std::wstring WeekTip(const WayWeek& week) {
+  if (week.rounds == 0) {
+    return {};
+  }
+  const std::wstring period = WeekPeriodFirst(week.days);
+  if (week.failed == week.rounds) {
+    return period + std::format(L": ни разу не ответил, проверок {}", week.rounds);
+  }
+  return period + L": открытие в среднем " + WaitText(week.openMs) +
+         (week.loss > 0 ? std::format(L", потерь {}%", week.loss) : std::wstring()) + L", " + WeekFailures(week) +
+         (week.failed == 0 ? std::format(L", проверок {}", week.rounds) : std::wstring());
+}
+
+// The week's best way, under the servers: "За неделю лучше всех: Hysteria 2 — открытие 120 мс, без
+// сбоев"; where it is, too, when the ways are in several places, its port when another way there has its
+// name. Empty: not known yet, or nothing to compare.
+inline std::wstring WeekLine(const UiContent& c) {
+  const WeekBest best = BestOfWeek(c.weeks);
+  if (!best.known) {
+    return {};
+  }
+  if (!best.way) {
+    int days = 1;
+    for (const WayWeek& week : c.weeks) {
+      days = (std::max)(days, week.days);
+    }
+    return WeekPeriodFirst(days) + L" явно лучшего способа нет";
+  }
+  const std::size_t way = *best.way;
+  const auto placeOf = [&c](std::size_t i) { return i < c.locations.size() ? c.locations[i].countryName : std::wstring(); };
+  bool places = false;
+  bool twins = false;
+  for (std::size_t i = 0; i < c.weeks.size(); ++i) {
+    if (i == way || c.weeks[i].rounds == 0) {
+      continue;
+    }
+    const bool here = placeOf(i) == placeOf(way);
+    places = places || !here;
+    twins = twins || (here && WayTitle(c, i) == WayTitle(c, way));
+  }
+  std::wstring name = WayTitle(c, way);
+  if (const std::wstring port = way < c.protocolAddresses.size() ? WayPortText(c.protocolAddresses[way]) : std::wstring();
+      twins && !port.empty()) {
+    name += L" (" + port + L")";
+  }
+  if (places && !placeOf(way).empty()) {
+    name = placeOf(way) + L", " + name;
+  }
+  const WayWeek& week = c.weeks[way];
+  return WeekPeriodFirst(week.days) + L" лучше всех: " + name + L"\u00A0— открытие " + WaitText(week.openMs) + L", " +
+         WeekFailures(week);
 }
 
 // Since when and till when: "не отвечает с 09:47 · проверка около 11:09" (a server), "не отвечают

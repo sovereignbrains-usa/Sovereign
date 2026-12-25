@@ -771,6 +771,10 @@ std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string
   return std::chrono::duration_cast<std::chrono::hours>(age);
 }
 
+std::string LoadWayHistory() { return ReadText(DataDir() / L"way-history.json").value_or(std::string()); }
+
+void SaveWayHistory(const std::string& text) { WriteTextAtomically(DataDir() / L"way-history.json", text); }
+
 std::filesystem::path ProfileDir(const std::string& id) {
   THROW_HR_IF(E_INVALIDARG, !IsProfileId(id));
   const std::filesystem::path dir = DataDir() / L"profiles" / std::filesystem::path(id);

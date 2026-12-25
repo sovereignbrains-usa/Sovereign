@@ -45,6 +45,7 @@ namespace sovereign::tray {
 //                            the newest kHistoryKeep, named by UTC time
 //   history\     the config.json of each configuration removed
 //   rules\       the lists the routing uses (routing.h), <tag>.srs, refreshed daily
+//   way-history.json       how each way did over the last week (way_history.h)
 //
 // A tray from before profiles kept one configuration in the folder itself
 // (config.json... and "subscriptionUrl" in tray.json): LoadSettings moves it
@@ -214,6 +215,10 @@ void SaveSettings(const TraySettings& settings);
 std::filesystem::path RuleSetPath(const std::string& tag, std::string_view extension = ".srs");
 void SaveRuleSet(const std::string& tag, const std::string& bytes, std::string_view extension = ".srs");
 std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string_view extension = ".srs");
+
+// way-history.json as it is (way_history.h reads it); empty: none yet.
+std::string LoadWayHistory();
+void SaveWayHistory(const std::string& text);
 
 // A profile's files, in `dir` (ProfileDir). config.json's text, or nullopt
 // if there is none.

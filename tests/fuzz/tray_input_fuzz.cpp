@@ -30,6 +30,7 @@
 #include "share_links.h"
 #include "subscription.h"
 #include "update.h"
+#include "way_history.h"
 #include "way_trace.h"
 
 namespace {
@@ -86,6 +87,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         std::abort();
       }
     }
+  }
+  // way-history.json, damaged or edited: what is read is written back the same.
+  if (const WayHistory history = ParseWayHistory(text); ParseWayHistory(WayHistoryText(history)) != history) {
+    std::abort();
   }
   if (const auto exit = ParseExitIpResponse(text)) {
     (void)HosterOf(exit->host, exit->ip);

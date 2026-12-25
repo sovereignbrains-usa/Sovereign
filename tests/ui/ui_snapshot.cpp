@@ -1450,6 +1450,23 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 360, 760, 96,
                                               dir + L"\\servers-ways-compact-360.png");
   });
+  // The week's comparison (way_history.h): the best way under the servers, a way's own in its tip; none
+  // clearly better.
+  variant([&](UiContent& week) {
+    HisBox(week);
+    week.weeks.assign(week.protocols.size(), {.rounds = 84, .failed = 0, .openMs = 260, .loss = 0, .days = 7});
+    week.weeks[0] = {};
+    week.weeks[2] = {.rounds = 84, .failed = 0, .openMs = 185, .loss = 0, .days = 7};
+    week.weeks[4] = {.rounds = 84, .failed = 3, .openMs = 412, .loss = 2, .days = 7};
+    sovereign::tray::RenderMainWindowSnapshot(week, UiPage::Servers, logs, 400, 860, 96,
+                                              dir + L"\\servers-week.png",
+                                              L"Закрепить этот способ (Авто выключится)\n\nЗа неделю: открытие в среднем 410");
+    sovereign::tray::RenderMainWindowSnapshot(week, UiPage::Servers, logs, 360, 900, 96,
+                                              dir + L"\\servers-week-360.png");
+    week.weeks[2].openMs = 255;
+    sovereign::tray::RenderMainWindowSnapshot(week, UiPage::Servers, logs, 400, 860, 96,
+                                              dir + L"\\servers-week-equal.png");
+  });
   // Games by a stream (the UDP ways cut there): the note's end, that it stutters, still in the line.
   variant([&](UiContent& stream) {
     HisBox(stream);

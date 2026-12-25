@@ -103,6 +103,7 @@
 #include "warp.h"
 #include "warp_register.h"
 #include "warp_watch.h"
+#include "way_history.h"
 
 namespace {
 
@@ -438,6 +439,7 @@ struct View {
   std::vector<sovereign::tray::SpeedRun> speeds;   // per protocol: the user's speed run through it, if any
   sovereign::tray::SpeedRun directSpeed;           // ...and through the line itself, without the VPN
   std::vector<sovereign::tray::WayTrace> traces;   // per protocol: where its road is cut, if the user asked
+  std::vector<sovereign::tray::WayWeek> weeks;     // per protocol: how it did over the last week
   std::optional<sovereign::tray::Delay> directDelay;  // the line itself in the latency round; nullopt: not in it
   bool hideExitIp = false;
   bool delaysDetailed = false;
@@ -1015,6 +1017,11 @@ class Worker {
     auto& shared = State();
     for (const Profile& profile : settings_.profiles) {
       AdoptOriginal(profile);
+    }
+    try {
+      wayHistory_ = sovereign::tray::ParseWayHistory(sovereign::tray::LoadWayHistory());
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("reading way-history.json failed");  // starts anew
     }
     if (settings_.killSwitchTurnedOn) {
       Save();  // said once: on in the file now
@@ -2892,7 +2899,8 @@ class Worker {
   }
 
   // The servers' latency: tested once every time a box starts, whenever the
-  // user asks, and with an auto pick every kAutoRetest; results polled while a test runs (the service only starts
+  // user asks, with an auto pick every kAutoRetest, and for the week's comparison (way_history.h) where none ran for
+  // kHistoryEvery; results polled while a test runs (the service only starts
   // one - it takes seconds, and the pipe answers one request at a time).
   void UpdateDelays(const std::optional<sovereign::tray::Stats>& stats, bool asked) {
     if (!stats) {
@@ -2915,9 +2923,13 @@ class Worker {
     const bool speedRunning = std::ranges::any_of(serverSpeeds_, [](const auto& run) { return run.second.pending; });
     const bool autoDue = IsAuto(choices, current) && !testing_ && !speedRunning && now - testStarted_ >= kAutoRetest;
     const bool recheckDue = recheckAt_ && !testing_ && !speedRunning && now >= *recheckAt_;
+    // No sooner than kAutoRetest after the last: a round on a bad line isn't kept (KeepWays), and is still due.
+    const bool historyDue = !testing_ && !speedRunning && now - testStarted_ >= kAutoRetest &&
+                            choices.options.size() > choices.groups.size() + 1 &&
+                            sovereign::tray::HistoryDue(wayHistory_, std::time(nullptr));
     // Asked while off (the VPN went off between the click and now - the page's key isn't pressable
     // then, and the page says so): the round is over at once, for a report waiting on it.
-    if (on && ((asked && !testing_) || autoDue || recheckDue || testedGeneration_ != generation_)) {
+    if (on && ((asked && !testing_) || autoDue || recheckDue || historyDue || testedGeneration_ != generation_)) {
       testedGeneration_ = generation_;
       recheckAt_.reset();
       StartUrlTest();
@@ -3589,6 +3601,93 @@ class Worker {
     ++delaysRound_;
   }
 
+  // Which configuration a tag among the combined came from, and the tag it had there (OriginOf is the
+  // window's).
+  sovereign::tray::WayHistory::Key WayKey(const std::string& tag) const {
+    std::string plain;
+    for (const Profile& profile : settings_.profiles) {
+      const auto state = runtime_.find(profile.id);
+      if (!profile.enabled || state == runtime_.end()) {
+        continue;
+      }
+      for (const sovereign::tray::ServerInfo& server : state->second.servers) {
+        if (server.tag == tag) {
+          plain = plain.empty() ? profile.id : plain;
+        } else if (sovereign::tray::IsRenamedTag(tag, server.tag, profile.name)) {
+          return {profile.id, server.tag};
+        }
+      }
+    }
+    return {plain, tag};
+  }
+
+  // A round over: kept for the week's comparison (way_history.h) every kHistoryEvery - the rechecks of a way
+  // that fails would count its bad minutes over and over. Not on a bad line of the user's own: that says
+  // nothing of the ways.
+  void KeepWays() {
+    using sovereign::tray::Delay;
+    const std::int64_t now = std::time(nullptr);
+    if (!sovereign::tray::HistoryDue(wayHistory_, now)) {
+      return;
+    }
+    const auto direct = delays_.find(directTag_);
+    const bool directKnown = !directTag_.empty() && direct != delays_.end() && direct->second.state != Delay::State::Pending;
+    const bool noneAnswers = NoServerAnswers();
+    if (directKnown) {
+      const auto failed = failedInRow_.find(directTag_);
+      if (sovereign::tray::JudgeLocalNetwork(direct->second, failed == failedInRow_.end() ? 0 : failed->second, directBest_,
+                                             noneAnswers)
+              .state != sovereign::tray::LocalNetwork::State::Fine) {
+        return;
+      }
+    }
+    std::vector<sovereign::tray::WayRound> round;
+    bool answered = directKnown && direct->second.state == Delay::State::Ok;
+    for (const std::string& tag : testedTags_) {
+      const auto it = delays_.find(tag);
+      if (tag == directTag_ || it == delays_.end() || it->second.state == Delay::State::Pending) {
+        continue;
+      }
+      const Delay& delay = it->second;
+      const bool failed = delay.state == Delay::State::Failed;
+      answered = answered || !failed;
+      auto [profile, own] = WayKey(tag);
+      round.push_back({.profile = std::move(profile), .tag = std::move(own), .failed = failed, .openMs = delay.connect,
+                       .loss = delay.loss});
+    }
+    if (round.empty() || !answered) {
+      return;  // nothing at all answers: the line's doing, for all that's known
+    }
+    std::vector<std::string> profiles;
+    profiles.reserve(settings_.profiles.size());
+    for (const Profile& profile : settings_.profiles) {
+      profiles.push_back(profile.id);
+    }
+    sovereign::tray::KeepRound(wayHistory_, round, profiles, now);
+    try {
+      sovereign::tray::SaveWayHistory(sovereign::tray::WayHistoryText(wayHistory_));
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("saving way-history.json failed");  // kept for this session
+    }
+  }
+
+  // The ways' weeks for the window, one per option: counted anew once a round is over or the options
+  // change, not every second.
+  void UpdateWeeks(const std::vector<std::string>& options, const std::map<std::string, std::vector<std::string>>& groups) {
+    if (weeksRound_ == delaysRound_ && weeksOf_ == options) {
+      return;
+    }
+    weeksRound_ = delaysRound_;
+    weeksOf_ = options;
+    weeks_.clear();
+    const std::int64_t now = std::time(nullptr);
+    for (const std::string& option : options) {
+      weeks_.push_back(groups.contains(option) || option == directTag_
+                           ? sovereign::tray::WayWeek{}
+                           : sovereign::tray::WeekOf(wayHistory_, WayKey(option), now));
+    }
+  }
+
   void PollDelays() {
     const auto response = sovereign::tray::RequestService(R"({"cmd":"box_delays"})");
     if (auto results = response ? sovereign::tray::ParseDelaysResponse(*response) : std::nullopt) {
@@ -3620,6 +3719,7 @@ class Worker {
     if (!pending || TrayModel::Clock::now() - testStarted_ > kUrlTestGiveUp) {
       testing_ = false;
       CountFailures();
+      KeepWays();
       PickAutoServer();
     }
   }
@@ -4165,7 +4265,8 @@ class Worker {
     const bool autoOneHost = autoOption != choices.options.end() &&
                              sovereign::tray::AutoHosts(choices, serverTitles_).size() < 2;
     // When the next round starts by itself (UpdateDelays): a failing server's recheck or auto's every
-    // kAutoRetest, the earlier - none while one runs, a speed run holds them off, or the VPN is off.
+    // kAutoRetest, the earlier (the week's, hours away, isn't said) - none while one runs, a speed run
+    // holds them off, or the VPN is off.
     std::int64_t nextCheckAt = 0;
     {
       const auto clock = TrayModel::Clock::now();
@@ -4181,6 +4282,7 @@ class Worker {
       }
     }
     UpdateConfigState();  // reads the files: outside the lock
+    UpdateWeeks(choices.options, choices.groups);
     HWND window = nullptr;
     {
       const std::scoped_lock lock(shared.mutex);
@@ -4349,6 +4451,7 @@ class Worker {
         const auto it = serverSpeeds_.find(kDirectSpeedTag);
         v.directSpeed = it == serverSpeeds_.end() ? sovereign::tray::SpeedRun{} : it->second;
       }
+      v.weeks = weeks_;
       v.directDelay.reset();
       if (const auto it = delays_.find(directTag_); !directTag_.empty() && it != delays_.end()) {
         v.directDelay = it->second;
@@ -4507,6 +4610,10 @@ class Worker {
   std::optional<TrayModel::Clock::time_point> autoStatePolled_;  // PollAutoState, every kAutoStatePoll
   std::map<std::string, int> failedInRow_;                // by outbound tag: tests in a row it failed
   std::vector<std::string> testedTags_;                   // in the test that runs or ran last
+  sovereign::tray::WayHistory wayHistory_;                // way-history.json (KeepWays)
+  std::vector<sovereign::tray::WayWeek> weeks_;           // View::weeks (UpdateWeeks)
+  std::vector<std::string> weeksOf_;                      // the options they are of
+  std::uint64_t weeksRound_ = 0;                          // and delaysRound_ then
   std::optional<TrayModel::Clock::time_point> recheckAt_;  // the next test while a server fails
   std::uint64_t delaysRound_ = 0;  // tests over (or that couldn't start), ever: what a report waits on
   bool testing_ = false;
@@ -7100,6 +7207,7 @@ UiContent ContentFrom(const View& v) {
   }
   speedOf(v.directSpeed, c.directSpeed);
   c.traces = v.traces;
+  c.weeks = v.weeks;
   c.delaysTesting = v.delaysTesting;
   c.nextCheckAt = v.nextCheckAt;
   c.canTestDelays = v.display == Display::On && !v.protocols.empty();

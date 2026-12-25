@@ -49,6 +49,7 @@ sovereign_fuzz_target(fuzz-tray-input tray_input_fuzz.cpp
   "${CMAKE_SOURCE_DIR}/src/tray/delays.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/way_trace.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/dns_times.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/way_history.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/update.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/config_sync.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/exit_ip.cpp"

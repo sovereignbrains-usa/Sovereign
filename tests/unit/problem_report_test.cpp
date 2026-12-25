@@ -47,6 +47,8 @@ void TestReport() {
   CHECK(Has(report, "Серверы: vless · REALITY ×2, anytls · REALITY"));
   CHECK(Has(report, "outbound/anytls[…]: dial <ip>: timeout"));
   CHECK(!Has(report, "aeza") && !Has(report, "198.51.100.210"));
+  input.lanClosedAlways = true;
+  CHECK(Has(BuildProblemReport(input), " · Локальная сеть: закрыта и без VPN · "));
   input.logLines.clear();
   input.protocols.clear();
   const std::string quiet = BuildProblemReport(input);

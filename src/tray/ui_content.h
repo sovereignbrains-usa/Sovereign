@@ -565,6 +565,9 @@ struct UiContent {
   std::wstring logLevel;                // what the core writes; empty = the config's
   bool killSwitch = false;              // the setting
   bool lanClosed = false;               // the local network closed both ways (settings.h)
+  bool lanClosedAlways = false;         // ...with the VPN off too
+  bool lanGuard = false;                // the VPN off, and it is shut now
+  std::wstring lanGuardError;           // why the service couldn't shut it with the VPN off
   std::vector<UiLanHost> lanHosts;      // the router, what's let in, the rest around (lan.h LanEntries)
   // The subscription relay (relay.h): its host only - the key never reaches the UI.
   std::wstring relayHost;
@@ -699,6 +702,8 @@ enum class UiCommand : std::uint8_t {
   ChooseLogLevel,      // anchor: where to open the menu of levels
   ToggleKillSwitch,
   ToggleLanClosed,
+  ToggleLanClosedAlways,  // the closed network shut with the VPN off too, or open then
+  OpenLan,                // ...open then, whatever it was: a second click doesn't shut it again
   LanChipMenu,        // index into lanHosts: a device let in; anchor: shut again
   LanAdd,             // anchor: who to let into the closed network - a device around, an address typed
   AddLanHostText,     // text: the address

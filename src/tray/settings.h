@@ -31,7 +31,7 @@ namespace sovereign::tray {
 //   tray.json    {"wantOn", "profiles", "protocol", "routing", "appsMode", "apps",
 //                 "appPaths", "hideExitIp", "delaysDetailed", "routeDetailed", "serversByDelay", "connectAtStartup",
 //                 "pageSizes", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed",
-//                 "lanAllowed", "updates"}
+//                 "lanClosedAlways", "lanAllowed", "updates"}
 //   profiles\<id>\         one configuration (profiles.h), each with:
 //     config.json            the sing-box config: the subscription's copy,
 //                            the user's edits on it, or the user's own; the
@@ -150,6 +150,10 @@ struct TraySettings {
   // the addresses let in. Open, the kill switch doesn't close it either. (A
   // tray.json from before it had "killSwitchLan": false for the same wish.)
   bool lanClosed = false;
+  // ...and while the connection is off too ("Держать и без VPN"), by filters
+  // that go with the tray (the service's lan_guard): closed, killed or crashed,
+  // it leaves the network open. Off unless the user turns it on.
+  bool lanClosedAlways = false;
   std::vector<LanHost> lanAllowed;  // at most kMaxLanAllowed
   // The subscription relay (relay.h): with no connection up, subscriptions are
   // fetched through it rather than directly. tray.json keeps the key sealed

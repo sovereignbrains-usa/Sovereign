@@ -41,6 +41,7 @@ struct Stats {
   bool killSwitch = false;     // the kill switch's filters are in place
   bool killSwitchLan = true;   // and let the local network through
   bool lanClosed = false;      // the local network's filters are in place
+  bool lanGuard = false;       // ...the ones for the VPN off, which go with this tray
   std::vector<std::string> lanAllowed;  // with these addresses let in
   // Bytes up and down together by the outbound a rule picked ("flows": the
   // window's live streams); totals of the box's generation.

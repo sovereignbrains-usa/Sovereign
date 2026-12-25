@@ -82,6 +82,7 @@ class ServiceState {
   std::optional<sovereign::service::FileBootStore> bootStore;   // the handler's: the config started at boot
   std::optional<sovereign::service::SelfUpdate> selfUpdate;     // the handler's: update_install
   sovereign::service::DpapiSealer sealer;                       // the handler's: seal/unseal
+  sovereign::service::WfpLanGuard lanGuard;                     // the handler's: the local network's lock with the VPN off
   std::optional<sovereign::service::ControlHandler> handler;
   std::atomic<bool> handlerReady{false};
 };
@@ -197,7 +198,7 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,
       [](const sovereign::service::CommandRecord& record) { trace::Command(record); }, &killSwitch, &bootStore,
-      &selfUpdate, &state.sealer);
+      &selfUpdate, &state.sealer, &state.lanGuard);
   state.handlerReady.store(true, std::memory_order_release);
   return handler;
 }
@@ -233,7 +234,7 @@ void RunPipeServer(const std::stop_token& stopToken, sovereign::service::Control
   sovereign::service::PipeServer server(
       sovereign::ipc::kPipeName,
       [&handler](const std::string& request, const sovereign::service::PipeClient& client) {
-        return handler.Handle(request, client.sid);
+        return handler.Handle(request, client.sid, client.process);
       },
       std::move(trustedClientImage));
   server.Run(stopToken);

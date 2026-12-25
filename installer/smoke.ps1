@@ -57,6 +57,18 @@ function Check-Installed([string]$when) {
   $kill = ''
   try { $kill = Send-PipeCommand '{"cmd":"kill_switch","enabled":false}' } catch { Write-Host "  pipe: $_" }
   Expect ($kill -match '"active":false') "the kill switch is off ($kill)"
+  # The local network's lock with the VPN off: a client's that ends right after
+  # asking, and it goes with the client - nobody told the service to let go.
+  $client = "function Send-PipeCommand {${function:Send-PipeCommand}}`nSend-PipeCommand '{`"cmd`":`"kill_switch`",`"enabled`":false,`"lan_guard`":true}'"
+  $lock = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($client)))
+  Expect ("$lock" -match '"lan_guard":true') "the local network's lock is up ($lock)"
+  $stats = ''
+  foreach ($attempt in 1..20) {
+    try { $stats = Send-PipeCommand '{"cmd":"box_stats"}' } catch { Write-Host "  pipe: $_" }
+    if ($stats -match '"lan_guard":false') { break }
+    Start-Sleep -Milliseconds 500
+  }
+  Expect ($stats -match '"lan_guard":false') 'it went with the client that asked'
   $unblock = Start-Process -FilePath (Join-Path $app 'sovereign-core.exe') -ArgumentList '--unblock' -PassThru -Wait -WindowStyle Hidden
   Expect ($unblock.ExitCode -eq 0) '--unblock opens the filtering engine'
   $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Sovereign.lnk'

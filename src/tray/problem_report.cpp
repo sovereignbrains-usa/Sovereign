@@ -79,7 +79,10 @@ std::string BuildProblemReport(const ProblemInput& input) {
   report += std::format("Состояние: {}\n", input.state);
   report += std::format("Маршруты: {} · Kill switch: {} · Локальная сеть: {} · WARP: {}\n",
                         input.selective ? "через VPN только выбранное" : "через VPN всё",
-                        input.killSwitch ? "вкл" : "выкл", input.lanClosed ? "закрыта" : "открыта",
+                        input.killSwitch ? "вкл" : "выкл",
+                        !input.lanClosed        ? "открыта"
+                        : input.lanClosedAlways ? "закрыта и без VPN"
+                                                : "закрыта",
                         input.warp ? "вкл" : "выкл");
   // The protocols in their order, each once with how many servers use it.
   std::vector<std::pair<std::string, int>> protocols;

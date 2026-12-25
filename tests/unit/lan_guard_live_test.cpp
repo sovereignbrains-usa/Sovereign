@@ -1,0 +1,228 @@
+// The local network's lock with the VPN off (WfpLanGuard) on the real filtering
+// engine: that it shuts the neighbours and leaves the internet and its names,
+// and that it goes by itself - with the client that asked for it, and with the
+// process that put it up. Needs an administrator (the CI runner is one); run
+// without, it checks only that a refusal is told and holds nothing.
+//
+// What it asks of the network is whether Windows refuses a connection itself
+// (WSAEACCES): 10.255.255.1 needn't exist, and nothing has to answer.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <wil/resource.h>
+
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include "check.h"
+#include "kill_switch.h"
+#include "kill_switch_wfp.h"
+
+namespace {
+
+using sovereign::service::BuildLanGuardRules;
+using sovereign::service::ProcessRef;
+using sovereign::service::WfpLanGuard;
+
+constexpr char kNeighbour[] = "10.255.255.1";
+constexpr char kInternet[] = "192.0.2.1";  // the documentation's range: outside, and nobody's
+
+bool Elevated() {
+  wil::unique_handle token;
+  TOKEN_ELEVATION elevation{};
+  DWORD returned = 0;
+  return OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+         GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation, &returned) &&
+         elevation.TokenIsElevated != 0;
+}
+
+// Whether Windows refuses this PC a connection there. Refused, it says so at
+// once; a second without a word is the network's silence, not a refusal.
+bool Refused(const char* address, std::uint16_t port) {
+  const wil::unique_socket socket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  u_long nonBlocking = 1;
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(port);
+  if (!socket || ioctlsocket(socket.get(), FIONBIO, &nonBlocking) != 0 ||
+      inet_pton(AF_INET, address, &to.sin_addr) != 1) {
+    CHECK(!"a socket to try");
+    return false;
+  }
+  if (connect(socket.get(), reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0) {
+    return false;
+  }
+  if (const int error = WSAGetLastError(); error != WSAEWOULDBLOCK) {
+    return error == WSAEACCES;
+  }
+  fd_set failed;
+  FD_ZERO(&failed);
+  FD_SET(socket.get(), &failed);
+  timeval second{.tv_sec = 1, .tv_usec = 0};
+  if (select(0, nullptr, nullptr, &failed, &second) <= 0) {
+    return false;
+  }
+  int error = 0;
+  int size = sizeof error;
+  return getsockopt(socket.get(), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0 &&
+         error == WSAEACCES;
+}
+
+bool Eventually(const std::function<bool()>& what) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!what()) {
+    if (std::chrono::steady_clock::now() > until) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return true;
+}
+
+// This program once more, as a process to end.
+wil::unique_process_information Child(const wchar_t* argument) {
+  std::wstring image(32768, L'\0');
+  image.resize(GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size())));
+  std::wstring command = L"\"" + image + L"\" " + argument;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof startup;
+  wil::unique_process_information child;
+  CHECK(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                       &startup, &child));
+  return child;
+}
+
+// The way the pipe server hands a client over: a handle that can only be waited on.
+ProcessRef Waitable(DWORD pid) {
+  const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  return process == nullptr ? ProcessRef() : ProcessRef(process, [](void* handle) { CloseHandle(handle); });
+}
+
+void TestNotElevated() {
+  WfpLanGuard guard;
+  CHECK(!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty());
+  CHECK(!guard.Holding());
+  guard.Release();
+}
+
+void TestShutsNeighboursOnly() {
+  CHECK(!Refused(kNeighbour, 445));
+  WfpLanGuard guard;
+  CHECK(!guard.Holding());
+  const ProcessRef self = Waitable(GetCurrentProcessId());
+  const std::string error = guard.Hold(BuildLanGuardRules({}), self);
+  CHECK(error.empty());
+  if (!error.empty()) {
+    std::cerr << error << "\n";
+    return;
+  }
+  CHECK(guard.Holding());
+  CHECK(Refused(kNeighbour, 445));
+  CHECK(Refused("192.168.255.1", 80));
+  CHECK(Refused("169.254.7.7", 80));
+  CHECK(Refused(kNeighbour, 5353));
+  // The router's names are the way to the internet here, and the internet is open.
+  CHECK(!Refused(kNeighbour, 53));
+  CHECK(!Refused(kInternet, 443));
+
+  // An address let in, and out again: each set in place of the last.
+  CHECK(guard.Hold(BuildLanGuardRules({kNeighbour}), self).empty());
+  CHECK(!Refused(kNeighbour, 445));
+  CHECK(Refused("192.168.255.1", 80));
+  CHECK(guard.Hold(BuildLanGuardRules({}), self).empty());
+  CHECK(Refused(kNeighbour, 445));
+
+  // One that can't be: the one held stays.
+  CHECK(!guard.Hold(BuildLanGuardRules({kNeighbour}), {}).empty());
+  CHECK(guard.Holding() && Refused(kNeighbour, 445));
+
+  guard.Release();
+  CHECK(!guard.Holding());
+  CHECK(!Refused(kNeighbour, 445));
+}
+
+// The client gone - killed, not closed: nobody told the service anything.
+void TestGoesWithTheClient() {
+  WfpLanGuard guard;
+  const wil::unique_process_information client = Child(L"--wait");
+  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(client.dwProcessId)).empty());
+  CHECK(guard.Holding() && Refused(kNeighbour, 445));
+  CHECK(TerminateProcess(client.hProcess, 1));
+  CHECK(Eventually([&] { return !guard.Holding(); }));
+  CHECK(!Refused(kNeighbour, 445));
+
+  // The next client's is as good as the first's.
+  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty());
+  CHECK(guard.Holding() && Refused(kNeighbour, 445));
+  guard.Release();
+
+  // Gone before the lock was up: the handle outlives the process.
+  const wil::unique_process_information brief = Child(L"--wait");
+  const ProcessRef gone = Waitable(brief.dwProcessId);
+  CHECK(TerminateProcess(brief.hProcess, 1));
+  CHECK(WaitForSingleObject(brief.hProcess, 20000) == WAIT_OBJECT_0);
+  CHECK(guard.Hold(BuildLanGuardRules({}), gone).empty());
+  CHECK(Eventually([&] { return !guard.Holding(); }));
+  CHECK(!Refused(kNeighbour, 445));
+}
+
+// The service gone the same way: Windows takes the filters off itself.
+void TestGoesWithTheService() {
+  const wil::unique_process_information service = Child(L"--hold");
+  CHECK(Eventually([] { return Refused(kNeighbour, 445); }));
+  CHECK(TerminateProcess(service.hProcess, 1));
+  CHECK(Eventually([] { return !Refused(kNeighbour, 445); }));
+}
+
+int Run(std::string_view mode) {
+  if (mode == "--wait") {
+    Sleep(60000);
+    return 0;
+  }
+  if (mode == "--hold") {
+    WfpLanGuard guard;
+    if (!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty()) {
+      return 1;
+    }
+    Sleep(60000);
+    return 0;
+  }
+  WSADATA data{};
+  if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+    std::cerr << "no Winsock\n";
+    return 2;
+  }
+  if (Elevated()) {
+    TestShutsNeighboursOnly();
+    TestGoesWithTheClient();
+    TestGoesWithTheService();
+    std::cout << "the lock tried on the filtering engine\n";
+  } else {
+    TestNotElevated();
+    std::cout << "not an administrator: only the refusal checked\n";
+  }
+  WSACleanup();
+  return sovereign::test::Failures() == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see the catch below
+  try {
+    return Run(argc > 1 ? argv[1] : "");
+  } catch (const std::exception& e) {
+    std::cerr << "exception: " << e.what() << "\n";
+    return 2;
+  }
+}

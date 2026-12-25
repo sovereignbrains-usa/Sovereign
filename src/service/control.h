@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "boot_store.h"
 #include "core.h"
@@ -46,7 +47,7 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // box_delays, box_exitip {tag, refresh?}, box_sites {tag, refresh?}, box_speed {tag, start?},
 // box_trace {tag, via?, start?}, box_dns {servers?, start?}, box_route {targets} (a name and its
 // addresses, or one program: "Telegram.exe" -> program {"direct": 2}, its open connections), box_smart,
-// kill_switch {enabled, allow_lan?, lan_closed?, lan_allowed?},
+// kill_switch {enabled, allow_lan?, lan_closed?, lan_guard?, lan_allowed?},
 // update_install {version, installer, session, release?},
 // seal {data} -> sealed {blob}, unseal {blob} -> unsealed {data} (base64 both ways; seal.h).
 class ControlHandler {
@@ -100,9 +101,16 @@ class ControlHandler {
   // sealer may be null too: seal and unseal then answer an error. They need
   // to know whose files they serve - Handle's `caller`, the client's SID
   // (pipe_access.h) - and are refused without one. Outside the state lock.
+  //
+  // lanGuard may be null too: a kill_switch that asks for it (lan_guard, the
+  // local network closed with the VPN off; lan_closed is the same with it on,
+  // so only one of the two) then answers an error, the rest of it done.
+  // Unlike the kill switch's filters nothing of it outlives the client that
+  // asked - Handle's `process` - or this service, so there's nothing to find
+  // in place on construction.
   ControlHandler(ICore* core, LogRing& coreLog, std::optional<std::string>& lastConfig,
                  CommandObserver observer = {}, IKillSwitch* killSwitch = nullptr, IBootStore* boot = nullptr,
-                 IUpdateRunner* updates = nullptr, ISealer* sealer = nullptr);
+                 IUpdateRunner* updates = nullptr, ISealer* sealer = nullptr, ILanGuard* lanGuard = nullptr);
 
   // update_install's limit on the installer's path.
   static constexpr std::size_t kMaxInstallerPathBytes = 2048;
@@ -119,7 +127,8 @@ class ControlHandler {
   static constexpr std::string_view kUnsealRefused = ipc::kUnsealRefused;
 
   // `caller`: the SID of the client's user (PipeClient::sid); empty - unknown.
-  std::string Handle(const std::string& request, std::string_view caller = {});
+  // `process`: the client's (PipeClient::process); null - unknown.
+  std::string Handle(const std::string& request, std::string_view caller = {}, ProcessRef process = {});
 
   struct ResumeOutcome {
     bool replayed = false;  // false: no core, or no config to replay
@@ -155,7 +164,7 @@ class ControlHandler {
     std::string error;
   };
 
-  std::string Dispatch(const std::string& request, std::string_view caller, Outcome& outcome);
+  std::string Dispatch(const std::string& request, std::string_view caller, ProcessRef process, Outcome& outcome);
   // The kill switch's rules for `settings` over the running config's tunnel.
   [[nodiscard]] std::string ApplyKillSwitch(const KillSwitchSettings& settings);
 
@@ -167,6 +176,8 @@ class ControlHandler {
   IBootStore* boot_;
   IUpdateRunner* updates_;
   ISealer* sealer_;
+  ILanGuard* lanGuard_;
+  std::vector<std::string> guardAllowed_;  // whom the lock lanGuard_ holds lets in
   KillSwitchSettings killSettings_;  // as last applied
   bool killActive_ = false;          // filters in place
   bool bootDone_ = false;            // StartAtBoot started it, or the tray took over
@@ -174,8 +185,9 @@ class ControlHandler {
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
-  // Guards lastConfig_, killSettings_, killActive_, bootDone_, heldSince_, the boot store
-  // and the core's start/stop sequence - between Handle(), ResumeAfterSleep()
+  // Guards lastConfig_, lanGuard_'s calls, guardAllowed_, killSettings_, killActive_,
+  // bootDone_, heldSince_, the boot store and the core's start/stop sequence -
+  // between Handle(), ResumeAfterSleep()
   // and StartAtBoot() (see the constructor).
   std::mutex stateMutex_;
 };

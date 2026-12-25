@@ -75,6 +75,17 @@ void TestKillSwitchDefault(const fs::path& data) {
   // kill switch on - judged by what the file said, not by the turning on.
   Write(data / "tray.json", R"({"wantOn":false,"killSwitch":false,"killSwitchLan":false})");
   CHECK(!LoadSettings().lanClosed);
+  // The local network shut with the VPN off too: only what the user turned on, and it stays.
+  Write(data / "tray.json", R"({"wantOn":false,"lanClosed":true})");
+  {
+    TraySettings s = LoadSettings();
+    CHECK(s.lanClosed && !s.lanClosedAlways);
+    s.lanClosedAlways = true;
+    SaveSettings(s);
+  }
+  CHECK(LoadSettings().lanClosed && LoadSettings().lanClosedAlways);
+  Write(data / "tray.json", R"({"lanClosed":true,"lanClosedAlways":"yes"})");
+  CHECK(LoadSettings().lanClosed && !LoadSettings().lanClosedAlways);
   fs::remove_all(data, ec);
 }
 

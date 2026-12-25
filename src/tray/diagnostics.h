@@ -181,9 +181,11 @@ struct ExposureFacts {
   std::array<Profile, 3> profiles{};
   std::vector<std::string> sharingServices;  // running: file sharing, remote registry, remote desktop
   std::size_t openPorts = 0;                 // TCP listeners on all addresses (not loopback)
-  // The local network closed by our filters (DiagnoseInput lanClosed, in force while connected) and
-  // the addresses let through them: the services are out of the network's reach then.
+  // The local network closed by our filters (DiagnoseInput lanClosed, in force now; lanClosedAlways:
+  // with the VPN off too) and the addresses let through them: the services are out of the network's
+  // reach then.
   bool lanClosed = false;
+  bool lanClosedAlways = false;
   std::size_t lanAllowed = 0;
 };
 

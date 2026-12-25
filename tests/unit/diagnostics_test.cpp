@@ -347,6 +347,12 @@ void TestExposure() {
   CHECK(JudgeExposure(facts).status == Status::Warn);
   facts.lanClosed = true;  // our filters keep the network off it while connected
   CHECK(JudgeExposure(facts).status == Status::Ok && JudgeExposure(facts).summary == "закрыт фильтром Sovereign");
+  CHECK(JudgeExposure(facts).detail.find("Без VPN они снова открыты") != std::string::npos);
+  facts.lanClosedAlways = true;  // ...held with the VPN off too: not open again then
+  CHECK(JudgeExposure(facts).status == Status::Ok);
+  CHECK(JudgeExposure(facts).detail.find("и без VPN, пока запущен Sovereign") != std::string::npos);
+  CHECK(JudgeExposure(facts).detail.find("снова открыты") == std::string::npos);
+  facts.lanClosedAlways = false;
   facts.profiles[0].firewallOn = false;  // ...but the firewall off is still said: without the VPN it's all open
   CHECK(JudgeExposure(facts).status == Status::Fail);
   facts.profiles[0].firewallOn = true;

@@ -605,7 +605,7 @@ struct Run {
       if (!open) {
         r.status = rtt ? Status::Fail : Status::Ok;
         r.summary = rtt ? std::format("{} отвечает, хотя сеть закрыта", gateway) : std::string("закрыта");
-        r.detail = rtt ? "Фильтр не держит: выключи и включи «Закрыть компьютер от сети» в настройках."
+        r.detail = rtt ? "Фильтр не держит: выключи и включи «Закрыть от локальной сети» в настройках."
                        : "Компьютер закрыт от локальной сети (настройки), роутер в том числе — так и задумано. "
                          "Интернет это не трогает.";
         r.fix = rtt ? CheckFix::LocalNetwork : CheckFix::None;
@@ -941,6 +941,7 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
       case CheckId::Exposure: {
         ExposureFacts facts = CollectExposure();
         facts.lanClosed = input.lanClosed;
+        facts.lanClosedAlways = input.lanClosedAlways;
         facts.lanAllowed = input.lanAllowed.size();
         result = JudgeExposure(facts);
         break;

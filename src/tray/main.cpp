@@ -142,6 +142,7 @@ constexpr UINT kMenuToggle = 1;
 constexpr UINT kMenuOpen = 2;
 constexpr UINT kMenuLogs = 3;
 constexpr UINT kMenuExit = 4;
+constexpr UINT kMenuOpenLan = 5;
 constexpr std::size_t kMenuMaxItems = 250;
 
 // What every server the tray talks to sees - subscription panels first: the
@@ -452,6 +453,9 @@ struct View {
   std::string logLevel;
   bool killSwitch = false;
   bool lanClosed = false;
+  bool lanClosedAlways = false;
+  bool lanGuard = false;      // the local network shut now with the VPN off (Stats)
+  std::string lanGuardError;  // why it couldn't be
   std::vector<sovereign::tray::LanHost> lanAllowed;
   std::vector<sovereign::tray::LanDevice> lanDevices;  // around now (while the window may show them)
   bool killSwitchActive = false;
@@ -583,7 +587,7 @@ constexpr std::chrono::seconds kAppPathLookup{30};
 std::wstring StatusLine(const View& v) {
   switch (v.display) {
     case Display::ServiceDown: return L"служба Sovereign не запущена";
-    case Display::Off: return L"выключен";
+    case Display::Off: return v.lanGuard ? L"выключен · локальная сеть закрыта" : L"выключен";
     case Display::Starting: return L"подключается…";
     case Display::On:
       return std::format(L"вкл · ↓ {} ↑ {} · соединений: {}", FormatRate(v.down), FormatRate(v.up), v.connections);
@@ -634,6 +638,7 @@ struct Shared {
   std::optional<std::wstring> pendingProtectionAlert;
   std::wstring protectionTrouble;  // what the last quiet check found failed (said once, not every round)
   bool pendingToggleLanClosed = false;
+  std::optional<bool> pendingLanAlways;  // lanClosedAlways to be
   std::vector<std::pair<sovereign::tray::LanHost, bool>> pendingLan;  // an address let in (true) or not, in order
   std::optional<AppsChange> pendingApps;
   std::optional<std::string> pendingProtocol;  // a selector option; "" = the config's own default
@@ -652,7 +657,7 @@ struct Shared {
            pendingRemove ||
            pendingRefresh || pendingRelay ||
            pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingDns || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
-           pendingToggleLanClosed || !pendingLan.empty() || pendingApps || pendingProtocol ||
+           pendingToggleLanClosed || pendingLanAlways.has_value() || !pendingLan.empty() || pendingApps || pendingProtocol ||
            pendingChoice || pendingExport || pendingRestore;
   }
 };
@@ -948,6 +953,7 @@ std::optional<sovereign::tray::Stats> PollStats() {
       .killSwitch = sovereign::tray::Field<bool>(json, "kill_switch", false),
       .killSwitchLan = sovereign::tray::Field<bool>(json, "kill_switch_lan", true),
       .lanClosed = sovereign::tray::Field<bool>(json, "lan_closed", false),
+      .lanGuard = sovereign::tray::Field<bool>(json, "lan_guard", false),
       .lanAllowed = std::move(lanAllowed),
       .flows = std::move(flows),
       .recent = std::move(recent),
@@ -1048,6 +1054,7 @@ class Worker {
       bool recheck = false;
       std::optional<std::wstring> protectionAlert;
       bool toggleLanClosed = false;
+      std::optional<bool> lanAlways;
       std::vector<std::pair<sovereign::tray::LanHost, bool>> lan;
       std::optional<SettingsExport> saveAll;
       std::optional<SettingsRestore> restoreAll;
@@ -1083,6 +1090,7 @@ class Worker {
         recheck = std::exchange(shared.pendingRecheck, false);
         protectionAlert = std::exchange(shared.pendingProtectionAlert, std::nullopt);
         toggleLanClosed = std::exchange(shared.pendingToggleLanClosed, false);
+        lanAlways = std::exchange(shared.pendingLanAlways, std::nullopt);
         lan = std::exchange(shared.pendingLan, {});
         saveAll = std::exchange(shared.pendingExport, std::nullopt);
         restoreAll = std::exchange(shared.pendingRestore, std::nullopt);
@@ -1286,9 +1294,12 @@ class Worker {
                L"Проверка защиты: " + *protectionAlert + L". Что сделать — на главном экране.", true,
                UiPage::Overview);
       }
-      if (toggleLanClosed || !lan.empty()) {
+      if (toggleLanClosed || lanAlways || !lan.empty()) {
         if (toggleLanClosed) {
           settings_.lanClosed = !settings_.lanClosed;
+        }
+        if (lanAlways) {
+          settings_.lanClosedAlways = *lanAlways;
         }
         for (auto& [host, allow] : lan) {
           auto& list = settings_.lanAllowed;
@@ -1300,6 +1311,7 @@ class Worker {
           }
         }
         killSwitchError_.clear();
+        lanGuardError_.clear();
         lastKillSwitchTry_.reset();
         Save();
       }
@@ -2726,6 +2738,7 @@ class Worker {
     // As after a change of each of these by hand; the box itself follows its config's hash.
     rulesDirty_ = true;
     killSwitchError_.clear();
+    lanGuardError_.clear();
     lastKillSwitchTry_.reset();
     ForgetWarpRefusal();
     delays_.clear();
@@ -3089,40 +3102,47 @@ class Worker {
   void UpdateKillSwitch(const std::optional<sovereign::tray::Stats>& stats) {
     if (!stats) {
       killSwitchActive_ = false;
+      lanGuardHeld_ = false;
       return;
     }
     killSwitchActive_ = stats->killSwitch;
+    lanGuardHeld_ = stats->lanGuard;
     // Both while the connection is meant to be on. Open, the local network
     // stays reachable with the kill switch too; closed, only what's let in.
     const bool enabled = settings_.killSwitch && settings_.wantOn;
     const bool lanClosed = LanClosedNow();
+    // Off, and the network to stay shut all the same: filters that go with this process (the service's lan_guard).
+    const bool guard = settings_.lanClosed && settings_.lanClosedAlways && !settings_.wantOn;
     std::vector<std::string> allowed;
     allowed.reserve(settings_.lanAllowed.size());
     for (const sovereign::tray::LanHost& host : settings_.lanAllowed) {
       allowed.push_back(host.address);
     }
-    const bool differs = stats->killSwitch != enabled || stats->lanClosed != lanClosed ||
-                         (enabled && !stats->killSwitchLan) || (lanClosed && stats->lanAllowed != allowed);
+    const bool differs = stats->killSwitch != enabled || stats->lanClosed != lanClosed || stats->lanGuard != guard ||
+                         (enabled && !stats->killSwitchLan) || ((lanClosed || guard) && stats->lanAllowed != allowed);
     if (!differs) {
       killSwitchError_.clear();
+      lanGuardError_.clear();
       return;
     }
+    const nlohmann::json request{{"cmd", "kill_switch"},    {"enabled", enabled}, {"allow_lan", true},
+                                 {"lan_closed", lanClosed}, {"lan_guard", guard}, {"lan_allowed", allowed}};
+    // The same refused a moment ago waits; another - the VPN turned on right after the lock without it failed - doesn't.
+    std::string asked = request.dump();
     const auto now = TrayModel::Clock::now();
-    if (lastKillSwitchTry_ && now - *lastKillSwitchTry_ < kKillSwitchRetry) {
+    if (lastKillSwitchTry_ && asked == lastKillSwitchAsk_ && now - *lastKillSwitchTry_ < kKillSwitchRetry) {
       return;
     }
     lastKillSwitchTry_ = now;
-    killSwitchError_ = ServiceCall(
-        nlohmann::json{{"cmd", "kill_switch"},
-                       {"enabled", enabled},
-                       {"allow_lan", true},
-                       {"lan_closed", lanClosed},
-                       {"lan_allowed", allowed}},
-        "kill_switch");
-    if (killSwitchError_.empty()) {
+    lastKillSwitchAsk_ = std::move(asked);
+    std::string error = ServiceCall(request, "kill_switch");
+    if (error.empty()) {
       killSwitchActive_ = enabled;
+      lanGuardHeld_ = guard;
       lastKillSwitchTry_.reset();
     }
+    killSwitchError_ = guard ? std::string() : error;
+    lanGuardError_ = guard ? std::move(error) : std::string();
   }
 
   // The exit IP through the server in use: asked for when a box starts or
@@ -4356,6 +4376,9 @@ class Worker {
       v.logLevel = settings_.logLevel;
       v.killSwitch = settings_.killSwitch;
       v.lanClosed = settings_.lanClosed;
+      v.lanClosedAlways = settings_.lanClosedAlways;
+      v.lanGuard = lanGuardHeld_;
+      v.lanGuardError = lanGuardError_;
       v.lanAllowed = settings_.lanAllowed;
       v.lanDevices = lanDevices_;
       v.relayUrl = settings_.relayUrl;
@@ -4536,6 +4559,9 @@ class Worker {
   TrayModel::Clock::time_point dnsSince_;  // and since when
   bool killSwitchActive_ = false;
   std::string killSwitchError_;
+  std::string lastKillSwitchAsk_;  // the request lastKillSwitchTry_ is of
+  bool lanGuardHeld_ = false;      // the local network shut with the VPN off
+  std::string lanGuardError_;
   std::optional<TrayModel::Clock::time_point> lockedSince_;  // UpdateLockout's
   bool lockoutNoticed_ = false;
   std::int64_t onSince_ = 0;  // unix seconds the box was first seen on, this time; 0: it isn't
@@ -4616,6 +4642,16 @@ class TrayIcon {
 TrayIcon* g_trayIcon = nullptr;
 
 void Wake() { State().wake.notify_all(); }
+
+// The closed local network shut with the VPN off too, or open then.
+void RequestLanAlways(bool always) {
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    shared.pendingLanAlways = always;
+  }
+  Wake();
+}
 
 void RequestToggle() {
   {
@@ -5066,6 +5102,7 @@ void ReportProblem(HWND owner) {
   input.selective = v.routing.finalDirect || v.appsMode == AppsMode::Include;
   input.killSwitch = v.killSwitch;
   input.lanClosed = v.lanClosed;
+  input.lanClosedAlways = v.lanClosedAlways;
   input.warp = v.routing.warp;
   for (const auto& profile : v.profiles) {
     if (!profile.enabled) {
@@ -5423,6 +5460,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
   auto& shared = State();
   sovereign::tray::RoutingSettings routing;
   bool lanClosed = false;
+  bool lanClosedAlways = false;
   std::vector<std::string> lanAllowed;
   sovereign::tray::ExitIp vpn;
   std::vector<std::string> serverExits;
@@ -5452,14 +5490,16 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
       shared.view.checks[static_cast<std::size_t>(id)] = {};
     }
     routing = shared.view.routing;
-    lanClosed = shared.view.lanClosed && shared.view.wantOn;  // in force only while on (UpdateKillSwitch)
+    // In force while on, and with the VPN off if it's held then too (UpdateKillSwitch).
+    lanClosed = shared.view.lanClosed && (shared.view.wantOn || shared.view.lanGuard);
+    lanClosedAlways = shared.view.lanClosedAlways;
     for (const sovereign::tray::LanHost& h : shared.view.lanAllowed) {
       lanAllowed.push_back(h.address);
     }
   }
   std::optional<std::jthread>& run = speed ? g_speed : g_checks;
   run.reset();  // the last run's thread, finished
-  run.emplace([which = std::move(which), host = std::move(host), quiet, speed, routing, lanClosed,
+  run.emplace([which = std::move(which), host = std::move(host), quiet, speed, routing, lanClosed, lanClosedAlways,
                     lanAllowed = std::move(lanAllowed), vpn = std::move(vpn), serverExits = std::move(serverExits),
                     selective, on](const std::stop_token& stop) {
     const auto post = [] {
@@ -5476,6 +5516,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
                                                .userAgent = kUserAgent,
                                                .routeOf = RouteOf,
                                                .lanClosed = lanClosed,
+                                               .lanClosedAlways = lanClosedAlways,
                                                .lanAllowed = lanAllowed,
                                                .vpnIp = vpn.ip,
                                                .vpnCountry = vpn.country,
@@ -7124,6 +7165,9 @@ UiContent ContentFrom(const View& v) {
   c.logLevel = Widen(v.logLevel);
   c.killSwitch = v.killSwitch;
   c.lanClosed = v.lanClosed;
+  c.lanClosedAlways = v.lanClosedAlways;
+  c.lanGuard = v.lanGuard;
+  c.lanGuardError = Widen(v.lanGuardError);
   for (const sovereign::tray::LanEntry& e : LanEntriesOf(v)) {
     c.lanHosts.push_back({.address = Widen(e.address),
                           .name = Widen(e.name),
@@ -9721,6 +9765,8 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       Wake();
       break;
     }
+    case UiCommand::ToggleLanClosedAlways: RequestLanAlways(!view.lanClosedAlways); break;
+    case UiCommand::OpenLan: RequestLanAlways(false); break;
     case UiCommand::LanChipMenu: {  // a device let in: closed again
       const auto entries = LanEntriesOf(view);
       if (args.index < 0 || static_cast<std::size_t>(args.index) >= entries.size()) {
@@ -9924,8 +9970,9 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::Exit:  // the window's cross; the tray menu's «Выход» doesn't come this way
       Ask(owner,
           {.title = L"Закрыть Sovereign?",
-           .text = L"Подключение останется: им управляет служба. Значок в трее исчезнет, окно вернётся, когда "
-                   L"запустишь клиент снова. Спрятать окно в трей можно чёрточкой рядом с крестиком.",
+           .text = std::wstring(L"Подключение останется: им управляет служба. Значок в трее исчезнет, окно вернётся, когда "
+                                L"запустишь клиент снова. Спрятать окно в трей можно чёрточкой рядом с крестиком.") +
+                   (view.lanGuard ? L"\n\nЛокальная сеть снова откроется: без VPN её держит закрытой сам Sovereign." : L""),
            .yes = L"Закрыть",
            .tone = sovereign::tray::UiQuestion::Tone::Danger,
            .glyph = L"\xE7E8"},  // Power
@@ -9944,11 +9991,18 @@ void ShowTrayMenu(HWND window) {
   AppendMenuW(menu.get(), MF_STRING, kMenuToggle, view.wantOn ? L"Выключить" : L"Включить");
   AppendMenuW(menu.get(), MF_STRING, kMenuOpen, L"Открыть");
   AppendMenuW(menu.get(), MF_STRING, kMenuLogs, L"Журнал");
+  if (view.lanGuard) {  // the VPN off, the local network shut all the same: the way out without the window
+    AppendMenuW(menu.get(), MF_STRING, kMenuOpenLan, L"Открыть доступ к локальной сети");
+  }
   AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu.get(), MF_STRING, kMenuExit, L"Выход");
-  // A glyph before each, the window's: on/off, a window, the log, out. Alive while the menu is.
-  const std::array<std::pair<UINT, const wchar_t*>, 4> glyphs = {
-      {{kMenuToggle, L"\xE7E8"}, {kMenuOpen, L"\xE8A7"}, {kMenuLogs, L"\xE8A5"}, {kMenuExit, L"\xE8BB"}}};
+  // A glyph before each, the window's: on/off, a window, the log, a lock undone, out. Alive while the menu is.
+  // (An item that isn't in the menu: SetMenuItemInfoW finds nothing to put it on.)
+  const std::array<std::pair<UINT, const wchar_t*>, 5> glyphs = {{{kMenuToggle, L"\xE7E8"},
+                                                                  {kMenuOpen, L"\xE8A7"},
+                                                                  {kMenuLogs, L"\xE8A5"},
+                                                                  {kMenuOpenLan, L"\xE785"},
+                                                                  {kMenuExit, L"\xE8BB"}}};
   std::vector<wil::unique_hbitmap> icons;
   for (const auto& [id, glyph] : glyphs) {
     icons.push_back(GlyphMenuIcon(glyph));
@@ -9971,6 +10025,7 @@ void ShowTrayMenu(HWND window) {
     case kMenuToggle: RequestToggle(); break;
     case kMenuOpen: ShowMainWindow(UiPage::Overview); break;
     case kMenuLogs: ShowMainWindow(UiPage::Logs); break;
+    case kMenuOpenLan: RequestLanAlways(false); break;
     case kMenuExit: DestroyWindow(window); break;
     default: break;
   }

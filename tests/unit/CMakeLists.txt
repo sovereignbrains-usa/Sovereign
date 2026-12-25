@@ -35,6 +35,15 @@ target_link_libraries(unit-pipe-access PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-pipe-access)
 add_test(NAME unit-pipe-access COMMAND unit-pipe-access)
 
+# The local network's lock with the VPN off on the real filtering engine: with
+# an administrator's rights (CI) all of it, without only the refusal. Alone:
+# while it runs, the network of the machine it runs on is shut.
+add_executable(unit-lan-guard-live lan_guard_live_test.cpp check.h "${CMAKE_SOURCE_DIR}/src/service/kill_switch_wfp.cpp")
+target_link_libraries(unit-lan-guard-live PRIVATE sovereign_service_lib fwpuclnt ws2_32)
+sovereign_copy_asan_runtime(unit-lan-guard-live)
+add_test(NAME unit-lan-guard-live COMMAND unit-lan-guard-live)
+set_tests_properties(unit-lan-guard-live PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+
 # The control plane's threads racing each other (tests/tsan/stress_test.cpp):
 # here its invariants under MSVC and ASan; the race detection itself is the
 # tsan job's, on Linux.

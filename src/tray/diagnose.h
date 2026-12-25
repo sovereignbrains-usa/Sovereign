@@ -32,9 +32,10 @@ struct DiagnoseInput {
   // box_route): Route and Speed ask it after their requests.
   std::function<std::optional<RouteWay>(const std::vector<std::string>&)> routeOf;
   // The local network closed by the user (settings.h lanClosed, in force:
-  // the connection on), and the addresses let in: Lan says the router not
+  // the connection on, or held shut without it - lanClosedAlways), and the addresses let in: Lan says the router not
   // answering is what was asked for - and answering, that the closing leaks.
   bool lanClosed = false;
+  bool lanClosedAlways = false;
   std::vector<std::string> lanAllowed;
   // The VPN's own exit, as the core finds it through the server in use
   // (box_exitip); empty while unknown. The checks' requests are the tray's:

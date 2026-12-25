@@ -496,6 +496,9 @@ void ReadSimpleFields(TraySettings& settings, const nlohmann::json& json) {
     // Before: the kill switch without the local network - the same wish.
     settings.lanClosed = killSwitch && !old->get<bool>();
   }
+  if (const auto v = json.find("lanClosedAlways"); v != json.end() && v->is_boolean()) {
+    settings.lanClosedAlways = v->get<bool>();
+  }
   if (const auto v = json.find("lanAllowed"); v != json.end() && v->is_array()) {
     for (const auto& host : *v) {
       const std::string address = host.is_object() ? host.value("address", std::string()) : std::string();
@@ -664,6 +667,7 @@ nlohmann::json SettingsToJson(const TraySettings& settings) {
   json["killSwitch"] = settings.killSwitch;
   json["killSwitchChosen"] = settings.killSwitchChosen;
   json["lanClosed"] = settings.lanClosed;
+  json["lanClosedAlways"] = settings.lanClosedAlways;
   json["lanAllowed"] = nlohmann::json::array();
   for (const LanHost& host : settings.lanAllowed) {
     json["lanAllowed"].push_back({{"address", host.address}, {"name", host.name}});

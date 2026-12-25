@@ -84,6 +84,7 @@ SettingsFile Sample() {
   s.routing.rules = {Rule("bank.example", RouteRule::Action::Direct)};
   s.routing.warpAccount = Warp('a');
   s.lanClosed = true;
+  s.lanClosedAlways = true;
   s.lanAllowed = {{.address = "192.168.1.5"}};
   s.relayUrl = "https://relay.example";
   s.relayKey = "relay-secret-key";
@@ -123,7 +124,7 @@ void TestRoundTrip() {
   CHECK(s.profiles.size() == 3);
   CHECK(s.routing.rules.size() == 1);
   CHECK(s.routing.warpAccount && s.routing.warpAccount->privateKey == Warp('a').privateKey);
-  CHECK(s.lanClosed);
+  CHECK(s.lanClosed && s.lanClosedAlways);
   CHECK(s.lanAllowed.size() == 1);
   if (const Profile* sub = Named(s, "Подписка"); sub != nullptr) {
     CHECK(sub->url == "https://sub.example/secret-link");
@@ -252,7 +253,7 @@ void TestAdd() {
   CHECK(keys != nullptr && keys->via == "p9");            // through the one here
   CHECK(plan.settings.protocol == "fi");
   CHECK(!plan.settings.killSwitch);
-  CHECK(!plan.settings.lanClosed);
+  CHECK(!plan.settings.lanClosed && !plan.settings.lanClosedAlways);
   CHECK(plan.settings.relayUrl == "https://mine.example");
   CHECK(plan.settings.routing.rules.size() == 2);
   CHECK(!plan.settings.routing.rules.empty() &&

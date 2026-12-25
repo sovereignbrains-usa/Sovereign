@@ -3944,6 +3944,18 @@ class Painter {
                                     UiCommand::OpenWithoutVpn));
       y += 40 + 8;
     }
+    // The VPN off, the local network shut all the same: what doesn't open is why, and its way out is the plate.
+    if (c.lanGuard && !c.on) {
+      Item shut = CommandItem(Kind::Banner, {x0, y, x1, y + kLatencyRow}, L"Локальная сеть закрыта", nullptr,
+                              UiCommand::OpenLan);
+      shut.text2 = L"открыть";
+      shut.detail = L"Роутер, принтер и вход в чужой Wi-Fi не откроются";
+      shut.tip = L"Открыть локальную сеть, пока VPN выключен\n\nС включённым VPN она закроется снова. Держать её "
+                 L"закрытой и без VPN: Настройки → Сеть";
+      shut.rect.bottom = y + BannerHeight(shut, x1 - x0);
+      y = shut.rect.bottom + 8;
+      l.items.push_back(std::move(shut));
+    }
     y = ProtectionBanners(l, c, x0, x1, y);
 
     y = SubscriptionCard(l, c, x0, x1, y);
@@ -7301,6 +7313,12 @@ class Painter {
     return seen != nullptr && (seen->status == UiCheck::Status::Fail ||
                                (seen->status == UiCheck::Status::Warn && !c.lanClosed));
   }
+  // The local network shut now: with the VPN on - from the moment it's turned on, if it was shut before it - or
+  // held so without it.
+  static bool LanShut(const UiContent& c) {
+    return c.lanClosed && (c.display == Display::On || c.lanGuard ||
+                           (c.lanClosedAlways && c.on && c.killSwitchError.empty()));
+  }
   // "работает: общий доступ к файлам" as what is open to the network: "Из сети открыт общий доступ к файлам".
   static std::wstring OpenToNetwork(const UiCheck& seen) {
     std::wstring what = seen.summary;
@@ -7354,6 +7372,12 @@ class Painter {
               .detail = L"Если VPN оборвётся, трафик пойдёт мимо него. Причина: " + c.killSwitchError,
               .stop = UiStop::Drop};
     }
+    if (!c.lanGuardError.empty()) {
+      return {.lamp = 2,
+              .title = L"Локальная сеть не закрылась",
+              .detail = L"Без VPN компьютер сейчас открыт для неё. Причина: " + c.lanGuardError,
+              .stop = UiStop::Network};
+    }
     for (const std::size_t i : {kCheckExit, kCheckLeaks}) {
       if (c.display != Display::On || i >= c.checks.size() || c.checks[i].status != UiCheck::Status::Fail) {
         continue;
@@ -7377,9 +7401,9 @@ class Painter {
       if (seen.status == UiCheck::Status::Fail) {
         return {.lamp = 2,
                 .title = Capital(seen.summary),  // "Брандмауэр выключен", "Входящие не блокируются"
-                .detail = c.lanClosed && c.display == Display::On
-                              ? L"Без VPN к компьютеру подключится кто угодно."
-                              : L"К компьютеру подключится кто угодно в сети.",
+                .detail = !LanShut(c)         ? L"К компьютеру подключится кто угодно в сети."
+                          : c.lanClosedAlways ? L"Без Sovereign к компьютеру подключится кто угодно."
+                                              : L"Без VPN к компьютеру подключится кто угодно.",
                 .verb = L"Открыть брандмауэр",
                 .command = UiCommand::OpenFirewall,
                 .stop = UiStop::Network};
@@ -7414,7 +7438,8 @@ class Painter {
     }
     if (c.display != Display::On) {
       return {.title = c.display == Display::Starting ? L"VPN подключается" : L"VPN выключен",
-              .detail = L"Защита ниже включится вместе с ним."};
+              .detail = c.lanGuard ? L"Локальная сеть уже закрыта, остальное включится вместе с ним."
+                                   : L"Защита ниже включится вместе с ним."};
     }
     if (DnsTrouble(c)) {
       // No stop of its own for the button: the card has the menus, not this one key.
@@ -7503,8 +7528,10 @@ class Painter {
                                                                                   : 0,
          L"Sovereign на этом компьютере: версия и обновления, автозапуск, папка данных"},
         {UiStop::Network, L"Сеть",
-         !c.lanClosed ? Words{L"открыта"} : connected ? Words{L"закрыта"} : Words{L"ждёт VPN", L"ждёт"},
-         NetworkTrouble(c) ? 2 : 0,
+         LanShut(c)                            ? Words{L"закрыта"}
+         : !c.lanClosed || c.lanClosedAlways ? Words{L"открыта"}
+                                               : Words{L"ждёт VPN", L"ждёт"},
+         NetworkTrouble(c) || !c.lanGuardError.empty() ? 2 : 0,
          L"Локальная сеть: кто рядом может подключиться к этому компьютеру"},
         {UiStop::Filters, L"Фильтры",
          !FiltersOn(r)         ? Words{L"выключены", L"выкл."}
@@ -7934,26 +7961,33 @@ class Painter {
           ++others;
         }
       }
+      const bool shut = LanShut(c);
       int lamp = 0;
       bool loud = false;
       std::wstring said;
       if (seen != nullptr && seen->status == UiCheck::Status::Fail) {
         lamp = 2;
         loud = true;
-        // The firewall off, or letting in: closed by this switch alone then, and only with the VPN on. Its way
-        // out is under the card.
-        said = !c.lanClosed || !connected ? L"Сейчас сюда подключится кто угодно в сети"
-               : allowed > 0             ? L"Пока включён VPN, подключатся только разрешённые ниже"
-                                         : L"Пока включён VPN, сюда никто не подключится";
+        // The firewall off, or letting in: closed by this switch alone then, and only with the VPN on or
+        // Sovereign running. Its way out is under the card.
+        const std::wstring while_ = c.lanClosedAlways ? L"Пока запущен Sovereign, " : L"Пока включён VPN, ";
+        said = !shut         ? std::wstring(L"Сейчас сюда подключится кто угодно в сети")
+               : allowed > 0 ? while_ + L"подключатся только разрешённые ниже"
+                             : while_ + L"сюда никто не подключится";
+      } else if (!c.lanGuardError.empty()) {
+        lamp = 2;
+        loud = true;
+        said = L"Без VPN закрыть не вышло: " + c.lanGuardError;
       } else if (NetworkTrouble(c)) {
         lamp = 2;
         loud = true;
         said = OpenToNetwork(*seen);
       } else if (c.lanClosed) {
-        lamp = connected ? 1 : 0;
-        said = !connected     ? L"Закроется вместе с VPN"
-               : allowed > 0 ? L"Из локальной сети сюда подключатся только разрешённые ниже"
-                             : L"Из локальной сети сюда никто не подключится";
+        lamp = shut ? 1 : 0;
+        said = shut && allowed > 0 ? L"Из локальной сети сюда подключатся только разрешённые ниже"
+               : shut              ? L"Из локальной сети сюда никто не подключится"
+               : c.lanClosedAlways ? L"Закроется, когда ответит служба Sovereign"
+                                   : L"Закроется вместе с VPN";
       } else {
         said = L"Из локальной сети можно подключиться к этому компьютеру";
       }
@@ -7980,7 +8014,8 @@ class Painter {
           L"Связаться с ним никто не сможет.\n\nРазрешённое устройство проходит только этот фильтр: "
           L"соединения, о которых компьютер не просил, по-прежнему не пускает брандмауэр Windows. "
           L"Разрешаются адреса IPv4, по IPv6 локальная сеть закрыта целиком. DNS роутера закрыт и для "
-          L"клиента: вместо системного DNS — зашифрованный.\n\nДействует, пока подключение включено.";
+          L"клиента: вместо системного DNS — зашифрованный.\n\nДействует, пока включён VPN. «Держать и без VPN» — "
+          L"и пока он выключен.";
       if (seen != nullptr) {
         hint += L"\n\n" + seen->title + L": проверяется после каждого подключения, ↻ — ещё раз.";
         if (seen->status != UiCheck::Status::NotRun && seen->status != UiCheck::Status::Running) {
@@ -7996,6 +8031,19 @@ class Painter {
                     !c.checksRunning, L"Проверить ещё раз, что видно этот компьютер в локальной сети");
       }
       if (c.lanClosed) {
+        // When it holds, before who it lets in.
+        line(top);
+        constexpr const wchar_t* kAlways = L"Держать и без VPN";
+        Item always = CommandItem(Kind::Switch, row(top), kAlways, nullptr, UiCommand::ToggleLanClosedAlways);
+        always.checked = c.lanClosedAlways;
+        const float alwaysMid = top + kSettingsRow / 2;
+        top += kSettingsRow + put(std::move(always));
+        HintAfter(l, kAlways, body_.get(), in, x1 - 80, alwaysMid,
+                  L"Обычно сеть закрыта, только пока включён VPN. Так она закрыта и без него: сайты открываются как "
+                  L"всегда, а соседние устройства и настройки роутера недоступны.\n\nСтраница входа в чужой Wi-Fi "
+                  L"(отель, кафе) тоже может не появиться. Открыть сеть можно одним нажатием на главном экране или в "
+                  L"меню значка у\u00A0часов.\n\nЗастрять закрытым нельзя: замок держится, пока запущен Sovereign. "
+                  L"Закроешь его или он упадёт — сеть откроется сама.");
         for (std::size_t i = 0; i < c.lanHosts.size(); ++i) {
           const UiLanHost& h = c.lanHosts[i];
           if (!h.allowed) {

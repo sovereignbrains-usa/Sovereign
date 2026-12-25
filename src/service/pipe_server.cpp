@@ -106,6 +106,11 @@ PipeClient QueryPipeClient(HANDLE pipe, ULONG* processId) {
     image.resize(size);
     client.image = std::move(image);
   }
+  // The same process, as `process` holds its id; a handle of its own, that
+  // outlives the request, with the one right it's for.
+  if (HANDLE waitable = OpenProcess(SYNCHRONIZE, FALSE, *processId); waitable != nullptr) {
+    client.process = ProcessRef(waitable, [](void* handle) { CloseHandle(handle); });
+  }
   wil::unique_handle token;
   TOKEN_ELEVATION elevation{};
   DWORD returned = 0;

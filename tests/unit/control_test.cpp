@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -686,6 +687,126 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
   std::optional<std::string> kept;
 };
 
+// Holds while its holder is there: `gone` is the client's end.
+class FakeLanGuard final : public sovereign::service::ILanGuard {
+ public:
+  explicit FakeLanGuard(FakeKillSwitch* beside = nullptr) : beside_(beside) {}
+
+  std::string Hold(const std::vector<sovereign::service::KillSwitchRule>& rules,
+                   sovereign::service::ProcessRef process) override {
+    ++held;
+    if (!error.empty()) {
+      return error;
+    }
+    last = rules;
+    holder = std::move(process);
+    holding = true;
+    appliedWhenHeld = beside_ == nullptr ? 0 : beside_->applied;
+    return {};
+  }
+  void Release() override {
+    ++released;
+    appliedWhenReleased = beside_ == nullptr ? 0 : beside_->applied;
+    holding = false;
+    holder.reset();
+  }
+  bool Holding() override { return holding; }
+
+  void Gone() { holding = false; }
+
+  bool holding = false;
+  int held = 0;
+  int released = 0;
+  int appliedWhenHeld = 0;      // of the kill switch beside it, by then
+  int appliedWhenReleased = 0;  // the same
+  std::string error;
+  std::vector<sovereign::service::KillSwitchRule> last;
+  sovereign::service::ProcessRef holder;
+
+ private:
+  FakeKillSwitch* beside_;
+};
+
+// The local network's lock with the VPN off: the client's that asked for it,
+// and up before the other one goes.
+void TestLanGuard() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  FakeLanGuard guard(&killSwitch);
+  ControlHandler handler(&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, nullptr, &guard);
+  const auto client = std::make_shared<int>(1);
+  const auto ask = [&](ControlHandler& to, const std::string& request) {
+    return json::parse(to.Handle(request, "S-1-5-21-1", client));
+  };
+  const std::string lock = R"({"cmd":"kill_switch","enabled":false,"lan_guard":true,"lan_allowed":["192.168.31.1"]})";
+  const std::string withVpn = R"({"cmd":"kill_switch","enabled":true,"lan_closed":true,"lan_allowed":["192.168.31.7"]})";
+
+  CHECK(IsError(ask(handler, R"({"cmd":"kill_switch","enabled":false,"lan_guard":1})"),
+                "enabled, allow_lan, lan_closed and lan_guard must be booleans"));
+  CHECK(IsError(ask(handler, R"({"cmd":"kill_switch","enabled":false,"lan_guard":true,"lan_closed":true})"),
+                "lan_closed is for the VPN on, lan_guard for the VPN off: one of the two"));
+  CHECK(IsError(ask(handler, R"({"cmd":"kill_switch","enabled":false,"lan_guard":true,"lan_allowed":["8.8.8.8"]})"),
+                "every lan_allowed entry must be in the local network (private, link-local or shared ranges)"));
+  CHECK(guard.held == 0);
+
+  // The VPN on, the network closed: the kill switch's set, nothing of the guard's.
+  json answer = ask(handler, withVpn);
+  CHECK(answer.value("lan_closed", false) && !answer.value("lan_guard", true));
+  CHECK(killSwitch.applied == 1 && !guard.holding);
+
+  // Off: the lock goes up first, then the kill switch's set comes down.
+  answer = ask(handler, lock);
+  CHECK(answer == json::parse(R"({"cmd":"kill_switch","held":false,"active":false,"allow_lan":true,"lan_closed":false,"lan_guard":true})"));
+  CHECK(guard.holding && guard.holder == client && guard.appliedWhenHeld == 1);
+  CHECK(killSwitch.applied == 2 && !killSwitch.active);
+  // The rules that leave the router's names, not the ones with a tunnel up.
+  CHECK(std::any_of(guard.last.begin(), guard.last.end(), [](const auto& r) { return r.permit && r.name == "LAN out: DNS"; }));
+  CHECK(std::none_of(guard.last.begin(), guard.last.end(), [](const auto& r) { return r.name == "LAN out: no DNS"; }));
+  json stats = ask(handler, R"({"cmd":"box_stats"})");
+  CHECK(stats.value("lan_guard", false) && !stats.value("lan_closed", true) && !stats.value("kill_switch", true));
+  CHECK(stats["lan_allowed"] == json::array({"192.168.31.1"}));
+
+  // On again: the kill switch's first, the lock's after it.
+  const int before = killSwitch.applied;
+  answer = ask(handler, withVpn);
+  CHECK(!guard.holding && guard.appliedWhenReleased == before + 1);
+  stats = ask(handler, R"({"cmd":"box_stats"})");
+  CHECK(!stats.value("lan_guard", true) && stats.value("lan_closed", false));
+  CHECK(stats["lan_allowed"] == json::array({"192.168.31.7"}));
+  // Filters that didn't go in: the lock isn't let go of for nothing.
+  ask(handler, lock);
+  killSwitch.error = "access denied";
+  CHECK(IsError(ask(handler, withVpn), "access denied"));
+  CHECK(guard.holding);
+  killSwitch.error.clear();
+
+  // Not asked for (a client from before there was one, the switch off): let go.
+  ask(handler, R"({"cmd":"kill_switch","enabled":false})");
+  CHECK(!guard.holding && !guard.holder);
+
+  // The client gone by itself: seen as it is, with nobody asking.
+  ask(handler, lock);
+  guard.Gone();
+  stats = ask(handler, R"({"cmd":"box_stats"})");
+  CHECK(!stats.value("lan_guard", true));
+
+  // It can't be put up: said, and the rest of the request is done all the same -
+  // the kill switch left on would keep the internet off with the VPN.
+  ask(handler, withVpn);
+  guard.error = "opening the filtering engine: 0x00000005";
+  CHECK(IsError(ask(handler, lock), "the local network's lock: opening the filtering engine: 0x00000005"));
+  CHECK(!killSwitch.active && !guard.holding);
+  CHECK(!ask(handler, R"({"cmd":"box_stats"})").value("lan_guard", true));
+
+  // A service that has none says so.
+  FakeKillSwitch other;
+  ControlHandler none(&core, log, lastConfig, {}, &other);
+  CHECK(IsError(ask(none, lock), "the local network's lock: unavailable"));
+  CHECK(!ask(none, R"({"cmd":"box_stats"})").value("lan_guard", true));
+}
+
 void TestKillSwitch() {
   LogRing log(10);
   std::optional<std::string> lastConfig;
@@ -706,7 +827,7 @@ void TestKillSwitch() {
 
   // On: the rules go in, without a tunnel yet (no config ran).
   json answer = Send(handler, R"({"cmd":"kill_switch","enabled":true})");
-  CHECK(answer == json::parse(R"({"cmd":"kill_switch","held":false,"active":true,"allow_lan":true,"lan_closed":false})"));
+  CHECK(answer == json::parse(R"({"cmd":"kill_switch","held":false,"active":true,"allow_lan":true,"lan_closed":false,"lan_guard":false})"));
   CHECK(killSwitch.applied == 1 && !killSwitch.last.empty());
   CHECK(std::none_of(killSwitch.last.begin(), killSwitch.last.end(), [](const auto& r) { return !r.localPrefixes.empty(); }));
   // The same again: nothing to do.
@@ -1383,6 +1504,7 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestSmart();
     TestBoot();
     TestKillSwitch();
+    TestLanGuard();
     TestResumeAfterSleep();
     TestResumeKeepsKillSwitch();
     TestUpdateInstall();

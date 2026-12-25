@@ -125,6 +125,7 @@ std::string OwnSid() {
 struct Served {
   std::atomic<int> calls{0};
   std::string sid;  // the last client's, as the server saw it (written before `calls` counts it)
+  sovereign::service::ProcessRef process;  // the same
   std::jthread thread;
   Served(const std::wstring& pipeName, const std::optional<std::wstring>& trusted) {
     // An exception out of the server ends the run (std::terminate) - loud, as it should be.
@@ -133,6 +134,7 @@ struct Served {
           pipeName,
           [this](const std::string&, const PipeClient& client) {
             sid = client.sid;
+            process = client.process;
             ++calls;
             return std::string("served");
           },
@@ -158,6 +160,8 @@ void TestServer() {
     CHECK(served.calls == 2);
     // Whose request it was, for seal/unseal: this process's user.
     CHECK(served.sid.starts_with("S-1-") && served.sid == OwnSid());
+    // And the process, to wait for its end: this one is still here.
+    CHECK(served.process && WaitForSingleObject(served.process.get(), 0) == WAIT_TIMEOUT);
   }
   {  // Another program is trusted; this one is a stranger - unless it is elevated.
     Served served(base + L"-other", std::wstring(kTray));

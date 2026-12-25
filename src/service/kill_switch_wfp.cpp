@@ -6,12 +6,16 @@
 #include <windows.h>
 #include <initguid.h>
 #include <fwpmu.h>
+#include <objbase.h>
+
+#include <wil/resource.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -34,12 +38,17 @@ GUID FilterKey(std::size_t index) {
 
 std::string Failed(const char* what, DWORD code) { return std::format("{}: 0x{:08X}", what, code); }
 
+// How long what a session adds lives: till it's deleted, or as the session
+// does (FWPM_SESSION_FLAG_DYNAMIC).
+enum class Lifetime : std::uint8_t { TillDeleted, OfSession };
+
 // An engine session, closed with the object; transactions abort unless
 // committed.
 class Engine {
  public:
-  Engine() {
+  explicit Engine(Lifetime lifetime = Lifetime::TillDeleted) {
     FWPM_SESSION0 session{};
+    session.flags = lifetime == Lifetime::OfSession ? FWPM_SESSION_FLAG_DYNAMIC : 0;
     session.txnWaitTimeoutInMSec = 5000;
     status_ = FwpmEngineOpen0(nullptr, RPC_C_AUTHN_DEFAULT, nullptr, &session, &handle_);
   }
@@ -198,17 +207,74 @@ class Conditions {
   bool ok_ = true;
 };
 
-}  // namespace
+// Whose a set of filters is, and how its filters are made.
+struct FilterSet {
+  GUID provider{};
+  GUID sublayer{};
+  const wchar_t* prefix = L"";     // of the filters' display names
+  bool persistent = false;         // under FilterKey's keys; else the session's, the keys WFP's to give
+  FWP_BYTE_BLOB* appId = nullptr;  // the core's, for the rules that name it
+  FWP_BYTE_BLOB kept{};            // the first filter's provider data
+};
 
-WfpKillSwitch::WfpKillSwitch(std::wstring corePath) : corePath_(std::move(corePath)) {}
-
-std::string WfpKillSwitch::Apply(const std::vector<KillSwitchRule>& rules, const std::string& kept) {
+// Why `rules` can't be a set of filters; empty when they can.
+std::string Refused(const std::vector<KillSwitchRule>& rules) {
   if (rules.size() > kMaxFilters) {
     return "too many kill switch filters";
   }
   // An FWP_UINT8 weight past 15 fails the whole transaction (FWP_E_INVALID_WEIGHT).
   if (std::any_of(rules.begin(), rules.end(), [](const KillSwitchRule& r) { return r.weight > 15; })) {
     return "a kill switch filter's weight is past 15";
+  }
+  return {};
+}
+
+// The filters of `rules`, in the engine's current transaction. Empty on success.
+std::string AddFilters(HANDLE engine, const std::vector<KillSwitchRule>& rules, FilterSet& set) {
+  for (std::size_t i = 0; i < rules.size(); ++i) {
+    const KillSwitchRule& rule = rules[i];
+    if (rule.coreApp && set.appId == nullptr) {
+      return "a filter for the core in a set that doesn't know it";
+    }
+    Conditions conditions(set.appId);
+    conditions.Add(rule);
+    if (!conditions.Ok()) {
+      return "a kill switch filter with too many conditions";
+    }
+    std::wstring name = set.prefix;
+    name.append(rule.name.begin(), rule.name.end());
+    FWPM_FILTER0 filter{};
+    filter.displayData.name = name.data();
+    if (set.persistent) {
+      filter.filterKey = FilterKey(i);
+      filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+    }
+    filter.providerKey = &set.provider;
+    if (i == 0) {
+      filter.providerData = set.kept;
+    }
+    filter.layerKey = rule.inbound ? (rule.v6 ? FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
+                                   : (rule.v6 ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_CONNECT_V4);
+    filter.subLayerKey = set.sublayer;
+    filter.weight.type = FWP_UINT8;
+    filter.weight.uint8 = rule.weight;
+    filter.numFilterConditions = conditions.Count();
+    filter.filterCondition = conditions.Data();
+    filter.action.type = rule.permit ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK;
+    if (const DWORD added = FwpmFilterAdd0(engine, &filter, nullptr, nullptr); added != ERROR_SUCCESS) {
+      return Failed(("adding the kill switch filter \"" + rule.name + "\"").c_str(), added);
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+WfpKillSwitch::WfpKillSwitch(std::wstring corePath) : corePath_(std::move(corePath)) {}
+
+std::string WfpKillSwitch::Apply(const std::vector<KillSwitchRule>& rules, const std::string& kept) {
+  if (std::string refused = Refused(rules); !refused.empty()) {
+    return refused;
   }
   Engine engine;
   if (engine.Status() != ERROR_SUCCESS) {
@@ -264,45 +330,21 @@ std::string WfpKillSwitch::Apply(const std::vector<KillSwitchRule>& rules, const
   if (const DWORD got = FwpmGetAppIdFromFileName0(corePath_.c_str(), &appId); got != ERROR_SUCCESS) {
     return Failed("the core's app id", got);
   }
-  const auto freeAppId = [&] { FwpmFreeMemory0(reinterpret_cast<void**>(&appId)); };
   // What the filters are, for a restarted service (Kept): the first one's
   // provider data, written in this same transaction.
   std::string keptCopy = kept;
-  FWP_BYTE_BLOB keptBlob{.size = static_cast<UINT32>(keptCopy.size()),
-                         .data = reinterpret_cast<UINT8*>(keptCopy.data())};
-
-  for (std::size_t i = 0; i < rules.size(); ++i) {
-    const KillSwitchRule& rule = rules[i];
-    Conditions conditions(appId);
-    conditions.Add(rule);
-    if (!conditions.Ok()) {
-      freeAppId();
-      return "a kill switch filter with too many conditions";
-    }
-    std::wstring name = L"Sovereign: ";
-    name.append(rule.name.begin(), rule.name.end());
-    FWPM_FILTER0 filter{};
-    filter.filterKey = FilterKey(i);
-    filter.displayData.name = name.data();
-    filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
-    filter.providerKey = &providerKey;
-    if (i == 0 && !keptCopy.empty()) {
-      filter.providerData = keptBlob;
-    }
-    filter.layerKey = rule.inbound ? (rule.v6 ? FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
-                                   : (rule.v6 ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_CONNECT_V4);
-    filter.subLayerKey = kSublayerKey;
-    filter.weight.type = FWP_UINT8;
-    filter.weight.uint8 = rule.weight;
-    filter.numFilterConditions = conditions.Count();
-    filter.filterCondition = conditions.Data();
-    filter.action.type = rule.permit ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK;
-    if (const DWORD added = FwpmFilterAdd0(engine.Handle(), &filter, nullptr, nullptr); added != ERROR_SUCCESS) {
-      freeAppId();
-      return Failed(("adding the kill switch filter \"" + rule.name + "\"").c_str(), added);
-    }
+  FilterSet set{.provider = kProviderKey,
+                .sublayer = kSublayerKey,
+                .prefix = L"Sovereign: ",
+                .persistent = true,
+                .appId = appId,
+                .kept = {.size = static_cast<UINT32>(keptCopy.size()),
+                         .data = keptCopy.empty() ? nullptr : reinterpret_cast<UINT8*>(keptCopy.data())}};
+  std::string error = AddFilters(engine.Handle(), rules, set);
+  FwpmFreeMemory0(reinterpret_cast<void**>(&appId));
+  if (!error.empty()) {
+    return error;
   }
-  freeAppId();
   const DWORD committed = engine.Commit();
   return committed == ERROR_SUCCESS ? std::string() : Failed("committing the kill switch", committed);
 }
@@ -346,6 +388,103 @@ std::optional<std::string> WfpKillSwitch::Kept() {
   }
   FwpmFreeMemory0(reinterpret_cast<void**>(&filter));
   return kept;
+}
+
+// One lock in force: its engine session, and the wait for its holder's end.
+struct WfpLanGuard::Session {
+  std::mutex mutex;  // engine, between Holding() and the wait's callback
+  std::optional<Engine> engine;
+  GUID sublayer{};
+  ProcessRef holder;
+  // Last, so the first to go: its destructor waits for a callback under way,
+  // which touches all of the above.
+  wil::unique_threadpool_wait wait;
+
+  static void CALLBACK HolderGone(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WAIT, TP_WAIT_RESULT) {
+    auto* session = static_cast<Session*>(context);
+    const std::scoped_lock lock(session->mutex);
+    session->engine.reset();
+  }
+};
+
+WfpLanGuard::WfpLanGuard() = default;
+WfpLanGuard::~WfpLanGuard() = default;
+
+std::string WfpLanGuard::Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) {
+  if (!holder) {
+    return "whose the local network's lock is to be isn't known";
+  }
+  if (std::string refused = Refused(rules); !refused.empty()) {
+    return refused;
+  }
+  auto next = std::make_unique<Session>();
+  next->holder = std::move(holder);
+  Engine& engine = next->engine.emplace(Lifetime::OfSession);
+  if (engine.Status() != ERROR_SUCCESS) {
+    return Failed("opening the filtering engine", engine.Status());
+  }
+  // Keys of its own every time: the session before is still there with its.
+  FilterSet set{.prefix = L"Sovereign without VPN: "};
+  if (FAILED(CoCreateGuid(&set.provider)) || FAILED(CoCreateGuid(&set.sublayer))) {
+    return "no keys for the local network lock's filters";
+  }
+  next->sublayer = set.sublayer;
+  if (const DWORD begun = engine.Begin(); begun != ERROR_SUCCESS) {
+    return Failed("starting a filtering transaction", begun);
+  }
+  FWPM_PROVIDER0 provider{};
+  provider.providerKey = set.provider;
+  wchar_t providerName[] = L"Sovereign";
+  provider.displayData.name = providerName;
+  if (const DWORD added = FwpmProviderAdd0(engine.Handle(), &provider, nullptr); added != ERROR_SUCCESS) {
+    return Failed("adding the local network lock's provider", added);
+  }
+  FWPM_SUBLAYER0 sublayer{};
+  sublayer.subLayerKey = set.sublayer;
+  wchar_t sublayerName[] = L"Sovereign local network lock";
+  sublayer.displayData.name = sublayerName;
+  sublayer.providerKey = &set.provider;
+  sublayer.weight = 0xFFFF;  // as the kill switch's: a block holds in any
+  if (const DWORD added = FwpmSubLayerAdd0(engine.Handle(), &sublayer, nullptr); added != ERROR_SUCCESS) {
+    return Failed("adding the local network lock's sublayer", added);
+  }
+  if (std::string error = AddFilters(engine.Handle(), rules, set); !error.empty()) {
+    return error;
+  }
+  if (const DWORD committed = engine.Commit(); committed != ERROR_SUCCESS) {
+    return Failed("committing the local network's lock", committed);
+  }
+  // From here the session may end by itself: a holder already gone answers
+  // the wait at once.
+  next->wait.reset(CreateThreadpoolWait(&Session::HolderGone, next.get(), nullptr));
+  if (!next->wait) {
+    return Failed("watching for the client's end", GetLastError());
+  }
+  SetThreadpoolWait(next->wait.get(), next->holder.get(), nullptr);
+  session_ = std::move(next);  // the old one goes now, the new one in force
+  return {};
+}
+
+void WfpLanGuard::Release() { session_.reset(); }
+
+bool WfpLanGuard::Holding() {
+  if (!session_) {
+    return false;
+  }
+  const std::scoped_lock lock(session_->mutex);
+  const std::optional<Engine>& engine = session_->engine;
+  if (!engine) {
+    return false;
+  }
+  const HANDLE handle = engine->Handle();
+  // Asked of Windows, not remembered: the filtering service restarted takes
+  // the session's filters with it.
+  FWPM_SUBLAYER0* sublayer = nullptr;
+  if (FwpmSubLayerGetByKey0(handle, &session_->sublayer, &sublayer) != ERROR_SUCCESS) {
+    return false;
+  }
+  FwpmFreeMemory0(reinterpret_cast<void**>(&sublayer));
+  return true;
 }
 
 std::string RemoveKillSwitch() {

@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "control.h"
@@ -94,6 +96,21 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
   bool active_ = false;
 };
 
+// Takes any rules too, the lock's with the VPN off.
+class FakeLanGuard final : public sovereign::service::ILanGuard {
+ public:
+  std::string Hold(const std::vector<sovereign::service::KillSwitchRule>& /*rules*/,
+                   sovereign::service::ProcessRef holder) override {
+    holder_ = std::move(holder);
+    return {};
+  }
+  void Release() override { holder_.reset(); }
+  bool Holding() override { return holder_ != nullptr; }
+
+ private:
+  sovereign::service::ProcessRef holder_;
+};
+
 // Seals by tagging with the owner: seal/unseal get past the base64 to a sealer.
 class FakeSealer final : public sovereign::service::ISealer {
  public:
@@ -110,9 +127,10 @@ struct World {
   FakeCore core;
   FakeKillSwitch killSwitch;
   FakeSealer sealer;
+  FakeLanGuard lanGuard;
   LogRing log{16};
   std::optional<std::string> lastConfig;
-  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, &sealer};
+  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, &sealer, &lanGuard};
 
   World() {
     log.Append(LogLevel::Info, "started");
@@ -126,7 +144,7 @@ struct World {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
   static World world;
   const std::string request(reinterpret_cast<const char*>(data), size);
-  const std::string response = world.handler.Handle(request, "S-1-5-21-1-2-3-1001");
+  const std::string response = world.handler.Handle(request, "S-1-5-21-1-2-3-1001", std::make_shared<int>(0));
   const auto json = nlohmann::json::parse(response, nullptr, /*allow_exceptions=*/false);
   if (!json.is_object() || !json.contains("cmd") || !json["cmd"].is_string()) {
     std::abort();

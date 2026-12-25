@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -28,6 +29,32 @@ class WfpKillSwitch final : public IKillSwitch {
 
  private:
   std::wstring corePath_;
+};
+
+// The local network's lock with the VPN off (kill_switch.h, ILanGuard), in a
+// dynamic session of the filtering engine: everything added in one goes when
+// the session ends, and a session ends with the process that opened it - this
+// service, however it goes. The client's end is watched for besides: the
+// moment its process is over the session is closed. A new Hold is a new
+// session put up beside the old one, which goes after - never a moment with
+// none. A provider and a sublayer of its own for each: what's dynamic can't
+// refer to another session's, and the kill switch's are persistent.
+class WfpLanGuard final : public ILanGuard {
+ public:
+  WfpLanGuard();
+  ~WfpLanGuard() override;
+  WfpLanGuard(const WfpLanGuard&) = delete;
+  WfpLanGuard& operator=(const WfpLanGuard&) = delete;
+  WfpLanGuard(WfpLanGuard&&) = delete;
+  WfpLanGuard& operator=(WfpLanGuard&&) = delete;
+
+  [[nodiscard]] std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) override;
+  void Release() override;
+  bool Holding() override;
+
+ private:
+  struct Session;
+  std::unique_ptr<Session> session_;
 };
 
 // Lifts the kill switch, whatever state the service is in (--uninstall,

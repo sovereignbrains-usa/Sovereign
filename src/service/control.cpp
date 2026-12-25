@@ -202,7 +202,7 @@ bool IsTestUrl(const Json& url) {
 ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
                                std::optional<std::string>& lastConfig, CommandObserver observer,
                                IKillSwitch* killSwitch, IBootStore* boot, IUpdateRunner* updates,
-                               ISealer* sealer)
+                               ISealer* sealer, ILanGuard* lanGuard)
     : core_(core),
       coreLog_(coreLog),
       lastConfig_(lastConfig),
@@ -211,6 +211,7 @@ ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
       boot_(boot),
       updates_(updates),
       sealer_(sealer),
+      lanGuard_(lanGuard),
       killActive_(killSwitch != nullptr && killSwitch->Active()) {
   // Filters in place, from before a restart: what they keep says what they
   // are. Taken for the kill switch's when they keep nothing (a version from
@@ -284,10 +285,10 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
   return outcome;
 }
 
-std::string ControlHandler::Handle(const std::string& request, std::string_view caller) {
+std::string ControlHandler::Handle(const std::string& request, std::string_view caller, ProcessRef process) {
   const auto started = std::chrono::steady_clock::now();
   Outcome outcome;
-  std::string response = Dispatch(request, caller, outcome);
+  std::string response = Dispatch(request, caller, std::move(process), outcome);
   if (observer_) {
     observer_(CommandRecord{
         .cmd = outcome.cmd,
@@ -300,7 +301,8 @@ std::string ControlHandler::Handle(const std::string& request, std::string_view 
   return response;
 }
 
-std::string ControlHandler::Dispatch(const std::string& request, std::string_view caller, Outcome& outcome) {
+std::string ControlHandler::Dispatch(const std::string& request, std::string_view caller, ProcessRef process,
+                                     Outcome& outcome) {
   const auto fail = [&outcome](std::string message) {
     outcome.error = std::move(message);
     return Dump(Error(outcome.error));
@@ -475,7 +477,11 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     response["kill_switch"] = killActive_ && killSettings_.enabled;
     response["kill_switch_lan"] = killSettings_.allowLan;
     response["lan_closed"] = killActive_ && killSettings_.lanClosed;
-    response["lan_allowed"] = killSettings_.lanAllowed;
+    // As it is now, not as asked: the client that asked may be gone, and the
+    // lock with it - the tray that comes next puts up its own.
+    const bool guarded = lanGuard_ != nullptr && lanGuard_->Holding();
+    response["lan_guard"] = guarded;
+    response["lan_allowed"] = guarded ? guardAllowed_ : killSettings_.lanAllowed;
     return Dump(response);
   }
 
@@ -487,9 +493,14 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     const Json enabled = parsed.value("enabled", Json());
     const Json allowLan = parsed.value("allow_lan", Json(true));
     const Json lanClosed = parsed.value("lan_closed", Json(false));
+    const Json lanGuard = parsed.value("lan_guard", Json(false));
     const Json lanAllowed = parsed.value("lan_allowed", Json::array());
-    if (!enabled.is_boolean() || !allowLan.is_boolean() || !lanClosed.is_boolean()) {
-      return fail("enabled, allow_lan and lan_closed must be booleans");
+    if (!enabled.is_boolean() || !allowLan.is_boolean() || !lanClosed.is_boolean() || !lanGuard.is_boolean()) {
+      return fail("enabled, allow_lan, lan_closed and lan_guard must be booleans");
+    }
+    const bool guard = lanGuard.get<bool>();
+    if (guard && lanClosed.get<bool>()) {
+      return fail("lan_closed is for the VPN on, lan_guard for the VPN off: one of the two");
     }
     if (!lanAllowed.is_array() || lanAllowed.size() > kMaxLanAllowed) {
       return fail("lan_allowed must be an array of up to " + std::to_string(kMaxLanAllowed) + " addresses");
@@ -522,11 +533,25 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         settings.enabled = true;
       }
     }
+    // From one of the local network's locks to the other the new one goes up
+    // first: closed all along. The VPN-off one failing holds up nothing else
+    // of the request: the kill switch left on would cut the internet off.
+    std::string guardError;
+    if (guard) {
+      guardError = lanGuard_ == nullptr ? "unavailable"
+                                        : lanGuard_->Hold(BuildLanGuardRules(settings.lanAllowed), std::move(process));
+      if (guardError.empty()) {
+        guardAllowed_ = settings.lanAllowed;
+      }
+    }
     const bool wantActive = settings.enabled || settings.lanClosed;
     if (settings != killSettings_ || wantActive != killActive_) {
       if (const std::string error = ApplyKillSwitch(settings); !error.empty()) {
         return fail(error);
       }
+    }
+    if (!guard && lanGuard_ != nullptr) {
+      lanGuard_->Release();
     }
     if (heldSince_ && !held) {
       heldSince_.reset();
@@ -534,12 +559,16 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         updates_->Hold(false);
       }
     }
+    if (!guardError.empty()) {
+      return fail("the local network's lock: " + guardError);
+    }
     Json response;
     response["cmd"] = "kill_switch";
     response["held"] = held;
     response["active"] = killActive_ && killSettings_.enabled;
     response["allow_lan"] = killSettings_.allowLan;
     response["lan_closed"] = killActive_ && killSettings_.lanClosed;
+    response["lan_guard"] = guard;
     return Dump(response);
   }
 

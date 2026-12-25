@@ -899,6 +899,28 @@ int Snapshots(const std::wstring& dir) {
     off.flowVpn = off.flowDirect = off.flowWarp = 0;
     sovereign::tray::RenderMainWindowSnapshot(off, UiPage::Overview, logs, 400, 700, 96, dir + L"\\overview-off-auto.png");
   });
+  // The VPN off, the local network shut all the same (25.12.2026): said on the main screen with its way out, and
+  // its switch on the network's card; then refused by the service.
+  variant([&](UiContent& shut) {
+    shut.on = false;
+    shut.display = sovereign::tray::Display::Off;
+    shut.down = 0;
+    shut.flowVpn = shut.flowDirect = shut.flowWarp = 0;
+    shut.lanClosed = shut.lanClosedAlways = shut.lanGuard = true;
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 400, 700, 96, dir + L"\\overview-lan-shut.png");
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Overview, logs, 350, 620, 96,
+                                              dir + L"\\overview-lan-shut-narrow.png");
+    CalmSettings(shut);
+    shut.settingsStop = UiStop::Network;
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Settings, logs, 400, 900, 96, dir + L"\\stop-network-always.png");
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Settings, logs, 350, 900, 96,
+                                              dir + L"\\stop-network-always-narrow.png");
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Settings, logs, 400, 900, 96,
+                                              dir + L"\\stop-network-always-tip.png", L"Обычно сеть закрыта");
+    shut.lanGuard = false;
+    shut.lanGuardError = L"фильтры не поставить: отказано в доступе";
+    sovereign::tray::RenderMainWindowSnapshot(shut, UiPage::Settings, logs, 400, 900, 96, dir + L"\\stop-network-refused.png");
+  });
   variant([&](UiContent& first) {
     first.profiles.clear();
     first.trouble.clear();

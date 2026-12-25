@@ -22,6 +22,7 @@ struct ProblemInput {
   bool selective = false;   // only chosen things through the VPN
   bool killSwitch = false;
   bool lanClosed = false;
+  bool lanClosedAlways = false;  // ...with the VPN off too
   bool warp = false;
   std::vector<std::string> protocols;  // the servers' ("vless · REALITY"), as many as there are
   std::vector<std::string> logLines;   // the core's warnings and errors, newest last, as the log shows them

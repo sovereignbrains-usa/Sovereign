@@ -237,6 +237,81 @@ void TestLanClosed() {
   CHECK(lowestLan > highestKill);
 }
 
+// The same with the VPN off: shut are the neighbours, open what the internet
+// comes through in this very network - the router's names, what it says of a
+// packet too big, IPv6's groups. Nothing of a tunnel or of the core.
+void TestLanGuard() {
+  using sovereign::service::BuildLanGuardRules;
+  const auto rules = BuildLanGuardRules({"192.168.31.1", "8.8.8.8", "0.0.0.0/0", "nope"});
+  CHECK(!rules.empty() && rules.size() <= 64);
+  for (const auto& r : rules) {
+    CHECK(!r.coreApp && r.localPrefixes.empty() && r.weight <= 15);
+    // Filters for the local network only: the internet's traffic matches no block.
+    CHECK(r.permit || !r.remotePrefixes.empty());
+    CHECK(r.permit || (!AnyCovers(r.remotePrefixes, "1.1.1.1") && !AnyCovers(r.remotePrefixes, "2606:4700:4700::1111")));
+  }
+  for (const bool v6 : {false, true}) {
+    for (const bool inbound : {false, true}) {
+      const KillSwitchRule* closed = LanRule(rules, v6, inbound, "closed");
+      const KillSwitchRule* loopback = LanRule(rules, v6, inbound, "loopback");
+      const KillSwitchRule* dhcp = LanRule(rules, v6, inbound, "DHCP");
+      CHECK(closed != nullptr && loopback != nullptr && dhcp != nullptr);
+      if (closed == nullptr || loopback == nullptr || dhcp == nullptr) {
+        continue;
+      }
+      CHECK(!closed->permit && !closed->remotePort && !closed->protocol);
+      CHECK(AnyCovers(closed->remotePrefixes, v6 ? "fe80::1" : "192.168.1.7"));
+      CHECK(loopback->permit && loopback->weight > closed->weight);
+      CHECK(dhcp->permit && dhcp->weight > closed->weight);
+      CHECK(LanRule(rules, v6, inbound, "the tunnel") == nullptr);
+
+      // Names: asked of the network's router, never answered to the network.
+      for (const char* name : {"DNS", "DNS over TLS"}) {
+        const KillSwitchRule* dns = LanRule(rules, v6, inbound, name);
+        CHECK((dns != nullptr) == !inbound);
+        if (dns != nullptr) {
+          CHECK(dns->permit && dns->weight > closed->weight && dns->remotePrefixes == closed->remotePrefixes);
+          CHECK(dns->remotePort == (std::string_view(name) == "DNS" ? 53 : 853));
+        }
+      }
+      // The neighbours' ones (mDNS, LLMNR) have no rule of their own: "closed" has them.
+      CHECK(std::none_of(rules.begin(), rules.end(), [](const auto& r) {
+        return r.remotePort && (*r.remotePort == 5353 || *r.remotePort == 5355);
+      }));
+
+      // Only what is in the local network is let in.
+      const KillSwitchRule* let = LanRule(rules, v6, inbound, "let in");
+      CHECK((let != nullptr) == !v6);
+      if (let != nullptr) {
+        CHECK(let->permit && let->weight > closed->weight && let->remotePrefixes.size() == 1 &&
+              AnyCovers(let->remotePrefixes, "192.168.31.1"));
+      }
+
+      const KillSwitchRule* path = LanRule(rules, v6, inbound, "path errors");
+      CHECK((path != nullptr) == inbound);
+      if (path != nullptr) {
+        CHECK(path->permit && path->weight > closed->weight && path->protocol == (v6 ? 58 : 1));
+        // "Fragmentation needed" and no other of IPv4's; a ping (8, 128) in neither.
+        CHECK(v6 ? path->localPorts == std::vector<std::uint16_t>({1, 2, 3, 4})
+                 : (path->localPorts == std::vector<std::uint16_t>({3}) && path->remotePort == 4));
+      }
+      CHECK((LanRule(rules, v6, inbound, "neighbour discovery") != nullptr) == v6);
+      CHECK((LanRule(rules, v6, inbound, "multicast listeners") != nullptr) == v6);
+    }
+  }
+  CheckDhcpScoped(rules, 4);
+  // Nothing let in: no such rule, the lock the same.
+  const auto alone = BuildLanGuardRules({});
+  CHECK(LanRule(alone, false, false, "let in") == nullptr && LanRule(alone, false, true, "closed") != nullptr);
+
+  // With the VPN on none of the openings is there.
+  const auto withVpn = BuildKillSwitchRules({.enabled = true, .allowLan = true, .lanClosed = true, .lanAllowed = {}}, {});
+  CHECK(std::none_of(withVpn.begin(), withVpn.end(), [](const auto& r) {
+    return r.permit && (r.name.ends_with("DNS") || r.name.ends_with("DNS over TLS") ||
+                        r.name.ends_with("path errors") || r.name.ends_with("multicast listeners"));
+  }));
+}
+
 // What the filters keep of the settings, back as it went in; anything else
 // isn't taken.
 bool InLan(const char* text) {
@@ -341,6 +416,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestTunPrefixes();
     TestRules();
     TestLanClosed();
+    TestLanGuard();
     TestLanAllowedStaysLocal();
     TestNamesStayOut();
     TestKeptSettings();

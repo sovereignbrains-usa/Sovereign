@@ -3,6 +3,8 @@
 #include <optional>
 #include <string>
 
+#include "kill_switch.h"
+
 namespace sovereign::service {
 
 // What the service learns about the process on the other end of its control
@@ -13,6 +15,10 @@ struct PipeClient {
   // Its token's user as a SID string ("S-1-5-21-..."): whose files seal/unseal
   // serve (seal.h). Empty if it could not be read.
   std::string sid;
+  // The process itself, to wait for its end (SYNCHRONIZE and no more): the
+  // local network's lock goes with it (ILanGuard). Empty if it could not be
+  // opened.
+  ProcessRef process;
 };
 
 // Whether the service takes requests from `client`. The pipe's DACL only keeps

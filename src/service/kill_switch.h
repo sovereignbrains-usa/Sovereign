@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +44,13 @@
 // opens only this sublayer - what Windows' own firewall refuses in (a
 // connection nothing on the PC asked for, by the network's profile) it
 // still refuses.
+//
+// The same lock with the VPN off (BuildLanGuardRules, ILanGuard) is a set of
+// its own, and the other way round: nothing of it is persistent. It holds
+// while the client that asked for it lives - an exit, a crash, the service
+// gone, a reboot, and Windows takes the filters away with them: whoever wants
+// the network back as it was needs no switch to find, closing the client is
+// enough. The kill switch's set can't be that: it's there for the crash.
 //
 // This header is the part that isn't Windows': the rules as data, built from
 // the settings and the config - unit-tested in tests/unit/kill_switch_test.cpp.
@@ -104,6 +112,14 @@ struct KillSwitchRule {
 // the switch is off and the local network open.
 std::vector<KillSwitchRule> BuildKillSwitchRules(const KillSwitchSettings& settings, const std::vector<Prefix>& tun);
 
+// The local network's lock with no tunnel up: the closed network's filters,
+// but the internet comes through that very network here, the router's names
+// included. So DNS to the local network (53, and 853) is let out instead of
+// shut - there's no tunnel for it to leak around - and so is what a direct
+// path needs of the router: "packet too big" and its like in, IPv6's
+// multicast listener reports. `lanAllowed` as in KillSwitchSettings.
+std::vector<KillSwitchRule> BuildLanGuardRules(const std::vector<std::string>& lanAllowed);
+
 // The settings as the filters keep them (IKillSwitch::Apply's `kept`), and
 // back: nullopt for what isn't such a text - a field missing or of another
 // type, a lan_allowed entry that isn't ParsePrefix's and IsLanPrefix's or more than
@@ -133,6 +149,30 @@ class IKillSwitch {
   // let in. They live and go together, the boot config on or off. None:
   // no filters, or filters of a version that kept nothing.
   virtual std::optional<std::string> Kept() = 0;
+};
+
+// A process someone's lock is tied to: its handle (to wait on), closed with
+// the last copy. A shared_ptr<void>, so that this header stays not Windows'.
+using ProcessRef = std::shared_ptr<void>;
+
+// What holds the local network's lock with the VPN off - WfpLanGuard in the
+// service, a fake in tests. One call at a time (the control handler's lock).
+class ILanGuard {
+ public:
+  ILanGuard() = default;
+  virtual ~ILanGuard() = default;
+  ILanGuard(const ILanGuard&) = delete;
+  ILanGuard& operator=(const ILanGuard&) = delete;
+  ILanGuard(ILanGuard&&) = delete;
+  ILanGuard& operator=(ILanGuard&&) = delete;
+
+  // Puts `rules` in force, in place of the ones held, for as long as
+  // `holder` runs. Empty on success, otherwise why not - what was held
+  // stays held then.
+  [[nodiscard]] virtual std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) = 0;
+  virtual void Release() = 0;
+  // Whether it holds now: false once the holder is gone.
+  virtual bool Holding() = 0;
 };
 
 }  // namespace sovereign::service

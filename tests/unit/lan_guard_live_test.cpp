@@ -36,6 +36,7 @@ using sovereign::service::ProcessRef;
 using sovereign::service::WfpLanGuard;
 
 constexpr char kNeighbour[] = "10.255.255.1";
+constexpr char kLinkLocal[] = "169.254.7.7";
 constexpr char kInternet[] = "192.0.2.1";  // the documentation's range: outside, and nobody's
 
 bool Elevated() {
@@ -47,9 +48,9 @@ bool Elevated() {
          elevation.TokenIsElevated != 0;
 }
 
-// Whether Windows refuses this PC a connection there. Refused, it says so at
-// once; a second without a word is the network's silence, not a refusal.
-bool Refused(const char* address, std::uint16_t port) {
+// What Windows says of a connection there: an error, or 0 - made, or nothing
+// said for a second (the network's silence; a refusal comes at once).
+int ConnectError(const char* address, std::uint16_t port) {
   const wil::unique_socket socket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
   u_long nonBlocking = 1;
   sockaddr_in to{};
@@ -58,26 +59,28 @@ bool Refused(const char* address, std::uint16_t port) {
   if (!socket || ioctlsocket(socket.get(), FIONBIO, &nonBlocking) != 0 ||
       inet_pton(AF_INET, address, &to.sin_addr) != 1) {
     CHECK(!"a socket to try");
-    return false;
+    return 0;
   }
   if (connect(socket.get(), reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0) {
-    return false;
+    return 0;
   }
   if (const int error = WSAGetLastError(); error != WSAEWOULDBLOCK) {
-    return error == WSAEACCES;
+    return error;
   }
   fd_set failed;
   FD_ZERO(&failed);
   FD_SET(socket.get(), &failed);
   timeval second{.tv_sec = 1, .tv_usec = 0};
   if (select(0, nullptr, nullptr, &failed, &second) <= 0) {
-    return false;
+    return 0;
   }
   int error = 0;
   int size = sizeof error;
-  return getsockopt(socket.get(), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0 &&
-         error == WSAEACCES;
+  return getsockopt(socket.get(), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0 ? error : 0;
 }
+
+// Whether Windows itself refuses this PC a connection there.
+bool Refused(const char* address, std::uint16_t port) { return ConnectError(address, port) == WSAEACCES; }
 
 bool Eventually(const std::function<bool()>& what) {
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -118,6 +121,9 @@ void TestNotElevated() {
 
 void TestShutsNeighboursOnly() {
   CHECK(!Refused(kNeighbour, 445));
+  // Reached only from an interface with such an address of its own: with none
+  // Windows has no way there, and says that before the filters are asked.
+  const int linkLocal = ConnectError(kLinkLocal, 80);
   WfpLanGuard guard;
   CHECK(!guard.Holding());
   const ProcessRef self = Waitable(GetCurrentProcessId());
@@ -130,7 +136,12 @@ void TestShutsNeighboursOnly() {
   CHECK(guard.Holding());
   CHECK(Refused(kNeighbour, 445));
   CHECK(Refused("192.168.255.1", 80));
-  CHECK(Refused("169.254.7.7", 80));
+  CHECK(Refused("172.31.255.1", 80));
+  CHECK(Refused("100.127.255.1", 80));
+  if (linkLocal != WSAENETUNREACH) {
+    CHECK(Refused(kLinkLocal, 80));
+  }
+  std::cout << kLinkLocal << ": " << linkLocal << " before the lock, " << ConnectError(kLinkLocal, 80) << " under it\n";
   CHECK(Refused(kNeighbour, 5353));
   // The router's names are the way to the internet here, and the internet is open.
   CHECK(!Refused(kNeighbour, 53));

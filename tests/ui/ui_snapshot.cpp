@@ -1450,6 +1450,14 @@ int Snapshots(const std::wstring& dir) {
     sovereign::tray::RenderMainWindowSnapshot(box, UiPage::Servers, logs, 360, 760, 96,
                                               dir + L"\\servers-ways-compact-360.png");
   });
+  // Games by a stream (the UDP ways cut there): the note's end, that it stutters, still in the line.
+  variant([&](UiContent& stream) {
+    HisBox(stream);
+    stream.delays[2].udpWay = false;
+    stream.delays[4].udpWay = true;
+    sovereign::tray::RenderMainWindowSnapshot(stream, UiPage::Servers, logs, 360, 860, 96,
+                                              dir + L"\\servers-ways-stream-360.png");
+  });
   // One way pinned: "закреплён" filled, Auto's tip says how to get it back.
   variant([&](UiContent& pinned) {
     HisBox(pinned);

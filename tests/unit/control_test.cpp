@@ -317,12 +317,13 @@ void TestUrlTest() {
 
   using sovereign::service::DelayResult;
   core.delays = {{.tag = "nl", .state = DelayResult::State::Ok, .delayMs = 48, .jitterMs = 3, .lossPercent = 10,
-                  .samples = 9, .connectMs = 412},
+                  .samples = 9, .connectMs = 412, .udpAutos = {"auto", "sov-host:x"}, .udpInTcp = true},
                  {.tag = "fi", .state = DelayResult::State::Failed, .error = "i/o timeout"},
                  {.tag = "de", .state = DelayResult::State::Pending}};
   const json delays = Send(handler, R"({"cmd":"box_delays"})");
   CHECK(delays.value("cmd", "") == "box_delays");
-  CHECK(delays["results"] == json::parse(R"([{"tag":"nl","delay":48,"jitter":3,"loss":10,"samples":9,"connect":412},)"
+  CHECK(delays["results"] == json::parse(R"([{"tag":"nl","delay":48,"jitter":3,"loss":10,"samples":9,"connect":412,)"
+                                         R"("udp_autos":["auto","sov-host:x"],"udp_in_tcp":true},)"
                                          R"({"tag":"fi","error":"i/o timeout"},)"
                                          R"({"tag":"de","pending":true}])"));
 }

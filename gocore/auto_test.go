@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -318,6 +320,58 @@ func TestAutoListenPacket(t *testing.T) {
 	conn.Close()
 	if conn.(*fakePacket).tag != "b" || a.lastUDP != "b" {
 		t.Fatalf("udp went by %s", conn.(*fakePacket).tag)
+	}
+}
+
+// Auto over every server and a server's own auto both run: each says the way its
+// own UDP goes by, and the tray reads the one in use. Merged into one mark, "игры
+// и звонки идут через него" stood under a way only the other auto had used.
+func TestDelaysSayWhoseUDPWay(t *testing.T) {
+	coreContext(context.Background()) // no autos of a box before
+	t.Cleanup(func() { coreContext(context.Background()) })
+	measure(t, delayResult{Tag: "a", Delay: 50, UDPError: "no udp"},
+		delayResult{Tag: "b", Delay: 60, UDPDelay: 40, UDPInTCP: true}, delayResult{Tag: "c", Delay: 70, UDPDelay: 90})
+	live := func(tag, tcp, udp string, failedAgo time.Duration) {
+		a := testAuto(nil, newFake("a", "open", 0), newFake("b", "open", 0), newFake("c", "open", 0))
+		a.Adapter = outbound.NewAdapter(autoType, tag, []string{N.NetworkTCP, N.NetworkUDP}, a.tags)
+		a.lastTCP, a.lastUDP = tcp, udp
+		a.down[a.network] = map[string]autoDown{"a": {at: time.Now().Add(-failedAgo), why: tag, strikes: 1}}
+		autoLiveMu.Lock()
+		autoLive[tag] = a
+		autoLiveMu.Unlock()
+	}
+	read := func() map[string]delayResult {
+		var answer struct {
+			Results []delayResult `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(delaysAnswer(time.Now())), &answer); err != nil {
+			t.Fatal(err)
+		}
+		byTag := map[string]delayResult{}
+		for _, r := range answer.Results {
+			byTag[r.Tag] = r
+		}
+		return byTag
+	}
+	live("auto", "a", "c", 30*time.Second)
+	live("sov-host:x", "a", "b", 10*time.Second)
+	got := read()
+	if len(got) != 3 || len(got["a"].UDPAutos) != 0 || strings.Join(got["b"].UDPAutos, ",") != "sov-host:x" ||
+		strings.Join(got["c"].UDPAutos, ",") != "auto" {
+		t.Fatalf("each its own: %+v", got)
+	}
+	// Failed in both: the latest is told.
+	if got["a"].FailedWhy != "sov-host:x" || !got["b"].UDPInTCP || got["c"].UDPInTCP {
+		t.Fatalf("the rest of it: %+v", got)
+	}
+	// Both by one way: both named. UDP by the way TCP goes by: nothing to say.
+	live("sov-host:x", "a", "c", 10*time.Second)
+	if got = read(); strings.Join(got["c"].UDPAutos, ",") != "auto,sov-host:x" || len(got["b"].UDPAutos) != 0 {
+		t.Fatalf("both by one: %+v", got)
+	}
+	live("auto", "c", "c", 30*time.Second)
+	if got = read(); strings.Join(got["c"].UDPAutos, ",") != "sov-host:x" {
+		t.Fatalf("with its TCP: %+v", got)
 	}
 }
 

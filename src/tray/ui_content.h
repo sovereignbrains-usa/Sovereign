@@ -992,8 +992,9 @@ inline std::wstring WayNote(const UiDelay& delay, bool detailed) {
       add(std::format(L"теряет {}% запросов", delay.loss));
     }
     if (delay.udpWay && detailed) {
-      // Games through a stream: the figure is a calm line's, a lossy one stutters (04.12.2026).
-      add(delay.udpInTcp ? L"игры и звонки идут через него, UDP внутри TCP — при потерях подвисает"
+      // Games through a stream (UDP inside TCP): the figure is a calm line's, a lossy one stutters
+      // (04.12.2026). One line of the narrowest window: a longer one lost its end, the point of it.
+      add(delay.udpInTcp ? L"игры через него, при потерях подвисают"
                          : L"игры и звонки идут через него");
     }
   }

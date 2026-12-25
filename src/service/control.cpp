@@ -648,8 +648,11 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         item["failed_at"] = result.failedAt;
         item["failed_why"] = result.failedWhy;
       }
-      if (result.udpWay) {
-        item["udp_way"] = true;
+      if (!result.udpAutos.empty()) {
+        item["udp_autos"] = result.udpAutos;
+      }
+      if (result.udpInTcp) {
+        item["udp_in_tcp"] = true;
       }
       results.push_back(std::move(item));
     }

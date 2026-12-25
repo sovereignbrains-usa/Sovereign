@@ -29,10 +29,11 @@ struct Delay {
   // What it carried for real, the peak of the last hour, kbit/s; 0: too little to say.
   int seenDownKbps = 0;
   int seenUpKbps = 0;
-  // sov-auto: when (unix s) and why it last failed to open a connection and another way took over; UDP goes through it.
+  // sov-auto: when (unix s) and why it last failed to open a connection and another way took over; the
+  // autos (tags) whose UDP goes through it - every one the core runs, in use or not (UdpGoesBy).
   std::int64_t failedAt = 0;
   std::string failedWhy{};
-  bool udpWay = false;
+  std::vector<std::string> udpAutos{};
   bool udpInTcp = false;  // its UDP goes inside a stream: a lost segment holds back what's behind it
   int failedInRow = 0;  // the tray's count, not the service's: tests in a row this server failed
   std::int64_t measuredAt = 0;  // the tray's: when the result came (unix s); 0 while pending
@@ -40,6 +41,10 @@ struct Delay {
   std::int64_t failedSince = 0;
   bool stale = false;  // the tray's: the last round's result, shown while a new one runs
 };
+
+// Whether the UDP of `option`, the one in use, goes by this way: an auto left for another, or for a
+// way pinned, still says the way it had last.
+bool UdpGoesBy(const Delay& way, const std::string& option);
 
 // Results by outbound tag; nullopt if `response` isn't a box_delays answer
 // (an error, or garbage). Entries that aren't a result are skipped.

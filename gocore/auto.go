@@ -532,11 +532,13 @@ func autoDrain[T io.Closer](answers <-chan autoAttempt[T], pending int, tell fun
 }
 
 // autoState: what box_delays says of a server in a sov-auto - a connection it
-// didn't open on this network lately, and whether auto's UDP goes by it.
+// didn't open on this network lately, and the autos (tags) whose UDP goes by it.
+// Which autos, not whether any: one the tray switched away from keeps the way it
+// had last, and is no news of the one in use.
 type autoState struct {
 	failedAt  int64
 	failedWhy string
-	udpWay    bool
+	udpAutos  []string // sorted
 }
 
 func autoStates(now time.Time) map[string]autoState {
@@ -552,7 +554,9 @@ func autoStates(now time.Time) map[string]autoState {
 		for tag, d := range a.down[a.network] {
 			if now.Sub(d.at) < autoHold(d.strikes) {
 				s := states[tag]
-				s.failedAt, s.failedWhy = d.at.Unix(), d.why
+				if at := d.at.Unix(); at > s.failedAt { // in several autos: the latest
+					s.failedAt, s.failedWhy = at, d.why
+				}
 				states[tag] = s
 			}
 		}
@@ -560,9 +564,12 @@ func autoStates(now time.Time) map[string]autoState {
 		a.mu.Unlock()
 		if udp != "" && udp != tcp {
 			s := states[udp]
-			s.udpWay = true
+			s.udpAutos = append(s.udpAutos, a.Tag())
 			states[udp] = s
 		}
+	}
+	for _, s := range states {
+		sort.Strings(s.udpAutos)
 	}
 	return states
 }

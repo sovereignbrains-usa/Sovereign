@@ -3640,7 +3640,7 @@ class Worker {
         if (const auto it = kept->find(tag); it != kept->end()) {
           it->second.failedAt = fresh.failedAt;
           it->second.failedWhy = fresh.failedWhy;
-          it->second.udpWay = fresh.udpWay;
+          it->second.udpAutos = fresh.udpAutos;
           it->second.udpInTcp = fresh.udpInTcp;
           it->second.seenDownKbps = fresh.seenDownKbps;
           it->second.seenUpKbps = fresh.seenUpKbps;
@@ -7033,13 +7033,9 @@ UiContent ContentFrom(const View& v) {
     c.protocolSources.push_back(Widen(originOf(p).first));
   }
   c.protocol = v.protocol;
-  // The way UDP goes by is the auto's in use: every sov-auto the core runs says its own (auto.go
-  // autoStates), and one not in use says what it was when it was - a server's own auto left for Auto
-  // over all, or either before a pin.
-  const bool overAll = v.protocol >= 0 && v.protocol == v.autoOption;
-  const auto underPick = [&](std::size_t i) {
-    return overAll || (v.protocol >= 0 && i < v.hostAuto.size() && v.hostAuto[i] == v.protocol);
-  };
+  const std::string inUse = v.protocol >= 0 && static_cast<std::size_t>(v.protocol) < v.protocols.size()
+                                ? v.protocols[static_cast<std::size_t>(v.protocol)]
+                                : std::string();
   for (const auto& delay : v.delays) {
     sovereign::tray::UiDelay d;
     if (delay) {
@@ -7059,7 +7055,7 @@ UiContent ContentFrom(const View& v) {
       d.udpError = Widen(delay->udpError);
       d.seenDownKbps = delay->seenDownKbps;
       d.failedRecently = delay->failedAt > 0 && std::time(nullptr) - delay->failedAt < 120;
-      d.udpWay = delay->udpWay && underPick(c.delays.size());
+      d.udpWay = sovereign::tray::UdpGoesBy(*delay, inUse);
       d.udpInTcp = delay->udpInTcp;
       d.stale = delay->stale;
       d.measuredAt = delay->measuredAt;

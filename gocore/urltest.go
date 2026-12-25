@@ -81,11 +81,11 @@ type delayResult struct {
 	SeenDown uint32 `json:"seen_down,omitempty"`
 	SeenUp   uint32 `json:"seen_up,omitempty"`
 	// The core's auto (auto.go): a real connection it didn't open on this
-	// network in the last minutes - when (unix seconds) and how; and whether
-	// auto's UDP goes by it, not by the server its TCP goes by.
-	FailedAt  int64  `json:"failed_at,omitempty"`
-	FailedWhy string `json:"failed_why,omitempty"`
-	UDPWay    bool   `json:"udp_way,omitempty"`
+	// network in the last minutes - when (unix seconds) and how; and the autos
+	// (tags) whose UDP goes by it, not by the server their TCP goes by.
+	FailedAt  int64    `json:"failed_at,omitempty"`
+	FailedWhy string   `json:"failed_why,omitempty"`
+	UDPAutos  []string `json:"udp_autos,omitempty"`
 	// Its UDP goes inside a stream (udpInStream): one lost segment holds back
 	// every packet behind it, and a game stutters on a lossy line.
 	UDPInTCP bool `json:"udp_in_tcp,omitempty"`
@@ -411,6 +411,10 @@ func millis(d time.Duration) uint16 {
 //export box_delays
 func box_delays() (reply *C.char) {
 	defer catchPanic("box_delays", func(string) { reply = C.CString(`{"results":[]}`) })
+	return C.CString(delaysAnswer(time.Now()))
+}
+
+func delaysAnswer(now time.Time) string {
 	delayMu.Lock()
 	results := make([]delayResult, 0, len(delayOrder))
 	for _, tag := range delayOrder {
@@ -419,21 +423,20 @@ func box_delays() (reply *C.char) {
 		results = append(results, result)
 	}
 	delayMu.Unlock()
-	now := time.Now()
 	states := autoStates(now)
 	for i := range results {
 		results[i].SeenDown, results[i].SeenUp = seenRate(results[i].Tag, now)
 		if s, ok := states[results[i].Tag]; ok {
-			results[i].FailedAt, results[i].FailedWhy, results[i].UDPWay = s.failedAt, s.failedWhy, s.udpWay
+			results[i].FailedAt, results[i].FailedWhy, results[i].UDPAutos = s.failedAt, s.failedWhy, s.udpAutos
 		}
 	}
 	out, err := json.Marshal(struct {
 		Results []delayResult `json:"results"`
 	}{results})
 	if err != nil {
-		return C.CString(`{"results":[]}`)
+		return `{"results":[]}`
 	}
-	return C.CString(string(out))
+	return string(out)
 }
 
 // box_select switches a selector outbound to one of its options, now, for

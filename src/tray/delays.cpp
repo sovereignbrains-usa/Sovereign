@@ -13,6 +13,10 @@
 
 namespace sovereign::tray {
 
+bool UdpGoesBy(const Delay& way, const std::string& option) {
+  return std::ranges::find(way.udpAutos, option) != way.udpAutos.end();
+}
+
 std::optional<std::map<std::string, Delay>> ParseDelaysResponse(std::string_view response) {
   const auto json = nlohmann::json::parse(response, nullptr, /*allow_exceptions=*/false);
   if (Field<std::string>(json, "cmd", {}) != "box_delays" || !json.contains("results") ||
@@ -60,7 +64,13 @@ std::optional<std::map<std::string, Delay>> ParseDelaysResponse(std::string_view
     if (delay.failedAt > 0) {
       delay.failedWhy = Field<std::string>(item, "failed_why", {}).substr(0, 200);
     }
-    delay.udpWay = Field<bool>(item, "udp_way", false);
+    if (item.contains("udp_autos") && item["udp_autos"].is_array()) {
+      for (const auto& option : item["udp_autos"]) {
+        if (option.is_string()) {
+          delay.udpAutos.push_back(option.get<std::string>());
+        }
+      }
+    }
     delay.udpInTcp = Field<bool>(item, "udp_in_tcp", false);
     delays[tag] = std::move(delay);
   }

@@ -169,14 +169,20 @@ void TestParsesUdpAndSeen() {
 void TestParsesAutoState() {
   const auto delays = ParseDelaysResponse(
       R"({"cmd":"box_delays","results":[)"
-      R"({"tag":"a","delay":40,"failed_at":1762400000,"failed_why":"connection refused","udp_way":true},)"
-      R"({"tag":"b","delay":50,"failed_at":-3,"failed_why":"x"}]})");
+      R"({"tag":"a","delay":40,"failed_at":1762400000,"failed_why":"connection refused",)"
+      R"("udp_autos":["auto",7,"sov-host:x"],"udp_in_tcp":true},)"
+      R"({"tag":"b","delay":50,"failed_at":-3,"failed_why":"x","udp_autos":"auto","udp_in_tcp":1}]})");
   CHECK(delays && delays->size() == 2);
   if (!delays || delays->size() < 2) {
     return;
   }
-  CHECK(delays->at("a").failedAt == 1762400000 && delays->at("a").failedWhy == "connection refused" && delays->at("a").udpWay);
-  CHECK(delays->at("b").failedAt == 0 && delays->at("b").failedWhy.empty() && !delays->at("b").udpWay);
+  CHECK(delays->at("a").failedAt == 1762400000 && delays->at("a").failedWhy == "connection refused" &&
+        delays->at("a").udpInTcp);
+  CHECK(delays->at("b").failedAt == 0 && delays->at("b").failedWhy.empty() && !delays->at("b").udpInTcp);
+  // The mark is the option's in use: an auto left for another, or for a pinned way, names its last way still.
+  CHECK(UdpGoesBy(delays->at("a"), "auto") && UdpGoesBy(delays->at("a"), "sov-host:x"));
+  CHECK(!UdpGoesBy(delays->at("a"), "sov-host:y") && !UdpGoesBy(delays->at("a"), "a") && !UdpGoesBy(delays->at("a"), ""));
+  CHECK(!UdpGoesBy(delays->at("b"), "auto"));
 }
 
 // What the servers page says of a rate and of a failure.
@@ -234,7 +240,7 @@ void TestWays() {
   UiDelay games{.state = UiDelay::State::Ok, .ms = 60, .connect = 300, .udpWay = true};
   CHECK(WayNote(games, true) == L"игры и звонки идут через него" && WayNote(games, false).empty());
   games.udpInTcp = true;
-  CHECK(WayNote(games, true).find(L"UDP внутри TCP") != std::wstring::npos);
+  CHECK(WayNote(games, true) == L"игры через него, при потерях подвисают");
   const UiDelay naive{.state = UiDelay::State::Ok, .ms = 190, .connect = 1'204, .udpError = L"no udp"};
   CHECK(GamesText(naive) == L"нет UDP" && OpenText(naive) == L"1,2 с");
   const UiDelay dead{.state = UiDelay::State::Failed, .error = L"connection refused"};

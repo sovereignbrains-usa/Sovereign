@@ -180,8 +180,9 @@ __declspec(dllexport) char* __cdecl box_sites(const char* request) {
 
 // A fixed answer covering every result shape.
 __declspec(dllexport) char* __cdecl box_delays() {
-  return Allocate(R"({"results":[{"tag":"nl","delay":48,"jitter":3,"loss":10,"samples":9,"connect":412},)"
-                  R"({"tag":"fi","error":"i/o timeout","connect":-1},)"
+  return Allocate(R"({"results":[{"tag":"nl","delay":48,"jitter":3,"loss":10,"samples":9,"connect":412,)"
+                  R"("udp_autos":["auto",5,"sov-host:x"],"udp_in_tcp":true},)"
+                  R"({"tag":"fi","error":"i/o timeout","connect":-1,"udp_autos":"auto","udp_in_tcp":"yes"},)"
                   R"({"tag":"de","pending":true},{"delay":5},"junk"]})");
 }
 

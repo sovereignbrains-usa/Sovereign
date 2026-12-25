@@ -136,6 +136,9 @@ void TestBridge(const std::wstring& stubPath) {
     CHECK(delays.size() == 3 && delays[1].state == State::Failed && delays[1].error == "i/o timeout" &&
           delays[1].connectMs == 0);  // negative: not a count, left out
     CHECK(delays.size() == 3 && delays[2].tag == "de" && delays[2].state == State::Pending);
+    // Whose UDP goes by it, and that it goes inside a stream; of the wrong type - left out.
+    CHECK(delays.size() == 3 && delays[0].udpAutos == std::vector<std::string>({"auto", "sov-host:x"}) &&
+          delays[0].udpInTcp && delays[1].udpAutos.empty() && !delays[1].udpInTcp);
     CHECK(stub.outstanding() == 0);
 
     // The traffic by outbound: the good pairs kept, the rest skipped.

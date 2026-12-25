@@ -396,7 +396,14 @@ std::vector<DelayResult> GoCore::Delays() {
         result.failedWhy = item["failed_why"].get<std::string>().substr(0, 200);
       }
     }
-    result.udpWay = item.value("udp_way", false);
+    if (item.contains("udp_autos") && item["udp_autos"].is_array()) {
+      for (const auto& tag : item["udp_autos"]) {
+        if (tag.is_string()) {
+          result.udpAutos.push_back(tag.get<std::string>());
+        }
+      }
+    }
+    result.udpInTcp = item.contains("udp_in_tcp") && item["udp_in_tcp"].is_boolean() && item["udp_in_tcp"].get<bool>();
     results.push_back(std::move(result));
   }
   return results;

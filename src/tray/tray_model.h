@@ -79,7 +79,10 @@ enum class Action : std::uint8_t { None, Start, Stop };
 // the service started by itself at boot: it goes by what it was told last, and
 // a computer that restarts right after the click may not have let that through
 // (25.12.2026: off before the restart, the VPN shown on after it, through a
-// config of an hour before). Off means off: that box is stopped.
+// config of an hour before). Off means off: that box is stopped. Nor does
+// "once" count a stop that didn't take: a click while the service didn't answer
+// (the box ran on in it, shown as on, 26.12.2026), or one it failed, is owed
+// until a stop succeeds or nothing runs - after kRetryAfter if it failed.
 //
 // While on, the box must run the tray's config: when the service reports a
 // different config hash (config.json changed - a subscription refresh, or while
@@ -155,6 +158,7 @@ class TrayModel {
   // close - the window turned only after that, 19.11.2026); on again if the
   // stop fails.
   bool stopping_ = false;
+  bool offOwed_ = false;  // turned off, and the box wasn't told or didn't stop: stopped as soon as it can be
   std::optional<Clock::time_point> retryAt_;
   std::optional<Stats> last_;
   std::optional<Clock::time_point> lastAt_;

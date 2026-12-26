@@ -317,6 +317,52 @@ void TestFlowStreams() {
   CHECK(m.FlowRate(FlowWay::Vpn) == 0);
 }
 
+// Off while the service was away: the box it runs on is stopped when it answers.
+void TestOffWhileServiceDownIsOwed() {
+  TrayModel m(true);
+  m.OnPoll(Running(0, 0), t0);
+  m.OnPoll(std::nullopt, t0 + 1s);  // a poll it didn't answer
+  CHECK(m.SetWantOn(false, t0 + 2s) == Action::None);
+  CHECK(m.OnPoll(Running(0, 0), t0 + 3s) == Action::Stop);
+  CHECK(m.GetDisplay() == Display::Off);  // the stop is on its way
+  m.OnStopResult("", t0 + 3s);
+  // Told once: a box somebody starts after that is left alone, as ever.
+  CHECK(m.OnPoll(Stopped(), t0 + 4s) == Action::None);
+  CHECK(m.OnPoll(Running(0, 0, 2), t0 + 5s) == Action::None);
+  CHECK(m.GetDisplay() == Display::On);
+
+  // Turned on again before it came back: nothing is owed.
+  TrayModel again(true);
+  again.OnPoll(Running(0, 0), t0);
+  again.OnPoll(std::nullopt, t0 + 1s);
+  again.SetWantOn(false, t0 + 2s);
+  again.SetWantOn(true, t0 + 3s);
+  CHECK(again.OnPoll(Running(0, 0), t0 + 4s) == Action::None);
+
+  // It came back with nothing running: the click had its way without a stop.
+  TrayModel gone(true);
+  gone.OnPoll(Running(0, 0), t0);
+  gone.OnPoll(std::nullopt, t0 + 1s);
+  gone.SetWantOn(false, t0 + 2s);
+  CHECK(gone.OnPoll(Stopped(), t0 + 3s) == Action::None);
+  CHECK(gone.OnPoll(Running(0, 0, 2), t0 + 4s) == Action::None);
+}
+
+// A stop that failed is asked for again - whoever started the box, not only the boot.
+void TestFailedOffIsRetried() {
+  TrayModel m(true);
+  m.OnPoll(Running(0, 0), t0);
+  CHECK(m.SetWantOn(false, t0 + 1s) == Action::Stop);
+  m.OnStopResult("pipe busy", t0 + 1s);
+  CHECK(m.GetDisplay() == Display::On);
+  CHECK(m.OnPoll(Running(0, 0), t0 + 2s) == Action::None);  // not every second
+  CHECK(m.OnPoll(Running(0, 0), t0 + 1s + TrayModel::kRetryAfter) == Action::Stop);
+  m.OnStopResult("", t0 + 1s + TrayModel::kRetryAfter);
+  CHECK(m.GetDisplay() == Display::Off);
+  CHECK(m.LastError().empty());
+  CHECK(m.OnPoll(Running(0, 0, 2), t0 + 40s) == Action::None);
+}
+
 void TestStartsOffAndStaysOff() {
   TrayModel m(false);
   CHECK(m.OnPoll(Stopped(), t0) == Action::None);
@@ -337,6 +383,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestOffShownBeforeTheStopAnswers();
     TestOffWhileServiceDownDoesNothing();
     TestOffStopsTheBoxFromTheBoot();
+    TestOffWhileServiceDownIsOwed();
+    TestFailedOffIsRetried();
     TestAlreadyStartedElsewhereCountsAsOn();
     TestStartsOffAndStaysOff();
     TestFlowStreams();

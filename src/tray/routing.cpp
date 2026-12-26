@@ -1138,6 +1138,22 @@ void AddRule(std::vector<RouteRule>& rules, const RouteRule& rule) {
   rules.push_back(rule);
 }
 
+void GiveRuleIds(std::vector<RouteRule>& rules, unsigned& last) {
+  for (RouteRule& rule : rules) {
+    if (rule.id == 0) {
+      rule.id = ++last;
+    }
+  }
+}
+
+std::optional<std::size_t> FindRule(const std::vector<RouteRule>& rules, unsigned id) {
+  const auto it = std::find_if(rules.begin(), rules.end(), [&](const RouteRule& rule) { return rule.id == id; });
+  if (id == 0 || it == rules.end()) {
+    return std::nullopt;
+  }
+  return static_cast<std::size_t>(it - rules.begin());
+}
+
 std::string RuleInput(const RouteRule& rule) {
   RouteRule quoted = rule;
   for (std::string& p : quoted.processes) {
@@ -1158,6 +1174,7 @@ bool EditRule(std::vector<RouteRule>& rules, std::size_t index, std::string_view
     return false;
   }
   parsed->name = rules[index].name;
+  parsed->id = rules[index].id;
   rules[index] = *parsed;
   const RouteRule& edited = *parsed;  // not rules[index]: the ones before it may go
   for (std::size_t i = rules.size(); i-- > 0;) {

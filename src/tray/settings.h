@@ -75,10 +75,21 @@ struct Sealer {
 // Once, before LoadSettings and before any thread; forgets what was opened.
 void SetSealer(Sealer sealer);
 
-// A sealed configuration file while the service isn't answering: thrown by
-// LoadConfig, LoadOriginal and LoadPending - it's there, not missing.
-struct SealedLocked : std::runtime_error {
-  SealedLocked() : std::runtime_error("sealed, and the service isn't answering") {}
+// A configuration file that's there and can't be read just now: thrown by
+// LoadConfig, LoadOriginal, LoadPending and LoadPast - it isn't missing, and
+// is worth another try.
+struct NotReadable : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+// Sealed, and the service isn't answering.
+struct SealedLocked : NotReadable {
+  SealedLocked() : NotReadable("sealed, and the service isn't answering") {}
+};
+// Windows doesn't let it be read: an antivirus or a backup holds it, or the
+// disk fails. (26.12.2026: this read as "no such file" - a config held for a
+// moment turned the VPN off as having nothing to run.)
+struct FileBusy : NotReadable {
+  explicit FileBusy(unsigned long error) : NotReadable("can't be read, error " + std::to_string(error)) {}
 };
 
 // Something is in the clear that the service could seal: written while it
@@ -189,6 +200,18 @@ void SetAppPath(TraySettings& settings, const std::string& app, std::string path
 // one program, one name (before sing-box 1.14.11 such a rule never worked). True: something changed.
 bool SpellPrograms(TraySettings& settings);
 
+// A change to which programs go through the VPN (app_rules.h), said by what
+// it changes and not as the whole list anew: two made one after another both
+// stay, whatever list the window had in sight.
+struct AppsChange {
+  std::optional<AppsMode> mode;
+  std::vector<std::pair<std::string, std::string>> add;  // exe names, each with its path (its icon; empty: not known)
+  std::vector<std::string> remove;                       // exe names
+};
+// Names compared case-blind, as Windows has them: one that's listed already
+// isn't added again.
+void ApplyAppsChange(TraySettings& settings, const AppsChange& change);
+
 // The apps sent around the proxy (AppsMode::Exclude) as routing rules, one a
 // program, directly - since 0.4.51 a program goes any way a rule can (through
 // WARP, blocked), and sites the user sent somewhere win over it. Only the
@@ -196,9 +219,12 @@ bool SpellPrograms(TraySettings& settings);
 // LoadSettings.
 void MoveAppsToRules(TraySettings& settings);
 
-// A missing or unreadable tray.json gives the defaults: a broken settings file
-// must not keep the tray from starting. Moves a tray's single configuration
-// from before profiles into one (see above).
+// A missing tray.json, or one that isn't JSON, gives the defaults: a broken
+// settings file must not keep the tray from starting. One that's there but
+// stays unreadable for a few seconds throws FileBusy: on the defaults the
+// kill switch would go off and the next save would write over everything the
+// user has set. Moves a tray's single configuration from before profiles into
+// one (see above).
 TraySettings LoadSettings();
 // Atomic (write + rename), so a crash mid-save leaves the old file.
 void SaveSettings(const TraySettings& settings);
@@ -216,12 +242,13 @@ std::filesystem::path RuleSetPath(const std::string& tag, std::string_view exten
 void SaveRuleSet(const std::string& tag, const std::string& bytes, std::string_view extension = ".srs");
 std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string_view extension = ".srs");
 
-// way-history.json as it is (way_history.h reads it); empty: none yet.
+// way-history.json as it is (way_history.h reads it); empty: none yet. Throws
+// FileBusy like LoadSettings.
 std::string LoadWayHistory();
 void SaveWayHistory(const std::string& text);
 
 // A profile's files, in `dir` (ProfileDir). config.json's text, or nullopt
-// if there is none.
+// if there is none; throws NotReadable if it can't be read just now.
 [[nodiscard]] std::optional<std::string> LoadConfig(const std::filesystem::path& dir);
 // Atomic, like SaveSettings.
 void SaveConfig(const std::filesystem::path& dir, const std::string& text);
@@ -240,7 +267,7 @@ void SaveHistory(const std::filesystem::path& dir, const std::string& text);
 // `dir`\history\'s files, newest first.
 [[nodiscard]] std::vector<std::filesystem::path> ListHistory(const std::filesystem::path& dir);
 // One of them opened - read once, not kept opened like config.json; nullopt
-// if it's gone or never opens here. Throws SealedLocked like LoadConfig.
+// if it's gone or never opens here. Throws NotReadable like LoadConfig.
 [[nodiscard]] std::optional<std::string> LoadPast(const std::filesystem::path& path);
 // A configuration's config.json (`dir`, ProfileDir) into DataDir()\history\ as
 // it is on disk - sealed or not, opened or not: one the service can't open

@@ -1054,6 +1054,30 @@ void TestServices() {
     CHECK(CleanRuleName(std::string(50, 'a')).size() == 40);
     CHECK(CleanRuleName("Российские нейронки и ещё кое-что очень длинное") == "Российские нейронки и ещё кое-что очень");
   }
+  // Which rule is which, whatever its place: ids given once and never again, not kept in the file.
+  {
+    unsigned last = 0;
+    std::vector<RouteRule> rules = {*ParseRule("a.example", RouteRule::Action::Proxy),
+                                    *ParseRule("b.example", RouteRule::Action::Proxy),
+                                    *ParseRule("c.example", RouteRule::Action::Proxy)};
+    GiveRuleIds(rules, last);
+    const unsigned b = rules[1].id;
+    const unsigned c = rules[2].id;
+    CHECK(FindRule(rules, b) == std::size_t{1} && FindRule(rules, c) == std::size_t{2} && b != c);
+    CHECK(!FindRule(rules, 0) && !FindRule(rules, 99));
+    rules.erase(rules.begin());
+    CHECK(FindRule(rules, c) == std::size_t{1});
+    CHECK(EditRule(rules, 1, "c.example, d.example") && FindRule(rules, c) == std::size_t{1});  // still the same one
+    rules.erase(rules.begin());
+    CHECK(!FindRule(rules, b));
+    AddRule(rules, *ParseRule("e.example", RouteRule::Action::Direct));
+    CHECK(!FindRule(rules, 0));  // a rule without one yet isn't found by none
+    GiveRuleIds(rules, last);
+    CHECK(rules[0].id == c && rules[1].id != b && rules[1].id != c && rules[1].id != 0);
+    RoutingSettings kept;
+    kept.rules = rules;
+    CHECK(RoutingFromJson(json::parse(RoutingToJson(kept).dump())).rules.at(0).id == 0);
+  }
   // A program by its service: the exe's name, any case; not a part of it.
   CHECK(ServiceOfProgram("Telegram.exe") == FindService("telegram"));
   CHECK(ServiceOfProgram("STEAM.EXE") == FindService("steam"));

@@ -9,9 +9,12 @@
 #endif
 #include <windows.h>
 
+#include <wil/resource.h>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <expected>
@@ -22,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "check.h"
 #include "sealing.h"
@@ -312,6 +316,54 @@ bool LoadConfigLocked(const fs::path& dir) {
   return false;
 }
 
+// `path` held as an antivirus or a backup holds a file: nobody else opens it.
+wil::unique_hfile Hold(const fs::path& path) {
+  return wil::unique_hfile(
+      CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+}
+
+template <class Read>
+bool Busy(const Read& read) {
+  try {
+    (void)read();
+  } catch (const FileBusy&) {
+    return true;
+  }
+  return false;
+}
+
+// A file that's there and can't be read isn't a missing one (26.12.2026: a
+// config held for a moment turned the VPN off, a tray.json the settings over).
+void TestBusyFiles(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  const fs::path dir = data / "profiles" / "p1";
+  Write(dir / "config.json", R"({"outbounds":[]})");
+  Write(data / "tray.json", R"({"wantOn":true,"killSwitch":true,"profiles":[{"id":"p1","name":"mine"}]})");
+  CHECK(!LoadOriginal(dir).has_value());  // none: said so, not thrown
+  {
+    const auto config = Hold(dir / "config.json");
+    CHECK(static_cast<bool>(config));
+    CHECK(Busy([&] { return LoadConfig(dir); }));
+  }
+  CHECK(LoadConfig(dir) == R"({"outbounds":[]})");
+
+  {
+    const auto tray = Hold(data / "tray.json");
+    CHECK(static_cast<bool>(tray));
+    CHECK(Busy([] { return LoadSettings().wantOn; }));  // not the defaults
+  }
+  // Let go of while it's waited for: read.
+  auto tray = Hold(data / "tray.json");
+  CHECK(static_cast<bool>(tray));
+  std::jthread release([&tray] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    tray.reset();
+  });
+  const TraySettings settings = LoadSettings();
+  CHECK(settings.wantOn && settings.killSwitch && settings.profiles.size() == 1);
+}
+
 // Every file under `data` - none may hold `secret` in the clear.
 bool AnywhereInClear(const fs::path& data, const std::string& secret) {
   for (const auto& entry : fs::recursive_directory_iterator(data)) {
@@ -483,6 +535,23 @@ void TestSpelling() {
   CHECK(!SpellPrograms(s));
 }
 
+// Changes to the programs' list made one after another: none undoes another.
+void TestAppsChange() {
+  TraySettings s;
+  s.appsMode = AppsMode::Exclude;
+  s.apps = {"a.exe", "b.exe"};
+  ApplyAppsChange(s, {.mode = {}, .add = {{"c.exe", R"(C:\c.exe)"}}, .remove = {}});
+  ApplyAppsChange(s, {.mode = {}, .add = {{"d.exe", ""}}, .remove = {}});  // made with c.exe not in sight yet
+  ApplyAppsChange(s, {.mode = AppsMode::Include, .add = {}, .remove = {}});
+  ApplyAppsChange(s, {.mode = {}, .add = {}, .remove = {"A.EXE"}});
+  ApplyAppsChange(s, {.mode = {}, .add = {}, .remove = {"a.exe"}});  // clicked twice: not another one
+  CHECK(s.appsMode == AppsMode::Include);
+  CHECK(s.apps == std::vector<std::string>({"b.exe", "c.exe", "d.exe"}));
+  CHECK(AppPath(s, "c.exe") != nullptr && AppPath(s, "d.exe") == nullptr);
+  ApplyAppsChange(s, {.mode = {}, .add = {{"B.exe", R"(C:\B.exe)"}, {"", ""}}, .remove = {}});
+  CHECK(s.apps.size() == 3 && AppPath(s, "B.exe") == nullptr);  // there already
+}
+
 }  // namespace
 
 // `--migrate <dir>`: LoadSettings on a copy of a real %LOCALAPPDATA% (<dir>
@@ -522,8 +591,10 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestFrom043(data);
     TestRelay(data);
     TestFiles(data);
+    TestBusyFiles(data);
     TestSealed(data);
     TestSpelling();
+    TestAppsChange();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

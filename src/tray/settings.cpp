@@ -20,10 +20,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <ctime>
 #include <format>
 #include <fstream>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -34,12 +35,47 @@ namespace sovereign::tray {
 
 namespace {
 
+// A file's bytes; nullopt: there's no such file. Throws FileBusy: there is,
+// and it can't be read just now.
 std::optional<std::string> ReadText(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return std::nullopt;
+  const wil::unique_hfile file(CreateFileW(path.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!file) {
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+      return std::nullopt;
+    }
+    throw FileBusy(error);
   }
-  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  std::string text;
+  std::array<char, 8192> part{};
+  for (;;) {
+    DWORD read = 0;
+    if (!ReadFile(file.get(), part.data(), static_cast<DWORD>(part.size()), &read, nullptr)) {
+      throw FileBusy(GetLastError());
+    }
+    if (read == 0) {
+      return text;
+    }
+    text.append(part.data(), read);
+  }
+}
+
+// The same for what's read once, at the start: waited for a little.
+std::optional<std::string> ReadTextPatiently(const std::filesystem::path& path) {
+  constexpr auto kPatience = std::chrono::seconds(3);
+  const auto until = std::chrono::steady_clock::now() + kPatience;
+  for (;;) {
+    try {
+      return ReadText(path);
+    } catch (const FileBusy&) {
+      if (std::chrono::steady_clock::now() >= until) {
+        throw;
+      }
+    }
+    Sleep(50);
+  }
 }
 
 void WriteTextAtomically(const std::filesystem::path& path, const std::string& text) {
@@ -123,7 +159,7 @@ std::expected<std::string, SealError> Open(std::string_view body) {
 
 // A configuration file's text: as it is, or opened. nullopt: none, or one
 // that never opens here (counted). Throws SealedLocked: sealed, and the
-// service isn't answering.
+// service isn't answering; FileBusy: ReadText's.
 std::optional<std::string> ReadSecret(const std::filesystem::path& path) {
   auto stored = ReadText(path);
   if (!stored) {
@@ -278,7 +314,10 @@ void SetAppPath(TraySettings& settings, const std::string& app, std::string path
   }
 }
 
-bool SpellPrograms(TraySettings& settings) {
+namespace {
+
+// The same program to Windows: its file names' case doesn't matter.
+bool SameProgram(std::string_view a, std::string_view b) {
   const auto wide = [](std::string_view utf8) {
     std::wstring out(utf8.size(), L'\0');
     out.resize(static_cast<std::size_t>(std::max(
@@ -286,10 +325,33 @@ bool SpellPrograms(TraySettings& settings) {
         0)));
     return out;
   };
+  return CompareStringOrdinal(wide(a).c_str(), -1, wide(b).c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+}  // namespace
+
+void ApplyAppsChange(TraySettings& settings, const AppsChange& change) {
+  settings.appsMode = change.mode.value_or(settings.appsMode);
+  for (const std::string& name : change.remove) {
+    std::erase_if(settings.apps, [&](const std::string& app) { return SameProgram(app, name); });
+  }
+  for (const auto& [name, path] : change.add) {
+    if (name.empty() || std::any_of(settings.apps.begin(), settings.apps.end(),
+                                    [&](const std::string& app) { return SameProgram(app, name); })) {
+      continue;
+    }
+    settings.apps.push_back(name);
+    if (!path.empty()) {
+      SetAppPath(settings, name, path);
+    }
+  }
+}
+
+bool SpellPrograms(TraySettings& settings) {
   std::vector<std::pair<std::string, std::string>> spelled;  // as typed, as it is
   for (const auto& [name, path] : settings.appPaths) {
     std::string exe = path.substr(path.find_last_of("\\/") + 1);
-    if (exe != name && CompareStringOrdinal(wide(exe).c_str(), -1, wide(name).c_str(), -1, TRUE) == CSTR_EQUAL) {
+    if (exe != name && SameProgram(exe, name)) {
       spelled.emplace_back(name, std::move(exe));
     }
   }
@@ -519,7 +581,7 @@ void ReadSimpleFields(TraySettings& settings, const nlohmann::json& json) {
 
 TraySettings LoadSettings() {
   TraySettings settings;
-  const auto text = ReadText(DataDir() / L"tray.json");
+  const auto text = ReadTextPatiently(DataDir() / L"tray.json");
   const auto json = text ? nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
   if (!json.is_object()) {
     AdoptRootConfig(settings, nlohmann::json());
@@ -771,7 +833,7 @@ std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string
   return std::chrono::duration_cast<std::chrono::hours>(age);
 }
 
-std::string LoadWayHistory() { return ReadText(DataDir() / L"way-history.json").value_or(std::string()); }
+std::string LoadWayHistory() { return ReadTextPatiently(DataDir() / L"way-history.json").value_or(std::string()); }
 
 void SaveWayHistory(const std::string& text) { WriteTextAtomically(DataDir() / L"way-history.json", text); }
 
@@ -910,7 +972,13 @@ bool SealLeftovers() {
   bool sealedAll = true;
   // One file, if it's in the clear; `remember` as WriteSecret's.
   const auto sealOne = [&](const std::filesystem::path& path, bool remember) {
-    const auto text = ReadText(path);
+    std::optional<std::string> text;
+    try {
+      text = ReadText(path);
+    } catch (const FileBusy&) {
+      sealedAll = false;  // whether it's in the clear isn't known: looked at again
+      return;
+    }
     if (!text || text->starts_with(kSealedHeader) || text->size() > ipc::kMaxSealBytes) {
       return;
     }

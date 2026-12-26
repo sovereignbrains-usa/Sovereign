@@ -137,6 +137,9 @@ constexpr UINT kSettingsFileMessage = WM_APP + 7;
 constexpr UINT_PTR kOwnTimer = 2;
 // While a downloaded update waits for the computer to be quiet: a look a minute.
 constexpr UINT_PTR kUpdateTimer = 1;
+// While a balloon of the worker's is up: the next one waits for it (ShowNextNotice).
+constexpr UINT_PTR kNoticeTimer = 3;
+constexpr UINT kNoticeMs = 6000;
 constexpr wchar_t kTrayClassName[] = L"SovereignTrayWindow";
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuAddRunning = 400;  // + index in RunningApps()
@@ -420,13 +423,6 @@ struct View {
     int configSaves = 0;           // the Config page's texts written (or not) so far
   };
   std::vector<ProfileView> profiles;
-  // A balloon to show once: the UI shows it when noticeId changes.
-  unsigned noticeId = 0;
-  std::wstring noticeTitle;
-  std::wstring noticeText;
-  bool noticeIsError = false;
-  std::optional<UiPlace> noticePage;  // what a click on the balloon opens
-  std::string noticeProfile;         // the configuration it's about: its page opened, if the window is
   AppsMode appsMode = AppsMode::Exclude;
   std::vector<std::string> apps;
   std::vector<std::string> appPaths;   // per app, "" if not known
@@ -530,21 +526,24 @@ struct RoutingChange {
     PassNames,      // as AddRule, the names "Пропустить" let through: remembered for LetBack
     LetBack,        // what PassNames let through lately closed again: out of the rules
     Unpass,         // text: names ","-separated - out of the rules that let them through ("Не закрывать")
-    SetRuleAction,  // index; value: RouteRule::Action (WARP: turned on)
-    RemoveRule,     // index
-    EditRule,       // index; text: its sites and programs anew (routing.h EditRule)
-    AddToRule,      // index; text: a program's exe name; path: its exe, for the icon
-    NameRule,       // index; text: its name (empty: none)
+    SetRuleAction,  // rule; value: RouteRule::Action (WARP: turned on)
+    RemoveRule,     // rule
+    EditRule,       // rule; text: its sites and programs anew (routing.h EditRule)
+    AddToRule,      // rule; text: a program's exe name; path: its exe, for the icon
+    NameRule,       // rule; text: its name (empty: none)
     ImportFrom,     // text: a configuration's id - its rules copied
     Warp,           // on (a device registered first if there's none)
     AddService,     // text: the service's id; value: the board's bucket (WARP: turned on)
-    RemoveService,  // index
-    SetServiceWay,  // index; text: "warp" (WARP turned on), "direct", "proxy", "block" or a country code
+    RemoveService,  // service
+    SetServiceWay,  // service; text: "warp" (WARP turned on), "direct", "proxy", "block" or a country code
   };
   What what = What::Russia;
   bool on = false;
   int value = 0;
-  int index = 0;
+  // Which one, by what it is and not by its place: the window's list may be a
+  // round behind, and another stood in that place by then.
+  unsigned rule = 0;    // RouteRule::id
+  std::string service;  // ServiceRoute::id
   std::string text;
   std::string path;
 };
@@ -566,21 +565,12 @@ struct LocalImport {
   std::string name;  // UTF-8: what it was made from ("Ключи: NL-1", a file's name)
 };
 
-// A new per-app setup from the window.
 // The subscription relay's settings, each part on its own: the address
 // ("" = no relay, the key goes too) or the key; nullopt = unchanged.
 struct RelayChange {
   std::optional<std::string> url;
   std::optional<std::string> key;
   std::optional<bool> shared;  // Sovereign's own relay on or off
-};
-
-struct AppsChange {
-  AppsMode mode = AppsMode::Exclude;
-  std::vector<std::string> list;
-  // Exe paths learned while adding (icons), name to path. A vector: MSVC's
-  // debug std::map allocates when moved, so its move could throw.
-  std::vector<std::pair<std::string, std::string>> paths;
 };
 
 // "Сохранить в файл" and "Восстановить из файла" (settings_file.h).
@@ -618,49 +608,66 @@ struct TraceAsk {
   bool started = false;      // the core was asked
 };
 
-// Requests from the UI thread to the worker, and the view back.
+// Said by the worker once (Worker::Notify).
+struct Notice {
+  std::wstring title;
+  std::wstring text;
+  bool isError = false;
+  std::optional<UiPlace> page;  // what a click on the balloon opens
+  std::string profile;          // the configuration it's about: its page opened, if the window is
+};
+
+// A subscription to fetch: its link, UTF-8 (a new one), or its configuration's id.
+struct FetchAsk {
+  std::string what;
+  bool direct = false;  // whatever the way: the user said so, its server sees their IP
+};
+
+// Requests from the UI thread to the worker, and the view back. What's asked
+// again before the worker took the first is another request, not one instead
+// of it, except where only the last word counts. A switch is asked for as
+// what it is to be, and shown so at once (RequestSwitch).
 struct Shared {
   std::mutex mutex;
   std::condition_variable_any wake;
   std::optional<bool> pendingWant;
   bool errandDone = false;  // a piece of work off the worker's thread is over (Worker::WakeForErrand): it's taken
-  std::optional<std::string> pendingImport;  // a subscription URL to add (UTF-8)
-  bool pendingImportDirect = false;          // ...fetched directly: the user said so, its server sees their IP
-  std::optional<LocalImport> pendingLocalConfig;  // a config of the user's own to add (a file, the clipboard)
-  std::vector<ProfileChange> pendingChanges;   // in the order they were made
-  std::vector<RoutingChange> pendingRouting;   // likewise
-  std::optional<std::string> pendingRemove;    // a profile id to remove
-  std::optional<std::string> pendingRefresh;   // a profile id to refresh now
-  bool pendingRefreshDirect = false;           // ...directly: the user said so, its server sees their IP
-  std::optional<RelayChange> pendingRelay;
+  std::vector<FetchAsk> pendingImports;       // subscriptions to add
+  std::vector<LocalImport> pendingLocals;     // configs of the user's own to add (a file, the clipboard)
+  std::vector<ProfileChange> pendingChanges;  // in the order they were made
+  std::vector<RoutingChange> pendingRouting;  // likewise
+  std::vector<std::string> pendingRemoves;    // profile ids to remove
+  std::vector<FetchAsk> pendingRefreshes;     // profiles to refresh now
+  std::vector<RelayChange> pendingRelay;      // in the order they were made
   bool pendingUrlTest = false;
   std::optional<std::string> pendingSpeed;  // a way to run a speed test through ("замерить")
   std::vector<TraceAsk> pendingTraces;      // ways to find where their roads are cut ("где режут?"), in order
   bool pendingDns = false;                  // the DNS servers' times wanted
-  bool pendingToggleExitIp = false;
-  bool pendingToggleDelayDetails = false;
-  bool pendingToggleRouteDetails = false;
+  std::optional<bool> pendingHideExitIp;
+  std::optional<bool> pendingDelaysDetailed;
+  std::optional<bool> pendingRouteDetailed;
   std::vector<std::pair<UiPage, sovereign::tray::UiPageSize>> pendingPageSizes;  // the user's sizes, oldest first
   std::optional<bool> pendingConnectAtStartup;
   std::optional<sovereign::tray::UpdateMode> pendingUpdates;
   std::optional<int> pendingUpdateQuiet;
   std::optional<std::string> pendingLogLevel;  // "" = the config's
-  bool pendingToggleKillSwitch = false;
+  std::optional<bool> pendingKillSwitch;
   bool pendingReconnect = false;
   bool pendingRecheck = false;  // the checks' way out was taken: the protection is checked again (StartChecks quiet)
   // The quiet check after a connect found something wrong: what, for the
   // worker's balloon (StartChecks quiet).
   std::optional<std::wstring> pendingProtectionAlert;
   std::wstring protectionTrouble;  // what the last quiet check found failed (said once, not every round)
-  bool pendingToggleLanClosed = false;
+  std::optional<bool> pendingLanClosed;
   std::optional<bool> pendingLanAlways;  // lanClosedAlways to be
   std::vector<sovereign::tray::LanChange> pendingLan;  // addresses let in, shut out again, named - in order
-  std::optional<AppsChange> pendingApps;
+  std::vector<sovereign::tray::AppsChange> pendingApps;  // in the order they were made
   std::optional<std::string> pendingProtocol;  // a selector option; "" = the config's own default
-  std::optional<std::pair<std::string, ConfigChoice>> pendingChoice;  // a profile id and what to do
+  std::vector<std::pair<std::string, ConfigChoice>> pendingChoices;  // a profile id and what to do
   std::optional<SettingsExport> pendingExport;
   std::optional<SettingsRestore> pendingRestore;
   View view;
+  std::vector<Notice> notices;  // the worker's, in order, for the UI thread to take
   HWND window = nullptr;
   // The log window's lines, newest last, and how many were ever added (the
   // UI shows what came after the count it last saw).
@@ -668,13 +675,16 @@ struct Shared {
   std::uint64_t logsAdded = 0;
 
   bool HasRequests() const {
-    return pendingWant || errandDone || pendingImport || pendingLocalConfig || !pendingChanges.empty() ||
-           !pendingRouting.empty() ||
-           pendingRemove ||
-           pendingRefresh || pendingRelay ||
-           pendingUrlTest || pendingSpeed.has_value() || !pendingTraces.empty() || pendingDns || pendingToggleExitIp || pendingToggleDelayDetails || pendingToggleRouteDetails || !pendingPageSizes.empty() || pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() || pendingLogLevel || pendingToggleKillSwitch || pendingReconnect || pendingRecheck || pendingProtectionAlert.has_value() ||
-           pendingToggleLanClosed || pendingLanAlways.has_value() || !pendingLan.empty() || pendingApps || pendingProtocol ||
-           pendingChoice || pendingExport || pendingRestore;
+    return pendingWant.has_value() || errandDone || !pendingImports.empty() || !pendingLocals.empty() ||
+           !pendingChanges.empty() || !pendingRouting.empty() || !pendingRemoves.empty() ||
+           !pendingRefreshes.empty() || !pendingRelay.empty() || pendingUrlTest || pendingSpeed.has_value() ||
+           !pendingTraces.empty() || pendingDns || pendingHideExitIp.has_value() ||
+           pendingDelaysDetailed.has_value() || pendingRouteDetailed.has_value() || !pendingPageSizes.empty() ||
+           pendingConnectAtStartup.has_value() || pendingUpdates.has_value() || pendingUpdateQuiet.has_value() ||
+           pendingLogLevel.has_value() || pendingKillSwitch.has_value() || pendingReconnect || pendingRecheck ||
+           pendingProtectionAlert.has_value() || pendingLanClosed.has_value() || pendingLanAlways.has_value() ||
+           !pendingLan.empty() || !pendingApps.empty() || pendingProtocol.has_value() || !pendingChoices.empty() ||
+           pendingExport.has_value() || pendingRestore.has_value();
   }
 };
 
@@ -692,6 +702,82 @@ void ShowAsked(View& view, bool on) {
   }
   view.onSince = 0;
   view.error.clear();
+}
+
+// What the window's button turns off: the VPN wanted on - or shown on though
+// it's wanted off (a stop that didn't go through, a box raised at the boot).
+bool ShownOn(const View& view) { return view.wantOn || view.display == Display::On; }
+
+// The settings the window's switches show, as they're kept.
+void ShowSettings(View& view, const TraySettings& settings) {
+  view.routing = settings.routing;
+  view.hideExitIp = settings.hideExitIp;
+  view.delaysDetailed = settings.delaysDetailed;
+  view.routeDetailed = settings.routeDetailed;
+  view.killSwitch = settings.killSwitch;
+  view.lanClosed = settings.lanClosed;
+  view.lanClosedAlways = settings.lanClosedAlways;
+  view.sharedRelay = settings.sharedRelay;
+}
+
+// A switch turned, the worker not there yet: shown as it's to be. Else a
+// second click went by what was no longer so, and asked for the same again.
+void ShowAsked(sovereign::tray::RoutingSettings& routing, const RoutingChange& change) {
+  switch (change.what) {
+    case RoutingChange::What::BlockAds: routing.blockAds = change.on; break;
+    case RoutingChange::What::CookieWindows: routing.cookieWindows = change.on; break;
+    case RoutingChange::What::Trackers: routing.trackers = change.on; break;
+    case RoutingChange::What::Malware: routing.malware = change.on; break;
+    case RoutingChange::What::CloseDoh: routing.closeDoh = change.on; break;
+    case RoutingChange::What::Ipv4Only: routing.ipv4Only = change.on; break;
+    case RoutingChange::What::Warp: routing.warp = change.on; break;
+    case RoutingChange::What::FinalDirect:
+      routing.finalDirect = change.on;
+      routing.smart = change.on && change.value == 1;
+      break;
+    default: break;  // what it comes to is the worker's to say
+  }
+}
+
+void ShowAsked(View& view, const ProfileChange& change) {
+  const auto profile = std::find_if(view.profiles.begin(), view.profiles.end(),
+                                    [&](const View::ProfileView& p) { return p.id == change.id; });
+  if (profile == view.profiles.end()) {
+    return;
+  }
+  if (change.what == ProfileChange::What::Enabled) {
+    profile->enabled = change.on;
+  } else if (change.what == ProfileChange::What::Server) {
+    for (auto& server : profile->servers) {
+      if (server.tag == change.text) {
+        server.enabled = change.on;
+      }
+    }
+  }
+}
+
+void ShowAsked(View& view, const RelayChange& change) {
+  view.sharedRelay = change.shared.value_or(view.sharedRelay);
+}
+
+// Everything asked for since the round began, over what it publishes. (Under the lock.)
+void ShowAsked(Shared& shared) {
+  View& view = shared.view;
+  view.hideExitIp = shared.pendingHideExitIp.value_or(view.hideExitIp);
+  view.delaysDetailed = shared.pendingDelaysDetailed.value_or(view.delaysDetailed);
+  view.routeDetailed = shared.pendingRouteDetailed.value_or(view.routeDetailed);
+  view.killSwitch = shared.pendingKillSwitch.value_or(view.killSwitch);
+  view.lanClosed = shared.pendingLanClosed.value_or(view.lanClosed);
+  view.lanClosedAlways = shared.pendingLanAlways.value_or(view.lanClosedAlways);
+  for (const RoutingChange& change : shared.pendingRouting) {
+    ShowAsked(view.routing, change);
+  }
+  for (const ProfileChange& change : shared.pendingChanges) {
+    ShowAsked(view, change);
+  }
+  for (const RelayChange& change : shared.pendingRelay) {
+    ShowAsked(view, change);
+  }
 }
 
 // "Свой сервер" (own_flow.h), a flow per configuration: the UI thread starts them, ssh threads move
@@ -831,6 +917,13 @@ std::string ServiceCall(const nlohmann::json& request, const char* successCmd) {
 // Why a sealed configuration can't be read just now (settings.h).
 constexpr std::string_view kSealedWait =
     "служба Sovereign не отвечает, а конфиги зашифрованы ею — откроются, как только ответит";
+// Or any other one: something holds its file.
+constexpr std::string_view kBusyWait =
+    "файл конфига занят другой программой — откроется, как только освободится";
+
+std::string WaitWords(const sovereign::tray::NotReadable& why) {
+  return std::string(dynamic_cast<const sovereign::tray::SealedLocked*>(&why) != nullptr ? kSealedWait : kBusyWait);
+}
 
 // The configs at rest are sealed by the service, as SYSTEM and for this user
 // (settings.h, src/service/seal.h): the pipe's seal and unseal.
@@ -1041,6 +1134,44 @@ class Worker {
 
   void Run(const std::stop_token& stop) {
     auto& shared = State();
+    Guarded([this] { Prepare(); });
+    while (!stop.stop_requested()) {
+      Guarded([this] { Round(); });
+      std::unique_lock lock(shared.mutex);
+      shared.wake.wait_for(lock, stop, std::chrono::seconds(1), [&] { return shared.HasRequests(); });
+    }
+  }
+
+ private:
+  // A step that throws ends itself, not the tray: out of this thread it took the icon, the window and
+  // the kill switch's upkeep with it. The next round starts from what the settings and the service say.
+  // Told of once, however many rounds in a row break off.
+  template <typename Step>
+  void Guarded(const Step& step) {
+    try {
+      step();
+      failing_ = false;
+    } catch (...) {
+      const bool first = !std::exchange(failing_, true);
+      if (first) {
+        LOG_CAUGHT_EXCEPTION_MSG("the worker's round broke off");
+        Notify(L"Sovereign: внутренняя ошибка",
+               L"Последнее действие могло не выполниться: проверь и повтори. Если это не проходит — "
+               L"«Сообщить о проблеме» в окне Sovereign.",
+               true);
+      }
+      try {
+        Publish();  // the window goes by what there is
+      } catch (...) {
+        if (first) {
+          LOG_CAUGHT_EXCEPTION_MSG("showing it failed");
+        }
+      }
+    }
+    HandOverNotices();
+  }
+
+  void Prepare() {
     for (const Profile& profile : settings_.profiles) {
       AdoptOriginal(profile);
     }
@@ -1058,331 +1189,314 @@ class Worker {
     }
     TakeRuleFiles();  // the lists there are, before the first config is made
     PublishToggle();  // what the user left it at: a click before the first poll is over goes by it
-    while (!stop.stop_requested()) {
-      std::optional<bool> want;
-      std::optional<std::string> import;
-      bool importDirect = false;
-      std::optional<AppsChange> apps;
-      std::optional<std::string> protocol;
-      std::optional<std::pair<std::string, ConfigChoice>> choice;
-      std::optional<LocalImport> local;
-      std::vector<ProfileChange> changes;
-      std::vector<RoutingChange> routing;
-      std::optional<std::string> remove;
-      std::optional<std::string> refresh;
-      bool refreshDirect = false;
-      std::optional<RelayChange> relay;
-      bool urlTest = false;
-      std::optional<std::string> speed;
-      std::vector<TraceAsk> traces;
-      bool dnsAsked = false;
-      bool toggleExitIp = false;
-      bool toggleDelayDetails = false;
-      bool toggleRouteDetails = false;
-      std::vector<std::pair<UiPage, sovereign::tray::UiPageSize>> pageSizes;
-      std::optional<bool> connectAtStartup;
-      std::optional<sovereign::tray::UpdateMode> updates;
-      std::optional<int> updateQuiet;
-      std::optional<std::string> logLevel;
-      bool toggleKillSwitch = false;
-      bool reconnect = false;
-      bool recheck = false;
-      std::optional<std::wstring> protectionAlert;
-      bool toggleLanClosed = false;
-      std::optional<bool> lanAlways;
-      std::vector<sovereign::tray::LanChange> lan;
-      std::optional<SettingsExport> saveAll;
-      std::optional<SettingsRestore> restoreAll;
-      {
-        const std::scoped_lock lock(shared.mutex);
-        want = std::exchange(shared.pendingWant, std::nullopt);
-        shared.errandDone = false;  // the round takes what they brought
-        apps = std::exchange(shared.pendingApps, std::nullopt);
-        protocol = std::exchange(shared.pendingProtocol, std::nullopt);
-        choice = std::exchange(shared.pendingChoice, std::nullopt);
-        import = std::exchange(shared.pendingImport, std::nullopt);
-        importDirect = std::exchange(shared.pendingImportDirect, false);
-        local = std::exchange(shared.pendingLocalConfig, std::nullopt);
-        changes = std::exchange(shared.pendingChanges, {});
-        routing = std::exchange(shared.pendingRouting, {});
-        remove = std::exchange(shared.pendingRemove, std::nullopt);
-        refresh = std::exchange(shared.pendingRefresh, std::nullopt);
-        refreshDirect = std::exchange(shared.pendingRefreshDirect, false);
-        relay = std::exchange(shared.pendingRelay, std::nullopt);
-        urlTest = std::exchange(shared.pendingUrlTest, false);
-        speed = std::exchange(shared.pendingSpeed, std::nullopt);
-        traces = std::exchange(shared.pendingTraces, {});
-        dnsAsked = std::exchange(shared.pendingDns, false);
-        toggleExitIp = std::exchange(shared.pendingToggleExitIp, false);
-        toggleDelayDetails = std::exchange(shared.pendingToggleDelayDetails, false);
-        toggleRouteDetails = std::exchange(shared.pendingToggleRouteDetails, false);
-        pageSizes = std::exchange(shared.pendingPageSizes, {});
-        connectAtStartup = std::exchange(shared.pendingConnectAtStartup, std::nullopt);
-        updates = std::exchange(shared.pendingUpdates, std::nullopt);
-        updateQuiet = std::exchange(shared.pendingUpdateQuiet, std::nullopt);
-        logLevel = std::exchange(shared.pendingLogLevel, std::nullopt);
-        toggleKillSwitch = std::exchange(shared.pendingToggleKillSwitch, false);
-        reconnect = std::exchange(shared.pendingReconnect, false);
-        recheck = std::exchange(shared.pendingRecheck, false);
-        protectionAlert = std::exchange(shared.pendingProtectionAlert, std::nullopt);
-        toggleLanClosed = std::exchange(shared.pendingToggleLanClosed, false);
-        lanAlways = std::exchange(shared.pendingLanAlways, std::nullopt);
-        lan = std::exchange(shared.pendingLan, {});
-        saveAll = std::exchange(shared.pendingExport, std::nullopt);
-        restoreAll = std::exchange(shared.pendingRestore, std::nullopt);
-      }
-      if (want) {
-        settings_.wantOn = *want;
-        const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
-        PublishToggle();  // the window turns now; the service's stop or start may take a moment
-        Save();
-        // All of the click, not its half: what followed at the round's end waited there as long as
-        // the rest of it took. The computer restarted five seconds after the user turned the VPN off
-        // - the service hadn't been told yet and turned it on at boot (25.12.2026).
-        if (!*want) {
-          SyncBoot();
-        }
-        if (action == Action::Start) {
-          UpdateKillSwitch(PollStats());  // before the box, as below
-        }
-        Act(action, EffectiveConfig(), AtBoot());
-        if (action == Action::Stop) {
-          UpdateKillSwitch(PollStats());  // off: the internet is back with the stop
-        }
-      }
-      if (restoreAll) {
-        RestoreSettings(std::move(*restoreAll));
-      }
-      if (saveAll) {
-        ExportSettings(*saveAll);
-      }
-      if (local) {
-        AddLocal(local->text, local->name);
-      }
-      for (const ProfileChange& change : changes) {
-        Apply(change);
-      }
-      for (const RoutingChange& change : routing) {
-        ChangeRouting(change);
-      }
-      DropBrokenRuleSet();
-      UpdateRuleSets();
-      if (remove) {
-        RemoveProfile(*remove);
-      }
-      // The relay first: a subscription added with it chosen in the same breath is fetched through it.
-      if (relay) {
-        if (relay->url) {
-          settings_.relayUrl = std::move(*relay->url);
-          if (settings_.relayUrl.empty()) {
-            settings_.relayKey.clear();  // no address: no relay at all
-            sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);
-          }
-        }
-        if (relay->key) {
-          settings_.relayKey = std::move(*relay->key);
-          sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);  // a new one instead
-        }
-        if (relay->shared) {
-          settings_.sharedRelay = *relay->shared;
-        }
-        Save();
-      }
-      const auto noticed = noticeId_;
-      if (import) {
-        AddSubscription(*import, importDirect);
-      }
-      if (refresh) {
-        AskRefresh(*refresh, RefreshReason::Asked, refreshDirect);
-      }
-      TakeFetched();
-      RefreshDue();
-      StartFetches();
-      RegisterWarpDue();
-      if (choice) {
-        Choose(choice->first, choice->second);
-      }
-      if (apps) {
-        settings_.appsMode = apps->mode;
-        settings_.apps = std::move(apps->list);
-        for (auto& [name, path] : apps->paths) {
-          sovereign::tray::SetAppPath(settings_, name, std::move(path));
-        }
-        const std::vector<std::string> programs = Programs();
-        std::erase_if(settings_.appPaths, [&](const auto& entry) {
-          return std::find(programs.begin(), programs.end(), entry.first) == programs.end();
-        });
-        Save();  // the effective config changes: the model restarts the box
-      }
-      FindAppPaths();
-      if (protocol) {
-        // The way in use before, if the new pick is its own server's auto: it
-        // stays - taking the server is no reason to drop its connections.
-        std::string stay;
-        if (sovereign::tray::IsHostAuto(*protocol)) {
-          const auto [choices, current] = Choices();
-          const auto group = choices.groups.find(*protocol);
-          const std::string now = Wanted(choices, current);
-          if (group != choices.groups.end() && std::find(group->second.begin(), group->second.end(), now) != group->second.end()) {
-            stay = now;
-          }
-        }
-        settings_.protocol = *protocol;
-        Save();  // the running box switches to it (ApplySelection), no restart
-        // A pick of auto is a request for the best now: the last test's, not
-        // the server it held on to before the user went to a pick of their own.
-        autoPick_ = {.server = std::move(stay)};
-        PickAutoServer();
-      }
-      KeepSealed();
-      auto config = EffectiveConfig();
-      // Nothing left to run - every configuration off, every server off: the
-      // box stops rather than go on with a config that isn't wanted any more.
-      // (Not one sealed while the service is away: it's there, it waits. Nor
-      // the first subscription still on its way.)
-      if (!config && model_.WantOn() && !configsLocked_ && !FirstOnItsWay()) {
-        settings_.wantOn = false;
-        Save();
-        Act(model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
-        if (noticeId_ == noticed) {  // else why was just said: the subscription it waited for didn't come
-          Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
-                 UiPage::Subscription);
-        }
-      }
-      std::string expected = ExpectedConfigHash(config);
-      model_.SetExpectedConfig(expected);
-      const auto stats = PollStats();
-      if (configsLocked_ && stats) {
-        // The service answers again: the sealed configs open now - what it
-        // should run is them, not nothing. (WARP's keys too, not 5 s later.)
-        if (sovereign::tray::UnlockSettings(settings_)) {
-          Save();
-        }
-        config = EffectiveConfig();
-        expected = ExpectedConfigHash(config);
-        model_.SetExpectedConfig(expected);
-      }
-      const Action action = model_.OnPoll(stats, TrayModel::Clock::now());
-      // The kill switch stands before the box does, not after the steps that
-      // follow its start: the tunnel comes up behind it. (The service puts
-      // the tunnel's own addresses in at box_start, ControlHandler.)
-      bool killSwitchDone = false;
-      if (action == Action::Start && stats) {
-        UpdateKillSwitch(stats);
-        killSwitchDone = killSwitchError_.empty();
-      }
-      Act(action, config, AtBoot());
-      SyncBoot();
-      ScheduleProtectionCheck(stats);
-      // The box runs this very config: its subscription hosts go through the proxy.
-      if (stats && stats->running && !expected.empty() && stats->configSha256 == expected) {
-        runningHosts_ = combinedHosts_;
-      } else if (!stats || !stats->running) {
-        runningHosts_.clear();
-        StopFetches(/*all=*/false);
-      }
-      if (stats && stats->running) {
-        recentSites_ = stats->recent;
-      } else {
-        recentSites_.clear();
-      }
-      UpdateDelays(stats, urlTest);
-      ApplySelection(stats);
-      ApplyServiceSelections(stats);
-      WatchWarp(stats);
-      WatchSmart(stats);
-      WatchBlockCounts(stats);
-      UpdateExitIp(stats);
-      UpdateServerExits(stats);
-      UpdateServerSites(stats);
-      UpdateServerSpeeds(stats, speed);
-      UpdateTraces(stats, traces);
-      UpdateDnsTimes(stats, dnsAsked);
-      if (toggleExitIp) {
-        settings_.hideExitIp = !settings_.hideExitIp;
-        Save();
-      }
-      if (toggleDelayDetails) {
-        settings_.delaysDetailed = !settings_.delaysDetailed;
-        Save();
-      }
-      if (toggleRouteDetails) {
-        settings_.routeDetailed = !settings_.routeDetailed;
-        Save();
-      }
-      if (!pageSizes.empty()) {
-        for (const auto& [page, size] : pageSizes) {
-          SetPageSize(settings_, page, size);
-        }
-        Save();
-      }
-      if (connectAtStartup && *connectAtStartup != settings_.connectAtStartup) {
-        settings_.connectAtStartup = *connectAtStartup;
-        Save();
-      }
-      if (updateQuiet && *updateQuiet != settings_.updateQuietMinutes) {
-        settings_.updateQuietMinutes = *updateQuiet;
-        Save();
-      }
-      if (updates && *updates != settings_.updates) {
-        settings_.updates = *updates;
-        Save();
-      }
-      if (toggleKillSwitch) {
-        settings_.killSwitch = !settings_.killSwitch;
-        settings_.killSwitchChosen = true;
-        killSwitchError_.clear();
-        lastKillSwitchTry_.reset();
-        Save();
-      }
-      // Stopped while wanted on: the next poll starts it again, with the config as it is now.
-      if (reconnect && model_.WantOn()) {
-        Act(Action::Stop, std::nullopt, false);
-      } else if (recheck) {
-        // No restart to start the check after (ScheduleProtectionCheck): the
-        // kill switch just switched - looked at again once it has taken hold.
-        protectionCheckAt_ = TrayModel::Clock::now() + std::chrono::seconds(3);
-      }
-      if (protectionAlert) {
-        Notify(L"Sovereign: защита под вопросом",
-               L"Проверка защиты: " + *protectionAlert + L". Что сделать — на главном экране.", true,
-               UiPage::Overview);
-      }
-      if (toggleLanClosed || lanAlways || !lan.empty()) {
-        if (toggleLanClosed) {
-          settings_.lanClosed = !settings_.lanClosed;
-        }
-        if (lanAlways) {
-          settings_.lanClosedAlways = *lanAlways;
-        }
-        for (sovereign::tray::LanChange& change : lan) {
-          sovereign::tray::ApplyLanChange(settings_.lanAllowed, std::move(change));
-        }
-        killSwitchError_.clear();
-        lanGuardError_.clear();
-        lastKillSwitchTry_.reset();
-        Save();
-      }
-      ScanLan();
-      RemindPaid();
-      if (!killSwitchDone) {  // else it was just done, before the start
-        UpdateKillSwitch(stats);
-      }
-      if (logLevel && *logLevel != settings_.logLevel) {
-        settings_.logLevel = *logLevel;
-        Save();  // the effective config changes: the model restarts the box
-      }
-      CollectLogs();
-      UpdateLocalNetwork();
-      UpdateLockout();
-      Publish();
-
-      std::unique_lock lock(shared.mutex);
-      shared.wake.wait_for(lock, stop, std::chrono::seconds(1), [&] { return shared.HasRequests(); });
-    }
   }
 
- private:
+  // What was asked for since the last one, and a look at what runs.
+  void Round() {
+    auto& shared = State();
+    std::optional<bool> want;
+    std::vector<FetchAsk> imports;
+    std::vector<sovereign::tray::AppsChange> apps;
+    std::optional<std::string> protocol;
+    std::vector<std::pair<std::string, ConfigChoice>> choices;
+    std::vector<LocalImport> locals;
+    std::vector<ProfileChange> changes;
+    std::vector<RoutingChange> routing;
+    std::vector<std::string> removes;
+    std::vector<FetchAsk> refreshes;
+    std::vector<RelayChange> relay;
+    bool urlTest = false;
+    std::optional<std::string> speed;
+    std::vector<TraceAsk> traces;
+    bool dnsAsked = false;
+    std::optional<bool> hideExitIp;
+    std::optional<bool> delaysDetailed;
+    std::optional<bool> routeDetailed;
+    std::vector<std::pair<UiPage, sovereign::tray::UiPageSize>> pageSizes;
+    std::optional<bool> connectAtStartup;
+    std::optional<sovereign::tray::UpdateMode> updates;
+    std::optional<int> updateQuiet;
+    std::optional<std::string> logLevel;
+    std::optional<bool> killSwitch;
+    bool reconnect = false;
+    bool recheck = false;
+    std::optional<std::wstring> protectionAlert;
+    std::optional<bool> lanClosed;
+    std::optional<bool> lanAlways;
+    std::vector<sovereign::tray::LanChange> lan;
+    std::optional<SettingsExport> saveAll;
+    std::optional<SettingsRestore> restoreAll;
+    {
+      const std::scoped_lock lock(shared.mutex);
+      want = std::exchange(shared.pendingWant, std::nullopt);
+      shared.errandDone = false;  // the round takes what they brought
+      apps = std::exchange(shared.pendingApps, {});
+      protocol = std::exchange(shared.pendingProtocol, std::nullopt);
+      choices = std::exchange(shared.pendingChoices, {});
+      imports = std::exchange(shared.pendingImports, {});
+      locals = std::exchange(shared.pendingLocals, {});
+      changes = std::exchange(shared.pendingChanges, {});
+      routing = std::exchange(shared.pendingRouting, {});
+      removes = std::exchange(shared.pendingRemoves, {});
+      refreshes = std::exchange(shared.pendingRefreshes, {});
+      relay = std::exchange(shared.pendingRelay, {});
+      urlTest = std::exchange(shared.pendingUrlTest, false);
+      speed = std::exchange(shared.pendingSpeed, std::nullopt);
+      traces = std::exchange(shared.pendingTraces, {});
+      dnsAsked = std::exchange(shared.pendingDns, false);
+      hideExitIp = std::exchange(shared.pendingHideExitIp, std::nullopt);
+      delaysDetailed = std::exchange(shared.pendingDelaysDetailed, std::nullopt);
+      routeDetailed = std::exchange(shared.pendingRouteDetailed, std::nullopt);
+      pageSizes = std::exchange(shared.pendingPageSizes, {});
+      connectAtStartup = std::exchange(shared.pendingConnectAtStartup, std::nullopt);
+      updates = std::exchange(shared.pendingUpdates, std::nullopt);
+      updateQuiet = std::exchange(shared.pendingUpdateQuiet, std::nullopt);
+      logLevel = std::exchange(shared.pendingLogLevel, std::nullopt);
+      killSwitch = std::exchange(shared.pendingKillSwitch, std::nullopt);
+      reconnect = std::exchange(shared.pendingReconnect, false);
+      recheck = std::exchange(shared.pendingRecheck, false);
+      protectionAlert = std::exchange(shared.pendingProtectionAlert, std::nullopt);
+      lanClosed = std::exchange(shared.pendingLanClosed, std::nullopt);
+      lanAlways = std::exchange(shared.pendingLanAlways, std::nullopt);
+      lan = std::exchange(shared.pendingLan, {});
+      saveAll = std::exchange(shared.pendingExport, std::nullopt);
+      restoreAll = std::exchange(shared.pendingRestore, std::nullopt);
+    }
+    if (want) {
+      settings_.wantOn = *want;
+      const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
+      PublishToggle();  // the window turns now; the service's stop or start may take a moment
+      Save();
+      // All of the click, not its half: what followed at the round's end waited there as long as
+      // the rest of it took. The computer restarted five seconds after the user turned the VPN off
+      // - the service hadn't been told yet and turned it on at boot (25.12.2026).
+      if (!*want) {
+        SyncBoot();
+      }
+      if (action == Action::Start) {
+        UpdateKillSwitch(PollStats());  // before the box, as below
+      }
+      Act(action, action == Action::Start ? EffectiveConfig() : std::nullopt, AtBoot());
+      if (action == Action::Stop) {
+        UpdateKillSwitch(PollStats());  // off: the internet is back with the stop
+      }
+    }
+    if (restoreAll) {
+      RestoreSettings(std::move(*restoreAll));
+    }
+    if (saveAll) {
+      ExportSettings(*saveAll);
+    }
+    for (const LocalImport& local : locals) {
+      AddLocal(local.text, local.name);
+    }
+    for (const ProfileChange& change : changes) {
+      Apply(change);
+    }
+    for (const RoutingChange& change : routing) {
+      ChangeRouting(change);
+    }
+    DropBrokenRuleSet();
+    UpdateRuleSets();
+    for (const std::string& id : removes) {
+      RemoveProfile(id);
+    }
+    // The relay first: a subscription added with it chosen in the same breath is fetched through it.
+    for (RelayChange& change : relay) {
+      if (change.url) {
+        settings_.relayUrl = std::move(*change.url);
+        if (settings_.relayUrl.empty()) {
+          settings_.relayKey.clear();  // no address: no relay at all
+          sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);
+        }
+      }
+      if (change.key) {
+        settings_.relayKey = std::move(*change.key);
+        sovereign::tray::DropLocked(settings_, sovereign::tray::kLockedRelayKey);  // a new one instead
+      }
+      settings_.sharedRelay = change.shared.value_or(settings_.sharedRelay);
+    }
+    if (!relay.empty()) {
+      Save();
+    }
+    const auto noticed = notices_.size();
+    for (const FetchAsk& added : imports) {
+      AddSubscription(added.what, added.direct);
+    }
+    for (const FetchAsk& due : refreshes) {
+      AskRefresh(due.what, RefreshReason::Asked, due.direct);
+    }
+    TakeFetched();
+    RefreshDue();
+    StartFetches();
+    RegisterWarpDue();
+    for (const auto& [id, choice] : choices) {
+      Choose(id, choice);
+    }
+    if (!apps.empty()) {
+      for (const sovereign::tray::AppsChange& change : apps) {
+        sovereign::tray::ApplyAppsChange(settings_, change);
+      }
+      const std::vector<std::string> programs = Programs();
+      std::erase_if(settings_.appPaths, [&](const auto& entry) {
+        return std::find(programs.begin(), programs.end(), entry.first) == programs.end();
+      });
+      Save();  // the effective config changes: the model restarts the box
+    }
+    FindAppPaths();
+    if (protocol) {
+      // The way in use before, if the new pick is its own server's auto: it
+      // stays - taking the server is no reason to drop its connections.
+      std::string stay;
+      if (sovereign::tray::IsHostAuto(*protocol)) {
+        const auto [ways, current] = Choices();
+        const auto group = ways.groups.find(*protocol);
+        const std::string now = Wanted(ways, current);
+        if (group != ways.groups.end() && std::find(group->second.begin(), group->second.end(), now) != group->second.end()) {
+          stay = now;
+        }
+      }
+      settings_.protocol = *protocol;
+      Save();  // the running box switches to it (ApplySelection), no restart
+      // A pick of auto is a request for the best now: the last test's, not
+      // the server it held on to before the user went to a pick of their own.
+      autoPick_ = {.server = std::move(stay)};
+      PickAutoServer();
+    }
+    KeepSealed();
+    auto config = EffectiveConfig();
+    // Nothing left to run - every configuration off, every server off: the
+    // box stops rather than go on with a config that isn't wanted any more.
+    // (Not one sealed while the service is away: it's there, it waits. Nor
+    // the first subscription still on its way.)
+    if (!config && model_.WantOn() && !configsLocked_ && !FirstOnItsWay()) {
+      settings_.wantOn = false;
+      Save();
+      Act(model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
+      if (notices_.size() == noticed) {  // else why was just said: the subscription it waited for didn't come
+        Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
+               UiPage::Subscription);
+      }
+    }
+    std::string expected = ExpectedConfigHash(config);
+    model_.SetExpectedConfig(expected);
+    const auto stats = PollStats();
+    if (configsLocked_ && stats) {
+      // The service answers again: the sealed configs open now - what it
+      // should run is them, not nothing. (WARP's keys too, not 5 s later.)
+      if (sovereign::tray::UnlockSettings(settings_)) {
+        Save();
+      }
+      config = EffectiveConfig();
+      expected = ExpectedConfigHash(config);
+      model_.SetExpectedConfig(expected);
+    }
+    const Action action = model_.OnPoll(stats, TrayModel::Clock::now());
+    // The kill switch stands before the box does, not after the steps that
+    // follow its start: the tunnel comes up behind it. (The service puts
+    // the tunnel's own addresses in at box_start, ControlHandler.)
+    bool killSwitchDone = false;
+    if (action == Action::Start && stats) {
+      UpdateKillSwitch(stats);
+      killSwitchDone = killSwitchError_.empty();
+    }
+    Act(action, config, AtBoot());
+    SyncBoot();
+    ScheduleProtectionCheck(stats);
+    // The box runs this very config: its subscription hosts go through the proxy.
+    if (stats && stats->running && !expected.empty() && stats->configSha256 == expected) {
+      runningHosts_ = combinedHosts_;
+    } else if (!stats || !stats->running) {
+      runningHosts_.clear();
+      StopFetches(/*all=*/false);
+    }
+    if (stats && stats->running) {
+      recentSites_ = stats->recent;
+    } else {
+      recentSites_.clear();
+    }
+    UpdateDelays(stats, urlTest);
+    ApplySelection(stats);
+    ApplyServiceSelections(stats);
+    WatchWarp(stats);
+    WatchSmart(stats);
+    WatchBlockCounts(stats);
+    UpdateExitIp(stats);
+    UpdateServerExits(stats);
+    UpdateServerSites(stats);
+    UpdateServerSpeeds(stats, speed);
+    UpdateTraces(stats, traces);
+    UpdateDnsTimes(stats, dnsAsked);
+    if (hideExitIp || delaysDetailed || routeDetailed) {
+      settings_.hideExitIp = hideExitIp.value_or(settings_.hideExitIp);
+      settings_.delaysDetailed = delaysDetailed.value_or(settings_.delaysDetailed);
+      settings_.routeDetailed = routeDetailed.value_or(settings_.routeDetailed);
+      Save();
+    }
+    if (!pageSizes.empty()) {
+      for (const auto& [page, size] : pageSizes) {
+        SetPageSize(settings_, page, size);
+      }
+      Save();
+    }
+    if (connectAtStartup && *connectAtStartup != settings_.connectAtStartup) {
+      settings_.connectAtStartup = *connectAtStartup;
+      Save();
+    }
+    if (updateQuiet && *updateQuiet != settings_.updateQuietMinutes) {
+      settings_.updateQuietMinutes = *updateQuiet;
+      Save();
+    }
+    if (updates && *updates != settings_.updates) {
+      settings_.updates = *updates;
+      Save();
+    }
+    if (killSwitch) {
+      settings_.killSwitch = *killSwitch;
+      settings_.killSwitchChosen = true;
+      killSwitchError_.clear();
+      lastKillSwitchTry_.reset();
+      Save();
+    }
+    // Stopped while wanted on: the next poll starts it again, with the config as it is now.
+    if (reconnect && model_.WantOn()) {
+      Act(Action::Stop, std::nullopt, false);
+    } else if (recheck) {
+      // No restart to start the check after (ScheduleProtectionCheck): the
+      // kill switch just switched - looked at again once it has taken hold.
+      protectionCheckAt_ = TrayModel::Clock::now() + std::chrono::seconds(3);
+    }
+    if (protectionAlert) {
+      Notify(L"Sovereign: защита под вопросом",
+             L"Проверка защиты: " + *protectionAlert + L". Что сделать — на главном экране.", true,
+             UiPage::Overview);
+    }
+    if (lanClosed || lanAlways || !lan.empty()) {
+      settings_.lanClosed = lanClosed.value_or(settings_.lanClosed);
+      settings_.lanClosedAlways = lanAlways.value_or(settings_.lanClosedAlways);
+      for (sovereign::tray::LanChange& change : lan) {
+        sovereign::tray::ApplyLanChange(settings_.lanAllowed, std::move(change));
+      }
+      killSwitchError_.clear();
+      lanGuardError_.clear();
+      lastKillSwitchTry_.reset();
+      Save();
+    }
+    ScanLan();
+    RemindPaid();
+    if (!killSwitchDone) {  // else it was just done, before the start
+      UpdateKillSwitch(stats);
+    }
+    if (logLevel && *logLevel != settings_.logLevel) {
+      settings_.logLevel = *logLevel;
+      Save();  // the effective config changes: the model restarts the box
+    }
+    CollectLogs();
+    UpdateLocalNetwork();
+    UpdateLockout();
+    Publish();
+  }
+
   // Why a subscription is fetched: what the user hears about it.
   enum class RefreshReason : std::uint8_t {
     Due,    // its interval passed: a balloon if it failed and it's on
@@ -1438,7 +1552,7 @@ class Worker {
       runningHosts_.clear();
     }
     StopFetches(action == Action::Stop);
-    if (action == Action::Start && !config && FirstOnItsWay()) {
+    if (action == Action::Start && !config && (configsHeld_ || FirstOnItsWay())) {
       model_.OnStartWaits();  // turns on by itself once it's here
       return;
     }
@@ -1464,6 +1578,7 @@ class Worker {
     bool waiting = false;  // a newer subscription waits for the user's choice
     std::vector<sovereign::tray::ServerInfo> servers;  // in config.json
     std::vector<sovereign::tray::ServerLine> serverLines;  // theirs, one each
+    std::optional<TrayModel::Clock::time_point> unreadSince;  // its config.json is there and can't be read (Combined)
     std::string configError;  // why the Config page's last text didn't get written; cleared by one that did
     int configSaves = 0;      // the Config page's texts taken (written or not): the window's editor waits for it
   };
@@ -1479,6 +1594,12 @@ class Worker {
     }
   }
 
+  // How long a config.json that can't be read (settings.h FileBusy) holds the
+  // rest up: an antivirus or a backup lets go in seconds. After that the
+  // others go on without it. Longer while there's something that runs.
+  static constexpr std::chrono::seconds kUnreadHold{60};
+  static constexpr std::chrono::seconds kUnreadHoldAtStart{10};
+
   // The configurations that are on, together (combine.h): what the box runs
   // before the tray's own additions. combineError_ says why there's none.
   std::optional<std::string> Combined() {
@@ -1486,7 +1607,9 @@ class Worker {
     std::vector<sovereign::tray::ProfileConfig> parts;
     std::vector<std::string> notes;
     std::vector<std::string> rulesFrom;
+    bool unread = false;
     configsLocked_ = false;
+    configsHeld_ = false;
     if (settings_.routing.warp && sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
       // WARP's keys are sealed too: without them its sites would go another
       // way - what ran stays until the service answers, as for a config.
@@ -1498,10 +1621,11 @@ class Worker {
       if (!profile.enabled) {
         continue;
       }
-      const auto dir = DirOf(profile.id);
       std::optional<std::string> config;
+      ProfileRuntime& state = runtime_[profile.id];
       try {
-        config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
+        config = sovereign::tray::LoadConfig(sovereign::tray::ProfileDir(profile.id));
+        state.unreadSince.reset();
       } catch (const sovereign::tray::SealedLocked&) {
         // Sealed, and the service isn't there to open it: what ran stays
         // (nothing at a start before the service) until it answers - not a
@@ -1509,6 +1633,23 @@ class Worker {
         configsLocked_ = true;
         combineError_ = std::string(kSealedWait);
         return combined_;
+      } catch (const std::exception& e) {
+        // There, and Windows doesn't let it be read, nor its folder: likewise,
+        // but not for good - a broken file must not keep the others off.
+        const auto now = TrayModel::Clock::now();
+        if (!state.unreadSince) {
+          state.unreadSince = now;
+          LOG_HR_MSG(E_FAIL, "a configuration can't be read: %hs", e.what());
+        }
+        if (now - *state.unreadSince < (combined_ ? kUnreadHold : kUnreadHoldAtStart)) {
+          configsLocked_ = true;
+          configsHeld_ = true;
+          combineError_ = std::string(kBusyWait);
+          return combined_;
+        }
+        unread = true;
+        notes.push_back(profile.name + ": файл конфига не читается");
+        continue;
       }
       if (!config) {
         if (!fetches_.contains(profile.id)) {  // on its way: its row says so
@@ -1532,6 +1673,12 @@ class Worker {
         }
       }
       parts.push_back({.name = profile.name, .config = *config, .disabled = std::move(off), .id = profile.id, .via = profile.via});
+    }
+    if (unread && parts.empty()) {
+      // Nothing else to run: not "nothing to run", which turns the VPN off.
+      configsLocked_ = true;
+      combineError_ = std::string(kBusyWait);
+      return combined_;
     }
     // The frame is always the client's own: from the configurations only their
     // servers - their routing and DNS never (one client's routing for everyone,
@@ -1830,15 +1977,15 @@ class Worker {
         break;
       }
       case RoutingChange::What::RemoveService:
-        if (change.index >= 0 && static_cast<std::size_t>(change.index) < r.services.size()) {
-          r.services.erase(r.services.begin() + change.index);
-        }
+        std::erase_if(r.services, [&](const ServiceRoute& s) { return s.id == change.service; });
         break;
       case RoutingChange::What::SetServiceWay: {
-        if (change.index < 0 || static_cast<std::size_t>(change.index) >= r.services.size()) {
+        const auto it = std::find_if(r.services.begin(), r.services.end(),
+                                     [&](const ServiceRoute& known) { return known.id == change.service; });
+        if (it == r.services.end()) {
           break;
         }
-        sovereign::tray::ServiceRoute& s = r.services[static_cast<std::size_t>(change.index)];
+        ServiceRoute& s = *it;
         if (sovereign::tray::IsCountryCode(change.text)) {
           s.way = ServiceRoute::Way::Country;
           s.country = change.text;
@@ -1963,35 +2110,34 @@ class Worker {
         break;
       }
       case RoutingChange::What::SetRuleAction:
-        if (change.index >= 0 && static_cast<std::size_t>(change.index) < r.rules.size()) {
+        if (const auto at = sovereign::tray::FindRule(r.rules, change.rule)) {
           const auto action = static_cast<RouteRule::Action>(std::clamp(change.value, 0, 3));
           if (action != RouteRule::Action::Warp || warpOn()) {
-            r.rules[static_cast<std::size_t>(change.index)].action = action;
+            r.rules[*at].action = action;
           }
         }
         break;
       case RoutingChange::What::RemoveRule:
-        if (change.index >= 0 && static_cast<std::size_t>(change.index) < r.rules.size()) {
-          r.rules.erase(r.rules.begin() + change.index);
+        if (const auto at = sovereign::tray::FindRule(r.rules, change.rule)) {
+          r.rules.erase(r.rules.begin() + static_cast<std::ptrdiff_t>(*at));
         }
         break;
       case RoutingChange::What::EditRule:
-        if (change.index >= 0) {
+        if (const auto at = sovereign::tray::FindRule(r.rules, change.rule)) {
           // False: nothing understood - the rule stays as it was.
-          static_cast<void>(sovereign::tray::EditRule(r.rules, static_cast<std::size_t>(change.index), change.text));
+          static_cast<void>(sovereign::tray::EditRule(r.rules, *at, change.text));
           lastPathLookup_.reset();  // a program typed: AddRule
         }
         break;
       case RoutingChange::What::AddToRule:
-        if (change.index >= 0 &&
-            sovereign::tray::AddProgramToRule(r.rules, static_cast<std::size_t>(change.index), change.text) &&
-            !change.path.empty()) {
+        if (const auto at = sovereign::tray::FindRule(r.rules, change.rule);
+            at && sovereign::tray::AddProgramToRule(r.rules, *at, change.text) && !change.path.empty()) {
           sovereign::tray::SetAppPath(settings_, change.text, change.path);  // its icon
         }
         break;
       case RoutingChange::What::NameRule:
-        if (change.index >= 0 && static_cast<std::size_t>(change.index) < r.rules.size()) {
-          r.rules[static_cast<std::size_t>(change.index)].name = sovereign::tray::CleanRuleName(change.text);
+        if (const auto at = sovereign::tray::FindRule(r.rules, change.rule)) {
+          r.rules[*at].name = sovereign::tray::CleanRuleName(change.text);
         }
         break;
       case RoutingChange::What::ImportFrom:
@@ -2001,8 +2147,8 @@ class Worker {
           std::optional<std::string> config;
           try {
             config = sovereign::tray::LoadConfig(*dir);
-          } catch (const sovereign::tray::SealedLocked&) {
-            Notify(L"Sovereign: правила не взяты", Widen(std::string(kSealedWait)), true, sovereign::tray::kRoutesPlace);
+          } catch (const sovereign::tray::NotReadable& e) {
+            Notify(L"Sovereign: правила не взяты", Widen(WaitWords(e)), true, sovereign::tray::kRoutesPlace);
           }
           if (config) {
             const std::size_t before = r.rules.size();
@@ -2425,15 +2571,33 @@ class Worker {
     }
   }
 
+  // Said at the round's end (HandOverNotices), each of them: the last alone was, and an error went
+  // unseen behind what came after it.
   // `profile`: the configuration it's about - with the window open, its page opened instead of the balloon.
   void Notify(std::wstring title, std::wstring text, bool isError, std::optional<UiPlace> page = std::nullopt,
               std::string profile = {}) {
-    ++noticeId_;
-    noticeTitle_ = std::move(title);
-    noticeText_ = std::move(text);
-    noticeIsError_ = isError;
-    noticePage_ = page;
-    noticeProfile_ = std::move(profile);
+    notices_.push_back({.title = std::move(title),
+                        .text = std::move(text),
+                        .isError = isError,
+                        .page = page,
+                        .profile = std::move(profile)});
+  }
+
+  // After the view: it has the page a notice opens.
+  void HandOverNotices() {
+    if (notices_.empty()) {
+      return;
+    }
+    auto& shared = State();
+    HWND window = nullptr;
+    {
+      const std::scoped_lock lock(shared.mutex);
+      shared.notices.insert(shared.notices.end(), std::make_move_iterator(notices_.begin()),
+                            std::make_move_iterator(notices_.end()));
+      window = shared.window;
+    }
+    notices_.clear();
+    PostMessageW(window, kViewChangedMessage, 0, 0);
   }
 
   // A tray from before subscription.json: its config.json is the
@@ -2663,9 +2827,9 @@ class Worker {
           break;
         }
       }
-    } catch (const sovereign::tray::SealedLocked&) {
-      state.lastFailure = TrayModel::Clock::now();  // tried again once the service answers
-      state.error = std::string(kSealedWait);
+    } catch (const sovereign::tray::NotReadable& e) {
+      state.lastFailure = TrayModel::Clock::now();  // tried again once it opens
+      state.error = WaitWords(e);
       return false;
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("saving the subscription failed");
@@ -2760,8 +2924,8 @@ class Worker {
       std::optional<std::string> config;
       try {
         config = dir ? sovereign::tray::LoadConfig(*dir) : std::nullopt;
-      } catch (const sovereign::tray::SealedLocked&) {
-        Notify(L"Sovereign: конфиг не загружен", Widen(std::string(kSealedWait)), true, UiPage::Subscription);
+      } catch (const sovereign::tray::NotReadable& e) {
+        Notify(L"Sovereign: конфиг не загружен", Widen(WaitWords(e)), true, UiPage::Subscription);
         return;
       }
       if (config && sovereign::tray::SameConfig(*config, text)) {
@@ -2901,8 +3065,8 @@ class Worker {
         }
         try {
           ReplaceConfig(*dir, sovereign::tray::LoadConfig(*dir), *made.config);
-        } catch (const sovereign::tray::SealedLocked&) {
-          fail("VPN на сервере встал, но " + std::string(kSealedWait));
+        } catch (const sovereign::tray::NotReadable& e) {
+          fail("VPN на сервере встал, но " + WaitWords(e));
           return;
         } catch (...) {
           LOG_CAUGHT_EXCEPTION_MSG("saving the own server's config failed");
@@ -2930,8 +3094,8 @@ class Worker {
         try {
           ReplaceConfig(*dir, sovereign::tray::LoadConfig(*dir), change.text);
           state.configError.clear();
-        } catch (const sovereign::tray::SealedLocked&) {
-          state.configError = std::string(kSealedWait);
+        } catch (const sovereign::tray::NotReadable& e) {
+          state.configError = WaitWords(e);
           return;
         } catch (...) {
           LOG_CAUGHT_EXCEPTION_MSG("saving the typed config failed");
@@ -2978,7 +3142,7 @@ class Worker {
   }
 
   // Every configuration's config.json and subscription.json, opened. Throws
-  // SealedLocked while the service isn't answering.
+  // NotReadable if one can't be read just now.
   std::vector<sovereign::tray::ProfileFiles> AllFiles() const {
     std::vector<sovereign::tray::ProfileFiles> files;
     files.reserve(settings_.profiles.size());
@@ -3016,8 +3180,8 @@ class Worker {
         Notify(kFailed, L"Не удалось записать " + to.path + L".", true, UiPage::Settings);
         return;
       }
-    } catch (const sovereign::tray::SealedLocked&) {
-      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+    } catch (const sovereign::tray::NotReadable& e) {
+      Notify(kFailed, Widen(WaitWords(e)), true, UiPage::Settings);
       return;
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("saving the settings to a file failed");
@@ -3061,6 +3225,9 @@ class Worker {
       Notify(kFailed, L"Идёт установка на сервер. Дождись её и повтори.", true, UiPage::Settings);
       return;
     }
+    // For the settings that go. Before the plan is made of what's here: one that ends now has its say
+    // in them. If nothing comes of the restore, they set out again.
+    StopFetches(/*all=*/true);
     const bool replace = asked.mode == sovereign::tray::RestoreMode::Replace;
     const bool autostart = asked.file.autostart;
     sovereign::tray::RestorePlan plan;
@@ -3071,8 +3238,8 @@ class Worker {
       }
       plan = sovereign::tray::PlanRestore(settings_, here, std::move(asked.file), asked.mode, asked.secondPc,
                                           std::time(nullptr));
-    } catch (const sovereign::tray::SealedLocked&) {
-      Notify(kFailed, Widen(std::string(kSealedWait)), true, UiPage::Settings);
+    } catch (const sovereign::tray::NotReadable& e) {
+      Notify(kFailed, Widen(WaitWords(e)), true, UiPage::Settings);
       return;
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("reading what is here failed");
@@ -3100,7 +3267,6 @@ class Worker {
              UiPage::Settings);
       return;
     }
-    StopFetches(/*all=*/true);  // for the settings that go
     fetches_.clear();
     settings_ = std::move(plan.settings);
     for (const std::string& id : plan.removed) {
@@ -3228,8 +3394,8 @@ class Worker {
           break;
         }
       }
-    } catch (const sovereign::tray::SealedLocked&) {
-      state.choiceError = std::string(kSealedWait);
+    } catch (const sovereign::tray::NotReadable& e) {
+      state.choiceError = WaitWords(e);
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("applying the config choice failed");
       state.choiceError = "не удалось записать конфиг в %LOCALAPPDATA%\\Sovereign";
@@ -3252,8 +3418,8 @@ class Worker {
           config = sovereign::tray::LoadConfig(*dir);
         }
         state.waiting = dir && sovereign::tray::LoadPending(*dir).has_value();
-      } catch (const sovereign::tray::SealedLocked&) {
-        continue;  // as it was until the service answers - every poll, so not logged
+      } catch (const sovereign::tray::NotReadable&) {
+        continue;  // as it was until it opens - every poll, so not logged
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("reading the config failed");
         continue;
@@ -4680,7 +4846,8 @@ class Worker {
       v.hasConfig = combined_.has_value();
       v.combineError = combineError_;
       v.combineNotes = combineNotes_;
-      v.routing = settings_.routing;
+      sovereign::tray::GiveRuleIds(settings_.routing.rules, lastRuleId_);
+      ShowSettings(v, settings_);
       v.dnsInstead = DnsInstead();
       v.dnsKnown = dnsKnown_;
       v.dnsFresh = dnsFresh_;
@@ -4757,12 +4924,6 @@ class Worker {
         }
         v.profiles.push_back(std::move(shown));
       }
-      v.noticeId = noticeId_;
-      v.noticeTitle = noticeTitle_;
-      v.noticeText = noticeText_;
-      v.noticeIsError = noticeIsError_;
-      v.noticePage = noticePage_;
-      v.noticeProfile = noticeProfile_;
       v.appsMode = settings_.appsMode;
       v.apps = settings_.apps;
       v.programPaths = settings_.appPaths;
@@ -4844,9 +5005,6 @@ class Worker {
           v.directDelay->stale = true;
         }
       }
-      v.hideExitIp = settings_.hideExitIp;
-      v.delaysDetailed = settings_.delaysDetailed;
-      v.routeDetailed = settings_.routeDetailed;
       v.pageSizes = PageSizes(settings_);
       v.connectAtStartup = settings_.connectAtStartup;
       v.lockedOut = LockedOut();
@@ -4854,18 +5012,15 @@ class Worker {
       v.localNetwork = localNetwork_.forUser;
       v.localNetworkSupport = localNetwork_.forSupport;
       v.logLevel = settings_.logLevel;
-      v.killSwitch = settings_.killSwitch;
-      v.lanClosed = settings_.lanClosed;
-      v.lanClosedAlways = settings_.lanClosedAlways;
       v.lanGuard = lanGuardHeld_;
       v.lanGuardError = lanGuardError_;
       v.lanAllowed = settings_.lanAllowed;
       v.lanDevices = lanDevices_;
       v.relayUrl = settings_.relayUrl;
       v.relayKeySet = !settings_.relayKey.empty() || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedRelayKey);
-      v.sharedRelay = settings_.sharedRelay;
       v.killSwitchActive = killSwitchActive_;
       v.killSwitchError = killSwitchError_;
+      ShowAsked(shared);
       window = shared.window;
     }
     PostMessageW(window, kViewChangedMessage, 0, 0);
@@ -4898,7 +5053,7 @@ class Worker {
     v.wantOn = model_.WantOn();
     v.error = model_.LastError();
     // A click made meanwhile stays shown: this round began before it.
-    if (const auto& asked = State().pendingWant; asked && *asked != v.wantOn) {
+    if (const auto& asked = State().pendingWant; asked && *asked != (*asked ? v.wantOn : ShownOn(v))) {
       ShowAsked(v, *asked);
     }
   }
@@ -4913,12 +5068,9 @@ class Worker {
   std::optional<bool> exposureLanClosed_;  // the local network closed (LanClosedNow) when the exposure was looked at
   std::string cacheFile_;  // UTF-8; empty: no cache file
   std::map<std::string, ProfileRuntime> runtime_;  // by profile id
-  unsigned noticeId_ = 0;
-  std::wstring noticeTitle_;
-  std::wstring noticeText_;
-  bool noticeIsError_ = false;
-  std::optional<UiPlace> noticePage_;
-  std::string noticeProfile_;
+  std::vector<Notice> notices_;  // this round's so far
+  bool failing_ = false;         // the last round broke off (Guarded)
+  unsigned lastRuleId_ = 0;  // RouteRule::id given last (GiveRuleIds)
   std::optional<TrayModel::Clock::time_point> lastPathLookup_;
   std::optional<std::string> combined_;  // the configurations that are on, together, with the routing
   std::map<std::string, sovereign::tray::ServerTitle> serverTitles_;  // ServerTitles of combined_
@@ -4936,7 +5088,8 @@ class Worker {
   std::map<std::string, SubscriptionFetch> fetches_;  // by profile id: asked for or on their way (AskRefresh)
   sovereign::tray::Errand<WarpRegistration> warpRegister_{WakeForErrand};  // RegisterWarpDue
   std::string combineError_;             // why there's none
-  bool configsLocked_ = false;  // a sealed config waits for the service (Combined)
+  bool configsLocked_ = false;  // a config that can't be read just now is waited for (Combined): combineError_ says why
+  bool configsHeld_ = false;    // ...and it's its file that is held, for less than kUnreadHold
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
   TrayModel::Clock::time_point nextSealTry_{};  // and seals what's in the clear then
   std::vector<std::string> combineNotes_;
@@ -5102,48 +5255,32 @@ class TrayIcon {
     }
     data_.hIcon = icon.get();
     wcsncpy_s(data_.szTip, (L"Sovereign — " + StatusLine(view)).c_str(), _TRUNCATE);
-    data_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    if (view.noticeId != shownNotice_) {
-      shownNotice_ = view.noticeId;
-      data_.uFlags |= NIF_INFO;
-      data_.dwInfoFlags = view.noticeIsError ? NIIF_ERROR : NIIF_INFO;
-      wcsncpy_s(data_.szInfoTitle, view.noticeTitle.c_str(), _TRUNCATE);
-      wcsncpy_s(data_.szInfo, view.noticeText.c_str(), _TRUNCATE);
-    }
     Shell_NotifyIconW(NIM_MODIFY, &data_);
   }
 
-  // A notice the window shows itself (its page opened): no balloon for it.
-  void Skip(unsigned noticeId) { shownNotice_ = noticeId; }
-
-  // A balloon from the UI thread itself (e.g. nothing usable on the clipboard).
-  void Balloon(const std::wstring& title, const std::wstring& text, DWORD flags = NIIF_WARNING) {
-    data_.uFlags = NIF_INFO;
-    data_.dwInfoFlags = flags;
-    wcsncpy_s(data_.szInfoTitle, title.c_str(), _TRUNCATE);
-    wcsncpy_s(data_.szInfo, text.c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &data_);
+  // `page`: what a click on it opens; without one, nothing - not the page of the balloon before it.
+  void Balloon(const std::wstring& title, const std::wstring& text, DWORD flags = NIIF_WARNING,
+               std::optional<UiPlace> page = std::nullopt) {
+    NOTIFYICONDATAW said = data_;  // the icon's own stays as Add needs it
+    said.uFlags = NIF_INFO;
+    said.dwInfoFlags = flags;
+    wcsncpy_s(said.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(said.szInfo, text.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &said);
+    balloonPage_ = page;
   }
+
+  std::optional<UiPlace> BalloonPage() const { return balloonPage_; }
 
  private:
   NOTIFYICONDATAW data_{};
   std::array<wil::unique_hicon, 5> icons_;
-  unsigned shownNotice_ = 0;
+  std::optional<UiPlace> balloonPage_;
 };
 
 TrayIcon* g_trayIcon = nullptr;
 
 void Wake() { State().wake.notify_all(); }
-
-// The closed local network shut with the VPN off too, or open then.
-void RequestLanAlways(bool always) {
-  {
-    auto& shared = State();
-    const std::scoped_lock lock(shared.mutex);
-    shared.pendingLanAlways = always;
-  }
-  Wake();
-}
 
 // The VPN on or off, as `on` says it from what's asked now. The window turns
 // at once, whatever the worker is busy with: a click that shows nothing is
@@ -5153,7 +5290,7 @@ void RequestWant(const std::function<bool(bool)>& on) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    const bool now = shared.pendingWant ? *shared.pendingWant : shared.view.wantOn;
+    const bool now = shared.pendingWant ? *shared.pendingWant : ShownOn(shared.view);
     const bool want = on(now);
     shared.pendingWant = want;
     if (want != now) {
@@ -5167,6 +5304,22 @@ void RequestWant(const std::function<bool(bool)>& on) {
 
 void RequestToggle() {
   RequestWant([](bool now) { return !now; });
+}
+
+// One of the settings' switches, by what the window shows it with: to `to`,
+// or the other way from what's shown. The window has it at once.
+void RequestSwitch(std::optional<bool> Shared::*asked, bool View::*shown, std::optional<bool> to = std::nullopt) {
+  HWND window = nullptr;
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    const bool on = to.value_or(!(shared.view.*shown));
+    shared.view.*shown = on;
+    shared.*asked = on;
+    window = shared.window;
+  }
+  Wake();
+  PostMessageW(window, kViewChangedMessage, 0, 0);
 }
 
 std::wstring ClipboardText(HWND window) {
@@ -5190,26 +5343,30 @@ void RequestLocalConfig(std::string text, std::string name) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingLocalConfig = LocalImport{.text = std::move(text), .name = std::move(name)};
+    shared.pendingLocals.push_back({.text = std::move(text), .name = std::move(name)});
   }
   Wake();
 }
 
 // A configuration to use, or to remove, by its id (profiles.h).
 void RequestProfileChange(ProfileChange change) {
+  HWND window = nullptr;
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
+    ShowAsked(shared.view, change);
     shared.pendingChanges.push_back(std::move(change));
+    window = shared.window;
   }
   Wake();
+  PostMessageW(window, kViewChangedMessage, 0, 0);
 }
 
 void RequestRemoveProfile(std::string id) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingRemove = std::move(id);
+    shared.pendingRemoves.push_back(std::move(id));
   }
   Wake();
 }
@@ -5246,8 +5403,7 @@ void QueueSubscription(std::string url, bool direct) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingImport = std::move(url);
-    shared.pendingImportDirect = direct;
+    shared.pendingImports.push_back({.what = std::move(url), .direct = direct});
   }
   Wake();
 }
@@ -6096,6 +6252,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
 }
 
 void RequestRoutingChange(RoutingChange change) {
+  HWND window = nullptr;
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
@@ -6105,9 +6262,12 @@ void RequestRoutingChange(RoutingChange change) {
                                  (change.text == asked.site || change.text == '"' + asked.site + '"'))) {
       ForgetSite(shared);
     }
+    ShowAsked(shared.view.routing, change);
     shared.pendingRouting.push_back(std::move(change));
+    window = shared.window;
   }
   Wake();
+  PostMessageW(window, kViewChangedMessage, 0, 0);
 }
 
 // An icon as a menu's bitmap: 32-bit with alpha, `size` pixels.
@@ -6320,26 +6480,29 @@ void RequestRefresh(std::string id, bool direct = false) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingRefresh = std::move(id);
-    shared.pendingRefreshDirect = direct;
+    shared.pendingRefreshes.push_back({.what = std::move(id), .direct = direct});
   }
   Wake();
 }
 
 void RequestRelay(RelayChange change) {
+  HWND window = nullptr;
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingRelay = std::move(change);
+    ShowAsked(shared.view, change);
+    shared.pendingRelay.push_back(std::move(change));
+    window = shared.window;
   }
   Wake();
+  PostMessageW(window, kViewChangedMessage, 0, 0);
 }
 
-void RequestApps(AppsChange change) {
+void RequestApps(sovereign::tray::AppsChange change) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingApps = std::move(change);
+    shared.pendingApps.push_back(std::move(change));
   }
   Wake();
 }
@@ -6653,21 +6816,13 @@ void AddFromRunning(HWND window, POINT at) {
   PostMessageW(window, WM_NULL, 0, 0);
   if (command >= kMenuAddRunning && command < kMenuAddRunning + running.size()) {
     const RunningApp& pick = running[command - kMenuAddRunning];
-    AppsChange change{view.appsMode, view.apps, {{pick.name, pick.path}}};
-    change.list.push_back(pick.name);
-    RequestApps(std::move(change));
+    RequestApps({.mode = {}, .add = {{pick.name, pick.path}}, .remove = {}});
   }
 }
 
 void AddExe(HWND window) {
-  const View view = CurrentView();
   if (const auto path = PickExe(window)) {
-    const std::string exe = Narrow(path->substr(path->find_last_of(L'\\') + 1));
-    if (std::none_of(view.apps.begin(), view.apps.end(), [&](const std::string& a) { return SameName(a, exe); })) {
-      AppsChange change{view.appsMode, view.apps, {{exe, Narrow(*path)}}};
-      change.list.push_back(exe);
-      RequestApps(std::move(change));
-    }
+    RequestApps({.mode = {}, .add = {{Narrow(path->substr(path->find_last_of(L'\\') + 1)), Narrow(*path)}}, .remove = {}});
   }
 }
 
@@ -6720,7 +6875,7 @@ void AddProgram(HWND window, POINT at, int bucket, const std::wstring& note) {
     }
   }
   if (const auto app = PickProgram(window, at, named, note)) {
-    RequestRoutingChange({.what = RoutingChange::What::AddRule, .on = false, .value = bucket, .index = 0,
+    RequestRoutingChange({.what = RoutingChange::What::AddRule, .on = false, .value = bucket, .rule = 0, .service = {},
                           .text = app->name, .path = app->path});
   }
 }
@@ -6786,7 +6941,7 @@ void RequestChoice(std::string id, ConfigChoice choice) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingChoice = std::pair(std::move(id), choice);
+    shared.pendingChoices.emplace_back(std::move(id), choice);
   }
   Wake();
 }
@@ -6896,33 +7051,6 @@ void ChooseLogLevel(HWND window, POINT at) {
     }
     Wake();
   }
-}
-
-void RequestToggleExitIp() {
-  {
-    auto& shared = State();
-    const std::scoped_lock lock(shared.mutex);
-    shared.pendingToggleExitIp = true;
-  }
-  Wake();
-}
-
-void RequestToggleDelayDetails() {
-  {
-    auto& shared = State();
-    const std::scoped_lock lock(shared.mutex);
-    shared.pendingToggleDelayDetails = true;
-  }
-  Wake();
-}
-
-void RequestToggleRouteDetails() {
-  {
-    auto& shared = State();
-    const std::scoped_lock lock(shared.mutex);
-    shared.pendingToggleRouteDetails = true;
-  }
-  Wake();
 }
 
 // The window's size the user gave a page (the window's drag, its double click's reset: 0s).
@@ -7735,9 +7863,9 @@ UiContent ContentFrom(const View& v) {
 sovereign::tray::MainWindow* g_mainWindow = nullptr;
 std::string g_announcedUpdate;       // the version the balloon already told about
 std::string g_autoInstalled;         // the version installing unasked went for (UpdateMode::Install)
-std::optional<UiPlace> g_balloonPage;  // what a click on the last balloon opens
 bool g_installerLaunched = false;
-unsigned g_lastNotice = 0;
+std::vector<Notice> g_notices;  // the worker's still to be shown: one balloon at a time
+bool g_noticeUp = false;        // kNoticeTimer runs
 std::uint64_t g_logsShown = 0;  // Shared::logsAdded as of the main window's last log update
 
 // A yes-or-no on the window's own dark card (MainWindow::Ask), not the
@@ -8967,9 +9095,9 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       std::optional<std::string> config;
       try {
         config = sovereign::tray::LoadConfig(sovereign::tray::ProfileDir(profile.id));
-      } catch (const sovereign::tray::SealedLocked&) {
+      } catch (const sovereign::tray::NotReadable& e) {
         if (g_trayIcon != nullptr) {
-          g_trayIcon->Balloon(L"Sovereign: конфиг не открыт", Widen(std::string(kSealedWait)));
+          g_trayIcon->Balloon(L"Sovereign: конфиг не открыт", Widen(WaitWords(e)));
         }
         break;
       } catch (...) {
@@ -9051,9 +9179,9 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       std::optional<std::string> past;
       try {
         past = sovereign::tray::LoadPast(paths[*picked]);
-      } catch (const sovereign::tray::SealedLocked&) {
+      } catch (const sovereign::tray::NotReadable& e) {
         if (g_trayIcon != nullptr) {
-          g_trayIcon->Balloon(L"Sovereign: версия не открыта", Widen(std::string(kSealedWait)));
+          g_trayIcon->Balloon(L"Sovereign: версия не открыта", Widen(WaitWords(e)));
         }
         break;
       } catch (...) {
@@ -9106,9 +9234,31 @@ std::vector<std::wstring> WithDnsTimes(const std::vector<std::wstring>& names, c
 void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& args, const View& view) {
   using What = RoutingChange::What;
   const auto& r = view.routing;
-  const auto send = [](What what, bool on = false, int value = 0, int index = 0, std::string text = {}) {
-    RequestRoutingChange(
-        {.what = what, .on = on, .value = value, .index = index, .text = std::move(text), .path = {}});
+  // `index`: a rule's or a service's place in `view`, sent on as which one it is.
+  const auto send = [&r](What what, bool on = false, int value = 0, int index = 0, std::string text = {}) {
+    RoutingChange change{.what = what, .on = on, .value = value, .rule = 0, .service = {}, .text = std::move(text),
+                         .path = {}};
+    const auto at = static_cast<std::size_t>(std::max(index, 0));
+    switch (what) {
+      case What::SetRuleAction:
+      case What::RemoveRule:
+      case What::EditRule:
+      case What::NameRule:
+        if (index < 0 || at >= r.rules.size()) {
+          return;
+        }
+        change.rule = r.rules[at].id;
+        break;
+      case What::RemoveService:
+      case What::SetServiceWay:
+        if (index < 0 || at >= r.services.size()) {
+          return;
+        }
+        change.service = r.services[at].id;
+        break;
+      default: break;
+    }
+    RequestRoutingChange(std::move(change));
   };
   // A chip of the board sent another way: by its menu, or dragged there.
   using sovereign::tray::UiChip;
@@ -9147,16 +9297,17 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       if (checked.program) {
         // The list "only these through the VPN" is asked before the rules: out of it, or the rule is for nothing.
         if (args.index != static_cast<int>(sovereign::tray::RouteRule::Action::Proxy)) {
-          AppsChange listed{view.appsMode, view.apps, {}};
-          if (std::erase_if(listed.list, [&](const std::string& app) { return SameName(app, checked.site); }) > 0) {
-            RequestApps(std::move(listed));
+          if (std::any_of(view.apps.begin(), view.apps.end(),
+                          [&](const std::string& app) { return SameName(app, checked.site); })) {
+            RequestApps({.mode = {}, .add = {}, .remove = {checked.site}});
           }
         }
         // Where it lies, for its icon; not known - its name quoted: it may have a space in it.
         RequestRoutingChange({.what = What::AddRule,
                               .on = false,
                               .value = args.index,
-                              .index = 0,
+                              .rule = 0,
+                              .service = {},
                               .text = checked.exe.empty() ? '"' + checked.site + '"' : checked.site,
                               .path = checked.exe});
       } else {
@@ -9773,13 +9924,13 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       if (const std::size_t at = *picked - first; at < kOrder.size()) {
         send(What::AddService, false, kOrder.at(at), 0, id);
       } else {
-        RequestRoutingChange({.what = What::AddService, .on = false, .value = kBucketProxy, .index = 0, .text = id,
-                              .path = countries.at(at - kOrder.size())});
+        RequestRoutingChange({.what = What::AddService, .on = false, .value = kBucketProxy, .rule = 0, .service = {},
+                              .text = id, .path = countries.at(at - kOrder.size())});
       }
       break;
     }
     case UiCommand::DropProgram:
-      RequestRoutingChange({.what = What::AddRule, .on = false, .value = args.index, .index = 0,
+      RequestRoutingChange({.what = What::AddRule, .on = false, .value = args.index, .rule = 0, .service = {},
                             .text = Narrow(args.text.substr(args.text.find_last_of(L"\\/") + 1)),
                             .path = Narrow(args.text)});
       break;
@@ -9865,7 +10016,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
             break;
           case Do::AddApp:
             if (const auto app = PickProgram(owner, cursor, rule.processes, {})) {
-              RequestRoutingChange({.what = What::AddToRule, .on = false, .value = 0, .index = chip.index,
+              RequestRoutingChange({.what = What::AddToRule, .on = false, .value = 0, .rule = rule.id, .service = {},
                                     .text = app->name, .path = app->path});
             }
             break;
@@ -10170,13 +10321,11 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     case UiCommand::SetAppsMode:
-      RequestApps({args.index == 1 ? AppsMode::Include : AppsMode::Exclude, view.apps, {}});
+      RequestApps({.mode = args.index == 1 ? AppsMode::Include : AppsMode::Exclude, .add = {}, .remove = {}});
       break;
     case UiCommand::RemoveApp:
       if (args.index >= 0 && static_cast<std::size_t>(args.index) < view.apps.size()) {
-        AppsChange change{view.appsMode, view.apps, {}};
-        change.list.erase(change.list.begin() + args.index);
-        RequestApps(std::move(change));
+        RequestApps({.mode = {}, .add = {}, .remove = {view.apps[static_cast<std::size_t>(args.index)]}});
       }
       break;
     case UiCommand::AddRunning:
@@ -10262,23 +10411,19 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     }
     case UiCommand::ToggleKillSwitch:
-    case UiCommand::ToggleLanClosed: {
-      {
+      RequestSwitch(&Shared::pendingKillSwitch, &View::killSwitch);
+      if (args.index == sovereign::tray::kFromChecks) {
         auto& shared = State();
         const std::scoped_lock lock(shared.mutex);
-        (command == UiCommand::ToggleKillSwitch ? shared.pendingToggleKillSwitch : shared.pendingToggleLanClosed) =
-            true;
-        if (command == UiCommand::ToggleKillSwitch && args.index == sovereign::tray::kFromChecks) {
-          shared.pendingRecheck = true;  // the checks' banner: its result is looked at again
-          ForgetProtectionResults(shared);
-        }
+        shared.pendingRecheck = true;  // the checks' banner: its result is looked at again
+        ForgetProtectionResults(shared);
       }
-      UpdateWindows();
       Wake();
+      UpdateWindows();
       break;
-    }
-    case UiCommand::ToggleLanClosedAlways: RequestLanAlways(!view.lanClosedAlways); break;
-    case UiCommand::OpenLan: RequestLanAlways(false); break;
+    case UiCommand::ToggleLanClosed: RequestSwitch(&Shared::pendingLanClosed, &View::lanClosed); break;
+    case UiCommand::ToggleLanClosedAlways: RequestSwitch(&Shared::pendingLanAlways, &View::lanClosedAlways); break;
+    case UiCommand::OpenLan: RequestSwitch(&Shared::pendingLanAlways, &View::lanClosedAlways, false); break;
     case UiCommand::LanChipMenu: {  // a device let in: named, or closed again
       const auto entries = LanEntriesOf(view);
       if (args.index < 0 || static_cast<std::size_t>(args.index) >= entries.size()) {
@@ -10386,13 +10531,13 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       ChooseLogLevel(owner, args.anchor);
       break;
     case UiCommand::ToggleExitIp:
-      RequestToggleExitIp();
+      RequestSwitch(&Shared::pendingHideExitIp, &View::hideExitIp);
       break;
     case UiCommand::ToggleDelayDetails:
-      RequestToggleDelayDetails();
+      RequestSwitch(&Shared::pendingDelaysDetailed, &View::delaysDetailed);
       break;
     case UiCommand::ToggleRouteDetails:
-      RequestToggleRouteDetails();
+      RequestSwitch(&Shared::pendingRouteDetailed, &View::routeDetailed);
       break;
     case UiCommand::SetPageSize:
       if (args.index >= 0 && std::cmp_less(args.index, sovereign::tray::kUiPages)) {
@@ -10519,7 +10664,7 @@ void ShowTrayMenu(HWND window) {
   if (!menu) {
     return;
   }
-  AppendMenuW(menu.get(), MF_STRING, kMenuToggle, view.wantOn ? L"Выключить" : L"Включить");
+  AppendMenuW(menu.get(), MF_STRING, kMenuToggle, ShownOn(view) ? L"Выключить" : L"Включить");
   AppendMenuW(menu.get(), MF_STRING, kMenuOpen, L"Открыть");
   AppendMenuW(menu.get(), MF_STRING, kMenuLogs, L"Журнал");
   if (view.lanGuard) {  // the VPN off, the local network shut all the same: the way out without the window
@@ -10556,7 +10701,7 @@ void ShowTrayMenu(HWND window) {
     case kMenuToggle: RequestToggle(); break;
     case kMenuOpen: ShowMainWindow(UiPage::Overview); break;
     case kMenuLogs: ShowMainWindow(UiPage::Logs); break;
-    case kMenuOpenLan: RequestLanAlways(false); break;
+    case kMenuOpenLan: RequestSwitch(&Shared::pendingLanAlways, &View::lanClosedAlways, false); break;
     case kMenuExit: DestroyWindow(window); break;
     default: break;
   }
@@ -10676,12 +10821,11 @@ void OnUpdateChanged(HWND trayWindow) {
       g_trayIcon->Balloon(L"Sovereign: доступна версия " + Widen(update.latest),
                           L"Поставлю сам, когда компьютер будет свободен: ты отошёл, нет игры на весь экран и "
                           L"загрузок. VPN пропадёт на полминуты.",
-                          NIIF_INFO);
+                          NIIF_INFO, UiPage::Settings);
     } else {
       g_trayIcon->Balloon(L"Sovereign: доступна версия " + Widen(update.latest),
-                          L"Нажми, чтобы обновить — установщик скачается и проверится.", NIIF_INFO);
+                          L"Нажми, чтобы обновить — установщик скачается и проверится.", NIIF_INFO, UiPage::Settings);
     }
-    g_balloonPage = UiPage::Settings;
   }
   const bool waits = UpdateWaits(update);
   if (waits) {
@@ -10695,6 +10839,43 @@ void OnUpdateChanged(HWND trayWindow) {
     LaunchUpdate(trayWindow, update);
   }
   UpdateWindows();
+}
+
+// The oldest of g_notices as a balloon, and a while for it: the next one put up at once takes its place.
+void ShowNextNotice(HWND trayWindow) {
+  if (g_notices.empty() || g_trayIcon == nullptr) {
+    KillTimer(trayWindow, kNoticeTimer);
+    g_noticeUp = false;
+    return;
+  }
+  const Notice notice = std::move(g_notices.front());
+  g_notices.erase(g_notices.begin());
+  g_trayIcon->Balloon(notice.title, notice.text, notice.isError ? NIIF_ERROR : NIIF_INFO, notice.page);
+  g_noticeUp = SetTimer(trayWindow, kNoticeTimer, kNoticeMs, nullptr) != 0;
+}
+
+// What the worker has said since the last look: balloons, one after another. One about a configuration
+// (an own server just added) with the window up has its page instead: that configuration's id returned.
+std::string TakeNotices(HWND trayWindow) {
+  std::vector<Notice> said;
+  {
+    auto& shared = State();
+    const std::scoped_lock lock(shared.mutex);
+    said = std::exchange(shared.notices, {});
+  }
+  const bool windowUp = g_mainWindow != nullptr && g_mainWindow->IsVisible();
+  std::string open;
+  for (Notice& notice : said) {
+    if (windowUp && !notice.profile.empty()) {
+      open = std::move(notice.profile);
+    } else {
+      g_notices.push_back(std::move(notice));
+    }
+  }
+  if (!g_noticeUp && !g_notices.empty()) {
+    ShowNextNotice(trayWindow);
+  }
+  return open;
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -10725,27 +10906,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     case kViewChangedMessage: {
+      const std::string open = TakeNotices(window);  // before the view: it has what they're about
       const View view = CurrentView();
-      const bool fresh = view.noticeId != 0 && view.noticeId != g_lastNotice;
-      // A notice about one configuration (an own server just added) with the window up: its page instead.
-      const bool openIt =
-          fresh && !view.noticeProfile.empty() && g_mainWindow != nullptr && g_mainWindow->IsVisible();
       if (g_trayIcon != nullptr) {
-        if (fresh) {
-          g_lastNotice = view.noticeId;
-          g_balloonPage = view.noticePage;  // this balloon is the worker's
-        }
-        if (openIt) {
-          g_trayIcon->Skip(view.noticeId);
-        }
         g_trayIcon->Update(view);
       }
       if (view.down + view.up > sovereign::tray::kBusyBytesPerSecond) {
         g_lastTraffic = std::chrono::steady_clock::now();  // a download: no update unasked for now
       }
       UpdateWindows();
-      if (openIt) {
-        g_mainWindow->ShowProfile(view.noticeProfile);  // after Update: the window has it now
+      if (!open.empty() && g_mainWindow != nullptr) {
+        g_mainWindow->ShowProfile(open);  // after Update: the window has it now
       }
       UpdateLogs();
       FinishPendingReport(view);
@@ -10775,6 +10946,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         } else {
           KillTimer(window, kOwnTimer);
         }
+      } else if (wParam == kNoticeTimer) {
+        ShowNextNotice(window);
       }
       return 0;
     case kUpdateLaunchedMessage:
@@ -10782,8 +10955,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     case kTrayCallbackMessage:
       // A click shows the window or hides it; a right click is the menu.
-      if (lParam == NIN_BALLOONUSERCLICK && g_balloonPage) {
-        ShowMainWindow(*g_balloonPage);
+      if (lParam == NIN_BALLOONUSERCLICK) {
+        if (const auto page = g_trayIcon != nullptr ? g_trayIcon->BalloonPage() : std::nullopt) {
+          ShowMainWindow(*page);
+        }
       } else if (lParam == WM_LBUTTONUP && g_mainWindow != nullptr) {
         g_mainWindow->Update(ContentFrom(CurrentView()));
         g_mainWindow->Toggle();
@@ -10918,10 +11093,26 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   // (settings.h): before anything reads them.
   sovereign::tray::SetSealer(ServiceSealer());
   TraySettings settings;
-  try {
-    settings = sovereign::tray::LoadSettings();
-  } catch (...) {
-    LOG_CAUGHT_EXCEPTION_MSG("reading tray settings failed; starting turned off");
+  for (bool read = false; !read;) {
+    read = true;
+    try {
+      settings = sovereign::tray::LoadSettings();
+    } catch (const sovereign::tray::FileBusy& e) {
+      // Not on the defaults: they'd take the kill switch and the service's box
+      // down, and the first save would write over what the user has.
+      LOG_HR_MSG(E_FAIL, "tray.json %hs", e.what());
+      const std::wstring text = L"Настройки не читаются: файл занят другой программой или повреждён.\n" +
+                                (sovereign::tray::DataDir() / L"tray.json").wstring() +
+                                L"\n\nЧтобы их не потерять, Sovereign не запустится, пока файл не откроется. "
+                                L"Если он повреждён, переименуй его — Sovereign начнёт с пустыми настройками.";
+      if (MessageBoxW(nullptr, text.c_str(), L"Sovereign", MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) !=
+          IDRETRY) {
+        return 1;
+      }
+      read = false;
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("reading tray settings failed; starting turned off");
+    }
   }
   if (background && !updated && !settings.connectAtStartup) {
     settings.wantOn = false;  // signed in: started, not connected - the user's pick
@@ -10947,6 +11138,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
     const std::scoped_lock lock(State().mutex);
     State().window = window;
     State().view.wantOn = settings.wantOn;
+    ShowSettings(State().view, settings);  // a switch turned before the worker's first round goes by these
   }
 
   const auto onCommand = [window](UiCommand command, const sovereign::tray::UiArgs& args) {

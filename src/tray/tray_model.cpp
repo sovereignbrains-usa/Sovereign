@@ -50,9 +50,12 @@ Action TrayModel::SetWantOn(bool on, Clock::time_point now) {
   stopping_ = false;
   if (!on) {
     // Stop once; a box nobody runs is fine to stop again (box_stop succeeds).
+    // Nobody to tell it to: owed to whatever runs when the service is back.
     stopping_ = serviceUp_;
+    offOwed_ = !serviceUp_;
     return serviceUp_ ? Action::Stop : Action::None;
   }
+  offOwed_ = false;
   return Decide(now);
 }
 
@@ -96,6 +99,9 @@ Action TrayModel::OnPoll(const std::optional<Stats>& stats, Clock::time_point no
   }
   last_ = stats;
   lastAt_ = now;
+  if (!stats->running) {
+    offOwed_ = false;  // nothing to stop; what runs after this isn't what was turned off
+  }
 
   if (wantOn_ && stats->running) {
     lastError_.clear();  // e.g. "already started": it runs, whoever started it
@@ -129,7 +135,8 @@ void TrayModel::OnStopResult(const std::string& error, Clock::time_point now) {
   if (!error.empty()) {
     lastError_ = error;
     if (!wantOn_) {
-      retryAt_ = now + kRetryAfter;  // a box from the boot is stopped again then (Decide)
+      offOwed_ = true;
+      retryAt_ = now + kRetryAfter;  // stopped again then (Decide)
     }
     if (!restartedFor_.empty()) {
       restartedFor_.clear();  // the restart for the new config didn't happen: owed still
@@ -137,6 +144,7 @@ void TrayModel::OnStopResult(const std::string& error, Clock::time_point now) {
     }
     return;
   }
+  offOwed_ = false;
   restartRetryAt_.reset();
   lastError_.clear();
   if (last_) {
@@ -173,7 +181,7 @@ Action TrayModel::Decide(Clock::time_point now) {
     return Action::None;
   }
   if (!wantOn_) {
-    if (last_->running && last_->atBoot && (!retryAt_ || now >= *retryAt_)) {
+    if (last_->running && (last_->atBoot || offOwed_) && (!retryAt_ || now >= *retryAt_)) {
       stopping_ = true;
       return Action::Stop;
     }

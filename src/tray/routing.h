@@ -47,6 +47,10 @@ struct RouteRule {
   // недавно"): routed as any rule - where everything else goes - but shown
   // under the block as "Не закрывать" (12.11.2026), not as a site of their own.
   bool pass = false;
+  // Which rule this is, while the tray runs (GiveRuleIds; not kept): the
+  // window names the one it means by it - its place may be another's by the
+  // time the change is made.
+  unsigned id = 0;
 };
 
 // A whole service sent its own way: Netflix through WARP (from a VPS's
@@ -269,11 +273,17 @@ void MergeRules(std::vector<RouteRule>& into, const std::vector<RouteRule>& more
 // gives way - one thing, one bucket (only the first of them ever worked).
 void AddRule(std::vector<RouteRule>& rules, const RouteRule& rule);
 
+// Ids for the rules that have none yet, counting on from `last`: never one
+// that was another's.
+void GiveRuleIds(std::vector<RouteRule>& rules, unsigned& last);
+// Where the rule with this id is now; nullopt: gone (or 0, no rule's).
+std::optional<std::size_t> FindRule(const std::vector<RouteRule>& rules, unsigned id);
+
 // A rule as it's typed back to ParseRule: RuleText, a program with a space
 // in quotes - what editing it starts from.
 std::string RuleInput(const RouteRule& rule);
 // The rule at `index` holding what `text` says instead (ParseRule's), its
-// way and name kept; another rule for the same things gives way. False:
+// way, name and id kept; another rule for the same things gives way. False:
 // nothing understood (or no such rule), nothing changed.
 [[nodiscard]] bool EditRule(std::vector<RouteRule>& rules, std::size_t index, std::string_view text);
 // `exe` added to the rule at `index` (not twice, case-blind): the app with

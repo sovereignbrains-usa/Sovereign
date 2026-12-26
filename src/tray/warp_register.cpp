@@ -12,6 +12,7 @@
 #include <format>
 #include <optional>
 #include <random>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -55,22 +56,22 @@ std::wstring Headers() {
 }
 
 // A request about a device there is already, signed with its token.
-int SendAbout(const WarpAccount& account, const wchar_t* method, std::string_view body) {
+int SendAbout(const WarpAccount& account, const wchar_t* method, std::string_view body, const std::stop_token& stop = {}) {
   const auto answer = HttpsSend(Wide(kWarpRegisterUrl) + L"/" + Wide(account.id), Wide(kWarpUserAgent), method, body,
-                                Headers() + L"\r\nAuthorization: Bearer " + Wide(account.token), kMaxAnswer);
+                                Headers() + L"\r\nAuthorization: Bearer " + Wide(account.token), kMaxAnswer, stop);
   return answer ? answer->status : 0;
 }
 
 }  // namespace
 
-std::expected<WarpAccount, int> RegisterWarpDevice() {
+std::expected<WarpAccount, int> RegisterWarpDevice(const std::stop_token& stop) {
   const X25519Key privateKey = RandomKey();
   SYSTEMTIME now{};
   GetSystemTime(&now);
   const std::string tos = std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", now.wYear, now.wMonth, now.wDay,
                                       now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
   const auto answer = HttpsSend(Wide(kWarpRegisterUrl), Wide(kWarpUserAgent), L"POST",
-                                WarpRegisterBody(Base64(X25519Public(privateKey)), tos), Headers(), kMaxAnswer);
+                                WarpRegisterBody(Base64(X25519Public(privateKey)), tos), Headers(), kMaxAnswer, stop);
   if (!answer) {
     return std::unexpected(0);
   }
@@ -81,7 +82,7 @@ std::expected<WarpAccount, int> RegisterWarpDevice() {
   // Switched on, as the official client does next; a failure here isn't
   // fatal (a new device works without it too).
   if (!account->id.empty() && !account->token.empty()) {
-    [[maybe_unused]] const int enabled = SendAbout(*account, L"PATCH", R"({"warp_enabled":true})");
+    [[maybe_unused]] const int enabled = SendAbout(*account, L"PATCH", R"({"warp_enabled":true})", stop);
   }
   return std::move(*account);
 }

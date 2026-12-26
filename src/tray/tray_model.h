@@ -115,6 +115,9 @@ class TrayModel {
 
   // Results of the actions the model asked for. An empty error is success.
   void OnStartResult(const std::string& error, Clock::time_point now);
+  // Not started yet, and no failure: its config is still on its way (the first
+  // subscription downloads). Asked for again at the next poll.
+  void OnStartWaits();
   void OnStopResult(const std::string& error, Clock::time_point now);
 
   // Whether a switch of the box's selector waits: no box running (a stop

@@ -74,6 +74,20 @@ void TestFailedStartRetriesAfterBackoff() {
   CHECK(m.GetDisplay() == Display::On);
 }
 
+// The first subscription is still being downloaded when the VPN is turned on (26.12.2026).
+void TestStartWaitsForItsConfig() {
+  TrayModel m(false);
+  CHECK(m.OnPoll(Stopped(), t0) == Action::None);
+  CHECK(m.SetWantOn(true, t0) == Action::Start);
+  m.OnStartWaits();
+  CHECK(m.GetDisplay() == Display::Starting);  // on its way, not an error
+  CHECK(m.OnPoll(Stopped(), t0 + 1s) == Action::Start);  // and no back-off
+  m.OnStartWaits();
+  CHECK(m.OnPoll(Stopped(), t0 + 2s) == Action::Start);
+  m.OnStartResult("", t0 + 2s);
+  CHECK(m.GetDisplay() == Display::On);
+}
+
 void TestServiceRestartRestartsTheBox() {
   TrayModel m(true);
   m.OnPoll(Stopped(), t0);
@@ -316,6 +330,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestStartsWhenWantedAndServiceUp();
     TestRates();
     TestFailedStartRetriesAfterBackoff();
+    TestStartWaitsForItsConfig();
     TestServiceRestartRestartsTheBox();
     TestServiceDownOnlyAfterGrace();
     TestOffStopsOnceAndStaysOff();

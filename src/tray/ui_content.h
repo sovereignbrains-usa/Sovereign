@@ -221,6 +221,7 @@ struct UiProfile {
   std::vector<std::wstring> mergeNotes;  // where carrying the edits over met the subscription's changes
   std::vector<UiServer> servers;
   bool heldBack = false;   // not fetched so its server doesn't see the user's IP: "download directly" offered
+  bool refreshing = false;  // being downloaded now
   std::wstring via;        // the configuration its servers connect through (its name); empty: directly
   bool viaBroken = false;  // that one is off, gone or chained itself: these servers don't run
   std::wstring usage;      // what its panel said: "трафик 3 ГБ из 100,0 ГБ · оплачено до 01.01.2027"; empty: nothing

@@ -9,14 +9,20 @@
 #include <winhttp.h>
 
 #include <wil/resource.h>
+#include <wil/result.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -29,9 +35,9 @@ namespace sovereign::tray {
 
 namespace {
 
-std::string Failure(std::string_view what) {
-  return std::format("{} (код {})", what, GetLastError());
-}
+std::string Failure(std::string_view what, DWORD code) { return std::format("{} (код {})", what, code); }
+
+std::string Failure(std::string_view what) { return Failure(what, GetLastError()); }
 
 }  // namespace
 
@@ -43,12 +49,119 @@ struct Response {
   std::vector<std::optional<std::string>> headers;  // per name asked for: its value, if sent
 };
 
+// What a request shares with WinHTTP, whose threads tell of each step and
+// read and write the buffers: they live for as long as it may touch them,
+// until its word that the handle is closed, whoever left earlier.
+struct Call {
+  std::string sent;      // the request's body
+  std::wstring headers;  // its own headers
+  std::vector<char> piece;  // what's read of the answer
+
+  std::mutex mutex;  // of all below
+  std::condition_variable_any changed;
+  bool over = false;    // the step asked for last: done, or failed with `error`
+  bool closed = false;  // the handle: nothing more goes out, nothing comes back
+  DWORD error = ERROR_SUCCESS;
+  DWORD bytes = 0;             // the step's: come, or read
+  std::shared_ptr<Call> self;  // WinHTTP's share
+};
+
+void CALLBACK Heard(HINTERNET /*handle*/, DWORD_PTR context, DWORD status, LPVOID info, DWORD length) noexcept {
+  auto* call = reinterpret_cast<Call*>(context);  // NOLINT(performance-no-int-to-ptr): the way WinHTTP hands it back
+  if (call == nullptr) {
+    return;
+  }
+  std::shared_ptr<Call> last;  // let go of after the lock
+  const std::scoped_lock lock(call->mutex);
+  switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+      call->over = true;
+      break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+      call->bytes = *static_cast<const DWORD*>(info);
+      call->over = true;
+      break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+      call->bytes = length;
+      call->over = true;
+      break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+      call->error = static_cast<const WINHTTP_ASYNC_RESULT*>(info)->dwError;
+      if (call->error == ERROR_SUCCESS) {
+        call->error = ERROR_WINHTTP_INTERNAL_ERROR;
+      }
+      call->over = true;
+      break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+      call->closed = true;
+      last = std::move(call->self);
+      break;
+    default:
+      return;
+  }
+  call->changed.notify_all();
+}
+
 // A request opened, not sent: its handles, the request's last (it goes first).
 struct Opened {
   wil::unique_winhttp_hinternet session;
   wil::unique_winhttp_hinternet connection;
   wil::unique_winhttp_hinternet request;
+  std::shared_ptr<Call> call;
+
+  Opened() = default;
+  Opened(Opened&&) = default;
+  Opened& operator=(Opened&&) = delete;
+  Opened(const Opened&) = delete;
+  Opened& operator=(const Opened&) = delete;
+
+  // Closing the handle is what breaks a step off. Waited for: when the fetch
+  // is over nothing of it goes out any more, not even a name looked up - the
+  // VPN may be off the moment after.
+  ~Opened() {
+    if (!request || !call) {
+      return;
+    }
+    request.reset();
+    try {
+      std::unique_lock lock(call->mutex);
+      call->changed.wait_for(lock, std::chrono::seconds(3), [&] { return call->closed; });
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("a request's end wasn't waited for");  // closed all the same
+    }
+  }
 };
+
+// Longer than WinHTTP's own timeouts allow any one step.
+constexpr std::chrono::seconds kStepLimit{120};
+
+// One step of a request, `start` asking WinHTTP for it, waited for until it's
+// done or `stop` is asked for: its bytes, or the code of what went wrong.
+std::expected<DWORD, DWORD> Step(Call& call, const std::stop_token& stop, const std::function<BOOL()>& start) {
+  if (stop.stop_requested()) {
+    return std::unexpected(DWORD{ERROR_WINHTTP_OPERATION_CANCELLED});
+  }
+  {
+    const std::scoped_lock lock(call.mutex);
+    call.over = false;
+    call.error = ERROR_SUCCESS;
+    call.bytes = 0;
+  }
+  // Not under the lock: WinHTTP may call back from inside of it.
+  if (!start()) {
+    const DWORD error = GetLastError();
+    return std::unexpected(error != ERROR_SUCCESS ? error : DWORD{ERROR_WINHTTP_INTERNAL_ERROR});
+  }
+  std::unique_lock lock(call.mutex);
+  if (!call.changed.wait_for(lock, stop, kStepLimit, [&] { return call.over; })) {
+    return std::unexpected(stop.stop_requested() ? DWORD{ERROR_WINHTTP_OPERATION_CANCELLED} : DWORD{ERROR_WINHTTP_TIMEOUT});
+  }
+  if (call.error != ERROR_SUCCESS) {
+    return std::unexpected(call.error);
+  }
+  return call.bytes;
+}
 
 std::expected<Opened, std::string> Open(const std::wstring& url, const std::wstring& userAgent, const wchar_t* method,
                                         std::string_view what) {
@@ -69,8 +182,10 @@ std::expected<Opened, std::string> Open(const std::wstring& url, const std::wstr
   path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
 
   Opened opened;
-  opened.session.reset(
-      WinHttpOpen(userAgent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+  // Asynchronous: the only kind whose handle may be closed while a step of it
+  // waits - a synchronous one held its thread until the server's timeout.
+  opened.session.reset(WinHttpOpen(userAgent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                   WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
   if (!opened.session) {
     return std::unexpected(Failure("WinHTTP не открылся"));
   }
@@ -85,28 +200,52 @@ std::expected<Opened, std::string> Open(const std::wstring& url, const std::wstr
   if (!opened.request) {
     return std::unexpected(Failure("запрос не создался"));
   }
+  auto call = std::make_shared<Call>();
+  auto context = reinterpret_cast<DWORD_PTR>(call.get());
+  if (WinHttpSetStatusCallback(opened.request.get(), &Heard,
+                               WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                               0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+    return std::unexpected(Failure("запрос не создался"));
+  }
+  call->self = call;
+  if (!WinHttpSetOption(opened.request.get(), WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) {
+    const DWORD error = GetLastError();
+    call->self.reset();
+    return std::unexpected(Failure("запрос не создался", error));
+  }
+  opened.call = std::move(call);
   return opened;
 }
 
 // One GET over https; `what` names the server in errors ("сервер подписки").
 // Redirects are followed https to https only (WinHTTP's default policy).
+// `stop` breaks it off at once, wherever it waits.
 std::expected<Response, std::string> HttpsGet(const std::wstring& url, const std::wstring& userAgent,
                                               std::size_t maxBytes, std::initializer_list<const wchar_t*> headerNames,
-                                              std::string_view what, const wchar_t* method = L"GET",
-                                              std::string_view body = {}, const std::wstring& extraHeaders = {},
+                                              std::string_view what, const std::stop_token& stop,
+                                              const wchar_t* method = L"GET", std::string_view body = {},
+                                              const std::wstring& extraHeaders = {},
                                               const std::function<void(std::size_t)>& progress = {}) {
-  auto opened = Open(url, userAgent, method, what);
+  const auto opened = Open(url, userAgent, method, what);
   if (!opened) {
     return std::unexpected(opened.error());
   }
   const wil::unique_winhttp_hinternet& request = opened->request;
-  // WinHTTP takes the body as non-const; it doesn't write to it.
-  auto* data = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
-  if (!WinHttpSendRequest(request.get(), extraHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : extraHeaders.c_str(),
-                          extraHeaders.empty() ? 0 : static_cast<DWORD>(-1), data, static_cast<DWORD>(body.size()),
-                          static_cast<DWORD>(body.size()), 0) ||
-      !WinHttpReceiveResponse(request.get(), nullptr)) {
-    return std::unexpected(Failure(std::format("{} не ответил", what)));
+  Call& call = *opened->call;
+  call.sent = body;
+  call.headers = extraHeaders;
+  auto step = Step(call, stop, [&] {
+    return WinHttpSendRequest(request.get(), call.headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : call.headers.c_str(),
+                              call.headers.empty() ? 0 : static_cast<DWORD>(-1),
+                              call.sent.empty() ? WINHTTP_NO_REQUEST_DATA : call.sent.data(),
+                              static_cast<DWORD>(call.sent.size()), static_cast<DWORD>(call.sent.size()),
+                              reinterpret_cast<DWORD_PTR>(&call));
+  });
+  if (step) {
+    step = Step(call, stop, [&] { return WinHttpReceiveResponse(request.get(), nullptr); });
+  }
+  if (!step) {
+    return std::unexpected(Failure(std::format("{} не ответил", what), step.error()));
   }
 
   Response response;
@@ -136,23 +275,23 @@ std::expected<Response, std::string> HttpsGet(const std::wstring& url, const std
   }
 
   for (;;) {
-    DWORD available = 0;
-    if (!WinHttpQueryDataAvailable(request.get(), &available)) {
-      return std::unexpected(Failure("обрыв при чтении ответа"));
+    const auto available = Step(call, stop, [&] { return WinHttpQueryDataAvailable(request.get(), nullptr); });
+    if (!available) {
+      return std::unexpected(Failure("обрыв при чтении ответа", available.error()));
     }
-    if (available == 0) {
+    if (*available == 0) {
       break;
     }
-    if (response.body.size() + available > maxBytes) {
+    if (response.body.size() + *available > maxBytes) {
       return std::unexpected(std::format("ответ больше {} МБ", maxBytes / (std::size_t{1024} * 1024)));
     }
-    const std::size_t offset = response.body.size();
-    response.body.resize(offset + available);
-    DWORD read = 0;
-    if (!WinHttpReadData(request.get(), response.body.data() + offset, available, &read)) {
-      return std::unexpected(Failure("обрыв при чтении ответа"));
+    call.piece.resize(std::max<std::size_t>(call.piece.size(), *available));
+    const auto read =
+        Step(call, stop, [&] { return WinHttpReadData(request.get(), call.piece.data(), *available, nullptr); });
+    if (!read) {
+      return std::unexpected(Failure("обрыв при чтении ответа", read.error()));
     }
-    response.body.resize(offset + read);
+    response.body.append(call.piece.data(), *read);
     if (progress) {
       progress(response.body.size());
     }
@@ -211,13 +350,13 @@ std::wstring Wide(std::string_view text) { return {text.begin(), text.end()}; } 
 }  // namespace
 
 std::expected<FetchResult, std::string> FetchSubscription(const std::wstring& url, const std::wstring& userAgent,
-                                                          std::string_view hwid) {
+                                                          std::string_view hwid, const std::stop_token& stop) {
   // Only x-hwid: no OS version, no device model - nothing of the machine's.
   const std::wstring headers = IsHwid(hwid) ? L"x-hwid: " + std::wstring(hwid.begin(), hwid.end()) : std::wstring();
   auto response = HttpsGet(url, userAgent, kMaxSubscriptionBytes,
                            {L"Profile-Update-Interval", L"Profile-Title", L"Support-Url", L"Profile-Web-Page-Url",
                             L"Subscription-Userinfo"},
-                           "сервер подписки", L"GET", {}, headers);
+                           "сервер подписки", stop, L"GET", {}, headers);
   if (!response) {
     return std::unexpected(response.error());
   }
@@ -232,7 +371,7 @@ std::expected<FetchResult, std::string> FetchSubscription(const std::wstring& ur
 
 std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::string& relayUrl, const std::string& relayKey,
                                                                   const std::wstring& url, const std::wstring& userAgent,
-                                                                  std::string_view hwid) {
+                                                                  std::string_view hwid, const std::stop_token& stop) {
   if (!IsRelayUrl(relayUrl) || !IsRelayKey(relayKey)) {
     return std::unexpected(std::string("пересыльщик настроен неверно (Подписки → «Обновлять без VPN»)"));
   }
@@ -244,7 +383,7 @@ std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::str
   auto response = HttpsGet(Wide(base), userAgent, kMaxSubscriptionBytes,
                            {L"X-Relay-Status", L"X-Relay-Job", L"X-Relay-Size", L"X-Relay-Chunk", L"Profile-Update-Interval",
                             L"Profile-Title", L"Support-Url", L"Profile-Web-Page-Url", L"Subscription-Userinfo"},
-                           "пересыльщик", L"POST", RelayRequestBody(Utf8(url), Utf8(userAgent), hwid),
+                           "пересыльщик", stop, L"POST", RelayRequestBody(Utf8(url), Utf8(userAgent), hwid),
                            key + L"\r\nContent-Type: application/json");
   if (!response) {
     return std::unexpected(response.error());
@@ -275,7 +414,8 @@ std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::str
   // Each piece over a session - a connection - of its own (HttpsGet opens one).
   result.body.reserve(plan->size);
   for (std::size_t n = 0; n < plan->count; ++n) {
-    auto piece = HttpsGet(Wide(base + RelayChunkPath(*plan, n)), userAgent, plan->chunk, {}, "пересыльщик", L"GET", {}, key);
+    auto piece =
+        HttpsGet(Wide(base + RelayChunkPath(*plan, n)), userAgent, plan->chunk, {}, "пересыльщик", stop, L"GET", {}, key);
     if (!piece) {
       return std::unexpected(piece.error());
     }
@@ -292,8 +432,9 @@ std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::str
 
 std::expected<std::string, std::string> Download(const std::wstring& url, const std::wstring& userAgent,
                                                  std::size_t maxBytes,
-                                                 const std::function<void(std::size_t)>& progress) {
-  auto response = HttpsGet(url, userAgent, maxBytes, {}, "сервер", L"GET", {}, {}, progress);
+                                                 const std::function<void(std::size_t)>& progress,
+                                                 const std::stop_token& stop) {
+  auto response = HttpsGet(url, userAgent, maxBytes, {}, "сервер", stop, L"GET", {}, {}, progress);
   if (!response) {
     return std::unexpected(response.error());
   }
@@ -305,8 +446,9 @@ std::expected<std::string, std::string> Download(const std::wstring& url, const 
 
 std::expected<HttpsAnswer, std::string> HttpsSend(const std::wstring& url, const std::wstring& userAgent,
                                                   const wchar_t* method, std::string_view body,
-                                                  const std::wstring& headers, std::size_t maxBytes) {
-  auto response = HttpsGet(url, userAgent, maxBytes, {}, "сервер", method, body, headers);
+                                                  const std::wstring& headers, std::size_t maxBytes,
+                                                  const std::stop_token& stop) {
+  auto response = HttpsGet(url, userAgent, maxBytes, {}, "сервер", stop, method, body, headers);
   if (!response) {
     return std::unexpected(response.error());
   }

@@ -1577,14 +1577,22 @@ std::wstring StateDetail(const UiContent& c) {
   return detail;
 }
 
+// No configuration to run, but one that's on is being downloaded: it will be there in a moment.
+bool FirstDownloads(const UiContent& c) {
+  return !c.hasConfig && std::any_of(c.profiles.begin(), c.profiles.end(),
+                                     [](const UiProfile& p) { return p.enabled && p.refreshing; });
+}
+
 std::wstring StateDetailBase(const UiContent& c) {
   switch (c.display) {
     case Display::ServiceDown:
       return L"sovereign-core не отвечает. Установи службу от администратора: sovereign-core.exe --install";
     case Display::Off:
       // Nothing to run: why (no configuration at all - the first screen says it).
-      return c.hasConfig || c.profiles.empty() ? std::wstring() : L"Включи конфигурацию: " + c.combineError;
-    case Display::Starting:
+      return c.hasConfig || c.profiles.empty() ? std::wstring()
+             : FirstDownloads(c)               ? std::wstring(L"Подписка скачивается…")
+                                               : L"Включи конфигурацию: " + c.combineError;
+    case Display::Starting: return FirstDownloads(c) ? std::wstring(L"Подписка скачивается…") : std::wstring();
     case Display::On: return {};
     case Display::Error: return c.error.empty() ? std::wstring(L"ядро не запустилось") : c.error;
   }
@@ -6038,7 +6046,7 @@ class Painter {
       y += h;
     }
     y += kGap;
-    if (!c.profiles.empty() && !c.hasConfig && !c.combineError.empty()) {
+    if (!c.profiles.empty() && !c.hasConfig && !c.combineError.empty() && !FirstDownloads(c)) {
       y = Paragraph(l, Kind::ErrorText, L"Нечего запускать: " + c.combineError, x0, x1, y) + kGap;
     }
     for (const std::wstring& note : c.combineNotes) {
@@ -6158,7 +6166,8 @@ class Painter {
           AddFact(facts, Unbroken({{.text = std::wstring(fact)}}, x1 - x0 - 4));
         }
       };
-      add(p.failed                           ? std::wstring(L"Обновить не удалось")
+      add(p.refreshing                       ? std::wstring(L"Скачивается…")
+          : p.failed                         ? std::wstring(L"Обновить не удалось")
           : p.updated.starts_with(L"ещё") ? std::wstring(L"Ещё не загружена")
                                           : L"Обновлена " + p.updated);
       add(own ? p.own.login : p.host);
@@ -6299,7 +6308,8 @@ class Painter {
                 L"Выключенный сервер не попадает в общий список и в авто. Правый клик — копировать его имя.");
     if (p.servers.empty()) {
       l.items.push_back(Make(Kind::Card, {x0, y, x1, y + kRow}));
-      l.items.push_back(Make(Kind::Muted, {x0 + 20, y, x1 - 20, y + kRow}, L"В конфиге нет серверов."));
+      l.items.push_back(Make(Kind::Muted, {x0 + 20, y, x1 - 20, y + kRow},
+                             p.refreshing ? L"Появятся, когда подписка скачается." : L"В конфиге нет серверов."));
       return y + kRow;
     }
     const bool inLine = std::ranges::all_of(p.servers, [&](const UiServer& s) {

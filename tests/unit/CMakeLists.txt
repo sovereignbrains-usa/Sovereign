@@ -71,6 +71,11 @@ target_link_libraries(unit-errand PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-errand)
 add_test(NAME unit-errand COMMAND unit-errand)
 
+add_executable(unit-fetch fetch_test.cpp check.h)
+target_link_libraries(unit-fetch PRIVATE sovereign_tray_net)
+sovereign_copy_asan_runtime(unit-fetch)
+add_test(NAME unit-fetch COMMAND unit-fetch)
+
 add_executable(unit-subscription subscription_test.cpp check.h)
 target_link_libraries(unit-subscription PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-subscription)

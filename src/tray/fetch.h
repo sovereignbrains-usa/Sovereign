@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -27,8 +28,12 @@ struct FetchResult {
 // body capped at kMaxSubscriptionBytes), with `hwid` as x-hwid when it is
 // one (profiles.h IsHwid). The error is for the user and never contains the
 // URL - it carries the subscription token. Blocking: call it off the UI thread.
+//
+// `stop`, here and below, breaks a fetch off within moments wherever it waits
+// (it comes back with an error), and nothing of it goes out after it returned:
+// one meant to go through the VPN is stopped before the VPN is.
 [[nodiscard]] std::expected<FetchResult, std::string> FetchSubscription(const std::wstring& url, const std::wstring& userAgent,
-                                                          std::string_view hwid);
+                                                          std::string_view hwid, const std::stop_token& stop = {});
 
 // The same through the subscription relay (relay.h): the subscription's server
 // sees the relay's address (Cloudflare's), never the user's. A big answer is
@@ -36,13 +41,15 @@ struct FetchResult {
 // or the key.
 [[nodiscard]] std::expected<FetchResult, std::string> FetchSubscriptionViaRelay(const std::string& relayUrl, const std::string& relayKey,
                                                                   const std::wstring& url, const std::wstring& userAgent,
-                                                                  std::string_view hwid);
+                                                                  std::string_view hwid,
+                                                                  const std::stop_token& stop = {});
 
 // Any other GET over https, same client, the body capped at maxBytes; an
 // error for anything but a 200. Blocking: call it off the UI thread.
 [[nodiscard]] std::expected<std::string, std::string> Download(const std::wstring& url, const std::wstring& userAgent,
                                                  std::size_t maxBytes,
-                                                 const std::function<void(std::size_t)>& progress = {});
+                                                 const std::function<void(std::size_t)>& progress = {},
+                                                 const std::stop_token& stop = {});
 
 // Any request over https with `headers` ("Name: value", CRLF between),
 // same client; the answer, whatever its status (the body only of a 200), an
@@ -53,7 +60,8 @@ struct HttpsAnswer {
 };
 [[nodiscard]] std::expected<HttpsAnswer, std::string> HttpsSend(const std::wstring& url, const std::wstring& userAgent,
                                                   const wchar_t* method, std::string_view body,
-                                                  const std::wstring& headers, std::size_t maxBytes);
+                                                  const std::wstring& headers, std::size_t maxBytes,
+                                                  const std::stop_token& stop = {});
 
 // A speed test's server: one WinHTTP session and connection to `host` for
 // all of the test, the requests after the first going over the TCP and TLS

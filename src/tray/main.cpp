@@ -164,6 +164,15 @@ constexpr const char* kHeldBack =
 // After a failed refresh, when to try again (the old config keeps working).
 constexpr std::chrono::minutes kRefreshRetry{30};
 
+// How long a subscription's download waits for a VPN that's on its way up: its
+// start would cut a download in the middle, and through it is the better way.
+constexpr std::chrono::seconds kRefreshWaitsForVpn{20};
+
+// Several subscriptions refreshed by the clock are taken together, each new
+// config being a restart of the box; not for longer than this, though, when one
+// of their servers doesn't answer.
+constexpr std::chrono::seconds kRefreshesTogether{5};
+
 // Log lines the tray keeps for its log window, and how many box_logs pages
 // one poll reads at most (a flood is read on over the next seconds).
 constexpr std::size_t kLogKeep = 5000;
@@ -397,6 +406,7 @@ struct View {
     std::vector<std::string> mergeNotes;  // where the last carry-over met changes on both sides
     std::vector<ServerView> servers;
     bool heldBack = false;         // not fetched so its server doesn't see the user's IP
+    bool refreshing = false;       // on its way (Worker::fetches_)
     std::string via;               // the configuration its servers connect through; "" = directly
     std::string supportUrl;        // what its panel said (profiles.h)
     std::uint64_t trafficUsed = 0;
@@ -613,7 +623,7 @@ struct Shared {
   std::mutex mutex;
   std::condition_variable_any wake;
   std::optional<bool> pendingWant;
-  bool listFetched = false;  // a list's download is over (Worker::listFetch_): the worker takes it
+  bool errandDone = false;  // a piece of work off the worker's thread is over (Worker::WakeForErrand): it's taken
   std::optional<std::string> pendingImport;  // a subscription URL to add (UTF-8)
   bool pendingImportDirect = false;          // ...fetched directly: the user said so, its server sees their IP
   std::optional<LocalImport> pendingLocalConfig;  // a config of the user's own to add (a file, the clipboard)
@@ -658,7 +668,7 @@ struct Shared {
   std::uint64_t logsAdded = 0;
 
   bool HasRequests() const {
-    return pendingWant || listFetched || pendingImport || pendingLocalConfig || !pendingChanges.empty() ||
+    return pendingWant || errandDone || pendingImport || pendingLocalConfig || !pendingChanges.empty() ||
            !pendingRouting.empty() ||
            pendingRemove ||
            pendingRefresh || pendingRelay ||
@@ -1086,7 +1096,7 @@ class Worker {
       {
         const std::scoped_lock lock(shared.mutex);
         want = std::exchange(shared.pendingWant, std::nullopt);
-        shared.listFetched = false;  // UpdateRuleSets takes it
+        shared.errandDone = false;  // the round takes what they brought
         apps = std::exchange(shared.pendingApps, std::nullopt);
         protocol = std::exchange(shared.pendingProtocol, std::nullopt);
         choice = std::exchange(shared.pendingChoice, std::nullopt);
@@ -1135,7 +1145,7 @@ class Worker {
         if (action == Action::Start) {
           UpdateKillSwitch(PollStats());  // before the box, as below
         }
-        Execute(model_, action, EffectiveConfig(), AtBoot());
+        Act(action, EffectiveConfig(), AtBoot());
         if (action == Action::Stop) {
           UpdateKillSwitch(PollStats());  // off: the internet is back with the stop
         }
@@ -1178,13 +1188,16 @@ class Worker {
         }
         Save();
       }
+      const auto noticed = noticeId_;
       if (import) {
         AddSubscription(*import, importDirect);
       }
       if (refresh) {
-        Refresh(*refresh, refreshDirect ? RefreshReason::Direct : RefreshReason::Asked);
+        AskRefresh(*refresh, RefreshReason::Asked, refreshDirect);
       }
+      TakeFetched();
       RefreshDue();
+      StartFetches();
       RegisterWarpDue();
       if (choice) {
         Choose(choice->first, choice->second);
@@ -1225,13 +1238,16 @@ class Worker {
       auto config = EffectiveConfig();
       // Nothing left to run - every configuration off, every server off: the
       // box stops rather than go on with a config that isn't wanted any more.
-      // (Not one sealed while the service is away: it's there, it waits.)
-      if (!config && model_.WantOn() && !configsLocked_) {
+      // (Not one sealed while the service is away: it's there, it waits. Nor
+      // the first subscription still on its way.)
+      if (!config && model_.WantOn() && !configsLocked_ && !FirstOnItsWay()) {
         settings_.wantOn = false;
         Save();
-        Execute(model_, model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
-        Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
-               UiPage::Subscription);
+        Act(model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
+        if (noticeId_ == noticed) {  // else why was just said: the subscription it waited for didn't come
+          Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
+                 UiPage::Subscription);
+        }
       }
       std::string expected = ExpectedConfigHash(config);
       model_.SetExpectedConfig(expected);
@@ -1255,8 +1271,7 @@ class Worker {
         UpdateKillSwitch(stats);
         killSwitchDone = killSwitchError_.empty();
       }
-      Execute(model_, action, config, AtBoot(),
-              configsLocked_ ? std::string_view(combineError_) : std::string_view());
+      Act(action, config, AtBoot());
       SyncBoot();
       ScheduleProtectionCheck(stats);
       // The box runs this very config: its subscription hosts go through the proxy.
@@ -1264,6 +1279,7 @@ class Worker {
         runningHosts_ = combinedHosts_;
       } else if (!stats || !stats->running) {
         runningHosts_.clear();
+        StopFetches(/*all=*/false);
       }
       if (stats && stats->running) {
         recentSites_ = stats->recent;
@@ -1321,7 +1337,7 @@ class Worker {
       }
       // Stopped while wanted on: the next poll starts it again, with the config as it is now.
       if (reconnect && model_.WantOn()) {
-        Execute(model_, Action::Stop, std::nullopt, false);
+        Act(Action::Stop, std::nullopt, false);
       } else if (recheck) {
         // No restart to start the check after (ScheduleProtectionCheck): the
         // kill switch just switched - looked at again once it has taken hold.
@@ -1371,9 +1387,66 @@ class Worker {
   enum class RefreshReason : std::uint8_t {
     Due,    // its interval passed: a balloon if it failed and it's on
     Asked,  // "Refresh": always a balloon
-    Added,  // just added: the caller speaks
-    Direct,  // "download directly": with no connection, the user lets its server see their IP
+    Added,  // just added: whether it stays at all
   };
+
+  // What a subscription's server answered, or why it didn't (StartFetches), on its thread.
+  struct FetchedSubscription {
+    std::expected<sovereign::tray::FetchResult, std::string> got =
+        std::unexpected(std::string("не удалось скачать подписку"));
+  };
+
+  // A subscription asked for, until what came is taken. Off the worker's
+  // thread: a server that didn't answer kept every click behind it for half a
+  // minute (26.12.2026).
+  struct SubscriptionFetch {
+    RefreshReason reason = RefreshReason::Due;
+    bool direct = false;      // the user lets its server see their IP
+    bool throughVpn = false;  // the way it went: broken off when the VPN goes
+    std::optional<TrayModel::Clock::time_point> waitsSince;  // for a VPN on its way up
+    std::optional<FetchedSubscription> came;
+    TrayModel::Clock::time_point cameAt{};
+    sovereign::tray::Errand<FetchedSubscription> errand{WakeForErrand};
+  };
+
+  // Whose eyes a subscription's download passes, or why it doesn't start.
+  enum class FetchWay : std::uint8_t { Vpn, Relay, Direct, Wait, None };
+
+  // A WARP device asked for (RegisterWarpDue), on its thread: the account, or the status refused with.
+  struct WarpRegistration {
+    std::expected<sovereign::tray::WarpAccount, int> got = std::unexpected(0);
+  };
+
+  // An errand is over: the round comes now, not at the next second.
+  static void WakeForErrand() {
+    {
+      const std::scoped_lock lock(State().mutex);
+      State().errandDone = true;
+    }
+    State().wake.notify_all();
+  }
+
+  // What the model decided, done. What's on its way over the network goes
+  // first: a stop leaves what went through the VPN to go on directly - to a
+  // server that was to see the VPN's address - and a start cuts what went
+  // past it. It all sets out again by the way there is then (StartFetches).
+  void Act(Action action, const std::optional<std::string>& config, bool atBoot) {
+    if (action == Action::None) {
+      return;
+    }
+    if (action == Action::Stop) {
+      runningHosts_.clear();
+    }
+    StopFetches(action == Action::Stop);
+    if (action == Action::Start && !config && FirstOnItsWay()) {
+      model_.OnStartWaits();  // turns on by itself once it's here
+      return;
+    }
+    Execute(model_, action, config, atBoot, configsLocked_ ? std::string_view(combineError_) : std::string_view());
+    if (action == Action::Start && model_.GetDisplay() == Display::On) {
+      StopFetches(/*all=*/true);
+    }
+  }
 
   // What the worker knows about a configuration besides its settings.
   struct ProfileRuntime {
@@ -1438,7 +1511,9 @@ class Worker {
         return combined_;
       }
       if (!config) {
-        notes.push_back(profile.name + ": ещё нет конфига");
+        if (!fetches_.contains(profile.id)) {  // on its way: its row says so
+          notes.push_back(profile.name + ": ещё нет конфига");
+        }
         continue;
       }
       // Rules of its own the user hasn't taken: "from the subscription" offered.
@@ -1481,6 +1556,7 @@ class Worker {
       // registered too: directly Cloudflare may be blocked, and it would see
       // the user (RegisterWarpDue).
       auto hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
+      std::erase_if(hosts, [this](const std::string& host) { return FetchedPastBox(host); });
       hosts.emplace_back(sovereign::tray::kWarpRegisterHost);
       combinedHosts_ = hosts;
       std::string list;
@@ -1498,6 +1574,9 @@ class Worker {
       combined.config = sovereign::tray::AddHostAuto(*combined.config);
     }
     combined_ = combined.config;
+    if (FirstOnItsWay()) {
+      combineError_ = "подписка ещё скачивается";
+    }
     serverTitles_ = combined_ ? sovereign::tray::ServerTitles(*combined_)
                               : std::map<std::string, sovereign::tray::ServerTitle>();
     return std::move(combined.config);
@@ -1573,9 +1652,9 @@ class Worker {
     std::string error;
   };
 
-  static FetchedList FetchList(const sovereign::tray::RuleSetSource& source) {
+  static FetchedList FetchList(const sovereign::tray::RuleSetSource& source, const std::stop_token& stop) {
     FetchedList fetched{.tag = std::string(source.tag), .extension = ListExtension(source), .list = {}, .error = {}};
-    auto got = sovereign::tray::Download(Widen(source.url), kUserAgent, std::size_t{16} * 1024 * 1024);
+    auto got = sovereign::tray::Download(Widen(source.url), kUserAgent, std::size_t{16} * 1024 * 1024, {}, stop);
     if (!got) {
       fetched.error = got.error();
       return fetched;
@@ -1658,7 +1737,7 @@ class Worker {
       }
       const auto source = std::find_if(sources.begin(), sources.end(), [&](const RuleSetSource& s) { return s.tag == tag; });
       try {
-        listFetch_.Start([wanted = *source] { return FetchList(wanted); });
+        listFetch_.Start([wanted = *source](const std::stop_token& stop) { return FetchList(wanted, stop); });
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("a list's download didn't start");  // tried: the next round's
       }
@@ -2111,9 +2190,8 @@ class Worker {
   // Every subscription with auto-update on whose interval has passed, each
   // on its own schedule.
   void RefreshDue() {
-    std::vector<std::string> due;
     for (const Profile& profile : settings_.profiles) {
-      if (profile.url.empty() || !profile.autoUpdate) {
+      if (profile.url.empty() || !profile.autoUpdate || fetches_.contains(profile.id)) {
         continue;
       }
       const auto& failure = runtime_[profile.id].lastFailure;
@@ -2121,11 +2199,229 @@ class Worker {
         continue;
       }
       if (std::time(nullptr) - profile.lastRefresh >= std::int64_t{sovereign::tray::RefreshHours(profile)} * 3600) {
-        due.push_back(profile.id);
+        AskRefresh(profile.id, RefreshReason::Due);
       }
     }
-    for (const std::string& id : due) {  // by id: a refresh may rename, not reorder
-      Refresh(id, RefreshReason::Due);
+  }
+
+  // Configuration `id`'s subscription to be fetched, by the first way there is
+  // (StartFetches). One already on its way isn't started twice: what the user
+  // asked for counts over the clock.
+  void AskRefresh(const std::string& id, RefreshReason reason, bool direct = false) {
+    const Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
+    if (profile == nullptr || profile->url.empty()) {
+      return;
+    }
+    SubscriptionFetch& fetch = fetches_.try_emplace(id).first->second;
+    if (fetch.reason == RefreshReason::Due) {
+      fetch.reason = reason;
+    }
+    if (direct && !fetch.direct) {
+      fetch.direct = true;
+      if (!fetch.throughVpn) {
+        BreakOff(fetch);  // the relay didn't get it, or is slow: the way just named instead
+      }
+    }
+  }
+
+  // One download broken off, at once. Its answer, if it was there by then, isn't thrown away.
+  static void BreakOff(SubscriptionFetch& fetch) {
+    if (auto came = fetch.errand.Cancel(); came && came->got) {
+      fetch.came = std::move(came);
+      fetch.cameAt = TrayModel::Clock::now();
+    }
+  }
+
+  // Those on their way broken off, to set out again by the way there is then:
+  // all of them, or what goes through a VPN that's gone. Not a failure of
+  // theirs: nobody hears of it. Told first, then waited for: they end together.
+  void StopFetches(bool all) {
+    const auto cut = [all](const SubscriptionFetch& fetch) { return fetch.errand.Busy() && (all || fetch.throughVpn); };
+    for (auto& [id, fetch] : fetches_) {
+      if (cut(fetch)) {
+        fetch.errand.TellToStop();
+      }
+    }
+    if (warpRegister_.Busy()) {
+      warpRegister_.TellToStop();
+    }
+    for (auto& [id, fetch] : fetches_) {
+      if (cut(fetch)) {
+        BreakOff(fetch);
+      }
+    }
+    StopWarpRegistration();
+  }
+
+  // The box runs a config that sends `host` through the VPN.
+  bool BoxCovers(std::string_view host) const {
+    return std::find(runningHosts_.begin(), runningHosts_.end(), host) != runningHosts_.end();
+  }
+
+  // `host` is being asked past the running box, by the relay or directly: its
+  // rule waits for the answer. The rule alone would restart the box, cut the
+  // download, and the answer would restart it once more.
+  bool FetchedPastBox(const std::string& host) const {
+    if (runningHosts_.empty() || BoxCovers(host)) {
+      return false;
+    }
+    return std::any_of(settings_.profiles.begin(), settings_.profiles.end(), [&](const Profile& profile) {
+      const auto it = fetches_.find(profile.id);
+      if (it == fetches_.end() || it->second.throughVpn || (!it->second.came && !it->second.errand.Busy())) {
+        return false;
+      }
+      const auto hosts = sovereign::tray::SubscriptionHosts({profile});
+      return !hosts.empty() && hosts.front() == host;
+    });
+  }
+
+  // On its way and worth a word in the window: not one that only waits for its turn by the clock.
+  bool Refreshing(const std::string& id) const {
+    const auto it = fetches_.find(id);
+    return it != fetches_.end() &&
+           (it->second.reason != RefreshReason::Due || it->second.came || it->second.errand.Busy());
+  }
+
+  // Nothing to run yet, but the first subscription is being downloaded: the
+  // VPN, if it's wanted, waits for it.
+  bool FirstOnItsWay() const {
+    return !combined_ && !configsLocked_ &&
+           std::any_of(settings_.profiles.begin(), settings_.profiles.end(), [&](const Profile& profile) {
+             return profile.enabled && profile.lastRefresh == 0 && fetches_.contains(profile.id);
+           });
+  }
+
+  // Who sees the user's address decides how a subscription is fetched:
+  //  * the box runs a config whose rules send its host through the VPN:
+  //    straight from here - it goes through the VPN;
+  //  * else directly, if the user said so for this one;
+  //  * else through the relay, if there is one (the user's own, or Sovereign's
+  //    when chosen): its server sees Cloudflare;
+  //  * else not at all.
+  // A VPN about to come up, or to restart with a host just added, is waited for.
+  FetchWay WayOf(const Profile& profile, SubscriptionFetch& fetch, bool relay) {
+    const Display display = model_.GetDisplay();
+    const auto hosts = sovereign::tray::SubscriptionHosts({profile});
+    if (display == Display::On && !hosts.empty() && BoxCovers(hosts.front())) {
+      return FetchWay::Vpn;
+    }
+    if (fetch.direct) {
+      return FetchWay::Direct;
+    }
+    const bool settled = display == Display::On && !runningHosts_.empty();
+    if (model_.WantOn() && combined_ && display != Display::Error && !(relay && settled)) {
+      const auto now = TrayModel::Clock::now();
+      if (!fetch.waitsSince) {
+        fetch.waitsSince = now;
+      }
+      // (By the clock and held back already: it has waited, and sets out as soon as the VPN is there.)
+      const bool again = fetch.reason == RefreshReason::Due && runtime_[profile.id].heldBack;
+      if (!again && now - *fetch.waitsSince < kRefreshWaitsForVpn) {
+        return FetchWay::Wait;
+      }
+    }
+    return relay ? FetchWay::Relay : FetchWay::None;
+  }
+
+  // Those asked for set out, each on a thread of its own.
+  void StartFetches() {
+    const auto relay = sovereign::tray::ChooseRelay(settings_.relayUrl, settings_.relayKey, settings_.sharedRelay);
+    std::vector<std::string> heldBack;
+    for (auto& [id, fetch] : fetches_) {
+      Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
+      if (profile == nullptr || fetch.came || fetch.errand.Busy()) {
+        continue;
+      }
+      const FetchWay way = WayOf(*profile, fetch, relay.has_value());
+      if (way == FetchWay::Wait) {
+        continue;
+      }
+      if (way == FetchWay::None) {
+        heldBack.push_back(id);
+        continue;
+      }
+      if (!sovereign::tray::IsHwid(profile->hwid)) {
+        profile->hwid = NewHwid();
+        Save();  // the same device to the panel from now on, even if this fetch fails
+      }
+      ProfileRuntime& state = runtime_[id];
+      if (std::exchange(state.heldBack, false)) {
+        state.error.clear();
+      }
+      fetch.waitsSince.reset();
+      fetch.throughVpn = way == FetchWay::Vpn;
+      try {
+        fetch.errand.Start([url = Widen(profile->url), hwid = profile->hwid,
+                            via = way == FetchWay::Relay ? relay : std::nullopt](const std::stop_token& stop) {
+          return FetchedSubscription{
+              .got = via ? sovereign::tray::FetchSubscriptionViaRelay(via->url, via->key, url, kUserAgent, hwid, stop)
+                         : sovereign::tray::FetchSubscription(url, kUserAgent, hwid, stop)};
+        });
+      } catch (...) {
+        LOG_CAUGHT_EXCEPTION_MSG("a subscription's download didn't start");
+        fetch.came.emplace();  // failed, as if its server hadn't answered
+        fetch.cameAt = TrayModel::Clock::now();
+      }
+    }
+    for (const std::string& id : heldBack) {
+      const auto fetch = fetches_.extract(id);
+      HoldBack(id, fetch.mapped().reason);
+    }
+  }
+
+  // No way that hides the user's address: not fetched, tried again as soon as
+  // there's one (no back-off). By the clock - quietly.
+  void HoldBack(const std::string& id, RefreshReason reason) {
+    const Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
+    if (profile == nullptr) {
+      return;
+    }
+    ProfileRuntime& state = runtime_[id];
+    state.heldBack = true;
+    state.error = kHeldBack;
+    if (reason == RefreshReason::Added) {
+      // Kept: fetched once there's a way (or directly, if the user says so from its menu).
+      Notify(L"Sovereign: подписка добавлена, но не скачана",
+             L"Подключения нет, а напрямую её сервер увидел бы твой IP. Скачается, как только включишь VPN или "
+             L"«Обновлять без VPN» в «Подписках»; или открой её: «Ещё» → «Скачать напрямую».",
+             true, UiPage::Subscription);
+    } else if (reason == RefreshReason::Asked) {
+      Notify(L"Sovereign: «" + Widen(profile->name) + L"» не обновилась",
+             Widen(state.error) + L" (работает прежний конфиг)", true, UiPage::Subscription);
+    }
+  }
+
+  // What came is taken: what the user asked for at once, the rest together
+  // (kRefreshesTogether).
+  void TakeFetched() {
+    const auto now = TrayModel::Clock::now();
+    std::vector<std::string> ready;
+    bool wait = false;
+    bool noLonger = false;
+    for (auto& [id, fetch] : fetches_) {
+      if (!fetch.came) {
+        fetch.came = fetch.errand.Take();
+        fetch.cameAt = now;
+      }
+      if (fetch.came) {
+        ready.push_back(id);
+        noLonger = noLonger || fetch.reason != RefreshReason::Due || now - fetch.cameAt >= kRefreshesTogether;
+      } else if (fetch.errand.Busy()) {
+        wait = true;
+      }
+    }
+    if (wait && !noLonger) {
+      return;
+    }
+    for (const std::string& id : ready) {
+      const auto it = fetches_.find(id);
+      if (it == fetches_.end() || !it->second.came) {
+        continue;
+      }
+      const RefreshReason reason = it->second.reason;
+      FetchedSubscription came = std::move(*it->second.came);
+      fetches_.erase(it);
+      FinishRefresh(id, reason, std::move(came.got));
     }
   }
 
@@ -2192,26 +2488,59 @@ class Worker {
   // box runs a config that sends Cloudflare's API there. Directly it's blocked
   // for many in Russia, and Cloudflare would see the user (24.12.2026; till
   // then it was asked at the press, whichever way was open, and with the VPN
-  // off the press was for nothing). In vain - again after a while, rarer.
+  // off the press was for nothing). In vain - again after a while, rarer. On a
+  // thread of its own, broken off when the VPN goes (26.12.2026: an API that
+  // didn't answer held the clicks for half a minute).
   void RegisterWarpDue() {
-    sovereign::tray::RoutingSettings& r = settings_.routing;
-    if (!r.warp || r.warpAccount || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
+    if (auto came = warpRegister_.Take()) {
+      TakeWarpRegistration(std::move(came->got));
+    }
+    if (!WarpDeviceWanted()) {
+      StopWarpRegistration();
       return;
     }
-    if (model_.GetDisplay() != Display::On ||
-        std::find(runningHosts_.begin(), runningHosts_.end(), sovereign::tray::kWarpRegisterHost) == runningHosts_.end()) {
+    if (model_.GetDisplay() != Display::On || !BoxCovers(sovereign::tray::kWarpRegisterHost)) {
+      StopWarpRegistration();
       warpRegisterAt_.reset();  // once it's back, at once
       return;
     }
-    if (warpRegisterAt_ && TrayModel::Clock::now() < *warpRegisterAt_) {
+    if (warpRegister_.Busy() || (warpRegisterAt_ && TrayModel::Clock::now() < *warpRegisterAt_)) {
       return;
     }
-    auto account = sovereign::tray::RegisterWarpDevice();
+    try {
+      warpRegister_.Start([](const std::stop_token& stop) {
+        return WarpRegistration{.got = sovereign::tray::RegisterWarpDevice(stop)};
+      });
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("WARP's registration didn't start");
+      TakeWarpRegistration(std::unexpected(0));
+    }
+  }
+
+  bool WarpDeviceWanted() const {
+    return settings_.routing.warp && !settings_.routing.warpAccount &&
+           !sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount);
+  }
+
+  // Broken off, at once. A device it had registered by then is kept: Cloudflare has it on its books.
+  void StopWarpRegistration() {
+    if (auto came = warpRegister_.Cancel(); came && came->got) {
+      TakeWarpRegistration(std::move(came->got));
+    }
+  }
+
+  void TakeWarpRegistration(std::expected<sovereign::tray::WarpAccount, int> account) {
+    if (settings_.routing.warpAccount || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedWarpAccount)) {
+      return;  // there's one: restored from a file meanwhile
+    }
     if (account) {
-      r.warpAccount = std::move(*account);
+      settings_.routing.warpAccount = std::move(*account);
       ForgetWarpRefusal();
       Save();  // the effective config changes: the model restarts the box
       return;
+    }
+    if (!settings_.routing.warp) {
+      return;  // switched off meanwhile: nobody waits for it
     }
     const int status = account.error();
     ++warpRefusals_;
@@ -2225,40 +2554,48 @@ class Worker {
     }
   }
 
-  // Fetches configuration `id`'s subscription into its folder. False, with
-  // the reason in its runtime error, if nothing usable came. `direct`: as
-  // RefreshReason::Direct, for one just added.
-  bool Refresh(const std::string& id, RefreshReason reason, bool direct = false) {
+  // What came for configuration `id`, taken; one just added stays only if it's any good.
+  void FinishRefresh(const std::string& id, RefreshReason reason,
+                     std::expected<sovereign::tray::FetchResult, std::string> fetched) {
+    if (sovereign::tray::FindProfile(settings_.profiles, id) == nullptr) {
+      return;
+    }
+    const bool taken = TakeSubscription(id, reason, std::move(fetched));
+    if (reason != RefreshReason::Added) {
+      return;
+    }
+    if (!taken) {
+      // Nothing came: no configuration to keep - the link was wrong, or the
+      // server is down (then pasting it again later adds it).
+      const std::string error = runtime_[id].error;
+      ForgetProfile(id);
+      Notify(L"Sovereign: подписка не добавлена", Widen(error), true, UiPage::Subscription);
+      return;
+    }
+    const Profile* added = sovereign::tray::FindProfile(settings_.profiles, id);
+    const ProfileRuntime& after = runtime_[id];
+    std::wstring body = std::format(L"«{}» включена вместе с остальными.", Widen(added->name));
+    if (!after.skipped.empty()) {
+      body += std::format(L" Взято серверов: {} из {}. Не подошёл: {}", after.taken, after.skippedOf,
+                          Widen(after.skipped));
+    }
+    Notify(L"Sovereign: подписка добавлена", body, !after.skipped.empty(), UiPage::Subscription);
+  }
+
+  // What came for configuration `id`, into its folder. False, with the reason
+  // in its runtime error, if nothing usable came.
+  bool TakeSubscription(const std::string& id, RefreshReason reason,
+                        std::expected<sovereign::tray::FetchResult, std::string> fetched) {
     Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
-    const auto dir = profile != nullptr ? DirOf(id) : std::nullopt;
-    if (profile == nullptr || profile->url.empty() || !dir) {
+    if (profile == nullptr) {
       return false;
     }
     ProfileRuntime& state = runtime_[id];
-    if (!sovereign::tray::IsHwid(profile->hwid)) {
-      profile->hwid = NewHwid();
-      Save();  // the same device to the panel from now on, even if this fetch fails
-    }
-    // Who sees the user's address decides how it's fetched:
-    //  * the box runs a config whose rules send this host through the proxy:
-    //    straight from here - it goes through the proxy;
-    //  * else through the relay, if there is one (the user's own, or Sovereign's
-    //    when chosen): its server sees Cloudflare;
-    //  * else not at all - unless the user said "directly" for this one.
-    const auto hosts = sovereign::tray::SubscriptionHosts({*profile});
-    const bool viaProxy = model_.GetDisplay() == Display::On && !hosts.empty() &&
-                          std::find(runningHosts_.begin(), runningHosts_.end(), hosts.front()) != runningHosts_.end();
-    std::expected<sovereign::tray::FetchResult, std::string> fetched = std::unexpected(std::string());
-    state.heldBack = false;
-    if (viaProxy || direct || reason == RefreshReason::Direct) {
-      fetched = sovereign::tray::FetchSubscription(Widen(profile->url), kUserAgent, profile->hwid);
-    } else if (const auto relay =
-                   sovereign::tray::ChooseRelay(settings_.relayUrl, settings_.relayKey, settings_.sharedRelay)) {
-      fetched = sovereign::tray::FetchSubscriptionViaRelay(relay->url, relay->key, Widen(profile->url), kUserAgent,
-                                                          profile->hwid);
-    } else {
-      state.heldBack = true;
-      fetched = std::unexpected(std::string(kHeldBack));
+    const auto dir = DirOf(id);
+    if (!dir) {
+      state.lastFailure = TrayModel::Clock::now();
+      state.error = "не удалось сохранить конфиг в %LOCALAPPDATA%\\Sovereign";
+      return false;
     }
     std::string error;
     sovereign::tray::ConfigCheck check;
@@ -2284,14 +2621,9 @@ class Worker {
       }
     }
     if (!error.empty()) {
-      if (!state.heldBack) {  // held back: tried again as soon as there's a way, no back-off
-        state.lastFailure = TrayModel::Clock::now();
-      }
+      state.lastFailure = TrayModel::Clock::now();
       state.error = error;
-      // Held back on its schedule: quietly - it's fetched once there's a way.
-      const bool quiet = state.heldBack && reason == RefreshReason::Due;
-      if (!quiet && (reason == RefreshReason::Asked || reason == RefreshReason::Direct ||
-                     (reason == RefreshReason::Due && profile->enabled))) {
+      if (reason == RefreshReason::Asked || (reason == RefreshReason::Due && profile->enabled)) {
         Notify(L"Sovereign: «" + Widen(profile->name) + L"» не обновилась",
                Widen(error) + L" (работает прежний конфиг)", true, UiPage::Subscription);
       }
@@ -2364,14 +2696,14 @@ class Worker {
       return true;
     }
     if (arrival == Arrival::Ask) {
-      if (!alreadyWaiting && (profile->enabled || reason == RefreshReason::Asked || reason == RefreshReason::Direct)) {
+      if (!alreadyWaiting && (profile->enabled || reason == RefreshReason::Asked)) {
         Notify(L"Sovereign: новая версия «" + Widen(profile->name) + L"»",
                L"В конфиге есть твои правки, поэтому он не заменён. Нажми, чтобы выбрать, что оставить.", false,
                UiPage::Subscription);
       }
       return true;
     }
-    if (reason == RefreshReason::Asked || reason == RefreshReason::Direct) {
+    if (reason == RefreshReason::Asked) {
       Notify(L"Sovereign: «" + Widen(profile->name) + L"» обновлена",
              std::format(L"выходов в конфиге: {}{}", check.outbounds,
                          arrival == Arrival::Replace ? L"" : L" (без изменений)"),
@@ -2385,6 +2717,7 @@ class Worker {
   // A subscription link: a new configuration next to the others, on - or,
   // when that link is already one, that one switched on and refreshed.
   // `direct`: fetched directly whatever the way (RequestSubscription asked).
+  // In the list at once, downloading; FinishRefresh says what became of it.
   void AddSubscription(const std::string& url, bool direct) {
     if (!settings_.locked.empty()) {
       // The links are sealed and not open yet: this one may be one of them.
@@ -2396,7 +2729,7 @@ class Worker {
       known->enabled = true;
       const std::string id = known->id;
       Save();
-      Refresh(id, direct ? RefreshReason::Direct : RefreshReason::Asked);
+      AskRefresh(id, RefreshReason::Asked, direct);
       return;
     }
     Profile profile;
@@ -2404,32 +2737,8 @@ class Worker {
     profile.url = url;
     profile.name = sovereign::tray::UniqueProfileName(settings_.profiles, sovereign::tray::DefaultProfileName(url));
     settings_.profiles.push_back(profile);
-    if (!Refresh(profile.id, RefreshReason::Added, direct)) {
-      if (runtime_[profile.id].heldBack) {
-        // Not fetched on purpose: kept, and fetched once there's a way (or
-        // directly, if the user says so from its menu).
-        Save();
-        Notify(L"Sovereign: подписка добавлена, но не скачана",
-               L"Подключения нет, а напрямую её сервер увидел бы твой IP. Скачается, как только включишь VPN или "
-               L"«Обновлять без VPN» в «Подписках»; или открой её: «Ещё» → «Скачать напрямую».",
-               true, UiPage::Subscription);
-        return;
-      }
-      // Nothing came: no configuration to keep - the link was wrong, or the
-      // server is down (then pasting it again later adds it).
-      const std::string error = runtime_[profile.id].error;
-      ForgetProfile(profile.id);
-      Notify(L"Sovereign: подписка не добавлена", Widen(error), true, UiPage::Subscription);
-      return;
-    }
-    const Profile* added = sovereign::tray::FindProfile(settings_.profiles, profile.id);
-    const ProfileRuntime& after = runtime_[profile.id];
-    std::wstring body = std::format(L"«{}» включена вместе с остальными.", Widen(added->name));
-    if (!after.skipped.empty()) {
-      body += std::format(L" Взято серверов: {} из {}. Не подошёл: {}", after.taken, after.skippedOf,
-                          Widen(after.skipped));
-    }
-    Notify(L"Sovereign: подписка добавлена", body, !after.skipped.empty(), UiPage::Subscription);
+    Save();
+    AskRefresh(profile.id, RefreshReason::Added, direct);
   }
 
   std::string FindIdByUrl(const std::string& url) const {
@@ -2791,6 +3100,8 @@ class Worker {
              UiPage::Settings);
       return;
     }
+    StopFetches(/*all=*/true);  // for the settings that go
+    fetches_.clear();
     settings_ = std::move(plan.settings);
     for (const std::string& id : plan.removed) {
       try {
@@ -2854,6 +3165,7 @@ class Worker {
   // Out of the list, its folder removed.
   void ForgetProfile(const std::string& id) {
     std::erase_if(settings_.profiles, [&](const Profile& p) { return p.id == id; });
+    fetches_.erase(id);
     runtime_.erase(id);
     DropFolder(id);
     Save();
@@ -3181,7 +3493,8 @@ class Worker {
     lanGuardHeld_ = stats->lanGuard;
     // Both while the connection is meant to be on. Open, the local network
     // stays reachable with the kill switch too; closed, only what's let in.
-    const bool enabled = settings_.killSwitch && settings_.wantOn;
+    // (Nothing to run yet: closed, the first subscription would never come.)
+    const bool enabled = settings_.killSwitch && settings_.wantOn && !FirstOnItsWay();
     const bool lanClosed = LanClosedNow();
     // Off, and the network to stay shut all the same: filters that go with this process (the service's lan_guard).
     const bool guard = settings_.lanClosed && settings_.lanClosedAlways && !settings_.wantOn;
@@ -4423,6 +4736,7 @@ class Worker {
                                 .mergeNotes = state.mergeNotes,
                                 .servers = {},
                                 .heldBack = state.heldBack,
+                                .refreshing = Refreshing(profile.id),
                                 .via = profile.via,
                                 .supportUrl = profile.supportUrl,
                                 .trafficUsed = profile.trafficUsed,
@@ -4618,13 +4932,9 @@ class Worker {
   std::map<std::string, int> brokenLists_;  // tag -> the starts it failed (DropBrokenRuleSet)
   std::int64_t rulesUpdated_ = 0;  // unix seconds of the last list downloaded
   // The list being downloaded (UpdateRuleSets); over, it wakes the worker.
-  sovereign::tray::Errand<FetchedList> listFetch_{[] {
-    {
-      const std::scoped_lock lock(State().mutex);
-      State().listFetched = true;
-    }
-    State().wake.notify_all();
-  }};
+  sovereign::tray::Errand<FetchedList> listFetch_{WakeForErrand};
+  std::map<std::string, SubscriptionFetch> fetches_;  // by profile id: asked for or on their way (AskRefresh)
+  sovereign::tray::Errand<WarpRegistration> warpRegister_{WakeForErrand};  // RegisterWarpDue
   std::string combineError_;             // why there's none
   bool configsLocked_ = false;  // a sealed config waits for the service (Combined)
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
@@ -6854,6 +7164,7 @@ UiContent ContentFrom(const View& v) {
     shown.configError = Widen(profile.configError);
     shown.configSaves = profile.configSaves;
     shown.heldBack = profile.heldBack;
+    shown.refreshing = profile.refreshing;
     shown.usage = Widen(sovereign::tray::UsageLine(profile.trafficUsed, profile.trafficTotal, profile.expire,
                                                    std::time(nullptr), UtcOffsetMinutes()));
     if (profile.trafficUsed > 0 || profile.trafficTotal > 0) {
@@ -6908,6 +7219,12 @@ UiContent ContentFrom(const View& v) {
       detail = shown.ownHost + L" · VPN ещё не поставлен";
     } else if (!profile.enabled) {
       detail.insert(0, L"выключена · ");
+    } else if (shown.refreshing) {
+      if (profile.servers.empty()) {
+        detail = L"скачивается…";
+      } else {
+        detail += L" · скачивается…";
+      }
     } else if (shown.waiting) {
       detail += L" · новая версия ждёт";
     } else if (shown.failed) {

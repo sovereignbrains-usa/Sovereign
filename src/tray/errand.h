@@ -3,6 +3,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <utility>
 
@@ -14,9 +15,10 @@ namespace sovereign::tray {
 // ten seconds the user's clicks waited behind them, five minutes long
 // (25.12.2026).
 //
-// Start, Busy and Take are for the owner's thread alone. `done` is called on
-// the side thread, once there's a result to take. The destructor waits for the
-// work that still runs.
+// All of it is for the owner's thread alone. `done` is called on the side
+// thread, once there's a result to take. The destructor tells the work that
+// still runs to stop, and waits for it: work that may take long listens to the
+// token it's given.
 template <typename T>
 class Errand {
  public:
@@ -27,14 +29,14 @@ class Errand {
 
   // Not while Busy: that work goes on, this one is dropped. Work that throws
   // brings a T{}.
-  void Start(std::function<T()> work) {
+  void Start(std::function<T(const std::stop_token&)> work) {
     if (Busy()) {
       return;
     }
-    thread_ = std::jthread([this, work = std::move(work)] {
+    thread_ = std::jthread([this, work = std::move(work)](const std::stop_token& stop) {
       std::optional<T> result;
       try {
-        result = work();
+        result = work(stop);
       } catch (...) {
         result = T{};
       }
@@ -60,6 +62,22 @@ class Errand {
       thread_.join();  // it has only `done` left to call
     }
     return result;
+  }
+
+  // The work told to stop, not waited for: several are told first, then
+  // cancelled one after another.
+  void TellToStop() { thread_.request_stop(); }
+
+  // The work told to stop and waited for: at once, if it listens. What it
+  // brought all the same - it may have been done by then.
+  std::optional<T> Cancel() {
+    if (!Busy()) {
+      return std::nullopt;
+    }
+    thread_.request_stop();
+    thread_.join();
+    const std::scoped_lock lock(mutex_);
+    return std::exchange(result_, std::nullopt);
   }
 
  private:

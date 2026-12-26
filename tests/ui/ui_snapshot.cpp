@@ -940,6 +940,34 @@ int Snapshots(const std::wstring& dir) {
     first.clipboardOffer.clear();
     sovereign::tray::RenderMainWindowSnapshot(first, UiPage::Overview, logs, 400, 700, 96, dir + L"\\first-empty.png");
   });
+  // The first subscription on its way: the VPN off, then turned on and waiting for it.
+  variant([&](UiContent& coming) {
+    sovereign::tray::UiProfile first;
+    first.id = "p1";
+    first.name = L"packetlab.tech";
+    first.host = L"packetlab.tech";
+    first.subscription = true;
+    first.refreshing = true;
+    first.updated = L"ещё не обновлялась";
+    first.period = L"каждые 12 ч";
+    first.detail = L"скачивается…";
+    coming.profiles = {first};
+    coming.hasConfig = false;
+    coming.combineError = L"подписка ещё скачивается";
+    coming.combineNotes.clear();
+    coming.trouble.clear();
+    coming.on = false;
+    coming.display = sovereign::tray::Display::Off;
+    sovereign::tray::RenderMainWindowSnapshot(coming, UiPage::Overview, logs, 400, 700, 96, dir + L"\\first-coming.png");
+    sovereign::tray::RenderMainWindowSnapshot(coming, UiPage::Subscription, logs, 400, 700, 96,
+                                              dir + L"\\first-coming-subscriptions.png");
+    sovereign::tray::RenderMainWindowSnapshot(coming, UiPage::Profile, logs, 400, 700, 96,
+                                              dir + L"\\first-coming-profile.png");
+    coming.on = true;
+    coming.display = sovereign::tray::Display::Starting;
+    sovereign::tray::RenderMainWindowSnapshot(coming, UiPage::Overview, logs, 400, 700, 96,
+                                              dir + L"\\first-coming-wanted.png");
+  });
   // A subscription in trouble: the line and its support report on the main screen.
   variant([&](UiContent& troubled) {
     troubled.trouble = L"«packetlab.tech»: не отвечает ни один сервер";

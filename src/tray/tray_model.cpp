@@ -118,6 +118,12 @@ void TrayModel::OnStartResult(const std::string& error, Clock::time_point now) {
   retryAt_ = now + kRetryAfter;
 }
 
+void TrayModel::OnStartWaits() {
+  startInFlight_ = false;
+  lastError_.clear();
+  retryAt_.reset();
+}
+
 void TrayModel::OnStopResult(const std::string& error, Clock::time_point now) {
   stopping_ = false;
   if (!error.empty()) {

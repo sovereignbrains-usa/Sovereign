@@ -9238,7 +9238,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
   const auto send = [&r](What what, bool on = false, int value = 0, int index = 0, std::string text = {}) {
     RoutingChange change{.what = what, .on = on, .value = value, .rule = 0, .service = {}, .text = std::move(text),
                          .path = {}};
-    const auto at = static_cast<std::size_t>(std::max(index, 0));
+    const auto at = static_cast<std::size_t>((std::max)(index, 0));  // in parentheses: windows.h's max macro
     switch (what) {
       case What::SetRuleAction:
       case What::RemoveRule:

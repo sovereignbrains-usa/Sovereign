@@ -2359,7 +2359,7 @@ class Worker {
         });
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("a subscription's download didn't start");
-        fetch.came.emplace();  // failed, as if its server hadn't answered
+        fetch.came = FetchedSubscription{};  // failed, as if its server hadn't answered
         fetch.cameAt = TrayModel::Clock::now();
       }
     }

@@ -18,6 +18,7 @@
 #include <iostream>
 #include <stop_token>
 #include <string>
+#include <string_view>
 
 #include "check.h"
 #include "fetch.h"
@@ -93,7 +94,7 @@ class SilentServer {
   unsigned short port_ = 0;
 };
 
-const std::string kCancelled = "(код 12017)";  // ERROR_WINHTTP_OPERATION_CANCELLED
+constexpr std::string_view kCancelled = "(код 12017)";  // ERROR_WINHTTP_OPERATION_CANCELLED
 
 // `fetch` stopped while the server keeps it waiting: its error comes at once.
 void StoppedWhileItWaits(const std::function<std::string(const std::wstring&, const std::stop_token&)>& fetch) {

@@ -206,7 +206,7 @@ bool GiveAway(const fs::path& path) {
   restore.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
   wil::unique_hlocal sid;
   std::wstring name = path.wstring();
-  return LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &restore.Privileges[0].Luid) &&
+  return LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &restore.Privileges[0].Luid) &&
          AdjustTokenPrivileges(token.get(), FALSE, &restore, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS &&
          ConvertStringSidToSidW(kGuests, &sid) &&
          SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid.get(), nullptr, nullptr,

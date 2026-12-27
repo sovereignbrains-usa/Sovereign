@@ -44,7 +44,7 @@ class FileRights {
         !OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, TRUE, &token)) {
       return;
     }
-    for (const wchar_t* name : {SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME}) {
+    for (const wchar_t* name : {L"SeBackupPrivilege", L"SeRestorePrivilege", L"SeTakeOwnershipPrivilege"}) {
       TOKEN_PRIVILEGES wanted{};
       wanted.PrivilegeCount = 1;
       wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;

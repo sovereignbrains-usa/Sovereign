@@ -124,6 +124,16 @@ target_link_libraries(unit-dns-times PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-dns-times)
 add_test(NAME unit-dns-times COMMAND unit-dns-times)
 
+add_executable(unit-dns-fallback dns_fallback_test.cpp check.h)
+target_link_libraries(unit-dns-fallback PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-dns-fallback)
+add_test(NAME unit-dns-fallback COMMAND unit-dns-fallback)
+
+add_executable(unit-network-watch network_watch_test.cpp check.h)
+target_link_libraries(unit-network-watch PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-network-watch)
+add_test(NAME unit-network-watch COMMAND unit-network-watch)
+
 add_executable(unit-way-history way_history_test.cpp check.h)
 target_link_libraries(unit-way-history PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-way-history)

@@ -61,10 +61,12 @@ struct RecentSite {
 };
 
 // One read of the engine's tracker: the totals by outbound and the sites
-// of the last minutes, newest first, one per name and way.
+// of the last minutes, newest first, one per name and way. And the network
+// the PC is on, a key to tell it from another by; empty: none, or not known.
 struct FlowReport {
   std::vector<FlowTotal> totals;
   std::vector<RecentSite> recent;
+  std::string network;
 };
 
 // Where the newest connection to an address went: the outbound it left by

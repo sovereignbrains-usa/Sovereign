@@ -84,8 +84,8 @@ class ControlHandler {
   // them and by box_stats (CheckFilters).
   //
   // Threads: Handle() comes from one thread at a time (the pipe server serves
-  // one client after another); ResumeAfterSleep() may come from another (the
-  // SCM's power events) at any moment. The state both touch - lastConfig, the
+  // one client after another); ResumeAfterSleep() and RetryAfterSleep() may come
+  // from another (the SCM's power events) at any moment. The state both touch - lastConfig, the
   // kill switch's settings, the core's start/stop - is under one lock; the
   // long core calls (box_urltest, box_delays, box_exitip) run outside it, so a
   // resume never waits for a latency test.
@@ -129,7 +129,8 @@ class ControlHandler {
   static constexpr std::chrono::minutes kUpdateHold{3};
   // A box_stop {restart: true} - the tray's restart, a box_start is to follow -
   // holds the internet shut till that start is done, and no longer than this:
-  // it may never come (another client's TUN is up, the config is gone).
+  // it may never come (another client's TUN is up, the config is gone). After
+  // a sleep the start is tried again, and held for as long all the same.
   static constexpr std::chrono::seconds kRestartHold{30};
 
   // seal's and unseal's limit, and unseal's "not this caller's" (sealing.h).
@@ -154,7 +155,22 @@ class ControlHandler {
   // thread read lastConfig while the pipe thread could be assigning it - a data
   // race on a std::string.) `self`: this process, to hold the internet for
   // over the restart as over the tray's (HoldForRestart); null - it isn't held.
+  //
+  // A start that failed - the adapters may still be coming back - is owed: the
+  // caller asks for it again (RetryAfterSleep, RetryPause), and what holds the
+  // internet stays to its own end, kRestartHold after the wake-up.
   ResumeOutcome ResumeAfterSleep(ProcessRef self = {});
+
+  // The start a wake-up still owes, tried again. replayed = false: nothing is
+  // owed - it's done, or the tray started or stopped the box meanwhile.
+  ResumeOutcome RetryAfterSleep();
+
+  // How long to wait before another try of a start that failed `failed` times,
+  // at the boot or after a sleep: soon while the network comes up, then every
+  // 5 s for two minutes, then once a minute.
+  static constexpr std::chrono::seconds RetryPause(int failed) {
+    return std::chrono::seconds(failed <= 1 ? 1 : failed == 2 ? 2 : failed <= 26 ? 5 : 60);
+  }
 
   struct BootOutcome {
     bool tried = false;  // false: nothing to start, or the tray came first
@@ -182,6 +198,10 @@ class ControlHandler {
   };
 
   std::string Dispatch(const std::string& request, std::string_view caller, ProcessRef process, Outcome& outcome);
+  // StartAtBoot, under the lock.
+  void StartKept(BootOutcome& outcome);
+  // The remembered config started again after a sleep: owed if it fails.
+  [[nodiscard]] std::string StartRemembered();
   // What filters are in place, from Windows and from what they keep, till it
   // has been told once. The filtering engine may not be up yet when the
   // service is, and "can't be asked" isn't "there are none".
@@ -223,14 +243,15 @@ class ControlHandler {
   std::chrono::milliseconds filterCheckEvery_{5000};
   bool bootDone_ = false;            // StartAtBoot started it, or the tray took over
   bool startedAtBoot_ = false;       // the box is StartAtBoot's
+  bool resumeOwed_ = false;          // the start after a sleep failed: RetryAfterSleep's to try again
   // The kill switch held for an update (kUpdateHold), and whether a box has
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
   // Guards lastConfig_, lanGuard_'s and restartHold_'s calls, guardAllowed_, what is known of the
-  // kill switch's filters (killSettings_ to filtersChecked_), bootDone_, startedAtBoot_, heldSince_,
-  // the boot store and the core's start/stop sequence - between Handle(), ResumeAfterSleep() and
-  // StartAtBoot() (see the constructor).
+  // kill switch's filters (killSettings_ to filtersChecked_), bootDone_, startedAtBoot_, resumeOwed_,
+  // heldSince_, the boot store and the core's start/stop sequence - between Handle(), ResumeAfterSleep(),
+  // RetryAfterSleep() and StartAtBoot() (see the constructor).
   std::mutex stateMutex_;
 };
 

@@ -157,24 +157,31 @@ func FlowTotals(connections ...[]*trafficcontrol.TrackerMetadata) map[string][2]
 // connections plus the closed ones the manager still keeps (the oldest fall
 // off its list - a total may drop; the tray counts a drop as nothing).
 // {"flows":{"<tag>":[up,down],...},"recent":[["<host>","<tag>","<program>"],...]}
-// (the sites of the last 10 minutes, RecentSites), empty while nothing runs.
-// Freed with box_free.
+// (the sites of the last 10 minutes, RecentSites), empty while nothing runs;
+// and the network the machine is on, "net":"<key>" (networkKey), for the tray
+// to see it move to another. Freed with box_free.
 //
 //export box_flows
 func box_flows() (reply *C.char) {
 	defer catchPanic("box_flows", func(string) { reply = C.CString(`{"flows":{},"recent":[]}`) })
+	return C.CString(flowsReport())
+}
+
+func flowsReport() string {
 	boxMu.Lock()
 	defer boxMu.Unlock()
 	flows := map[string][2]int64{}
 	recent := [][3]string{}
+	network := ""
 	if boxTraffic != nil {
+		network = networkKey(boxContext)
 		open, closed := boxTraffic.Connections(), boxTraffic.ClosedConnections()
 		flows = FlowTotals(open, closed)
 		recent = RecentSites(time.Now().Add(-sitesWindow), sitesLimit, open, closed)
 	}
-	out, err := json.Marshal(map[string]any{"flows": flows, "recent": recent})
+	out, err := json.Marshal(map[string]any{"flows": flows, "recent": recent, "net": network})
 	if err != nil {
-		return C.CString(`{"flows":{},"recent":[]}`)
+		return `{"flows":{},"recent":[]}`
 	}
-	return C.CString(string(out))
+	return string(out)
 }

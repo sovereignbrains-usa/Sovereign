@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -133,6 +134,37 @@ func TestStopForgetsTheBox(t *testing.T) {
 	}
 	if said := stopCore(); said != "" {
 		t.Fatalf("a second stop: %s", said)
+	}
+}
+
+// The network the machine is on goes with the traffic, for the tray to see it move to another.
+func TestFlowsNameTheNetwork(t *testing.T) {
+	noDisk(t)
+	network := func() string {
+		t.Helper()
+		var report struct {
+			Net *string `json:"net"`
+		}
+		if err := json.Unmarshal([]byte(flowsReport()), &report); err != nil || report.Net == nil {
+			t.Fatalf("no network in the report: %v", err)
+		}
+		return *report.Net
+	}
+	if key := network(); key != "" {
+		t.Fatalf("a network with no box: %q", key)
+	}
+	if said := startCore([]byte(plainBox)); said != "" {
+		t.Fatal(said)
+	}
+	ifc := service.FromContext[adapter.NetworkManager](boxContext).InterfaceMonitor().DefaultInterface()
+	if ifc == nil {
+		t.Skip("no network on this machine")
+	}
+	if key := network(); key == "" || key != smartNetKey(ifc) {
+		t.Fatalf("the network is %q, not %q", key, smartNetKey(ifc))
+	}
+	if networkKey(context.Background()) != "" {
+		t.Fatal("a network out of nowhere")
 	}
 }
 

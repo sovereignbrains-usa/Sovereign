@@ -152,6 +152,7 @@ void TestBridge(const std::wstring& stubPath) {
     CHECK(report.recent.size() == 2 && report.recent[0].host == "ya.ru" && report.recent[0].tag == "direct" &&
           report.recent[1].host == "github.com" && report.recent[1].tag == "proxy" &&
           report.recent[0].program == "Telegram.exe" && report.recent[1].program.empty());
+    CHECK(report.network == "5f1c");
     // "up/down" of a tag, "" if it isn't there.
     const auto flow = [&](const char* tag) {
       for (const auto& f : flows) {

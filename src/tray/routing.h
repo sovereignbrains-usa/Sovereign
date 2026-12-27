@@ -397,10 +397,11 @@ std::string DirectOutboundTag(std::string_view config);
 // to with its servers.
 bool QuicBlocked(const RoutingSettings& settings, std::string_view config);
 
-// The local DNS servers in the order a failing one gives way: the user's
-// pick, then the other encrypted ones (Cloudflare, Google, Quad9, Yandex),
-// the system's resolver last. The local network closed (lanClosed), no
-// system's resolver: the system's picked is Auto, the order Cloudflare's.
+// The local DNS servers in the order a silent one gives way in, to the first
+// that answers (dns_fallback.h): the user's pick, then the other encrypted
+// ones (Cloudflare, Google, Quad9, Yandex), the system's resolver last. The
+// local network closed (lanClosed), no system's resolver: the system's picked
+// is Auto, the order Cloudflare's.
 std::vector<RoutingSettings::LocalDns> LocalDnsOrder(RoutingSettings::LocalDns pick, bool lanClosed = false);
 
 // The address an encrypted local server is dialled at ("1.1.1.1"; Auto:

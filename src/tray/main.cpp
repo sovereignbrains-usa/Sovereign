@@ -68,6 +68,7 @@
 #include "config_sync.h"
 #include "config_text.h"
 #include "delays.h"
+#include "dns_fallback.h"
 #include "dns_times.h"
 #include "effective_config.h"
 #include "exit_ip.h"
@@ -86,6 +87,7 @@
 #include "location.h"
 #include "log_lines.h"
 #include "main_window.h"
+#include "network_watch.h"
 #include "pipe_client.h"
 #include "profiles.h"
 #include "relay.h"
@@ -227,12 +229,6 @@ constexpr std::chrono::minutes kFailRetest{5};
 // The local network's devices are looked at this often (lan.h).
 constexpr std::chrono::seconds kLanScan{10};
 
-// The local DNS server not answering (WatchLocalDns): this many failed dials
-// to it within the window move the box on to the next; never again sooner
-// than the gap.
-constexpr std::size_t kDnsFailuresToSwitch = 3;
-constexpr std::chrono::seconds kDnsFailureWindow{60};
-constexpr std::chrono::minutes kDnsSwitchGap{2};
 // The DNS servers' times (UpdateDnsTimes): a box just started is let connect first - its silence then
 // is its own, not theirs; how old they may be with the settings in sight, and with the menu opened.
 constexpr std::chrono::seconds kDnsTimesSettle{5};
@@ -1095,6 +1091,7 @@ std::optional<sovereign::tray::Stats> PollStats() {
       .flows = std::move(flows),
       .recent = std::move(recent),
       .atBoot = sovereign::tray::Field<bool>(json, "at_boot", false),
+      .network = sovereign::tray::Field<std::string>(json, "network", {}),
   };
 }
 
@@ -1139,6 +1136,24 @@ void SetPageSize(TraySettings& settings, UiPage page, sovereign::tray::UiPageSiz
   if (size.width != 0 || size.height != 0) {
     settings.pageSizes.emplace_back(std::string(name), TraySettings::PageSize{size.width, size.height});
   }
+}
+
+// Whether nobody would notice the box restart (QuietForUpdate): the input as
+// Windows counts it for this session, full screen as the shell tells
+// notifications to hold back for; the traffic is the caller's to have watched.
+bool ComputerQuiet(std::chrono::steady_clock::time_point lastTraffic, int quietMinutes) {
+  LASTINPUTINFO input{.cbSize = sizeof(LASTINPUTINFO), .dwTime = 0};
+  if (!GetLastInputInfo(&input)) {
+    return false;
+  }
+  const auto sinceInput = std::chrono::milliseconds(static_cast<DWORD>(GetTickCount64()) - input.dwTime);  // wraps right as DWORD
+  QUERY_USER_NOTIFICATION_STATE shell = QUNS_ACCEPTS_NOTIFICATIONS;
+  const bool fullScreen = SUCCEEDED(SHQueryUserNotificationState(&shell)) &&
+                          (shell == QUNS_BUSY || shell == QUNS_RUNNING_D3D_FULL_SCREEN ||
+                           shell == QUNS_PRESENTATION_MODE || shell == QUNS_APP);
+  const auto sinceTraffic =
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - lastTraffic);
+  return sovereign::tray::QuietForUpdate(sinceInput, fullScreen, sinceTraffic, std::chrono::minutes(quietMinutes));
 }
 
 // The worker's state besides the model: the settings it owns and saves.
@@ -1483,6 +1498,7 @@ class Worker {
     } else {
       recentSites_.clear();
     }
+    WatchNetwork(stats);
     UpdateDelays(stats, urlTest);
     ApplySelection(stats);
     ApplyServiceSelections(stats);
@@ -1495,6 +1511,7 @@ class Worker {
     UpdateServerSpeeds(stats, speed);
     UpdateTraces(stats, traces);
     UpdateDnsTimes(stats, dnsAsked);
+    ReturnLocalDns(stats);
     if (hideExitIp || delaysDetailed || routeDetailed) {
       settings_.hideExitIp = hideExitIp.value_or(settings_.hideExitIp);
       settings_.delaysDetailed = delaysDetailed.value_or(settings_.delaysDetailed);
@@ -2097,8 +2114,7 @@ class Worker {
           r.localDnsCustom = change.text.substr(0, 300);
         }
         r.localDns = pick;
-        dnsInstead_.reset();  // picked by hand: that one, from now
-        dnsFailures_.clear();
+        dnsFallback_.Reset();  // picked by hand: that one, from now
         break;
       }
       case RoutingChange::What::LetBack: {
@@ -3575,6 +3591,22 @@ class Worker {
     }
   }
 
+  // The PC on another network: how fast its line usually is, who failed there and which DNS server answered
+  // were the last one's, and are found out anew. (Until 0.6.111 the best of the home line stayed: a phone's
+  // hotspot was called slow against it for as long as the tray ran.)
+  void WatchNetwork(const std::optional<sovereign::tray::Stats>& stats) {
+    const auto now = TrayModel::Clock::now();
+    if (!stats || !stats->running || !networkWatch_.Seen(stats->network, now)) {
+      return;
+    }
+    networkNew_ = true;  // UpdateDelays: a test at once
+    exitAsked_.reset();
+    protectionCheckAt_ = now + std::chrono::seconds(8);  // as after a start (ScheduleProtectionCheck)
+    dnsFallback_.NetworkChanged();
+    dnsKnown_ = {};
+    dnsAskedAt_ = 0;
+  }
+
   // The servers' latency: tested once every time a box starts, whenever the
   // user asks, with an auto pick every kAutoRetest, and for the week's comparison (way_history.h) where none ran for
   // kHistoryEvery; results polled while a test runs (the service only starts
@@ -3606,9 +3638,18 @@ class Worker {
                             sovereign::tray::HistoryDue(wayHistory_, std::time(nullptr));
     // Asked while off (the VPN went off between the click and now - the page's key isn't pressable
     // then, and the page says so): the round is over at once, for a report waiting on it.
-    if (on && ((asked && !testing_) || autoDue || recheckDue || historyDue || testedGeneration_ != generation_)) {
+    // On a new network even while one runs: the core drops what the older one still brings.
+    if (on && ((asked && !testing_) || autoDue || recheckDue || historyDue || networkNew_ ||
+               testedGeneration_ != generation_)) {
       testedGeneration_ = generation_;
       recheckAt_.reset();
+      if (std::exchange(networkNew_, false)) {
+        directBest_.reset();
+        badDirectInRow_ = 0;
+        failedInRow_.clear();
+        lastDelays_.clear();
+        delays_.erase(directTag_);
+      }
       StartUrlTest();
     } else if (asked && !on) {
       ++delaysRound_;
@@ -4076,7 +4117,7 @@ class Worker {
       std::erase_if(dnsKnown_.results, [](const sovereign::tray::DnsTime& t) { return t.id.starts_with("remote:"); });
       dnsAskedAt_ = 0;
     }
-    dnsWanted_ = dnsWanted_ || asked;
+    dnsWanted_ = dnsWanted_ || asked || dnsFallback_.WantsRun(clock);
     const bool start = dnsWanted_ && !dnsFresh_.pending && clock - dnsSince_ >= kDnsTimesSettle;
     if (!start && !dnsFresh_.pending) {
       return;
@@ -4092,6 +4133,7 @@ class Worker {
       dnsWanted_ = false;
       dnsServer_ = selected_;
       dnsAskedAt_ = std::time(nullptr);
+      dnsFallback_.TimesAsked(clock);
     }
     const auto response = sovereign::tray::RequestService(request.dump());
     auto parsed = response ? sovereign::tray::ParseDnsResponse(*response) : std::nullopt;
@@ -4102,6 +4144,41 @@ class Worker {
     dnsFresh_ = std::move(*parsed);
     if (!dnsFresh_.pending) {
       dnsKnown_ = std::exchange(dnsFresh_, {});
+      JudgeLocalDns();
+    }
+  }
+
+  // The DNS servers asked (UpdateDnsTimes): off the silent one, or back to the pick (dns_fallback.h). The
+  // box's config is rebuilt with it and the box restarted (the model sees the new hash).
+  void JudgeLocalDns() {
+    using sovereign::tray::RoutingSettings;
+    const auto order = sovereign::tray::LocalDnsOrder(settings_.routing.localDns, LanClosedNow());
+    const auto move = dnsFallback_.Judge(order, dnsKnown_, TrayModel::Clock::now());
+    if (!move || !move->silent) {
+      return;  // the way back is quiet: the settings' row says what runs
+    }
+    const auto name = [&](RoutingSettings::LocalDns dns) {
+      return dns == RoutingSettings::LocalDns::Custom ? Widen(settings_.routing.localDnsCustom)
+                                                      : Widen(std::string(sovereign::tray::LocalDnsName(dns)));
+    };
+    Notify(std::format(L"Sovereign: DNS {} не отвечает", name(move->from)),
+           move->to == order.front()
+               ? std::format(L"Вернулся на {}.", name(move->to))
+               : std::format(L"Переключился на {}. Когда {} снова ответит, Sovereign сам вернётся на него.",
+                             name(move->to), name(order.front())),
+           false, sovereign::tray::kRoutesPlace);
+  }
+
+  // The pick answers again and an encrypted one still runs instead: back to it when nobody would notice the
+  // restart - no box runs, or the same quiet an unasked update waits for.
+  void ReturnLocalDns(const std::optional<sovereign::tray::Stats>& stats) {
+    const auto now = TrayModel::Clock::now();
+    if (model_.DownRate() + model_.UpRate() > sovereign::tray::kBusyBytesPerSecond) {
+      busyAt_ = now;
+    }
+    if (dnsFallback_.BackDue() &&
+        ((stats && !stats->running) || ComputerQuiet(busyAt_, settings_.updateQuietMinutes))) {
+      dnsFallback_.GoBack();
     }
   }
 
@@ -4708,8 +4785,8 @@ class Worker {
   std::optional<sovereign::tray::RoutingSettings::LocalDns> DnsInstead() const {
     const bool closed = LanClosedNow();
     const auto order = sovereign::tray::LocalDnsOrder(settings_.routing.localDns, closed);
-    if (dnsInstead_ && std::find(order.begin(), order.end(), *dnsInstead_) != order.end()) {
-      return dnsInstead_;
+    if (const auto instead = dnsFallback_.Instead(order)) {
+      return instead;
     }
     if (closed && settings_.routing.localDns == sovereign::tray::RoutingSettings::LocalDns::System) {
       return order.front();
@@ -4720,12 +4797,9 @@ class Worker {
   // The core's new log lines from the service, plus the tray's own errors
   // (a box that never started has no log of its own to explain why), into the
   // lines the main window's log shows.
-  // The local DNS server (routing.h) not answering: three failed dials to it
-  // within a minute and the box moves on to the next of LocalDnsOrder - its
-  // config rebuilt, the box restarted with it (the model sees the new hash).
-  // Not more than once in two minutes; the system's resolver is the last -
-  // with no internet at all every one fails, and going round again helps
-  // nothing. The user's pick stays; picking one by hand starts over.
+  // The local DNS server (routing.h) not answering: the failed dials to it are
+  // counted (dns_fallback.h), and enough of them ask who does (UpdateDnsTimes,
+  // JudgeLocalDns). The user's pick stays; picking one by hand starts over.
   void WatchLocalDns(std::string_view line, std::uint64_t times) {
     using sovereign::tray::RoutingSettings;
     const auto order = sovereign::tray::LocalDnsOrder(settings_.routing.localDns, LanClosedNow());
@@ -4743,28 +4817,7 @@ class Worker {
     if (!sovereign::tray::LocalDnsUnreachable(line, address, port)) {
       return;
     }
-    const auto clock = TrayModel::Clock::now();
-    std::erase_if(dnsFailures_, [&](const auto& at) { return clock - at > kDnsFailureWindow; });
-    for (std::uint64_t i = 0; i < times && dnsFailures_.size() < kDnsFailuresToSwitch; ++i) {
-      dnsFailures_.push_back(clock);
-    }
-    if (dnsFailures_.size() < kDnsFailuresToSwitch || (lastDnsSwitch_ && clock - *lastDnsSwitch_ < kDnsSwitchGap)) {
-      return;
-    }
-    const auto at = std::find(order.begin(), order.end(), now);
-    if (at == order.end() || at + 1 == order.end()) {
-      return;  // the last one: nowhere further
-    }
-    const RoutingSettings::LocalDns next = *(at + 1);
-    dnsInstead_ = next;
-    dnsFailures_.clear();
-    lastDnsSwitch_ = clock;
-    Notify(std::format(L"Sovereign: DNS {} не отвечает",
-                       now == RoutingSettings::LocalDns::Custom ? Widen(settings_.routing.localDnsCustom)
-                                                                : Widen(std::string(sovereign::tray::LocalDnsName(now)))),
-           std::format(L"Переключился на {}. Выбор в «Настройках» не менялся.",
-                       Widen(std::string(sovereign::tray::LocalDnsName(next)))),
-           false, sovereign::tray::kRoutesPlace);
+    dnsFallback_.Failed(times, TrayModel::Clock::now());
   }
 
   void CollectLogs() {
@@ -5244,11 +5297,15 @@ class Worker {
   std::string loggedError_;     // the model's error last put into the log
   std::vector<sovereign::tray::LanDevice> lanDevices_;
   std::optional<TrayModel::Clock::time_point> lastLanScan_;
-  // The local DNS in use instead of the pick, its pick not answering; the
-  // failed dials to the one in use lately; when it last moved on.
-  std::optional<sovereign::tray::RoutingSettings::LocalDns> dnsInstead_;
-  std::vector<TrayModel::Clock::time_point> dnsFailures_;
-  std::optional<TrayModel::Clock::time_point> lastDnsSwitch_;
+  // What runs instead of the local DNS picked, that one not answering; when
+  // the box last carried much (ReturnLocalDns) - or this started: quiet is
+  // what was watched.
+  sovereign::tray::DnsFallback dnsFallback_;
+  TrayModel::Clock::time_point busyAt_ = TrayModel::Clock::now();
+  // The network the PC is on (WatchNetwork); a move to another not measured
+  // there yet (UpdateDelays).
+  sovereign::tray::NetworkWatch networkWatch_;
+  bool networkNew_ = false;
   // WARP's tunnel (WatchWarp): the box it's watched in, its tags there, which
   // way it's to go and which the box has been told, and when it's told again
   // after refusing; the check that runs, the next one, the last one over;
@@ -10911,24 +10968,6 @@ void ShowTrayMenu(HWND window) {
   }
 }
 
-// Whether the computer is quiet enough to update unasked (QuietForUpdate):
-// the input as Windows counts it for this session, full screen as the shell
-// tells notifications to hold back for, the traffic as the UI thread saw it.
-bool ComputerQuiet() {
-  LASTINPUTINFO input{.cbSize = sizeof(LASTINPUTINFO), .dwTime = 0};
-  if (!GetLastInputInfo(&input)) {
-    return false;
-  }
-  const auto sinceInput = std::chrono::milliseconds(static_cast<DWORD>(GetTickCount64()) - input.dwTime);  // wraps right as DWORD
-  QUERY_USER_NOTIFICATION_STATE shell = QUNS_ACCEPTS_NOTIFICATIONS;
-  const bool fullScreen = SUCCEEDED(SHQueryUserNotificationState(&shell)) &&
-                          (shell == QUNS_BUSY || shell == QUNS_RUNNING_D3D_FULL_SCREEN ||
-                           shell == QUNS_PRESENTATION_MODE || shell == QUNS_APP);
-  const auto sinceTraffic =
-      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_lastTraffic);
-  return sovereign::tray::QuietForUpdate(sinceInput, fullScreen, sinceTraffic, std::chrono::minutes(g_updateQuietMinutes));
-}
-
 std::jthread g_updateLaunch;  // asks the service to install (it checks the signature, or a checksum)
 std::optional<std::string> g_launchError;  // its answer: "" - the installer runs; nullopt - no service
 
@@ -11040,7 +11079,7 @@ void OnUpdateChanged(HWND trayWindow) {
   } else {
     KillTimer(trayWindow, kUpdateTimer);
   }
-  if (update.status == Status::Ready && !g_installerLaunched && !installing && (!waits || ComputerQuiet())) {
+  if (update.status == Status::Ready && !g_installerLaunched && !installing && (!waits || ComputerQuiet(g_lastTraffic, g_updateQuietMinutes))) {
     KillTimer(trayWindow, kUpdateTimer);
     g_installerLaunched = true;  // till the service answers: one ask at a time
     LaunchUpdate(trayWindow, update);

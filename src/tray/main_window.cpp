@@ -7887,8 +7887,9 @@ class Painter {
     l.items.push_back(std::move(local));
     HintAfter(l, L"DNS напрямую", body_.get(), in, x1 - 8, top + kSettingsRow / 2,
               L"Российские сайты, твои прямые и адреса самих серверов.\n\nЕсли этот DNS перестанет отвечать, "
-              L"Sovereign возьмёт следующий: Cloudflare, Google, Quad9, Яндекс, в конце DNS Windows. Яндекс — "
-              L"только здесь: в России его не блокируют.");
+              L"Sovereign возьмёт первый, который отвечает: Cloudflare, Google, Quad9, Яндекс, в конце DNS "
+              L"Windows. Когда выбранный снова заработает, вернётся на него сам.\n\nЯндекс — только здесь: в "
+              L"России его не блокируют.");
     return top + kSettingsRow + second;
   }
 

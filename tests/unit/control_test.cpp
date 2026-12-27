@@ -80,6 +80,8 @@ class FakeCore final : public ICore {
 
   std::vector<sovereign::service::DelayResult> Delays() override { return delays; }
 
+  sovereign::service::FlowReport Flows() override { return flows; }
+
   sovereign::service::ExitIp LookupExitIp(const std::string& tag, bool refresh) override {
     exitIpAsked = {tag, refresh};
     sovereign::service::ExitIp result = exitIp;
@@ -99,6 +101,7 @@ class FakeCore final : public ICore {
     dnsAsked = {servers, start};
     return dns;
   }
+  sovereign::service::FlowReport flows;
   bool throws = false;
   bool stuck = false;             // a stop that fails leaves the box running
   std::function<void()> onStart;  // what's in force while the box starts, and while it stops
@@ -572,6 +575,10 @@ void TestBoot() {
     auto outcome = service.StartAtBoot();
     CHECK(outcome.tried && outcome.error == "network unreachable" && !fresh);
     bootCore.startError.clear();
+    bootCore.throws = true;  // its thread has nobody to catch it: an error like any other
+    outcome = service.StartAtBoot();
+    CHECK(outcome.tried && outcome.error == "the service failed on it: the core threw" && !fresh);
+    bootCore.throws = false;
     outcome = service.StartAtBoot();  // tried again: it failed
     CHECK(outcome.tried && outcome.error.empty() && bootCore.running && bootCore.startedWith == R"({"b":1})");
     CHECK(fresh == std::optional<std::string>(R"({"b":1})"));
@@ -1046,11 +1053,13 @@ void TestLifecycleAndLastConfig() {
   core.stats.downlinkBytes = 5678;
   core.stats.activeConnections = 3;
   core.stats.generation = 7;
+  core.flows.network = "5f1c";
   const json stats = Send(handler, R"({"cmd":"box_stats"})");
   CHECK(stats.value("cmd", "") == "box_stats");
   CHECK(stats["running"] == true);
   CHECK(stats["uplink"] == 1234 && stats["downlink"] == 5678);
   CHECK(stats["connections"] == 3 && stats["generation"] == 7);
+  CHECK(stats.value("network", "") == "5f1c");  // what the PC is on: the tray measures anew on another
 
   // The running config is named by its hash (the tray compares it with its own).
   CHECK(stats.value("config_sha256", "") == sovereign::Sha256Hex(core.startedWith));
@@ -1250,7 +1259,84 @@ void TestResumeAfterSleep() {
   // No core at all: nothing to replay.
   std::optional<std::string> noCoreConfig = std::string("{}");
   ControlHandler noCore(nullptr, log, noCoreConfig);
-  CHECK(!noCore.ResumeAfterSleep().replayed);
+  CHECK(!noCore.ResumeAfterSleep().replayed && !noCore.RetryAfterSleep().replayed);
+}
+
+// A start that failed after a wake-up is owed: tried again till it's done, or
+// till the tray says otherwise.
+void TestResumeIsTriedAgain() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  ControlHandler handler(&core, log, lastConfig);
+  const std::string start = R"({"cmd":"box_start","config":{"a":1}})";
+  const std::string other = R"({"cmd":"box_start","config":{"a":2}})";
+  const auto wakeUpInVain = [&] {
+    core.startError.clear();
+    Send(handler, R"({"cmd":"box_stop"})");
+    CHECK(Send(handler, start).value("cmd", "") == "box_started");
+    core.startError = "no network yet";
+    CHECK(handler.ResumeAfterSleep().startError == "no network yet" && !core.running);
+  };
+
+  // Nothing is owed before a wake-up, nor after one that went well.
+  CHECK(!handler.RetryAfterSleep().replayed);
+  CHECK(Send(handler, start).value("cmd", "") == "box_started");
+  CHECK(handler.ResumeAfterSleep().startError.empty());
+  CHECK(!handler.RetryAfterSleep().replayed && core.running);
+
+  // In vain, in vain, done - and over.
+  wakeUpInVain();
+  auto again = handler.RetryAfterSleep();
+  CHECK(again.replayed && again.startError == "no network yet" && again.stopError.empty());
+  core.startError.clear();
+  core.startedWith.clear();
+  again = handler.RetryAfterSleep();
+  CHECK(again.replayed && again.startError.empty() && core.running && core.startedWith == R"({"a":1})");
+  CHECK(!handler.RetryAfterSleep().replayed);
+
+  // Turned off meanwhile: stays off.
+  wakeUpInVain();
+  CHECK(Send(handler, R"({"cmd":"box_stop"})").value("cmd", "") == "box_stopped");
+  core.startError.clear();
+  CHECK(!handler.RetryAfterSleep().replayed && !core.running);
+
+  // The tray asks for the same and gets no further: still owed. It got there: over.
+  wakeUpInVain();
+  CHECK(IsError(Send(handler, start), "no network yet"));
+  CHECK(handler.RetryAfterSleep().replayed);
+  core.startError.clear();
+  CHECK(Send(handler, start).value("cmd", "") == "box_started");
+  CHECK(!handler.RetryAfterSleep().replayed && core.running);
+
+  // Another config: the tray's to bring up, not the old one's to come back.
+  wakeUpInVain();
+  CHECK(IsError(Send(handler, other), "no network yet"));
+  core.startError.clear();
+  CHECK(!handler.RetryAfterSleep().replayed && !core.running);
+
+  // The box didn't go, and runs: nothing is owed for the start it was refused.
+  CHECK(Send(handler, start).value("cmd", "") == "box_started");
+  core.stuck = true;
+  core.stopError = "didn't stop";
+  const auto stuck = handler.ResumeAfterSleep();
+  CHECK(stuck.stopError == "didn't stop" && stuck.startError == "already running");
+  CHECK(!handler.RetryAfterSleep().replayed && core.running);
+  core.stuck = false;
+  core.stopError.clear();
+
+  // What is thrown is an error like any other: these threads have nobody to catch it.
+  core.throws = true;
+  CHECK(handler.ResumeAfterSleep().startError == "the service failed on it: the core threw");
+  CHECK(handler.RetryAfterSleep().startError == "the service failed on it: the core threw");
+  core.throws = false;
+  CHECK(handler.RetryAfterSleep().startError.empty() && core.running);
+
+  // Soon at first, then every five seconds for two minutes, then once a minute.
+  using std::chrono::seconds;
+  CHECK(ControlHandler::RetryPause(1) == seconds(1) && ControlHandler::RetryPause(2) == seconds(2));
+  CHECK(ControlHandler::RetryPause(3) == seconds(5) && ControlHandler::RetryPause(26) == seconds(5));
+  CHECK(ControlHandler::RetryPause(27) == seconds(60) && ControlHandler::RetryPause(100000) == seconds(60));
 }
 
 // The kill switch across sleep: its persistent filters are not the core's, so
@@ -1545,7 +1631,8 @@ void TestRestartHold() {
   CHECK(!hold.holding && hold.appliedWhenReleased == applied + 1);
   CHECK(is(ask(R"({"cmd":"kill_switch","enabled":false})"), "kill_switch"));
 
-  // After a sleep: held for the service itself, whatever came of the start.
+  // After a sleep: held for the service itself till the start is done - one
+  // that failed is tried again, and the hold ends by itself (its limit).
   const auto self = std::make_shared<int>(2);
   heldAtStop = false;
   heldAtStart = false;
@@ -1553,8 +1640,26 @@ void TestRestartHold() {
   CHECK(handler.ResumeAfterSleep(self).startError.empty());
   CHECK(hold.held == asked + 1 && heldAtStop && heldAtStart && !hold.holding);
   core.startError = "no network yet";
-  CHECK(handler.ResumeAfterSleep(self).startError == "no network yet" && !hold.holding);
+  CHECK(handler.ResumeAfterSleep(self).startError == "no network yet" && hold.holding);
+  CHECK(hold.holder == self && hold.limit == ControlHandler::kRestartHold);
+  asked = hold.held;
+  CHECK(handler.RetryAfterSleep().startError == "no network yet" && hold.holding);
+  CHECK(IsError(ask(start), "no network yet") && hold.holding);  // the tray's own try at the same
+  CHECK(hold.held == asked);                                      // not held anew: the limit is the wake-up's
   core.startError.clear();
+  heldAtStart = false;
+  CHECK(handler.RetryAfterSleep().startError.empty() && heldAtStart && !hold.holding);
+  // Turned off meanwhile, or another config that doesn't start: the internet is the user's again.
+  core.startError = "no network yet";
+  CHECK(!handler.ResumeAfterSleep(self).startError.empty() && hold.holding);
+  CHECK(is(ask(R"({"cmd":"box_stop"})"), "box_stopped") && !hold.holding);
+  core.startError.clear();
+  CHECK(is(ask(start), "box_started"));
+  core.startError = "no network yet";
+  CHECK(!handler.ResumeAfterSleep(self).startError.empty() && hold.holding);
+  CHECK(IsError(ask(R"({"cmd":"box_start","config":{"a":2}})"), "no network yet") && !hold.holding);
+  core.startError.clear();
+  CHECK(is(ask(start), "box_started"));
 
   // A box without a TUN: the traffic was never its to hold.
   CHECK(is(ask(R"({"cmd":"box_stop"})"), "box_stopped"));
@@ -1641,13 +1746,12 @@ void TestUpdateInstall() {
                 "updates unavailable"));
 }
 
-// The VPN on, the kill switch off: an update holds it on till the new
-// service's box is up - nothing goes out by the real address meanwhile.
-void TestUpdateHoldsKillSwitch() {
+// An update with nothing for the kill switch to hold, or none coming after
+// all: the filters stay as they were.
+void TestUpdateLeavesKillSwitch() {
   LogRing log(10);
   const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})";
   const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
-  const std::string off = R"({"cmd":"kill_switch","enabled":false})";
 
   // The box stopped: nothing to hold (the real address is what the user chose).
   {
@@ -1697,6 +1801,15 @@ void TestUpdateHoldsKillSwitch() {
     CHECK(IsError(Send(handler, install), "the update failed: no memory for it"));
     CHECK(updates.heldAtInstall && !updates.held && !killSwitch.active);
   }
+}
+
+// The VPN on, the kill switch off: an update holds it on till the new
+// service's box is up - nothing goes out by the real address meanwhile.
+void TestUpdateHoldsKillSwitch() {
+  LogRing log(10);
+  const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})";
+  const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
+  const std::string off = R"({"cmd":"kill_switch","enabled":false})";
 
   // Held: on before the installer runs.
   std::optional<std::string> lastConfig;
@@ -1891,6 +2004,7 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestBoot();
     TestKillSwitch();
     TestLanGuard();
+    TestResumeIsTriedAgain();
     TestResumeAfterSleep();
     TestResumeKeepsKillSwitch();
     TestFiltersUnknown();
@@ -1899,6 +2013,7 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestFiltersAtBoot();
     TestRestartHold();
     TestUpdateInstall();
+    TestUpdateLeavesKillSwitch();
     TestUpdateHoldsKillSwitch();
     TestBase64();
     TestSeal();

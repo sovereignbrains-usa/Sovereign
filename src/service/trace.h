@@ -62,7 +62,8 @@ void CoreLoadFailed(HRESULT hr, std::string_view message) noexcept;
 void Command(const CommandRecord& record) noexcept;
 
 // action: "suspend", "resume", "restart_stop", "restart_start",
-// "restart_skipped", "boot_start"; and what the service ends itself for:
+// "restart_again" (after one that failed), "restart_over", "restart_skipped",
+// "boot_start"; and what the service ends itself for:
 // "box_start_hung", "box_stop_hung", "stop_hung". error: empty on success.
 void Power(std::string_view action, std::string_view error = {}) noexcept;
 

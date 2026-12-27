@@ -226,8 +226,8 @@ std::string GoCore::StartUrlTest(const UrlTestRequest& request) {
 
 FlowReport GoCore::Flows() {
   // gocore/flows.go writes it: {"flows":{"<tag>":[up,down],...},
-  // "recent":[["<host>","<tag>","<program>"],...]}; anything else in it is
-  // skipped, never thrown.
+  // "recent":[["<host>","<tag>","<program>"],...],"net":"<key>"}; anything
+  // else in it is skipped, never thrown.
   const auto json = nlohmann::json::parse(TakeOwnedString(boxFlows_()), nullptr, /*allow_exceptions=*/false);
   FlowReport report;
   if (!json.is_object()) {
@@ -249,6 +249,9 @@ FlowReport GoCore::Flows() {
                                  .program = site.size() > 2 && site[2].is_string() ? site[2].get<std::string>() : std::string()});
       }
     }
+  }
+  if (const auto network = json.find("net"); network != json.end() && network->is_string()) {
+    report.network = network->get<std::string>();
   }
   return report;
 }

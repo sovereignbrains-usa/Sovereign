@@ -199,7 +199,7 @@ __declspec(dllexport) char* __cdecl box_delays() {
 // wrong shapes.
 __declspec(dllexport) char* __cdecl box_flows() {
   return Allocate(R"({"flows":{"proxy":[10,200],"direct":[1,5],"bad":[1],"worse":"x","neg":[1.5,2]},)"
-                  R"("recent":[["ya.ru","direct","Telegram.exe"],["github.com","proxy"],["x"],[1,"direct"],"junk"]})");
+                  R"("recent":[["ya.ru","direct","Telegram.exe"],["github.com","proxy"],["x"],[1,"direct"],"junk"],"net":"5f1c"})");
 }
 
 // Knows where ya.ru went (by its name or address) and what Telegram.exe has open; anything else: none kept.

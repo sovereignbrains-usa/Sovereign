@@ -106,6 +106,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - a throw here is a test fail
   threads.emplace_back([&] {
     for (int i = 0; i < kRounds; ++i) {
       (void)handler.ResumeAfterSleep();
+      (void)handler.RetryAfterSleep();
     }
   });
 

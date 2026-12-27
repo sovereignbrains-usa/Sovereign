@@ -8,8 +8,8 @@
 // How long each DNS server the user can pick takes to answer (23.12.2026, his: "замер днсов с задержкой
 // будет полезна"): the core asks every one by the way its pick would take (gocore/dnsping.go), the figures
 // stand by the names in the two DNS menus, and one is offered instead of the one in use only where the
-// difference is felt. Never a switch by itself: a few milliseconds between two are nothing to a person,
-// and who hears the names asked for is theirs to pick.
+// difference is felt. Never a switch by itself for being slow: a few milliseconds between two are nothing to
+// a person, and who hears the names asked for is theirs to pick. One silent is another thing (dns_fallback.h).
 
 namespace sovereign::tray {
 

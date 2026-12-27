@@ -50,6 +50,7 @@ struct Stats {
   // the routing board's "сейчас:").
   std::vector<RecentSite> recent;
   bool atBoot = false;  // the service started this box itself, at boot; nobody has started one since
+  std::string network;  // the network the PC is on (network_watch.h); empty: none, or not known
 };
 
 // Which of the window's streams an outbound a rule picked is: the config's

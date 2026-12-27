@@ -12,6 +12,7 @@ package main
 // would list every site visited.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +24,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/service"
 )
 
 const (
@@ -62,6 +65,22 @@ func smartNetKey(ifc *control.Interface) string {
 	sort.Strings(subnets)
 	sum := sha256.Sum256([]byte(ifc.Name + "|" + strings.Join(subnets, ",")))
 	return hex.EncodeToString(sum[:8])
+}
+
+// networkKey: the network the box of ctx is on now (smartNetKey); "" with none, or before it's known.
+func networkKey(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	manager := service.FromContext[adapter.NetworkManager](ctx)
+	if manager == nil {
+		return ""
+	}
+	monitor := manager.InterfaceMonitor()
+	if monitor == nil {
+		return ""
+	}
+	return smartNetKey(monitor.DefaultInterface())
 }
 
 // switchNet: the machine is on network `key` now. Verdicts learned before

@@ -204,14 +204,11 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
 // The config kept for boot (boot_store.h), started without waiting for
 // anyone to sign in. Early in the boot the network may not be there yet: a
 // failed start is tried again every few seconds for two minutes, then once a
-// minute - until the tray, once it runs, takes over (StartAtBoot then does
-// nothing). It used to give up after the two minutes: with a router that came
-// up later than the machine there was no VPN till someone signed in.
+// minute (RetryPause) - until the tray, once it runs, takes over (StartAtBoot
+// then does nothing). It used to give up after the two minutes: with a router
+// that came up later than the machine there was no VPN till someone signed in.
 void StartAtBoot(const std::stop_token& stop, sovereign::service::ControlHandler& handler) {
-  constexpr int kQuickTries = 24;
-  constexpr std::chrono::seconds kQuickPause{5};
-  constexpr std::chrono::seconds kPause{60};
-  for (int quick = kQuickTries; !stop.stop_requested(); quick = quick > 0 ? quick - 1 : 0) {
+  for (int failed = 1; !stop.stop_requested(); ++failed) {
     const auto outcome = handler.StartAtBoot();
     if (!outcome.tried) {
       return;
@@ -223,7 +220,7 @@ void StartAtBoot(const std::stop_token& stop, sovereign::service::ControlHandler
     std::mutex mutex;
     std::condition_variable_any wake;
     std::unique_lock lock(mutex);
-    wake.wait_for(lock, stop, quick > 0 ? kQuickPause : kPause, [] { return false; });
+    wake.wait_for(lock, stop, sovereign::service::ControlHandler::RetryPause(failed), [] { return false; });
   }
 }
 
@@ -231,17 +228,37 @@ void StartAtBoot(const std::stop_token& stop, sovereign::service::ControlHandler
 // of its own: with the TUN it takes up to 30 s, and the SCM's thread - the
 // power event's - has to take the stop meanwhile. A start or a stop of the box
 // that never ends is GoCore's to notice.
+//
+// A start that failed is tried again as the one at boot is, till it's done, the
+// tray takes over or the machine wakes up once more: there was one try, and a
+// network that came back later than it left the machine without its VPN - till
+// the tray's next ask, and with nobody signed in till the next sleep.
 void RestartOnResume(const std::stop_token& stop, sovereign::service::ControlHandler& handler) {
   auto& state = ServiceState::Instance();
   const std::stop_callback wake(stop, [&state] { state.resumed.SetEvent(); });
-  while (WaitForSingleObject(state.resumed.get(), INFINITE) == WAIT_OBJECT_0 && !stop.stop_requested()) {
-    const auto outcome = handler.ResumeAfterSleep(OwnProcess());
-    if (outcome.replayed) {
-      trace::Power("restart_stop", outcome.stopError);
-      trace::Power("restart_start", outcome.startError);
-    } else {
-      trace::Power("restart_skipped");  // no core, or no remembered config
+  for (int failed = 0;;) {
+    const DWORD pause =
+        failed == 0 ? INFINITE
+                    : static_cast<DWORD>(
+                          std::chrono::milliseconds(sovereign::service::ControlHandler::RetryPause(failed)).count());
+    const DWORD waited = WaitForSingleObject(state.resumed.get(), pause);
+    if (stop.stop_requested() || (waited != WAIT_OBJECT_0 && waited != WAIT_TIMEOUT)) {
+      return;
     }
+    const bool woke = waited == WAIT_OBJECT_0;
+    const auto outcome = woke ? handler.ResumeAfterSleep(OwnProcess()) : handler.RetryAfterSleep();
+    if (!outcome.replayed) {
+      // No core, no remembered config; or, of a retry, nothing to do any more.
+      trace::Power(woke ? "restart_skipped" : "restart_over");
+      failed = 0;
+      continue;
+    }
+    if (woke) {
+      trace::Power("restart_stop", outcome.stopError);
+      failed = 0;
+    }
+    trace::Power(woke ? "restart_start" : "restart_again", outcome.startError);
+    failed = outcome.startError.empty() ? 0 : failed + 1;
   }
 }
 

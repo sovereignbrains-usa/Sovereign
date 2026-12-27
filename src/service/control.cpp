@@ -101,6 +101,17 @@ bool EndsWith(std::string_view text, std::string_view suffix) {
   return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
 }
 
+// What `call` answers, or what it threw, in words: Handle()'s way for the
+// threads of the boot and of the wake-up, where an exception ends the service.
+template <typename Call>
+std::string Said(const Call& call) {
+  try {
+    return call();
+  } catch (const std::exception& e) {
+    return std::string("the service failed on it: ") + e.what();
+  }
+}
+
 // A host the service may dial for a latency test: a name of the public
 // internet or a public IPv4 address. The core dials from the machine, as
 // SYSTEM, through any outbound - "direct" included - so a test URL pointing
@@ -355,19 +366,52 @@ ControlHandler::ResumeOutcome ControlHandler::ResumeAfterSleep(ProcessRef self) 
     return outcome;
   }
   outcome.replayed = true;
-  HoldForRestart(std::move(self));
-  outcome.stopError = core_->Stop();
-  // A failed start keeps lastConfig_: the next resume tries again, and only
-  // an explicit box_stop means "stay off". The kill switch's filters stay as
-  // they are: they follow the config's tunnel addresses, and it's the same config.
-  outcome.startError = core_->Start(*lastConfig_);
-  EndRestartHold();
+  outcome.stopError = Said([&] {
+    HoldForRestart(std::move(self));
+    return core_->Stop();
+  });
+  outcome.startError = StartRemembered();
   return outcome;
+}
+
+ControlHandler::ResumeOutcome ControlHandler::RetryAfterSleep() {
+  const std::scoped_lock lock(stateMutex_);
+  ResumeOutcome outcome;
+  if (!resumeOwed_ || core_ == nullptr || !lastConfig_) {
+    return outcome;
+  }
+  outcome.replayed = true;
+  outcome.startError = StartRemembered();
+  return outcome;
+}
+
+std::string ControlHandler::StartRemembered() {
+  // A failed start keeps lastConfig_: it's tried again, and only an explicit
+  // box_stop means "stay off". The kill switch's filters stay as they are:
+  // they follow the config's tunnel addresses, and it's the same config.
+  std::string error = Said([&] { return core_->Start(*lastConfig_); });
+  // A box that runs all the same - the stop before didn't get to it - owes nothing.
+  resumeOwed_ = !error.empty() && !core_->Stats().running;
+  if (!resumeOwed_) {
+    EndRestartHold();
+  }
+  return error;
 }
 
 ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
   const std::scoped_lock lock(stateMutex_);
   BootOutcome outcome;
+  if (std::string error = Said([&] {
+        StartKept(outcome);
+        return std::string();
+      });
+      !error.empty()) {
+    outcome = {.tried = true, .error = std::move(error)};
+  }
+  return outcome;
+}
+
+void ControlHandler::StartKept(BootOutcome& outcome) {
   // The filters found in place are made anew by whoever runs now, a config to
   // start or not: they name this program by the volume it was on, and a
   // machine that starts with another disk may number its volumes otherwise -
@@ -377,12 +421,12 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
     RefreshFilters();
   }
   if (bootDone_ || core_ == nullptr || boot_ == nullptr) {
-    return outcome;
+    return;
   }
   const auto config = boot_->Load();
   if (!config) {
     bootDone_ = true;
-    return outcome;
+    return;
   }
   outcome.tried = true;
   outcome.error = core_->Start(*config);
@@ -395,7 +439,6 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
       RefreshFilters();  // over this config's tunnel
     }
   }
-  return outcome;
 }
 
 std::string ControlHandler::Handle(const std::string& request, std::string_view caller, ProcessRef process) {
@@ -537,11 +580,17 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     const std::string configJson = parsed.at("config").dump();
     const std::string error = core_->Start(configJson);
     if (!error.empty()) {
-      EndRestartHold();  // the switch is off: without a VPN the internet is the user's again
+      // The very start a wake-up owes, asked for by the tray too: it goes on
+      // being tried, and held for. Another config is the tray's to bring up.
+      resumeOwed_ = resumeOwed_ && lastConfig_ == configJson;
+      if (!resumeOwed_) {
+        EndRestartHold();  // the switch is off: without a VPN the internet is the user's again
+      }
       return fail(error);
     }
     lastConfig_ = configJson;
     startedAtBoot_ = false;
+    resumeOwed_ = false;
     heldBoxUp_ = heldSince_.has_value();
     Json response;
     response["cmd"] = "box_started";
@@ -575,6 +624,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     // The boot config stays: a stop is the tray's restart as often as the
     // user's off - box_boot {at_boot: false} says the latter.
     bootDone_ = true;
+    resumeOwed_ = false;
     if (restart.is_boolean() && restart.get<bool>()) {
       HoldForRestart(std::move(process));
     } else {
@@ -616,6 +666,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         recent.push_back(Json::array({site.host, site.tag, site.program}));
       }
       response["recent"] = std::move(recent);
+      response["network"] = report.network;  // the tray measures anew on another one
     }
     // Which config the box runs, without the config itself (it holds keys):
     // the tray compares it with its own config.json and restarts the box on a

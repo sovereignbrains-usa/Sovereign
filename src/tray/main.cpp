@@ -2613,7 +2613,7 @@ class Worker {
         fetch.errand.Start([url = Widen(profile->url), hwid = profile->hwid,
                             via = way == FetchWay::Relay ? relay : std::nullopt, throughVpn = fetch.throughVpn,
                             covered = runningHosts_](const std::stop_token& stop) {
-          FetchedSubscription came;
+          FetchedSubscription came{};
           if (via) {
             came.got = sovereign::tray::FetchSubscriptionViaRelay(via->url, via->key, url, kUserAgent, hwid, stop);
             return came;

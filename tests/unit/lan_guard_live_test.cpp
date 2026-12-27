@@ -354,7 +354,9 @@ void TestShutsTheWayIn() {
 // them up and by whoever comes next. They shut one address; not tried where a
 // kill switch is in force.
 void TestPersistent() {
-  WfpKillSwitch before(L"");
+  std::wstring image(32768, L'\0');
+  image.resize(GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size())));
+  WfpKillSwitch before(image);  // Windows is asked for the core's id whether a rule names it or not
   if (before.Active() != false) {
     std::cout << "a kill switch is in force here: the persistent filters not tried\n";
     return;
@@ -371,7 +373,7 @@ void TestPersistent() {
     std::cerr << error << "\n";
   }
   CHECK(before.Active() == true && before.Kept() == kept && Refused(kInternet, 443));
-  WfpKillSwitch after(L"");
+  WfpKillSwitch after(image);
   CHECK(after.Active() == true && after.Kept() == kept);
   // Lifted beside it, as by --unblock: seen, not remembered.
   CHECK(sovereign::service::RemoveKillSwitch().empty());

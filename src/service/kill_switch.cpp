@@ -6,7 +6,6 @@
 #include <charconv>
 #include <initializer_list>
 #include <cstddef>
-#include <iterator>
 #include <utility>
 
 namespace sovereign::service {
@@ -145,6 +144,9 @@ std::vector<Prefix> LanPrefixes(bool v6) {
 // unicast renewal; the lease is renewed by the broadcast that follows.)
 // In as well as out the server's port: in without it, any host of the
 // network got to the client's port from any of its own (11.11.2026, review).
+// The kill switch's own takes that server's answer in from any address: what
+// was asked at 255.255.255.255 is answered from the public one, and without
+// the answer there's no lease and no network at all.
 KillSwitchRule Dhcp(bool v6) {
   KillSwitchRule r;
   r.v6 = v6;
@@ -206,9 +208,24 @@ KillSwitchRule PathErrors(bool v6) {
   return r;
 }
 
+// The same for the kill switch's own set, where nothing else of the internet's
+// is let in: every error of IPv4's (unreachable, time exceeded, a bad
+// parameter) and of IPv6's. A server that can't be reached is told of at once,
+// not after a timeout.
+KillSwitchRule InternetErrors(bool v6) {
+  KillSwitchRule r = PathErrors(v6);
+  if (!v6) {
+    r.localPorts = {3, 11, 12};
+    r.remotePort.reset();
+  }
+  r.name = "errors of the way";
+  return r;
+}
+
 // The local network closed, one family's filters both ways. With a tunnel up
 // (`direct` off) the names of the local network are shut; with none they're
-// the internet's own, let out along with what a direct path needs.
+// the internet's own, let out. What a path through this network needs is let
+// through either way: with a tunnel up it's the core's own path to the server.
 void AddLanRules(std::vector<KillSwitchRule>& rules, bool v6, const std::vector<std::string>& lanAllowed,
                  const std::vector<Prefix>& tunnelPrefixes, bool direct) {
   std::vector<Prefix> allowed;
@@ -261,20 +278,88 @@ void AddLanRules(std::vector<KillSwitchRule>& rules, bool v6, const std::vector<
     add(Dhcp(v6), 11);
     if (v6) {
       add(NeighbourDiscovery(), 11);
+      add(MulticastListeners(), 11);
     }
-    if (direct) {
-      if (v6) {
-        add(MulticastListeners(), 11);
-      }
-      if (inbound) {
-        add(PathErrors(v6), 11);
-      }
+    if (inbound) {
+      add(PathErrors(v6), 11);
     }
 
     KillSwitchRule closed = rule(false, "closed");
     closed.remotePrefixes = LanPrefixes(v6);
     add(std::move(closed), 10);
   }
+}
+
+// The kill switch's own filters, one family's, one way. The way in as well as
+// out: a program that listens was reached at the real address past the tunnel,
+// and its answers went out by it - a connection taken in isn't asked about at
+// the layer that lets connections out.
+void AddSwitchRules(std::vector<KillSwitchRule>& rules, bool v6, bool inbound, bool lan,
+                    const std::vector<Prefix>& tunnelAddresses) {
+  const auto add = [&](KillSwitchRule r, std::uint8_t weight) {
+    r.v6 = v6;
+    r.inbound = inbound;
+    r.weight = weight;
+    rules.push_back(std::move(r));
+  };
+  const auto rule = [](bool permit, std::string name) {
+    KillSwitchRule r;
+    r.permit = permit;
+    r.name = std::move(name);
+    return r;
+  };
+
+  // In too: the server's packet after a silence is a new flow to Windows.
+  KillSwitchRule core = rule(true, "the core");
+  core.coreApp = true;
+  add(std::move(core), 9);
+
+  KillSwitchRule loopback = rule(true, "loopback");
+  loopback.loopback = true;
+  add(std::move(loopback), 8);
+
+  if (!tunnelAddresses.empty()) {
+    KillSwitchRule tunnel = rule(true, "the tunnel");
+    tunnel.localPrefixes = tunnelAddresses;
+    add(std::move(tunnel), 7);
+  }
+
+  // What the network can't work without. Neighbour discovery as well as with
+  // the closed network's: allowLan's permit would carry it, but not without
+  // allowLan, nor to a router's global address.
+  KillSwitchRule dhcp = Dhcp(v6);
+  if (inbound) {
+    dhcp.remotePrefixes.clear();
+  }
+  add(std::move(dhcp), 6);
+  if (v6) {
+    add(NeighbourDiscovery(), 6);
+    add(MulticastListeners(), 6);
+  }
+  if (inbound) {
+    add(InternetErrors(v6), 6);
+  }
+
+  if (lan) {
+    if (!inbound) {
+      for (const NameService& service : NameServices(/*strict=*/false)) {
+        KillSwitchRule names = rule(false, std::string("no ") + service.name + " in the local network");
+        names.remotePrefixes = LanPrefixes(v6);
+        names.remotePort = service.port;
+        add(std::move(names), 5);
+      }
+    }
+    KillSwitchRule local = rule(true, "the local network");
+    local.remotePrefixes = LanPrefixes(v6);
+    if (inbound && !v6) {
+      // One that has no address yet asks for it from 0.0.0.0: the phones of
+      // the PC's own hotspot, the machines of its virtual switch.
+      local.remotePrefixes.push_back(Make(false, {0, 0, 0, 0}, 32));
+    }
+    add(std::move(local), 4);
+  }
+
+  add(rule(false, "everything else"), 0);
 }
 
 void AddAddresses(const nlohmann::json& value, std::vector<Prefix>& out) {
@@ -357,74 +442,36 @@ std::vector<KillSwitchRule> BuildKillSwitchRules(const KillSwitchSettings& setti
   if (!settings.enabled && !settings.lanClosed) {
     return rules;
   }
+  // The closed network left in force with no tunnel (the machine restarted,
+  // the VPN not up yet): its router's names are the internet's own, and shut
+  // nothing opens by name. With the kill switch on nothing opens anyway.
+  const bool direct = tun.empty() && !settings.enabled;
   for (const bool v6 : {false, true}) {
-    const auto rule = [&](bool permit, std::uint8_t weight, std::string name) {
-      KillSwitchRule r;
-      r.v6 = v6;
-      r.permit = permit;
-      r.weight = weight;
-      r.name = std::move(name);
-      return r;
-    };
-    std::vector<Prefix> tunnelPrefixes;
-    std::copy_if(tun.begin(), tun.end(), std::back_inserter(tunnelPrefixes), [&](const Prefix& p) { return p.v6 == v6; });
+    // The tunnel's own addresses, not the subnets they come in: a config's
+    // 10.0.0.1/8 let out whatever left by the adapter's own 10.x address.
+    std::vector<Prefix> tunnelAddresses;
+    for (Prefix p : tun) {
+      if (p.v6 == v6) {
+        p.bits = v6 ? 128 : 32;
+        tunnelAddresses.push_back(p);
+      }
+    }
 
     // The local network closed: above everything of the kill switch's, the
     // core's permit included - 10..15 here, the kill switch 0..9. WFP takes
     // no more than 0..15 for a filter's FWP_UINT8 weight (FWP_E_INVALID_WEIGHT,
     // 0x80320025, past it).
     if (settings.lanClosed) {
-      AddLanRules(rules, v6, settings.lanAllowed, tunnelPrefixes, /*direct=*/false);
+      AddLanRules(rules, v6, settings.lanAllowed, tunnelAddresses, direct);
     }
-    if (!settings.enabled) {
-      continue;
-    }
-
-    KillSwitchRule core = rule(true, 9, "the core");
-    core.coreApp = true;
-    rules.push_back(std::move(core));
-
-    KillSwitchRule loopback = rule(true, 8, "loopback");
-    loopback.loopback = true;
-    rules.push_back(std::move(loopback));
-
-    if (!tunnelPrefixes.empty()) {
-      KillSwitchRule tunnel = rule(true, 7, "the tunnel");
-      tunnel.localPrefixes = tunnelPrefixes;
-      rules.push_back(std::move(tunnel));
-    }
-
-    // Out only: nothing of the kill switch's stands in the way in. Neighbour
-    // discovery as well as with the closed network's - allowLan's permit
-    // would carry it, but not without allowLan, nor to a router's global
-    // address.
-    KillSwitchRule dhcp = Dhcp(v6);  // out
-    dhcp.weight = 6;
-    rules.push_back(std::move(dhcp));
-    if (v6) {
-      KillSwitchRule ndp = NeighbourDiscovery();
-      ndp.weight = 6;
-      rules.push_back(std::move(ndp));
-    }
-
-    if (settings.allowLan && !settings.lanClosed) {
-      for (const NameService& service : NameServices(/*strict=*/false)) {
-        KillSwitchRule lanDns = rule(false, 5, std::string("no ") + service.name + " in the local network");
-        lanDns.remotePrefixes = LanPrefixes(v6);
-        lanDns.remotePort = service.port;
-        rules.push_back(std::move(lanDns));
+    if (settings.enabled) {
+      for (const bool inbound : {false, true}) {
+        AddSwitchRules(rules, v6, inbound, settings.allowLan && !settings.lanClosed, tunnelAddresses);
       }
-
-      KillSwitchRule lan = rule(true, 4, "the local network");
-      lan.remotePrefixes = LanPrefixes(v6);
-      rules.push_back(std::move(lan));
     }
-
-    rules.push_back(rule(false, 0, "everything else"));
   }
   return rules;
 }
-
 std::vector<KillSwitchRule> BuildLanGuardRules(const std::vector<std::string>& lanAllowed) {
   std::vector<KillSwitchRule> rules;
   for (const bool v6 : {false, true}) {

@@ -465,14 +465,18 @@ void UninstallService() {
     return;
   }
   THROW_LAST_ERROR_IF(!service);
+  // After the service is gone: nothing can put the filters back then, nor
+  // the boot config - a machine without Sovereign keeps no servers' keys. And
+  // whatever became of the service: the uninstaller goes on without looking,
+  // and a service that didn't stop in time left the machine with the filters
+  // and without the program that lifts them.
+  const auto clean = wil::scope_exit([] {
+    Unblock();
+    sovereign::service::FileBootStore(sovereign::service::BootStorePath(), sovereign::service::kBootStoreSddl).Forget();
+  });
   StopService(service.get());
   THROW_LAST_ERROR_IF(!DeleteService(service.get()));
   std::wcout << L"Служба " << kServiceName << L" удалена.\n";
-
-  // After the service is gone: nothing can put the filters back then, nor
-  // the boot config - a machine without Sovereign keeps no servers' keys.
-  Unblock();
-  sovereign::service::FileBootStore(sovereign::service::BootStorePath(), sovereign::service::kBootStoreSddl).Forget();
 }
 
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {

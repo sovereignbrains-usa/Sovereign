@@ -79,7 +79,9 @@ class ControlHandler {
   // last successful box_start (replayed on resume from sleep): set on
   // box_start, cleared on box_stop. killSwitch may be null too: kill_switch then
   // answers an error. What it holds on construction (persistent filters from
-  // before a restart) is reported as active until the tray says otherwise.
+  // before a restart) is reported as active until the tray says otherwise;
+  // Windows not telling then, it is asked again before anything is done with
+  // them and by box_stats (CheckFilters).
   //
   // Threads: Handle() comes from one thread at a time (the pipe server serves
   // one client after another); ResumeAfterSleep() may come from another (the
@@ -162,11 +164,15 @@ class ControlHandler {
   // At the service's start, from its own thread: the config kept for boot
   // started, if there is one and the tray hasn't started or stopped the box
   // since the service came up (its box_start/box_stop wins). The kill
-  // switch's persistent filters stay: they were built over this config's
-  // tunnel before the reboot. box_stats says "at_boot" of that box till the
+  // switch's filters found in place are made anew first, and once more over
+  // the started config's tunnel. box_stats says "at_boot" of that box till the
   // tray starts or stops one: it was started by what the service was told
   // last, and the user may have turned it off since (tray_model.h).
   BootOutcome StartAtBoot();
+
+  // How often box_stats - the tray asks once a second - looks whether the
+  // filters are still there. The tests don't wait for it.
+  void CheckFiltersEvery(std::chrono::milliseconds interval) { filterCheckEvery_ = interval; }
 
  private:
   // Set by Dispatch for the observer.
@@ -176,11 +182,22 @@ class ControlHandler {
   };
 
   std::string Dispatch(const std::string& request, std::string_view caller, ProcessRef process, Outcome& outcome);
+  // What filters are in place, from Windows and from what they keep, till it
+  // has been told once. The filtering engine may not be up yet when the
+  // service is, and "can't be asked" isn't "there are none".
+  void RecallFilters();
   // The kill switch's rules for `settings` over the running config's tunnel.
   [[nodiscard]] std::string ApplyKillSwitch(const KillSwitchSettings& settings);
+  // The same settings over what runs now. A failure is in the log, and tried
+  // again by CheckFilters.
+  std::string RefreshFilters();
+  // Now and then (CheckFiltersEvery): the filters asked for if they aren't
+  // known yet, renewed if they are to be, and found gone if something else
+  // lifted them - the kill switch isn't said to be on without them.
+  void CheckFilters();
   // Before the running box goes for another to come: with the kill switch off,
-  // its filters for the time between the two, as long as `holder` runs and at
-  // most kRestartHold. Nothing for a box without a TUN (the traffic was never
+  // its filters of the way out for the time between the two, as long as
+  // `holder` runs and at most kRestartHold. Nothing for a box without a TUN (the traffic was never
   // its) nor with the kill switch on (its own filters stay). A failure doesn't
   // stop the restart: it's in the log, and the restart goes as it did before.
   void HoldForRestart(ProcessRef holder);
@@ -199,16 +216,21 @@ class ControlHandler {
   std::vector<std::string> guardAllowed_;  // whom the lock lanGuard_ holds lets in
   KillSwitchSettings killSettings_;  // as last applied
   bool killActive_ = false;          // filters in place
+  bool killKnown_ = false;           // Windows has said whether there are any
+  bool killStale_ = false;           // in place, but not made over what runs now
+  std::string refreshError_;         // why, as last logged
+  std::chrono::steady_clock::time_point filtersChecked_;
+  std::chrono::milliseconds filterCheckEvery_{5000};
   bool bootDone_ = false;            // StartAtBoot started it, or the tray took over
   bool startedAtBoot_ = false;       // the box is StartAtBoot's
   // The kill switch held for an update (kUpdateHold), and whether a box has
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
-  // Guards lastConfig_, lanGuard_'s and restartHold_'s calls, guardAllowed_, killSettings_, killActive_,
-  // bootDone_, startedAtBoot_, heldSince_, the boot store and the core's start/stop sequence -
-  // between Handle(), ResumeAfterSleep()
-  // and StartAtBoot() (see the constructor).
+  // Guards lastConfig_, lanGuard_'s and restartHold_'s calls, guardAllowed_, what is known of the
+  // kill switch's filters (killSettings_ to filtersChecked_), bootDone_, startedAtBoot_, heldSince_,
+  // the boot store and the core's start/stop sequence - between Handle(), ResumeAfterSleep() and
+  // StartAtBoot() (see the constructor).
   std::mutex stateMutex_;
 };
 

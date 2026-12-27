@@ -703,10 +703,11 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
     kept = active ? std::optional<std::string>(keep) : std::nullopt;
     return {};
   }
-  bool Active() override { return active; }
+  std::optional<bool> Active() override { return unknown ? std::nullopt : std::optional(active); }
   std::optional<std::string> Kept() override { return kept; }
 
   bool active = false;
+  bool unknown = false;  // Windows can't be asked
   int applied = 0;
   std::string error;
   std::vector<sovereign::service::KillSwitchRule> last;
@@ -1292,6 +1293,164 @@ void TestResumeKeepsKillSwitch() {
   CHECK(killSwitch.active);
 }
 
+bool TunnelLetOut(const FakeKillSwitch& killSwitch) {
+  return std::any_of(killSwitch.last.begin(), killSwitch.last.end(),
+                     [](const auto& r) { return r.permit && !r.localPrefixes.empty(); });
+}
+
+std::size_t Logged(LogRing& log, std::string_view start) {
+  const auto entries = log.Since(0);
+  return static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(),
+                                                [&](const auto& entry) { return entry.message.starts_with(start); }));
+}
+
+// Windows can't say whether the filters are there (its filtering engine isn't
+// up yet, or is on its way down): not the same as "none".
+void TestFiltersUnknown() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  FakeUpdates updates;
+  const std::string off = R"({"cmd":"kill_switch","enabled":false})";
+  const std::string on = R"({"cmd":"kill_switch","enabled":true})";
+  {
+    ControlHandler before(&core, log, lastConfig, {}, &killSwitch);
+    CHECK(Send(before, on).value("active", false));
+  }
+  updates.Hold(true);
+  killSwitch.unknown = true;
+  ControlHandler handler(&core, log, lastConfig, {}, &killSwitch, nullptr, &updates);
+  handler.CheckFiltersEvery(std::chrono::milliseconds(0));
+  // The mark of the update stays: whether it's left over isn't known either.
+  CHECK(updates.held.has_value());
+  // Neither "off" nor "on" is said to be done, and nothing is put over them blindly.
+  const int applied = killSwitch.applied;
+  const std::string unknown = "Windows' filtering engine doesn't say which filters are in place";
+  CHECK(IsError(Send(handler, off), unknown) && IsError(Send(handler, on), unknown));
+  CHECK(killSwitch.applied == applied && killSwitch.active && updates.held);
+  CHECK(!Send(handler, R"({"cmd":"box_stats"})").value("kill_switch", true));
+
+  // It answers again: the filters are the kill switch's, the update's hold goes on.
+  killSwitch.unknown = false;
+  CHECK(Send(handler, R"({"cmd":"box_stats"})").value("kill_switch", false));
+  CHECK(Send(handler, off).value("held", false) && killSwitch.active && updates.held);
+}
+
+// Something else took the filters off - `--unblock`, a tool that sweeps them:
+// not said to be on any longer, and up again when the tray asks.
+void TestFiltersGone() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  ControlHandler handler(&core, log, lastConfig, {}, &killSwitch);
+  const std::string on = R"({"cmd":"kill_switch","enabled":true})";
+  const std::string stats = R"({"cmd":"box_stats"})";
+  const std::string gone = "the kill switch's filters are gone";
+  CHECK(Send(handler, on).value("active", false));
+  const int applied = killSwitch.applied;
+
+  // Not looked at on every ask: the tray's come once a second.
+  killSwitch.active = false;
+  CHECK(Send(handler, stats).value("kill_switch", false) && Logged(log, gone) == 0);
+  handler.CheckFiltersEvery(std::chrono::milliseconds(0));
+  CHECK(!Send(handler, stats).value("kill_switch", true));
+  CHECK(!Send(handler, stats).value("kill_switch", true) && Logged(log, gone) == 1);
+  CHECK(killSwitch.applied == applied);  // whether they are wanted is the tray's to say
+  CHECK(Send(handler, on).value("active", false) && killSwitch.active && killSwitch.applied == applied + 1);
+  CHECK(Send(handler, stats).value("kill_switch", false));
+
+  // In doubt they are taken to be where they were.
+  killSwitch.unknown = true;
+  CHECK(Send(handler, stats).value("kill_switch", false) && Logged(log, gone) == 1);
+}
+
+// The filters not renewed over a new config's tunnel: the VPN ran, and the
+// kill switch let nothing into it till one of the two was turned off and on.
+void TestFiltersRenewed() {
+  LogRing log(20);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  ControlHandler handler(&core, log, lastConfig, {}, &killSwitch);
+  handler.CheckFiltersEvery(std::chrono::milliseconds(0));
+  const std::string on = R"({"cmd":"kill_switch","enabled":true})";
+  const std::string stats = R"({"cmd":"box_stats"})";
+  const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
+  const std::string failure = "the kill switch's filters aren't renewed: busy";
+  CHECK(Send(handler, on).value("active", false) && !TunnelLetOut(killSwitch));
+
+  killSwitch.error = "busy";
+  const json started = Send(handler, start);
+  CHECK(started.value("cmd", "") == "box_started" && started.value("kill_switch_error", "") == "busy");
+  // Tried at every look, said once.
+  const int tried = killSwitch.applied;
+  Send(handler, stats);
+  Send(handler, stats);
+  CHECK(killSwitch.applied == tried + 2 && Logged(log, failure) == 1 && !TunnelLetOut(killSwitch));
+  killSwitch.error.clear();
+  Send(handler, stats);
+  CHECK(TunnelLetOut(killSwitch) && killSwitch.applied == tried + 3);
+  Send(handler, stats);
+  CHECK(killSwitch.applied == tried + 3);  // done
+
+  // The tray's own ask renews them too, the same as before or not.
+  Send(handler, R"({"cmd":"box_stop"})");
+  killSwitch.error = "busy";
+  CHECK(Send(handler, R"({"cmd":"box_start","config":{"inbounds":[]}})").value("kill_switch_error", "") == "busy");
+  CHECK(IsError(Send(handler, on), "busy") && Logged(log, failure) == 2);
+  killSwitch.error.clear();
+  CHECK(Send(handler, on).value("active", false) && !TunnelLetOut(killSwitch));
+}
+
+// The service's start: the filters found are made anew, a config to start or
+// not - they name the core by its volume, whose number may have changed.
+void TestFiltersAtBoot() {
+  LogRing log(10);
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  std::optional<std::string> before = R"({"inbounds":[{"type":"tun","address":["10.9.0.1/30"]}]})";
+  CHECK(Send(*std::make_unique<ControlHandler>(&core, log, before, sovereign::service::CommandObserver{}, &killSwitch),
+             R"({"cmd":"kill_switch","enabled":true,"allow_lan":false})")
+            .value("active", false));
+  CHECK(TunnelLetOut(killSwitch));
+
+  // No config kept for the boot, or none that starts: over no tunnel.
+  {
+    std::optional<std::string> lastConfig;
+    FakeBootStore boot;
+    ControlHandler service(&core, log, lastConfig, {}, &killSwitch, &boot);
+    const int applied = killSwitch.applied;
+    CHECK(!service.StartAtBoot().tried);
+    CHECK(killSwitch.applied == applied + 1 && killSwitch.active && !TunnelLetOut(killSwitch));
+    CHECK(!service.StartAtBoot().tried && killSwitch.applied == applied + 1);  // once
+    const json stats = Send(service, R"({"cmd":"box_stats"})");
+    CHECK(stats.value("kill_switch", false) && !stats.value("kill_switch_lan", true));  // as it was set
+  }
+  {
+    std::optional<std::string> lastConfig;
+    FakeBootStore boot;
+    boot.kept = R"({"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]})";
+    ControlHandler service(&core, log, lastConfig, {}, &killSwitch, &boot);
+    const int applied = killSwitch.applied;
+    // The core starts under filters that let it out, then its tunnel is let out.
+    int byStart = 0;
+    core.onStart = [&] { byStart = killSwitch.applied; };
+    CHECK(service.StartAtBoot().error.empty());
+    CHECK(byStart == applied + 1 && killSwitch.applied == applied + 2 && TunnelLetOut(killSwitch));
+    core.onStart = {};
+  }
+  // Nothing in place: nothing is put up.
+  {
+    std::optional<std::string> lastConfig;
+    FakeBootStore boot;
+    FakeKillSwitch none;
+    ControlHandler service(&core, log, lastConfig, {}, &none, &boot);
+    CHECK(!service.StartAtBoot().tried && none.applied == 0);
+  }
+}
+
 // The box restarted by the tray itself or after a sleep, the kill switch off:
 // nothing goes out by the real address between the old box and the new one.
 void TestRestartHold() {
@@ -1326,6 +1485,8 @@ void TestRestartHold() {
   CHECK(std::any_of(hold.last.begin(), hold.last.end(), [](const auto& r) { return r.permit && !r.localPrefixes.empty(); }));
   CHECK(std::any_of(hold.last.begin(), hold.last.end(),
                     [](const auto& r) { return !r.permit && r.remotePrefixes.empty() && !r.remotePort; }));
+  // Out only: with the switch off who gets to the PC is as the user has it.
+  CHECK(std::none_of(hold.last.begin(), hold.last.end(), [](const auto& r) { return r.inbound; }));
   CHECK(is(ask(start), "box_started"));
   CHECK(heldAtStart && !hold.holding && !killSwitch.active);
 
@@ -1732,6 +1893,10 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestLanGuard();
     TestResumeAfterSleep();
     TestResumeKeepsKillSwitch();
+    TestFiltersUnknown();
+    TestFiltersGone();
+    TestFiltersRenewed();
+    TestFiltersAtBoot();
     TestRestartHold();
     TestUpdateInstall();
     TestUpdateHoldsKillSwitch();

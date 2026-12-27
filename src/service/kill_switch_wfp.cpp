@@ -350,14 +350,18 @@ std::string WfpKillSwitch::Apply(const std::vector<KillSwitchRule>& rules, const
   return committed == ERROR_SUCCESS ? std::string() : Failed("committing the kill switch", committed);
 }
 
-bool WfpKillSwitch::Active() {
+std::optional<bool> WfpKillSwitch::Active() {
   Engine engine;
   if (engine.Status() != ERROR_SUCCESS) {
-    return false;
+    return std::nullopt;
   }
+  // Not there, or not known: only "not found" is the first.
+  const auto absent = [](DWORD result, HRESULT notFound) -> std::optional<bool> {
+    return result == static_cast<DWORD>(notFound) ? std::optional(false) : std::nullopt;
+  };
   FWPM_SUBLAYER0* sublayer = nullptr;
-  if (FwpmSubLayerGetByKey0(engine.Handle(), &kSublayerKey, &sublayer) != ERROR_SUCCESS) {
-    return false;
+  if (const DWORD got = FwpmSubLayerGetByKey0(engine.Handle(), &kSublayerKey, &sublayer); got != ERROR_SUCCESS) {
+    return absent(got, FWP_E_SUBLAYER_NOT_FOUND);
   }
   FwpmFreeMemory0(reinterpret_cast<void**>(&sublayer));
   // The sublayer alone is no kill switch: a sweep of the filters (an
@@ -366,8 +370,8 @@ bool WfpKillSwitch::Active() {
   // always there when Apply put any (Kept reads it too).
   const GUID first = FilterKey(0);
   FWPM_FILTER0* filter = nullptr;
-  if (FwpmFilterGetByKey0(engine.Handle(), &first, &filter) != ERROR_SUCCESS || filter == nullptr) {
-    return false;
+  if (const DWORD got = FwpmFilterGetByKey0(engine.Handle(), &first, &filter); got != ERROR_SUCCESS) {
+    return absent(got, FWP_E_FILTER_NOT_FOUND);
   }
   FwpmFreeMemory0(reinterpret_cast<void**>(&filter));
   return true;

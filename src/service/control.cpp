@@ -222,27 +222,43 @@ ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
       updates_(updates),
       sealer_(sealer),
       lanGuard_(lanGuard),
-      restartHold_(restartHold),
-      killActive_(killSwitch != nullptr && killSwitch->Active()) {
+      restartHold_(restartHold) {
+  RecallFilters();
+}
+
+void ControlHandler::RecallFilters() {
+  if (killKnown_) {
+    return;
+  }
+  const std::optional<bool> active = killSwitch_ != nullptr ? killSwitch_->Active() : std::optional(false);
+  filtersChecked_ = std::chrono::steady_clock::now();
+  if (!active) {
+    return;  // the mark of an update's hold stays with what it may be the mark of
+  }
+  killKnown_ = true;
+  killActive_ = *active;
   // Filters in place, from before a restart: what they keep says what they
   // are. Taken for the kill switch's when they keep nothing (a version from
   // before they did) - otherwise a box_start re-applying them would turn a
   // closed network into the kill switch alone, or open it under the kill
   // switch, till the tray told the service again.
   if (killActive_) {
-    const std::optional<std::string> kept = killSwitch->Kept();
+    const std::optional<std::string> kept = killSwitch_->Kept();
     const std::optional<KillSwitchSettings> settings = kept ? ParseKillSwitchSettings(*kept) : std::nullopt;
     if (settings && (settings->enabled || settings->lanClosed)) {
       killSettings_ = *settings;
     } else {
       killSettings_.enabled = true;
     }
+    killStale_ = true;
   }
   // An update's hold (update_install): kept while its filters are; a mark
-  // without them is left over.
+  // without them is left over. A box that came up before they could be found
+  // is the one the hold waits for.
   if (updates_ != nullptr) {
     if (killActive_) {
       heldSince_ = updates_->HeldSince();
+      heldBoxUp_ = heldSince_ && lastConfig_;
     }
     if (!heldSince_) {
       updates_->Hold(false);
@@ -251,13 +267,58 @@ ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
 }
 
 std::string ControlHandler::ApplyKillSwitch(const KillSwitchSettings& settings) {
+  // Not over what isn't known: "off" would be answered as done with filters
+  // of before still there.
+  if (!killKnown_) {
+    return "Windows' filtering engine doesn't say which filters are in place";
+  }
   const std::vector<Prefix> tun = lastConfig_ ? TunPrefixes(*lastConfig_) : std::vector<Prefix>{};
   std::string error = killSwitch_->Apply(BuildKillSwitchRules(settings, tun), KillSwitchSettingsText(settings));
   if (error.empty()) {
     killSettings_ = settings;
     killActive_ = settings.enabled || settings.lanClosed;
+    killStale_ = false;
+    refreshError_.clear();
   }
   return error;
+}
+
+std::string ControlHandler::RefreshFilters() {
+  std::string error = ApplyKillSwitch(killSettings_);
+  killStale_ = !error.empty();
+  if (error != refreshError_) {  // once, not at every try
+    coreLog_.Append(LogLevel::Warn, "the kill switch's filters aren't renewed: " + error);
+    refreshError_ = error;
+  }
+  return error;
+}
+
+void ControlHandler::CheckFilters() {
+  const auto now = std::chrono::steady_clock::now();
+  if (killSwitch_ == nullptr || now - filtersChecked_ < filterCheckEvery_) {
+    return;
+  }
+  filtersChecked_ = now;
+  RecallFilters();
+  if (!killKnown_ || !killActive_) {
+    return;
+  }
+  if (killSwitch_->Active() == false) {
+    // Lifted by something else: --unblock, a tool that sweeps filters.
+    coreLog_.Append(LogLevel::Warn, "the kill switch's filters are gone: something other than this service lifted them");
+    killActive_ = false;
+    killStale_ = false;
+    if (heldSince_) {
+      heldSince_.reset();
+      if (updates_ != nullptr) {
+        updates_->Hold(false);
+      }
+    }
+    return;
+  }
+  if (killStale_) {
+    RefreshFilters();
+  }
 }
 
 void ControlHandler::HoldForRestart(ProcessRef holder) {
@@ -272,8 +333,11 @@ void ControlHandler::HoldForRestart(ProcessRef holder) {
   // with the switch off is open to all of it.
   KillSwitchSettings settings = killSettings_;
   settings.enabled = true;
-  if (const std::string error = restartHold_->Hold(BuildKillSwitchRules(settings, tun), std::move(holder), kRestartHold);
-      !error.empty()) {
+  std::vector<KillSwitchRule> rules = BuildKillSwitchRules(settings, tun);
+  // Out only: with the switch off who gets to the PC is as the user has it,
+  // and the closed network's own filters stand by themselves.
+  std::erase_if(rules, [](const KillSwitchRule& rule) { return rule.inbound; });
+  if (const std::string error = restartHold_->Hold(rules, std::move(holder), kRestartHold); !error.empty()) {
     coreLog_.Append(LogLevel::Warn, "the internet isn't held over the restart: " + error);
   }
 }
@@ -304,6 +368,14 @@ ControlHandler::ResumeOutcome ControlHandler::ResumeAfterSleep(ProcessRef self) 
 ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
   const std::scoped_lock lock(stateMutex_);
   BootOutcome outcome;
+  // The filters found in place are made anew by whoever runs now, a config to
+  // start or not: they name this program by the volume it was on, and a
+  // machine that starts with another disk may number its volumes otherwise -
+  // the core was then shut out by its own kill switch.
+  RecallFilters();
+  if (killActive_ && killStale_) {
+    RefreshFilters();
+  }
   if (bootDone_ || core_ == nullptr || boot_ == nullptr) {
     return outcome;
   }
@@ -319,6 +391,9 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
     startedAtBoot_ = true;  // but said: a tray that wants it off stops it
     heldBoxUp_ = heldSince_.has_value();
     bootDone_ = true;
+    if (killActive_) {
+      RefreshFilters();  // over this config's tunnel
+    }
   }
   return outcome;
 }
@@ -453,6 +528,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     if (!atBoot.is_null() && !atBoot.is_boolean()) {
       return fail("at_boot must be a boolean");
     }
+    RecallFilters();
     bootDone_ = true;  // the tray's call from here on, a start at boot still pending or not
     // "config" carries a full sing-box config document as a nested JSON
     // object (not a pre-serialized string) — natural for a JSON-over-pipe
@@ -479,9 +555,10 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       }
     }
     // A new config may bring a tunnel of other addresses: the kill switch
-    // follows. Its failure doesn't undo the start - it's reported with it.
+    // follows. Its failure doesn't undo the start - it's reported with it, and
+    // tried again (CheckFilters).
     if (killSwitch_ != nullptr && killActive_) {
-      if (const std::string killError = ApplyKillSwitch(killSettings_); !killError.empty()) {
+      if (const std::string killError = RefreshFilters(); !killError.empty()) {
         response["kill_switch_error"] = killError;
       }
     }
@@ -522,6 +599,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
 
   if (cmd == "box_stats") {
     const std::scoped_lock lock(stateMutex_);
+    CheckFilters();
     Json response = StatsResponse(core_->Stats());
     // Where it went, by the outbound a rule picked: the window's live streams.
     // And the names it went to lately, by the same outbounds: the
@@ -546,9 +624,8 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       response["config_sha256"] = Sha256Hex(*lastConfig_);
     }
     response["at_boot"] = startedAtBoot_;
-    // Filters found in place by a service that just started are taken for
-    // the kill switch's (killSettings_ from the constructor): the tray tells
-    // it what it wants either way.
+    // As Windows has it, not as it was once told (CheckFilters): the tray asks
+    // for what it wants on a difference.
     response["kill_switch"] = killActive_ && killSettings_.enabled;
     response["kill_switch_lan"] = killSettings_.allowLan;
     response["lan_closed"] = killActive_ && killSettings_.lanClosed;
@@ -594,6 +671,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       }
       settings.lanAllowed.push_back(address.get<std::string>());
     }
+    RecallFilters();
     // Held for an update (update_install): kept on, whatever the tray says,
     // till a box started since - the new VPN is up - or kUpdateHold went by
     // (the box didn't come back: no reason to keep the computer cut off).
@@ -621,7 +699,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       }
     }
     const bool wantActive = settings.enabled || settings.lanClosed;
-    if (settings != killSettings_ || wantActive != killActive_) {
+    if (settings != killSettings_ || wantActive != killActive_ || !killKnown_ || (wantActive && killStale_)) {
       if (const std::string error = ApplyKillSwitch(settings); !error.empty()) {
         return fail(error);
       }
@@ -1093,6 +1171,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     std::string holdError;
     {
       const std::scoped_lock lock(stateMutex_);
+      RecallFilters();
       if (killSwitch_ != nullptr && lastConfig_ && !(killActive_ && killSettings_.enabled)) {
         KillSwitchSettings hold = killSettings_;
         hold.enabled = true;

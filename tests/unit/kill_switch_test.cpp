@@ -77,6 +77,8 @@ bool AnyCovers(const std::vector<Prefix>& prefixes, const char* address) {
 // Every DHCP permit: UDP between the client's port and the server's, in the
 // local network only - unscoped, port 67 of any host was a way out around the
 // tunnel; in without the server's port, any host's any port got to the client's.
+// The kill switch's own way in is from any address: a provider's server
+// answers from its public one.
 void CheckDhcpScoped(const std::vector<KillSwitchRule>& rules, std::size_t expected) {
   std::size_t seen = 0;
   for (const auto& r : rules) {
@@ -87,6 +89,10 @@ void CheckDhcpScoped(const std::vector<KillSwitchRule>& rules, std::size_t expec
     CHECK(r.permit && r.protocol == 17);
     CHECK(r.localPorts.size() == 1 && r.localPorts[0] == (r.v6 ? 546 : 68));
     CHECK(r.remotePort == (r.v6 ? 547 : 67));  // out and in alike
+    if (r.inbound && r.name == "DHCP") {
+      CHECK(r.remotePrefixes.empty());
+      continue;
+    }
     CHECK(!r.remotePrefixes.empty());
     if (r.v6) {
       CHECK(AnyCovers(r.remotePrefixes, "ff02::1:2") && AnyCovers(r.remotePrefixes, "fe80::1"));
@@ -112,20 +118,23 @@ void TestRules() {
 
   const auto tun = TunPrefixes(R"({"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]})");
   const auto rules = BuildKillSwitchRules({.enabled = true, .allowLan = true, .lanClosed = false, .lanAllowed = {}}, tun);
-  // IPv4: core, loopback, tunnel, DHCP, LAN name blocks (DNS, DoT), LAN, block all; IPv6 has no
-  // tunnel address here, and neighbour discovery besides.
-  CHECK(Count(rules, false) == 8);
-  CHECK(Count(rules, true) == 8);
-  CheckDhcpScoped(rules, 2);
+  // IPv4 out: core, loopback, tunnel, DHCP, LAN name blocks (DNS, DoT), LAN, block all; in: ICMP's
+  // errors in the name blocks' place. IPv6 has no tunnel address here, and neighbour discovery and
+  // its groups besides.
+  CHECK(Count(rules, false) == 8 + 7);
+  CHECK(Count(rules, true) == 9 + 8);
+  CheckDhcpScoped(rules, 4);
   CHECK(HasNeighbourDiscovery(rules));
   CHECK(std::all_of(rules.begin(), rules.end(), [](const auto& r) { return r.weight <= 15; }));
-  for (const bool v6 : {false, true}) {
+  for (const int way : {0, 1, 2, 3}) {
+    const bool v6 = (way & 1) != 0;
+    const bool inbound = (way & 2) != 0;
     // The block-all is the lowest, the core's permit the highest.
     std::uint8_t lowest = 255;
     std::uint8_t highest = 0;
     const KillSwitchRule* blockAll = nullptr;
     for (const auto& r : rules) {
-      if (r.v6 != v6) {
+      if (r.v6 != v6 || r.inbound != inbound) {
         continue;
       }
       lowest = std::min(lowest, r.weight);
@@ -135,7 +144,8 @@ void TestRules() {
       }
     }
     CHECK(blockAll != nullptr && blockAll->weight == lowest);
-    const auto core = std::find_if(rules.begin(), rules.end(), [&](const auto& r) { return r.v6 == v6 && r.coreApp; });
+    const auto core = std::find_if(rules.begin(), rules.end(),
+                                   [&](const auto& r) { return r.v6 == v6 && r.inbound == inbound && r.coreApp; });
     CHECK(core != rules.end() && core->permit && core->weight == highest);
   }
   // DNS in the local network is blocked above the local network's permit.
@@ -157,9 +167,9 @@ void TestRules() {
       BuildKillSwitchRules({.enabled = true, .allowLan = false, .lanClosed = false, .lanAllowed = {}}, tun);
   CHECK(std::none_of(strict.begin(), strict.end(),
                      [](const auto& r) { return !r.remotePrefixes.empty() && r.name != "DHCP"; }));
-  CHECK(Count(strict, false) == 5);
-  CHECK(Count(strict, true) == 5);
-  CheckDhcpScoped(strict, 2);
+  CHECK(Count(strict, false) == 5 + 6);
+  CHECK(Count(strict, true) == 6 + 7);
+  CheckDhcpScoped(strict, 4);
   CHECK(HasNeighbourDiscovery(strict));
 }
 
@@ -221,7 +231,7 @@ void TestLanClosed() {
   CHECK(std::none_of(both.begin(), both.end(), [](const auto& r) { return r.name == "the local network"; }));
   CHECK(LanRule(both, false, false, "let in") == nullptr);  // nothing let in: no such rule
   CHECK(both.size() <= 64);
-  CheckDhcpScoped(both, 6);
+  CheckDhcpScoped(both, 8);
   // Above every rule of the kill switch's (the core gets no way around it),
   // and within what WFP takes for a weight: 0..15.
   std::uint8_t lowestLan = 255;
@@ -304,12 +314,151 @@ void TestLanGuard() {
   const auto alone = BuildLanGuardRules({});
   CHECK(LanRule(alone, false, false, "let in") == nullptr && LanRule(alone, false, true, "closed") != nullptr);
 
-  // With the VPN on none of the openings is there.
+  // With the VPN on the names aren't let out.
   const auto withVpn = BuildKillSwitchRules({.enabled = true, .allowLan = true, .lanClosed = true, .lanAllowed = {}}, {});
   CHECK(std::none_of(withVpn.begin(), withVpn.end(), [](const auto& r) {
-    return r.permit && (r.name.ends_with("DNS") || r.name.ends_with("DNS over TLS") ||
-                        r.name.ends_with("path errors") || r.name.ends_with("multicast listeners"));
+    return r.permit && (r.name.ends_with("DNS") || r.name.ends_with("DNS over TLS"));
   }));
+}
+
+// A connection as Windows asks about it.
+struct Asked {
+  bool inbound = false;
+  const char* local = "";
+  const char* remote = "";
+  std::uint8_t protocol = 6;
+  std::uint16_t localPort = 50000;  // for ICMP, its type
+  std::uint16_t remotePort = 443;   // for ICMP, its code
+  bool core = false;
+  bool loopback = false;
+};
+
+bool Matches(const KillSwitchRule& r, const Asked& asked, bool v6) {
+  const auto oneOf = [](const auto& alternatives, const auto& test) {
+    return alternatives.empty() || std::any_of(alternatives.begin(), alternatives.end(), test);
+  };
+  return r.v6 == v6 && r.inbound == asked.inbound && (!r.coreApp || asked.core) && (!r.loopback || asked.loopback) &&
+         (r.localPrefixes.empty() || AnyCovers(r.localPrefixes, asked.local)) &&
+         (r.remotePrefixes.empty() || AnyCovers(r.remotePrefixes, asked.remote)) &&
+         (!r.remotePort || *r.remotePort == asked.remotePort) &&
+         oneOf(r.localPorts, [&](std::uint16_t port) { return port == asked.localPort; }) &&
+         (!r.protocol || *r.protocol == asked.protocol);
+}
+
+// What the set says of it: the heaviest of the filters it matches decides;
+// none of them - it isn't the set's to stop.
+bool Passes(const std::vector<KillSwitchRule>& rules, const Asked& asked) {
+  const bool v6 = std::string_view(asked.remote).find(':') != std::string_view::npos;
+  const KillSwitchRule* decides = nullptr;
+  for (const auto& r : rules) {
+    if (Matches(r, asked, v6) && (decides == nullptr || r.weight > decides->weight)) {
+      decides = &r;
+    }
+  }
+  return decides == nullptr || decides->permit;
+}
+
+constexpr const char* kPc = "192.168.1.5";
+constexpr const char* kPc6 = "2001:db8::5";
+constexpr const char* kHost = "203.0.113.7";  // somebody of the internet's
+constexpr const char* kHost6 = "2001:db8:1::7";
+constexpr const char* kRouter = "192.168.1.1";
+
+// The kill switch, both ways: till 0.6.110 only what the PC sends was asked
+// about, and a program that listens answered the internet around the tunnel.
+void TestBothWays() {
+  const auto tun = TunPrefixes(R"({"inbounds":[{"type":"tun","address":["172.19.0.1/30","fdfe:dcba:9876::1/126"]}]})");
+  const auto on = [&](bool allowLan, bool lanClosed) {
+    return BuildKillSwitchRules({.enabled = true, .allowLan = allowLan, .lanClosed = lanClosed, .lanAllowed = {}}, tun);
+  };
+  for (const auto& rules : {on(true, false), on(false, false), on(true, true)}) {
+    // Remote desktop, a game's server: nobody of the internet's gets to them
+    // at the real address, IPv4 or IPv6, and nothing goes out from it either.
+    CHECK(!Passes(rules, {.inbound = true, .local = kPc, .remote = kHost, .localPort = 3389}));
+    CHECK(!Passes(rules, {.inbound = true, .local = kPc, .remote = kHost, .protocol = 17, .localPort = 27015}));
+    CHECK(!Passes(rules, {.inbound = true, .local = kPc6, .remote = kHost6, .localPort = 3389}));
+    CHECK(!Passes(rules, {.local = kPc, .remote = kHost}));
+    CHECK(!Passes(rules, {.local = kPc6, .remote = kHost6}));
+    // A ping from outside isn't an error of the way.
+    CHECK(!Passes(rules, {.inbound = true, .local = kPc, .remote = kHost, .protocol = 1, .localPort = 8, .remotePort = 0}));
+    CHECK(!Passes(rules,
+                  {.inbound = true, .local = kPc6, .remote = kHost6, .protocol = 58, .localPort = 128, .remotePort = 0}));
+    for (const bool inbound : {false, true}) {
+      // The tunnel, the core (its server's packet after a silence comes in as
+      // a new flow), the PC to itself.
+      CHECK(Passes(rules, {.inbound = inbound, .local = "172.19.0.1", .remote = kHost}));
+      CHECK(Passes(rules, {.inbound = inbound, .local = "fdfe:dcba:9876::1", .remote = kHost6}));
+      CHECK(Passes(rules, {.inbound = inbound, .local = kPc, .remote = kHost, .protocol = 17, .core = true}));
+      CHECK(Passes(rules, {.inbound = inbound, .local = kPc6, .remote = kHost6, .protocol = 17, .core = true}));
+      CHECK(Passes(rules, {.inbound = inbound, .local = "127.0.0.1", .remote = "127.0.0.1", .loopback = true}));
+      // What the network can't work without: an address, a router, the neighbours, the groups.
+      CHECK(Passes(rules, {.inbound = inbound,
+                           .local = "0.0.0.0",
+                           .remote = inbound ? kRouter : "255.255.255.255",
+                           .protocol = 17,
+                           .localPort = 68,
+                           .remotePort = 67}));
+      CHECK(Passes(rules, {.inbound = inbound,
+                           .local = "fe80::5",
+                           .remote = inbound ? "fe80::1" : "ff02::1:2",
+                           .protocol = 17,
+                           .localPort = 546,
+                           .remotePort = 547}));
+      for (const int type : {130, 131, 132, 133, 134, 135, 136, 137, 143}) {
+        CHECK(Passes(rules, {.inbound = inbound,
+                             .local = "fe80::5",
+                             .remote = "fe80::1",
+                             .protocol = 58,
+                             .localPort = static_cast<std::uint16_t>(type),
+                             .remotePort = 0}));
+      }
+    }
+    // "Packet too big", from a router of the way.
+    CHECK(Passes(rules, {.inbound = true, .local = kPc, .remote = kHost, .protocol = 1, .localPort = 3, .remotePort = 4}));
+    CHECK(Passes(rules, {.inbound = true, .local = kPc6, .remote = kHost6, .protocol = 58, .localPort = 2, .remotePort = 0}));
+    // The router's names are nobody's.
+    CHECK(!Passes(rules, {.local = kPc, .remote = kRouter, .protocol = 17, .remotePort = 53}));
+  }
+
+  // The provider's own DHCP server, of a public address: it answers what was
+  // asked of the network, and from its own port; it isn't asked at that address.
+  Asked lease = {.inbound = true, .local = "0.0.0.0", .remote = kHost, .protocol = 17, .localPort = 68, .remotePort = 67};
+  CHECK(Passes(on(true, false), lease) && Passes(on(false, false), lease));
+  lease.remotePort = 40000;
+  CHECK(!Passes(on(true, false), lease));
+  CHECK(!Passes(on(true, false), {.local = kPc, .remote = kHost, .protocol = 17, .localPort = 68, .remotePort = 67}));
+
+  // The local network, by allowLan: the PC's shared folder, and a phone on its
+  // hotspot that has no address yet and asks for one.
+  const Asked share = {.inbound = true, .local = kPc, .remote = "192.168.1.7", .localPort = 445, .remotePort = 50000};
+  const Asked phone = {
+      .inbound = true, .local = "255.255.255.255", .remote = "0.0.0.0", .protocol = 17, .localPort = 67, .remotePort = 68};
+  for (const Asked& asked : {share, phone}) {
+    CHECK(Passes(on(true, false), asked) && !Passes(on(false, false), asked) && !Passes(on(true, true), asked));
+  }
+}
+
+// The tunnel is its own address, not the subnet it came in: a config's
+// 10.0.0.1/8 let out whatever left by the adapter's own 10.x address.
+void TestTunnelIsItsAddress() {
+  const auto tun = TunPrefixes(R"({"inbounds":[{"type":"tun","address":["10.0.0.1/8","fd00::1/8"]}]})");
+  for (const bool lanClosed : {false, true}) {
+    const auto rules =
+        BuildKillSwitchRules({.enabled = true, .allowLan = true, .lanClosed = lanClosed, .lanAllowed = {}}, tun);
+    CHECK(Passes(rules, {.local = "10.0.0.1", .remote = kHost}));
+    CHECK(!Passes(rules, {.local = "10.20.30.40", .remote = kHost}));
+    CHECK(Passes(rules, {.local = "fd00::1", .remote = kHost6}));
+    CHECK(!Passes(rules, {.local = "fd12::40", .remote = kHost6}));
+  }
+}
+
+// The most filters there can be: everything on, both families in the tunnel,
+// an address of each let in. WfpKillSwitch has keys for 64 and refuses more.
+void TestFitsTheKeys() {
+  const auto tun = TunPrefixes(R"({"inbounds":[{"type":"tun","address":["172.19.0.1/30","fdfe:dcba:9876::1/126"]}]})");
+  const auto most = BuildKillSwitchRules(
+      {.enabled = true, .allowLan = true, .lanClosed = true, .lanAllowed = {"192.168.31.1", "fe80::1"}}, tun);
+  CHECK(most.size() == 60);
 }
 
 // What the filters keep of the settings, back as it went in; anything else
@@ -381,12 +530,25 @@ void TestNamesStayOut() {
   }
 
   // The network closed: what is let in is at 12, the names are shut above it.
-  const auto shut = BuildKillSwitchRules(
-      {.enabled = false, .allowLan = true, .lanClosed = true, .lanAllowed = {"192.168.31.1", "fe80::1"}}, {});
+  const auto tun = TunPrefixes(R"({"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]})");
+  KillSwitchSettings lan{.enabled = false, .allowLan = true, .lanClosed = true, .lanAllowed = {"192.168.31.1", "fe80::1"}};
+  const auto shut = BuildKillSwitchRules(lan, tun);
   for (const bool v6 : {false, true}) {
     CHECK(ports(shut, v6, false, 12, true) == closed);
     CHECK(ports(shut, v6, true, 12, true).empty());
   }
+
+  // The filters found after a reboot, no tunnel up yet and the kill switch
+  // off: the router's names are the only ones there, and without them nothing
+  // opened till the VPN came up. The network itself stays shut.
+  const Asked name = {.local = kPc, .remote = kRouter, .protocol = 17, .remotePort = 53};
+  const Asked page = {.local = kPc, .remote = kRouter, .remotePort = 80};
+  CHECK(!Passes(shut, name) && !Passes(shut, page));
+  const auto bare = BuildKillSwitchRules(lan, {});
+  CHECK(Passes(bare, name) && !Passes(bare, page));
+  // With the kill switch on they stay shut, tunnel or not.
+  lan.enabled = true;
+  CHECK(!Passes(BuildKillSwitchRules(lan, {}), name) && !Passes(BuildKillSwitchRules(lan, tun), name));
 }
 
 void TestKeptSettings() {
@@ -417,6 +579,9 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestRules();
     TestLanClosed();
     TestLanGuard();
+    TestBothWays();
+    TestTunnelIsItsAddress();
+    TestFitsTheKeys();
     TestLanAllowedStaysLocal();
     TestNamesStayOut();
     TestKeptSettings();

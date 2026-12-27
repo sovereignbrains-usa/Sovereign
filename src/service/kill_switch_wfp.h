@@ -9,12 +9,13 @@
 #include "kill_switch.h"
 
 // The kill switch over the Windows Filtering Platform (kill_switch.h says
-// what it lets through): persistent filters at ALE_AUTH_CONNECT (IPv4, IPv6)
-// in a sublayer of Sovereign's own, under a provider of its own - so they
-// outlive the service process and a reboot, and nothing else's permits
-// outweigh them. The filters have fixed keys, so a replacement is a delete
-// and an add in one transaction: never a moment with none, never a mix. The
-// first filter's provider data keeps the settings they were made from (Kept).
+// what it lets through): persistent filters at ALE_AUTH_CONNECT and
+// ALE_AUTH_RECV_ACCEPT (IPv4, IPv6) in a sublayer of Sovereign's own, under a
+// provider of its own - so they outlive the service process and a reboot, and
+// nothing else's permits outweigh them. The filters have fixed keys, so a
+// replacement is a delete and an add in one transaction: never a moment with
+// none, never a mix. The first filter's provider data keeps the settings they
+// were made from (Kept).
 // Needs admin rights: the service runs as SYSTEM.
 
 namespace sovereign::service {
@@ -25,7 +26,7 @@ class WfpKillSwitch final : public IKillSwitch {
   explicit WfpKillSwitch(std::wstring corePath);
 
   [[nodiscard]] std::string Apply(const std::vector<KillSwitchRule>& rules, const std::string& kept) override;
-  bool Active() override;
+  std::optional<bool> Active() override;
   std::optional<std::string> Kept() override;
 
  private:

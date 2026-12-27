@@ -90,7 +90,7 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
     active_ = !rules.empty();
     return {};
   }
-  bool Active() override { return active_; }
+  std::optional<bool> Active() override { return active_; }
   std::optional<std::string> Kept() override { return std::nullopt; }
 
  private:

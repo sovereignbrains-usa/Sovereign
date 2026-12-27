@@ -17,31 +17,44 @@
 // either; they're lifted when the user turns the connection off, turns the
 // switch off, or uninstalls (and by sovereign-core.exe --unblock).
 //
-// What gets through, and nothing else (outbound connections, IPv4 and IPv6):
+// What gets through, and nothing else (connections the PC makes and ones made
+// to it, IPv4 and IPv6):
 //   - sovereign-core.exe itself - the core dials the proxies directly, and
 //     the apps routed "direct" go out through it too. Trusted whole: the
 //     DNS block below isn't the core's; that the core asks no name of the
 //     router is its config's to say (the closed local network, above all
 //     of this, shuts it out of the router too);
-//   - loopback; DHCP, between the client's port and the local network only
-//     (a server is on-link: UDP to port 67 of any host would be a way out);
-//     IPv6's neighbour discovery;
-//   - anything whose local address is the tunnel's (the TUN inbound's
+//   - loopback; DHCP, between the client's port and the server's - asked of
+//     the local network only (a server is on-link: UDP to port 67 of any
+//     host would be a way out); IPv6's neighbour discovery and its groups;
+//     in, what ICMP says of a packet that couldn't be carried;
+//   - anything whose local address is the tunnel's own (the TUN inbound's
 //     addresses, from the running config);
-//   - with allowLan, private and link-local destinations (printers, NAS) -
+//   - with allowLan, private and link-local addresses (printers, NAS) -
 //     but not DNS there: the router answering names would be a leak.
+//
+// So a program that listens (remote desktop, a game's server) isn't reached
+// from the internet at the PC's real address while it's on: till 0.6.110 only
+// the way out was shut, and such a program answered around the tunnel. Not
+// seen here at all is what Windows forwards for others - a mobile hotspot's
+// clients, WSL 2, virtual machines behind its NAT: that is nobody's
+// connection on this PC, and with no tunnel up it goes out as it always did.
 //
 // The local network closed (lanClosed) is the same filters' other job, with
 // the kill switch or without: nothing of the local network gets to the PC
 // and the PC gets to nothing of it - the core included, inbound too - but
 // for the addresses the user let in (lanAllowed), and what the network can't
-// work without: DHCP, IPv6's neighbour discovery. The tunnel's own addresses
-// sit in a private range (172.19.0.1/30) and stay open. DNS to the local
-// network stays shut even to an address let in: the router answering names
-// would be a leak (the core's too, whatever sing-tun's strict_route permits
-// it: kill_switch_wfp.cpp; the tray gives the core no system resolver then,
-// routing.h lanClosed). The tray lets in IPv4 addresses only (lan.cpp
-// LanAddress): IPv6's local network stays shut whole. And a permit here
+// work without: DHCP, IPv6's neighbour discovery and its groups, the router's
+// word of a packet too big for the way (the core's own way to the server is
+// through that router). The tunnel's own addresses sit in a private range
+// (172.19.0.1/30) and stay open. DNS to the local network stays shut even to
+// an address let in: the router answering names would be a leak (the core's
+// too, whatever sing-tun's strict_route permits it: kill_switch_wfp.cpp; the
+// tray gives the core no system resolver then, routing.h lanClosed) - but for
+// the filters found with no tunnel over them and the kill switch off (the
+// machine restarted): the router's names are the only ones there then. The
+// tray lets in IPv4 addresses only (lan.cpp LanAddress): IPv6's local network
+// stays shut whole. And a permit here
 // opens only this sublayer - what Windows' own firewall refuses in (a
 // connection nothing on the PC asked for, by the network's profile) it
 // still refuses.
@@ -115,16 +128,15 @@ struct KillSwitchRule {
   std::string name;            // for the filter's display name
 };
 
-// The filters for `settings` over a tunnel with `tun`'s addresses; none when
-// the switch is off and the local network open.
+// The filters for `settings` over a tunnel with `tun`'s addresses (empty: no
+// tunnel up); none when the switch is off and the local network open.
 std::vector<KillSwitchRule> BuildKillSwitchRules(const KillSwitchSettings& settings, const std::vector<Prefix>& tun);
 
 // The local network's lock with no tunnel up: the closed network's filters,
 // but the internet comes through that very network here, the router's names
 // included. So DNS to the local network (53, and 853) is let out instead of
-// shut - there's no tunnel for it to leak around - and so is what a direct
-// path needs of the router: "packet too big" and its like in, IPv6's
-// multicast listener reports. `lanAllowed` as in KillSwitchSettings.
+// shut: there's no tunnel for it to leak around. `lanAllowed` as in
+// KillSwitchSettings.
 std::vector<KillSwitchRule> BuildLanGuardRules(const std::vector<std::string>& lanAllowed);
 
 // The settings as the filters keep them (IKillSwitch::Apply's `kept`), and
@@ -149,8 +161,9 @@ class IKillSwitch {
   // success, otherwise why not - the old rules stay then.
   [[nodiscard]] virtual std::string Apply(const std::vector<KillSwitchRule>& rules, const std::string& kept) = 0;
   // Whether filters of the kill switch are in place (a service restart
-  // finds them there: they're persistent).
-  virtual bool Active() = 0;
+  // finds them there: they're persistent). None: Windows can't be asked - its
+  // filtering engine isn't up, or doesn't answer.
+  virtual std::optional<bool> Active() = 0;
   // What the filters in place keep: a restarted service learns from it what
   // they are - the closed network with the kill switch or without, what's
   // let in. They live and go together, the boot config on or off. None:

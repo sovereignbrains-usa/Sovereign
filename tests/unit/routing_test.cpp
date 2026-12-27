@@ -702,6 +702,39 @@ void TestOwn() {
     }
     CHECK(tiktok == "proxy");
     CHECK(youtube == "direct");
+    // Sent through WARP while it isn't up - off, or with no key yet - it goes through the VPN meanwhile, not
+    // directly with the rest (its app's addresses and all); with WARP up through it.
+    const auto tiktokWay = [&](const RoutingSettings& settings) {
+      const json made =
+          json::parse(ApplyRouting(direct.config.value_or("{}"), settings, {{"sov-svc-tiktok", "C:/lists/tt.srs"}}));
+      std::string way;
+      for (const json& r : made["route"]["rules"]) {
+        const bool its = r.value("rule_set", json()).dump().find("sov-svc-tiktok") != std::string::npos;
+        way = its ? r.value("outbound", "") : way;
+      }
+      return way;
+    };
+    RoutingSettings warped = m;
+    warped.services.push_back(ServiceRoute{.id = "tiktok", .way = ServiceRoute::Way::Warp});
+    warped.warp = false;
+    CHECK(WaitsViaVpn(warped, warped.services.back()));
+    CHECK(tiktokWay(warped) == "proxy");
+    warped.warp = true;  // on, its key not here yet
+    CHECK(WaitsViaVpn(warped, warped.services.back()));
+    CHECK(tiktokWay(warped) == "proxy");
+    WarpAccount account;
+    account.privateKey = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+    account.peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+    account.address4 = "172.16.0.2";
+    warped.warpAccount = account;
+    CHECK(!WaitsViaVpn(warped, warped.services.back()));
+    CHECK(tiktokWay(warped) == "warp");
+    // Not a service that has no need of the VPN, nor in the other mode, where the rest goes there anyway.
+    warped.warpAccount.reset();
+    CHECK(!WaitsViaVpn(warped, ServiceRoute{.id = "steam", .way = ServiceRoute::Way::Warp}));
+    CHECK(!WaitsViaVpn(warped, ServiceRoute{.id = "tiktok", .way = ServiceRoute::Way::Direct}));
+    warped.finalDirect = false;
+    CHECK(!WaitsViaVpn(warped, warped.services.back()));
     RoutingSettings plain = m;
     plain.smart = false;
     const auto plainNeeded = NeededRuleSets(plain);

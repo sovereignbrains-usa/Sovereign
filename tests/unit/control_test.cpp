@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -40,6 +41,9 @@ class FakeCore final : public ICore {
     if (running) {
       return "already running";
     }
+    if (onStart) {
+      onStart();
+    }
     if (!startError.empty()) {
       return startError;
     }
@@ -49,6 +53,9 @@ class FakeCore final : public ICore {
   }
 
   std::string Stop() override {
+    if (onStop) {
+      onStop();
+    }
     running = false;
     return stopError;
   }
@@ -88,6 +95,8 @@ class FakeCore final : public ICore {
     dnsAsked = {servers, start};
     return dns;
   }
+  std::function<void()> onStart;  // what's in force while the box starts, and while it stops
+  std::function<void()> onStop;
   sovereign::service::DnsTimes dns;
   std::optional<std::pair<std::string, bool>> dnsAsked;
   sovereign::service::TraceResult LookupTrace(const std::string& tag, const std::string& via, bool start) override {
@@ -700,13 +709,15 @@ class FakeLanGuard final : public sovereign::service::ILanGuard {
   explicit FakeLanGuard(FakeKillSwitch* beside = nullptr) : beside_(beside) {}
 
   std::string Hold(const std::vector<sovereign::service::KillSwitchRule>& rules,
-                   sovereign::service::ProcessRef process) override {
+                   sovereign::service::ProcessRef process,
+                   std::optional<std::chrono::milliseconds> atMost) override {
     ++held;
     if (!error.empty()) {
       return error;
     }
     last = rules;
     holder = std::move(process);
+    limit = atMost;
     holding = true;
     appliedWhenHeld = beside_ == nullptr ? 0 : beside_->applied;
     return {};
@@ -729,6 +740,7 @@ class FakeLanGuard final : public sovereign::service::ILanGuard {
   std::string error;
   std::vector<sovereign::service::KillSwitchRule> last;
   sovereign::service::ProcessRef holder;
+  std::optional<std::chrono::milliseconds> limit;
 
  private:
   FakeKillSwitch* beside_;
@@ -766,7 +778,7 @@ void TestLanGuard() {
   // Off: the lock goes up first, then the kill switch's set comes down.
   answer = ask(handler, lock);
   CHECK(answer == json::parse(R"({"cmd":"kill_switch","held":false,"active":false,"allow_lan":true,"lan_closed":false,"lan_guard":true})"));
-  CHECK(guard.holding && guard.holder == client && guard.appliedWhenHeld == 1);
+  CHECK(guard.holding && guard.holder == client && !guard.limit && guard.appliedWhenHeld == 1);
   CHECK(killSwitch.applied == 2 && !killSwitch.active);
   // The rules that leave the router's names, not the ones with a tunnel up.
   CHECK(std::any_of(guard.last.begin(), guard.last.end(), [](const auto& r) { return r.permit && r.name == "LAN out: DNS"; }));
@@ -1210,6 +1222,116 @@ void TestResumeKeepsKillSwitch() {
   CHECK(killSwitch.active);
 }
 
+// The box restarted by the tray itself or after a sleep, the kill switch off:
+// nothing goes out by the real address between the old box and the new one.
+void TestRestartHold() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  FakeKillSwitch killSwitch;
+  FakeLanGuard hold(&killSwitch);
+  ControlHandler handler(&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, nullptr, nullptr, &hold);
+  const auto client = std::make_shared<int>(1);
+  const auto ask = [&](const std::string& request) { return json::parse(handler.Handle(request, "S-1-5-21-1", client)); };
+  const auto is = [](const json& answer, std::string_view cmd) { return answer.value("cmd", "") == cmd; };
+  const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
+  const std::string restart = R"({"cmd":"box_stop","restart":true})";
+  bool heldAtStop = false;
+  bool heldAtStart = false;
+  core.onStop = [&] { heldAtStop = hold.holding; };
+  core.onStart = [&] { heldAtStart = hold.holding; };
+
+  // Nothing runs: there's nothing to restart, and nothing is shut.
+  CHECK(is(ask(restart), "box_stopped"));
+  CHECK(hold.held == 0 && !heldAtStop);
+
+  // Shut before the old box goes, till the new one is up - for the client that
+  // asked, and for a while only.
+  CHECK(is(ask(start), "box_started"));
+  CHECK(hold.held == 0 && !heldAtStart);
+  CHECK(is(ask(restart), "box_stopped"));
+  CHECK(heldAtStop && hold.holding && hold.holder == client && hold.limit == ControlHandler::kRestartHold);
+  // The kill switch's own set: the core out, the tunnel, everything else shut.
+  CHECK(std::any_of(hold.last.begin(), hold.last.end(), [](const auto& r) { return r.permit && r.coreApp; }));
+  CHECK(std::any_of(hold.last.begin(), hold.last.end(), [](const auto& r) { return r.permit && !r.localPrefixes.empty(); }));
+  CHECK(std::any_of(hold.last.begin(), hold.last.end(),
+                    [](const auto& r) { return !r.permit && r.remotePrefixes.empty() && !r.remotePort; }));
+  CHECK(is(ask(start), "box_started"));
+  CHECK(heldAtStart && !hold.holding && !killSwitch.active);
+
+  // A start that fails: the switch is off, so the internet is the user's again.
+  CHECK(is(ask(restart), "box_stopped"));
+  core.startError = "no network yet";
+  CHECK(IsError(ask(start), "no network yet"));
+  CHECK(heldAtStart && !hold.holding);
+  core.startError.clear();
+
+  // Turned off by the user, at once or while a restart is on its way: not held.
+  CHECK(is(ask(start), "box_started"));
+  const int before = hold.held;
+  CHECK(is(ask(R"({"cmd":"box_stop"})"), "box_stopped"));
+  CHECK(!heldAtStop && hold.held == before);
+  CHECK(is(ask(start), "box_started"));
+  CHECK(is(ask(restart), "box_stopped") && hold.holding);
+  CHECK(is(ask(R"({"cmd":"box_stop","restart":false})"), "box_stopped") && !hold.holding);
+
+  // A stop that fails leaves the box, and nothing held.
+  CHECK(is(ask(start), "box_started"));
+  core.stopError = "didn't stop";
+  CHECK(IsError(ask(restart), "didn't stop"));
+  CHECK(heldAtStop && !hold.holding);
+  core.stopError.clear();
+  CHECK(is(ask(restart), "box_stopped"));
+
+  // Not a boolean: refused, the box left alone.
+  CHECK(is(ask(start), "box_started"));
+  CHECK(IsError(ask(R"({"cmd":"box_stop","restart":1})"), "restart must be a boolean"));
+  CHECK(core.running && lastConfig.has_value());
+
+  // Can't be held: the restart goes all the same, and the log says so.
+  hold.error = "access denied";
+  CHECK(is(ask(restart), "box_stopped") && !hold.holding);
+  const json entries = ask(R"({"cmd":"box_logs","since":0})")["entries"];
+  CHECK(!entries.empty() &&
+        entries.back().value("message", "") == "the internet isn't held over the restart: access denied");
+  hold.error.clear();
+  CHECK(is(ask(start), "box_started"));
+
+  // The kill switch on: its own filters stay, nothing more is needed.
+  CHECK(ask(R"({"cmd":"kill_switch","enabled":true})").value("active", false));
+  const int withSwitch = hold.held;
+  CHECK(is(ask(restart), "box_stopped") && hold.held == withSwitch && killSwitch.active);
+  CHECK(is(ask(start), "box_started"));
+  // Only the local network closed: the internet isn't shut by that, so held -
+  // with the network as closed as it was.
+  CHECK(ask(R"({"cmd":"kill_switch","enabled":false,"lan_closed":true})").value("lan_closed", false));
+  CHECK(is(ask(restart), "box_stopped") && hold.holding);
+  CHECK(std::any_of(hold.last.begin(), hold.last.end(), [](const auto& r) { return !r.permit && r.name == "LAN out: closed"; }));
+  // Switched on while held: over with the start, the kill switch's set in force by then.
+  CHECK(ask(R"({"cmd":"kill_switch","enabled":true})").value("active", false));
+  const int applied = killSwitch.applied;
+  CHECK(is(ask(start), "box_started"));
+  CHECK(!hold.holding && hold.appliedWhenReleased == applied + 1);
+  CHECK(is(ask(R"({"cmd":"kill_switch","enabled":false})"), "kill_switch"));
+
+  // After a sleep: held for the service itself, whatever came of the start.
+  const auto self = std::make_shared<int>(2);
+  heldAtStop = false;
+  heldAtStart = false;
+  int asked = hold.held;
+  CHECK(handler.ResumeAfterSleep(self).startError.empty());
+  CHECK(hold.held == asked + 1 && heldAtStop && heldAtStart && !hold.holding);
+  core.startError = "no network yet";
+  CHECK(handler.ResumeAfterSleep(self).startError == "no network yet" && !hold.holding);
+  core.startError.clear();
+
+  // A box without a TUN: the traffic was never its to hold.
+  CHECK(is(ask(R"({"cmd":"box_stop"})"), "box_stopped"));
+  CHECK(is(ask(R"({"cmd":"box_start","config":{"inbounds":[{"type":"mixed","listen_port":2080}]}})"), "box_started"));
+  asked = hold.held;
+  CHECK(is(ask(restart), "box_stopped") && hold.held == asked);
+}
+
 void TestLogsCarryTime() {
   LogRing log(10);
   const auto before = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1526,6 +1648,7 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestLanGuard();
     TestResumeAfterSleep();
     TestResumeKeepsKillSwitch();
+    TestRestartHold();
     TestUpdateInstall();
     TestUpdateHoldsKillSwitch();
     TestBase64();

@@ -689,8 +689,10 @@ CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routi
         way = Action::Proxy;
         why = part + ": в режиме «В обход блокировок» он идёт через VPN.";
       } else if (chosen->way == ServiceRoute::Way::Warp && !warp) {
+        const bool viaVpn = smart && WaitsViaVpn(routing, *chosen);
+        way = viaVpn ? Action::Proxy : way;
         why = part + (routing.warp ? ", а он ждёт, когда включится WARP" : ", а он ждёт выключенный WARP") +
-              ". Пока идёт, как всё остальное.";
+              (viaVpn ? ". Пока идёт через VPN." : ". Пока идёт, как всё остальное.");
       } else if (chosen->way == ServiceRoute::Way::Block) {
         way = Action::Block;
         why = part + ", а он у тебя закрыт.";

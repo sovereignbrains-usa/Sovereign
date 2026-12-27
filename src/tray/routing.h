@@ -318,6 +318,9 @@ struct SmartSeen {
 // Russia by the service, YouTube slowed) and the user gave no way of their
 // own - their ids, in the board's order. Empty in the other mode.
 std::vector<std::string_view> SmartViaVpnServices(const RoutingSettings& settings);
+// One of them the user sent through WARP, while WARP is off or has no key yet:
+// through the VPN till it's up, not directly with the rest.
+bool WaitsViaVpn(const RoutingSettings& settings, const ServiceRoute& service);
 // The box_smart answer's list, newest first as sent; an entry of the wrong
 // shape is skipped.
 std::vector<SmartSeen> ParseSmartAnswer(std::string_view response);

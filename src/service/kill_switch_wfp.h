@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,7 +32,8 @@ class WfpKillSwitch final : public IKillSwitch {
   std::wstring corePath_;
 };
 
-// The local network's lock with the VPN off (kill_switch.h, ILanGuard), in a
+// The local network's lock with the VPN off, and the internet's over a restart
+// of the box (kill_switch.h, ILanGuard) - an instance each - in a
 // dynamic session of the filtering engine: everything added in one goes when
 // the session ends, and a session ends with the process that opened it - this
 // service, however it goes. The client's end is watched for besides: the
@@ -41,19 +43,23 @@ class WfpKillSwitch final : public IKillSwitch {
 // refer to another session's, and the kill switch's are persistent.
 class WfpLanGuard final : public ILanGuard {
  public:
-  WfpLanGuard();
+  // `corePath`: sovereign-core.exe's full path, for rules that let its
+  // connections through - the restart's; the local network's lock has none.
+  explicit WfpLanGuard(std::wstring corePath = {});
   ~WfpLanGuard() override;
   WfpLanGuard(const WfpLanGuard&) = delete;
   WfpLanGuard& operator=(const WfpLanGuard&) = delete;
   WfpLanGuard(WfpLanGuard&&) = delete;
   WfpLanGuard& operator=(WfpLanGuard&&) = delete;
 
-  [[nodiscard]] std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) override;
+  [[nodiscard]] std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder,
+                                 std::optional<std::chrono::milliseconds> limit) override;
   void Release() override;
   bool Holding() override;
 
  private:
   struct Session;
+  std::wstring corePath_;
   std::unique_ptr<Session> session_;
 };
 

@@ -213,6 +213,23 @@ void TestProgram() {
   CHECK(r.siteWay == way(RouteRule::Action::Direct) && r.exe == kGame && r.detail.starts_with("Это игра из «Steam»"));
   CHECK(judged("dota2.exe", {}, kGame).siteWay == way(RouteRule::Action::Warp));
 
+  // «В обход блокировок», a service that needs the VPN sent through WARP, which is off: through the VPN meanwhile.
+  {
+    RoutingSettings smart;
+    smart.finalDirect = true;
+    smart.smart = true;
+    smart.warp = false;
+    smart.services.push_back({.id = "telegram", .way = ServiceRoute::Way::Warp, .country = {}});
+    smart.services.push_back({.id = "steam", .way = ServiceRoute::Way::Warp, .country = {}});
+    const auto its = [&](const char* name) {
+      return JudgeProgram({.name = name, .path = {}, .running = true, .open = {}}, smart, true, true);
+    };
+    CHECK(its("Telegram.exe").siteWay == way(RouteRule::Action::Proxy));
+    CHECK(its("Telegram.exe").detail.ends_with("ждёт выключенный WARP. Пока идёт через VPN."));
+    CHECK(its("steam.exe").siteWay == way(RouteRule::Action::Direct));
+    CHECK(its("steam.exe").detail.ends_with("Пока идёт, как всё остальное."));
+  }
+
   // The VPN down: held by the kill switch, or straight out until it's up.
   r = judged("chatgpt.exe", {}, "", false, true);
   CHECK(r.siteEnd == SiteEnd::Held && r.siteWay == -1);

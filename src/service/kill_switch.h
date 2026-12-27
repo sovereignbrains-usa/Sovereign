@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -51,6 +52,12 @@
 // gone, a reboot, and Windows takes the filters away with them: whoever wants
 // the network back as it was needs no switch to find, closing the client is
 // enough. The kill switch's set can't be that: it's there for the crash.
+//
+// A second one of the same kind stands over a restart of the client's own with
+// the kill switch off (control.h, kRestartHold): the tunnel is gone for the
+// second or two between the old box and the new one, and what the machine sent
+// then went out by the real address - a user who changed a list or pressed
+// "Переподключить" has turned nothing off.
 //
 // This header is the part that isn't Windows': the rules as data, built from
 // the settings and the config - unit-tested in tests/unit/kill_switch_test.cpp.
@@ -155,8 +162,9 @@ class IKillSwitch {
 // the last copy. A shared_ptr<void>, so that this header stays not Windows'.
 using ProcessRef = std::shared_ptr<void>;
 
-// What holds the local network's lock with the VPN off - WfpLanGuard in the
-// service, a fake in tests. One call at a time (the control handler's lock).
+// What holds filters for as long as a process runs: the local network's lock
+// with the VPN off, and the internet's over a restart of the box - WfpLanGuard
+// in the service, a fake in tests. One call at a time (the control handler's lock).
 class ILanGuard {
  public:
   ILanGuard() = default;
@@ -167,11 +175,12 @@ class ILanGuard {
   ILanGuard& operator=(ILanGuard&&) = delete;
 
   // Puts `rules` in force, in place of the ones held, for as long as
-  // `holder` runs. Empty on success, otherwise why not - what was held
-  // stays held then.
-  [[nodiscard]] virtual std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) = 0;
+  // `holder` runs - and with a `limit` no longer than that. Empty on success,
+  // otherwise why not - what was held stays held then.
+  [[nodiscard]] virtual std::string Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder,
+                                         std::optional<std::chrono::milliseconds> limit) = 0;
   virtual void Release() = 0;
-  // Whether it holds now: false once the holder is gone.
+  // Whether it holds now: false once the holder is gone or the limit is out.
   virtual bool Holding() = 0;
 };
 

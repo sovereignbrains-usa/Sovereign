@@ -202,7 +202,7 @@ bool IsTestUrl(const Json& url) {
 ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
                                std::optional<std::string>& lastConfig, CommandObserver observer,
                                IKillSwitch* killSwitch, IBootStore* boot, IUpdateRunner* updates,
-                               ISealer* sealer, ILanGuard* lanGuard)
+                               ISealer* sealer, ILanGuard* lanGuard, ILanGuard* restartHold)
     : core_(core),
       coreLog_(coreLog),
       lastConfig_(lastConfig),
@@ -212,6 +212,7 @@ ControlHandler::ControlHandler(ICore* core, LogRing& coreLog,
       updates_(updates),
       sealer_(sealer),
       lanGuard_(lanGuard),
+      restartHold_(restartHold),
       killActive_(killSwitch != nullptr && killSwitch->Active()) {
   // Filters in place, from before a restart: what they keep says what they
   // are. Taken for the kill switch's when they keep nothing (a version from
@@ -249,18 +250,44 @@ std::string ControlHandler::ApplyKillSwitch(const KillSwitchSettings& settings) 
   return error;
 }
 
-ControlHandler::ResumeOutcome ControlHandler::ResumeAfterSleep() {
+void ControlHandler::HoldForRestart(ProcessRef holder) {
+  if (restartHold_ == nullptr || !lastConfig_ || (killActive_ && killSettings_.enabled)) {
+    return;
+  }
+  const std::vector<Prefix> tun = TunPrefixes(*lastConfig_);
+  if (tun.empty()) {
+    return;
+  }
+  // The local network as the settings have it: closed stays closed, and open
+  // with the switch off is open to all of it.
+  KillSwitchSettings settings = killSettings_;
+  settings.enabled = true;
+  if (const std::string error = restartHold_->Hold(BuildKillSwitchRules(settings, tun), std::move(holder), kRestartHold);
+      !error.empty()) {
+    coreLog_.Append(LogLevel::Warn, "the internet isn't held over the restart: " + error);
+  }
+}
+
+void ControlHandler::EndRestartHold() {
+  if (restartHold_ != nullptr) {
+    restartHold_->Release();
+  }
+}
+
+ControlHandler::ResumeOutcome ControlHandler::ResumeAfterSleep(ProcessRef self) {
   const std::scoped_lock lock(stateMutex_);
   ResumeOutcome outcome;
   if (core_ == nullptr || !lastConfig_) {
     return outcome;
   }
   outcome.replayed = true;
+  HoldForRestart(std::move(self));
   outcome.stopError = core_->Stop();
   // A failed start keeps lastConfig_: the next resume tries again, and only
   // an explicit box_stop means "stay off". The kill switch's filters stay as
   // they are: they follow the config's tunnel addresses, and it's the same config.
   outcome.startError = core_->Start(*lastConfig_);
+  EndRestartHold();
   return outcome;
 }
 
@@ -417,6 +444,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     const std::string configJson = parsed.at("config").dump();
     const std::string error = core_->Start(configJson);
     if (!error.empty()) {
+      EndRestartHold();  // the switch is off: without a VPN the internet is the user's again
       return fail(error);
     }
     lastConfig_ = configJson;
@@ -440,16 +468,27 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         response["kill_switch_error"] = killError;
       }
     }
+    EndRestartHold();  // the tunnel is up; last, with the kill switch in force if it's on by now
     return Dump(response);
   }
 
   if (cmd == "box_stop") {
     const std::scoped_lock lock(stateMutex_);
+    const Json restart = parsed.value("restart", Json());
+    if (!restart.is_null() && !restart.is_boolean()) {
+      return fail("restart must be a boolean");
+    }
     // The boot config stays: a stop is the tray's restart as often as the
     // user's off - box_boot {at_boot: false} says the latter.
     bootDone_ = true;
+    if (restart.is_boolean() && restart.get<bool>()) {
+      HoldForRestart(std::move(process));
+    } else {
+      EndRestartHold();  // off after all: the restart it was held for won't come
+    }
     const std::string error = core_->Stop();
     if (!error.empty()) {
+      EndRestartHold();
       return fail(error);
     }
     lastConfig_.reset();
@@ -553,7 +592,8 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     std::string guardError;
     if (guard) {
       guardError = lanGuard_ == nullptr ? "unavailable"
-                                        : lanGuard_->Hold(BuildLanGuardRules(settings.lanAllowed), std::move(process));
+                                        : lanGuard_->Hold(BuildLanGuardRules(settings.lanAllowed), std::move(process),
+                                                          std::nullopt);
       if (guardError.empty()) {
         guardAllowed_ = settings.lanAllowed;
       }

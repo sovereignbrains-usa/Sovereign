@@ -84,9 +84,18 @@ class ServiceState {
   std::optional<sovereign::service::SelfUpdate> selfUpdate;     // the handler's: update_install
   sovereign::service::DpapiSealer sealer;                       // the handler's: seal/unseal
   sovereign::service::WfpLanGuard lanGuard;                     // the handler's: the local network's lock with the VPN off
+  std::optional<sovereign::service::WfpLanGuard> restartHold;   // the handler's: the internet's over a restart of the box
   std::optional<sovereign::service::ControlHandler> handler;
   std::atomic<bool> handlerReady{false};
 };
+
+// This process as something to wait on, for filters held as long as it runs: a
+// real handle - a wait takes no GetCurrentProcess(). Null if there's none to be had.
+sovereign::service::ProcessRef OwnProcess() {
+  const HANDLE self = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+  return self == nullptr ? sovereign::service::ProcessRef()
+                         : sovereign::service::ProcessRef(self, [](void* handle) { CloseHandle(handle); });
+}
 
 // The core is optional at this stage; if the DLL is missing or fails to
 // load, the service still starts and the pipe still answers everything
@@ -162,7 +171,7 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID, LPVOID) 
             }
           });
           const auto outcome = state.handlerReady.load(std::memory_order_acquire) && state.handler.has_value()
-                                   ? state.handler->ResumeAfterSleep()
+                                   ? state.handler->ResumeAfterSleep(OwnProcess())
                                    : sovereign::service::ControlHandler::ResumeOutcome{};
           if (outcome.replayed) {
             trace::Power("restart_stop", outcome.stopError);
@@ -196,10 +205,11 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
   auto& selfUpdate = state.selfUpdate.emplace(
       sovereign::ParseVersion(SOVEREIGN_VERSION_A).value_or(sovereign::Version{}),
       sovereign::service::UpdateDirectory(), L"Sovereign/" SOVEREIGN_VERSION_W);
+  auto& restartHold = state.restartHold.emplace(OwnPath());
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,
       [](const sovereign::service::CommandRecord& record) { trace::Command(record); }, &killSwitch, &bootStore,
-      &selfUpdate, &state.sealer, &state.lanGuard);
+      &selfUpdate, &state.sealer, &state.lanGuard, &restartHold);
   state.handlerReady.store(true, std::memory_order_release);
   return handler;
 }
@@ -330,9 +340,12 @@ void InstallService() {
     std::wcout << L"Служба " << kServiceName << L" установлена.\n";
   }
 
-  // A core that crashes comes back by itself: twice after 5 s, then it stays
-  // down until the counter resets a day later (a crash loop shouldn't spin).
-  std::array<SC_ACTION, 3> actions{{{SC_ACTION_RESTART, 5000}, {SC_ACTION_RESTART, 5000}, {SC_ACTION_NONE, 0}}};
+  // A core that crashes comes back by itself: twice after 5 s, then once a
+  // minute - a crash loop shouldn't spin. The last one is the SCM's for every
+  // crash after it till the counter resets a day later: it was "none", and the
+  // third crash in a day left the machine without its VPN till the next boot -
+  // with the kill switch off, in the open.
+  std::array<SC_ACTION, 3> actions{{{SC_ACTION_RESTART, 5000}, {SC_ACTION_RESTART, 5000}, {SC_ACTION_RESTART, 60000}}};
   SERVICE_FAILURE_ACTIONSW failure{};
   failure.dwResetPeriod = 24 * 60 * 60;
   failure.cActions = static_cast<DWORD>(actions.size());

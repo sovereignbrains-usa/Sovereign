@@ -1036,7 +1036,10 @@ std::string ExpectedConfigHash(const std::optional<std::string>& config) {
   return parsed.is_discarded() ? std::string{} : sovereign::Sha256Hex(parsed.dump());
 }
 
-std::string StopBox() { return ServiceCall(nlohmann::json{{"cmd", "box_stop"}}, "box_stopped"); }
+// `restart`: a start follows at once - the service holds the internet between the two (control.h).
+std::string StopBox(bool restart) {
+  return ServiceCall(nlohmann::json{{"cmd", "box_stop"}, {"restart", restart}}, "box_stopped");
+}
 
 std::optional<sovereign::tray::Stats> PollStats() {
   const auto response = sovereign::tray::RequestService(R"({"cmd":"box_stats"})");
@@ -1102,7 +1105,7 @@ void Execute(TrayModel& model, Action action, const std::optional<std::string>& 
     model.OnStartResult(!config && !noConfig.empty() ? std::string(noConfig) : StartBox(config, atBoot),
                         TrayModel::Clock::now());
   } else if (action == Action::Stop) {
-    model.OnStopResult(StopBox(), TrayModel::Clock::now());
+    model.OnStopResult(StopBox(/*restart=*/model.WantOn()), TrayModel::Clock::now());
   }
 }
 
@@ -1291,6 +1294,12 @@ class Worker {
       saveAll = std::exchange(shared.pendingExport, std::nullopt);
       restoreAll = std::exchange(shared.pendingRestore, std::nullopt);
     }
+    // The user's own hand in what there is to run (TurnsOffWithNothing).
+    touched_ = touched_ || want.has_value() || restoreAll.has_value() || !removes.empty() ||
+               std::ranges::any_of(changes, [](const ProfileChange& change) {
+                 using What = ProfileChange::What;
+                 return change.what == What::Enabled || change.what == What::Server || change.what == What::Config;
+               });
     if (want) {
       settings_.wantOn = *want;
       const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
@@ -1401,14 +1410,28 @@ class Worker {
     // Nothing left to run - every configuration off, every server off: the
     // box stops rather than go on with a config that isn't wanted any more.
     // (Not one sealed while the service is away: it's there, it waits. Nor
-    // the first subscription still on its way.)
-    if (!config && model_.WantOn() && !configsLocked_ && !FirstOnItsWay()) {
-      settings_.wantOn = false;
-      Save();
-      Act(model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
-      if (notices_.size() == noticed) {  // else why was just said: the subscription it waited for didn't come
-        Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
-               UiPage::Subscription);
+    // the first subscription still on its way.) Only by the user's hand: a
+    // subscription that came without the servers left on, a file gone from
+    // the disk aren't a word to go out past the VPN - what runs runs on, and
+    // the kill switch stays where it is.
+    if (!configsLocked_ && !FirstOnItsWay()) {
+      nothingHeld_ = false;
+      if (!config && model_.WantOn()) {
+        if (sovereign::tray::TurnsOffWithNothing(settings_.profiles, touched_)) {
+          settings_.wantOn = false;
+          Save();
+          Act(model_.SetWantOn(false, TrayModel::Clock::now()), std::nullopt, false);
+          if (notices_.size() == noticed) {  // else why was just said: the subscription it waited for didn't come
+            Notify(L"Sovereign: подключение выключено", L"Нечего запускать: " + Widen(combineError_), true,
+                   UiPage::Subscription);
+          }
+        } else {
+          nothingHeld_ = true;
+        }
+      }
+      touched_ = false;
+      if (!nothingHeld_) {
+        nothingTold_ = false;
       }
     }
     std::string expected = ExpectedConfigHash(config);
@@ -1434,6 +1457,18 @@ class Worker {
       killSwitchDone = killSwitchError_.empty();
     }
     Act(action, config, AtBoot());
+    if (nothingHeld_ && !nothingTold_ && stats) {
+      nothingTold_ = true;
+      Notify(L"Sovereign: нет серверов для VPN",
+             L"Нечего запускать: " + Widen(combineError_) +
+                 (stats->running ? L". VPN пока работает на прежнем сервере. Включи сервер или обнови подписку."
+                  : settings_.killSwitch
+                      ? L". VPN остаётся включённым, и Kill switch не пускает трафик мимо него. Включи сервер, а чтобы "
+                        L"обновить подписку, сначала выключи VPN."
+                      : L". VPN остаётся включённым, но не подключён: трафик идёт напрямую. Включи сервер или обнови "
+                        L"подписку."),
+             true, UiPage::Subscription);
+    }
     SyncBoot();
     ScheduleProtectionCheck(stats);
     // The box runs this very config: its subscription hosts go through the proxy.
@@ -1492,7 +1527,9 @@ class Worker {
       Save();
     }
     // Stopped while wanted on: the next poll starts it again, with the config as it is now.
-    if (reconnect && model_.WantOn()) {
+    if (reconnect && nothingHeld_) {
+      nothingTold_ = false;  // nothing to start it with: what runs isn't given up, and why is said again
+    } else if (reconnect && model_.WantOn()) {
       Act(Action::Stop, std::nullopt, false);
     } else if (recheck) {
       // No restart to start the check after (ScheduleProtectionCheck): the
@@ -1589,7 +1626,8 @@ class Worker {
       model_.OnStartWaits();  // turns on by itself once it's here
       return;
     }
-    Execute(model_, action, config, atBoot, configsLocked_ ? std::string_view(combineError_) : std::string_view());
+    Execute(model_, action, config, atBoot,
+            configsLocked_ || nothingHeld_ ? std::string_view(combineError_) : std::string_view());
     if (action == Action::Start && model_.GetDisplay() == Display::On) {
       StopFetches(/*all=*/true);
     }
@@ -1725,6 +1763,9 @@ class Worker {
     routing.apps = settings_.apps;
     auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing));
     combineError_ = combined.error;
+    if (parts.empty() && std::ranges::any_of(settings_.profiles, &Profile::enabled)) {
+      combineError_ = "у включённых конфигураций нет файла конфига";  // not "none is on"
+    }
     rulesFrom_ = std::move(rulesFrom);
     notes.insert(notes.end(), combined.notes.begin(), combined.notes.end());
     combineNotes_ = std::move(notes);
@@ -5182,6 +5223,9 @@ class Worker {
   std::string combineError_;             // why there's none
   bool configsLocked_ = false;  // a config that can't be read just now is waited for (Combined): combineError_ says why
   bool configsHeld_ = false;    // ...and it's its file that is held, for less than kUnreadHold
+  bool touched_ = false;      // the user changed what there is to run since it was last looked at (Round)
+  bool nothingHeld_ = false;  // nothing to run, and not by the user: the VPN stays wanted (TurnsOffWithNothing)
+  bool nothingTold_ = false;  // ...and the user knows
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
   TrayModel::Clock::time_point nextSealTry_{};  // and seals what's in the clear then
   static constexpr auto kSaveRetry = std::chrono::seconds(10);
@@ -6650,7 +6694,7 @@ std::vector<sovereign::tray::UiChip> BoardOf(const View& v) {
       }
     }
     switch (s.way) {
-      case ServiceRoute::Way::Warp: break;
+      case ServiceRoute::Way::Warp: chip.vpnMeanwhile = sovereign::tray::WaitsViaVpn(r, s); break;
       case ServiceRoute::Way::Country:
         chip.bucket = sovereign::tray::kBucketProxy;
         chip.detail = Widen(sovereign::tray::CountryName(s.country));

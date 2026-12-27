@@ -1517,9 +1517,15 @@ constexpr std::array<std::string_view, 18> kSmartViaVpn = {
     "chatgpt",  "gemini",  "claude",   "grok",   "groq",       "perplexity", "netflix", "spotify", "disney"};
 
 // The settings the config is built from: the user's, and in the smart mode
-// the services above through the VPN where the user chose nothing.
+// the services above through the VPN where the user chose nothing, or chose
+// WARP and it isn't up.
 RoutingSettings Effective(const RoutingSettings& settings) {
   RoutingSettings out = settings;
+  for (ServiceRoute& service : out.services) {
+    if (WaitsViaVpn(settings, service)) {
+      service.way = ServiceRoute::Way::Proxy;
+    }
+  }
   for (const std::string_view id : SmartViaVpnServices(settings)) {
     out.services.push_back(ServiceRoute{.id = std::string(id), .way = ServiceRoute::Way::Proxy});
   }
@@ -1541,6 +1547,11 @@ std::vector<std::string_view> SmartViaVpnServices(const RoutingSettings& setting
     }
   }
   return out;
+}
+
+bool WaitsViaVpn(const RoutingSettings& settings, const ServiceRoute& service) {
+  return settings.finalDirect && settings.smart && service.way == ServiceRoute::Way::Warp && !WarpReady(settings) &&
+         std::find(kSmartViaVpn.begin(), kSmartViaVpn.end(), service.id) != kSmartViaVpn.end();
 }
 
 std::vector<SmartSeen> ParseSmartAnswer(std::string_view response) {

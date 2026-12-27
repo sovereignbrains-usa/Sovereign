@@ -77,6 +77,14 @@ bool IsHwid(std::string_view hwid);
 // the proxy's address, not the user's.
 std::vector<std::string> SubscriptionHosts(const std::vector<Profile>& profiles);
 
+// Nothing to run while the VPN is wanted: does it turn off, the kill switch
+// with it? By the user's own hand (`byUser`: the switch, a configuration or a
+// server just turned off or removed), and where there was never anything to
+// run. Not when a configuration that had servers lost them by itself - a
+// subscription that came without them, a file gone from the disk: that's no
+// word of the user's to go out past the VPN.
+bool TurnsOffWithNothing(const std::vector<Profile>& profiles, bool byUser);
+
 // How often a subscription is refreshed: the user's interval, else the server's.
 inline int RefreshHours(const Profile& p) { return p.userHours > 0 ? p.userHours : p.updateHours; }
 inline constexpr int kMaxRefreshHours = 24 * 30;

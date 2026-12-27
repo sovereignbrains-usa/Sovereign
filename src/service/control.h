@@ -42,7 +42,7 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // Kept apart from the pipe transport and from any concrete core so it can be
 // exercised with a fake ICore (tests/unit/control_test.cpp).
 //
-// Commands: ping (echo), box_ping, box_start {config, at_boot?}, box_stop, box_boot {at_boot},
+// Commands: ping (echo), box_ping, box_start {config, at_boot?}, box_stop {restart?}, box_boot {at_boot},
 // box_stats, box_logs {since}, box_urltest {tags, url?, timeout_ms?},
 // box_delays, box_exitip {tag, refresh?}, box_sites {tag, refresh?}, box_speed {tag, start?},
 // box_trace {tag, via?, start?}, box_dns {servers?, start?}, box_route {targets} (a name and its
@@ -108,9 +108,13 @@ class ControlHandler {
   // Unlike the kill switch's filters nothing of it outlives the client that
   // asked - Handle's `process` - or this service, so there's nothing to find
   // in place on construction.
+  //
+  // restartHold may be null too: a restart with the kill switch off is then
+  // as bare as it was (HoldForRestart).
   ControlHandler(ICore* core, LogRing& coreLog, std::optional<std::string>& lastConfig,
                  CommandObserver observer = {}, IKillSwitch* killSwitch = nullptr, IBootStore* boot = nullptr,
-                 IUpdateRunner* updates = nullptr, ISealer* sealer = nullptr, ILanGuard* lanGuard = nullptr);
+                 IUpdateRunner* updates = nullptr, ISealer* sealer = nullptr, ILanGuard* lanGuard = nullptr,
+                 ILanGuard* restartHold = nullptr);
 
   // update_install's limit on the installer's path.
   static constexpr std::size_t kMaxInstallerPathBytes = 2048;
@@ -121,6 +125,10 @@ class ControlHandler {
   // replaced - and the next service keeps it (IUpdateRunner::HeldSince) till
   // its box is up, or this long.
   static constexpr std::chrono::minutes kUpdateHold{3};
+  // A box_stop {restart: true} - the tray's restart, a box_start is to follow -
+  // holds the internet shut till that start is done, and no longer than this:
+  // it may never come (another client's TUN is up, the config is gone).
+  static constexpr std::chrono::seconds kRestartHold{30};
 
   // seal's and unseal's limit, and unseal's "not this caller's" (sealing.h).
   static constexpr std::size_t kMaxSealBytes = ipc::kMaxSealBytes;
@@ -142,8 +150,9 @@ class ControlHandler {
   // suspend. Under the state lock, so a box_start/box_stop/kill_switch in flight
   // finishes first and the replay sees its result. (Before, the power-event
   // thread read lastConfig while the pipe thread could be assigning it - a data
-  // race on a std::string.)
-  ResumeOutcome ResumeAfterSleep();
+  // race on a std::string.) `self`: this process, to hold the internet for
+  // over the restart as over the tray's (HoldForRestart); null - it isn't held.
+  ResumeOutcome ResumeAfterSleep(ProcessRef self = {});
 
   struct BootOutcome {
     bool tried = false;  // false: nothing to start, or the tray came first
@@ -169,6 +178,13 @@ class ControlHandler {
   std::string Dispatch(const std::string& request, std::string_view caller, ProcessRef process, Outcome& outcome);
   // The kill switch's rules for `settings` over the running config's tunnel.
   [[nodiscard]] std::string ApplyKillSwitch(const KillSwitchSettings& settings);
+  // Before the running box goes for another to come: with the kill switch off,
+  // its filters for the time between the two, as long as `holder` runs and at
+  // most kRestartHold. Nothing for a box without a TUN (the traffic was never
+  // its) nor with the kill switch on (its own filters stay). A failure doesn't
+  // stop the restart: it's in the log, and the restart goes as it did before.
+  void HoldForRestart(ProcessRef holder);
+  void EndRestartHold();
 
   ICore* core_;
   LogRing& coreLog_;
@@ -179,6 +195,7 @@ class ControlHandler {
   IUpdateRunner* updates_;
   ISealer* sealer_;
   ILanGuard* lanGuard_;
+  ILanGuard* restartHold_;
   std::vector<std::string> guardAllowed_;  // whom the lock lanGuard_ holds lets in
   KillSwitchSettings killSettings_;  // as last applied
   bool killActive_ = false;          // filters in place
@@ -188,7 +205,7 @@ class ControlHandler {
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
-  // Guards lastConfig_, lanGuard_'s calls, guardAllowed_, killSettings_, killActive_,
+  // Guards lastConfig_, lanGuard_'s and restartHold_'s calls, guardAllowed_, killSettings_, killActive_,
   // bootDone_, startedAtBoot_, heldSince_, the boot store and the core's start/stop sequence -
   // between Handle(), ResumeAfterSleep()
   // and StartAtBoot() (see the constructor).

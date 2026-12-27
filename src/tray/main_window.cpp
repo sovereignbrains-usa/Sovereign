@@ -3306,11 +3306,15 @@ class Painter {
       head.rail = id;
       head.who = whose(Part::Name, id);
       head.tip = rest && idle > 0 ? way.hint + L"\n\n" + RestHint(idle) : way.hint;
+      const std::wstring_view butServices = std::ranges::any_of(r.board, &UiChip::vpnMeanwhile)
+                                                ? L", а сервисы, которым нужен VPN, — через него."
+                                                : L".";
       if (id == kBucketWarp && !r.warp) {
-        head.tip += L"\n\nСейчас WARP выключен: то, что здесь, идёт как всё остальное.";
+        head.tip += std::format(L"\n\nСейчас WARP выключен: то, что здесь, идёт как всё остальное{}", butServices);
       } else if (id == kBucketWarp && !warpUp) {
-        head.tip += L"\n\nWARP ещё не включился: ему нужен ключ от Cloudflare, Sovereign берёт его сам и только через "
-                    L"VPN. До тех пор то, что здесь, идёт как всё остальное.";
+        head.tip += std::format(L"\n\nWARP ещё не включился: ему нужен ключ от Cloudflare, Sovereign берёт его сам и "
+                                L"только через VPN. До тех пор то, что здесь, идёт как всё остальное{}",
+                                butServices);
       }
       l.items.push_back(std::move(head));
       float top = y + 28;
@@ -3410,10 +3414,11 @@ class Painter {
         // alike ("Российские сайты идёт напрямую" before 0.6.43). A program keeps the sites that have a
         // way of their own; so do the Russian sites - the user's sites, the block's lists and the
         // services go before them (routing.cpp): Яндекс through WARP while they go directly.
+        const std::wstring_view meanwhile = chip.vpnMeanwhile ? L"через VPN" : L"как всё остальное";
         tag.tip = id == kBucketWarp && !r.warp  // (WARP off: it doesn't, it goes as the rest does)
-                      ? std::format(L"{} — через WARP, но он выключен: пока как всё остальное", chip.text)
+                      ? std::format(L"{} — через WARP, но он выключен: пока {}", chip.text, meanwhile)
                   : id == kBucketWarp && !warpUp
-                      ? std::format(L"{} — через WARP, но он ещё не включился: пока как всё остальное", chip.text)
+                      ? std::format(L"{} — через WARP, но он ещё не включился: пока {}", chip.text, meanwhile)
                   : chip.kind == UiChip::Kind::Russia
                       ? std::format(L"{} — {}, кроме сайтов и сервисов со своим путём{}", chip.text, way.where,
                                     id == kBucketBlock ? L"" : L" и того, что закрывают «Блок» и фильтры")

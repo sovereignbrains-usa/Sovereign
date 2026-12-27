@@ -216,6 +216,22 @@ void TestSubscriptionHosts() {
   }
 }
 
+// Nothing to run: the VPN turns off by the user's hand, or where there was never anything - not because a
+// configuration that had servers lost them by itself.
+void TestTurnsOffWithNothing() {
+  CHECK(TurnsOffWithNothing({}, false));
+  CHECK(TurnsOffWithNothing({Make("p1", "A", "https://a.example.com/s")}, false));  // never came
+  std::vector<Profile> came = {Make("p1", "A", "https://a.example.com/s")};
+  came[0].lastRefresh = 1790770050;
+  CHECK(!TurnsOffWithNothing(came, false));
+  CHECK(TurnsOffWithNothing(came, true));
+  came[0].enabled = false;
+  CHECK(TurnsOffWithNothing(came, false));
+  CHECK(!TurnsOffWithNothing({Make("p2", "B")}, false));  // keys of the user's own: its file is gone
+  came.push_back(Make("p2", "B"));
+  CHECK(!TurnsOffWithNothing(came, false));
+}
+
 // A server of the user's own: kept through tray.json, an unsafe host or user dropped to a plain config.
 void TestOwnServer() {
   CHECK(IsOwnHost("203.0.113.7") && IsOwnHost("vpn.example.com") && IsOwnHost("2001:db8::1"));
@@ -270,6 +286,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestHwid();
     TestVia();
     TestSubscriptionHosts();
+    TestTurnsOffWithNothing();
     TestOwnServer();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

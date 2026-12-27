@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -100,7 +101,8 @@ class FakeKillSwitch final : public sovereign::service::IKillSwitch {
 class FakeLanGuard final : public sovereign::service::ILanGuard {
  public:
   std::string Hold(const std::vector<sovereign::service::KillSwitchRule>& /*rules*/,
-                   sovereign::service::ProcessRef holder) override {
+                   sovereign::service::ProcessRef holder,
+                   std::optional<std::chrono::milliseconds> /*limit*/) override {
     holder_ = std::move(holder);
     return {};
   }
@@ -132,9 +134,10 @@ struct World {
   FakeKillSwitch killSwitch;
   FakeSealer sealer;
   FakeLanGuard lanGuard;
+  FakeLanGuard restartHold;
   LogRing log{16};
   std::optional<std::string> lastConfig;
-  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, &sealer, &lanGuard};
+  ControlHandler handler{&core, log, lastConfig, {}, &killSwitch, nullptr, nullptr, &sealer, &lanGuard, &restartHold};
 
   World() {
     log.Append(LogLevel::Info, "started");

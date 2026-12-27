@@ -195,6 +195,13 @@ std::optional<OwnServer> ParseOwnAddress(std::string_view text) {
   return own;
 }
 
+bool TurnsOffWithNothing(const std::vector<Profile>& profiles, bool byUser) {
+  // (A config of the user's own is there from its making; a subscription's from its first refresh.)
+  return byUser || std::none_of(profiles.begin(), profiles.end(), [](const Profile& p) {
+           return p.enabled && (p.url.empty() || p.lastRefresh != 0);
+         });
+}
+
 std::vector<std::string> SubscriptionHosts(const std::vector<Profile>& profiles) {
   std::vector<std::string> hosts;
   for (const Profile& p : profiles) {

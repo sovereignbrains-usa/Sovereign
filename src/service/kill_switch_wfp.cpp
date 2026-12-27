@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -390,6 +391,19 @@ std::optional<std::string> WfpKillSwitch::Kept() {
   return kept;
 }
 
+namespace {
+
+// `limit` from now, as a threadpool wait takes it: negative, in 100 ns.
+FILETIME FromNow(std::chrono::milliseconds limit) {
+  ULARGE_INTEGER due{};
+  due.QuadPart = static_cast<ULONGLONG>(-(limit.count() * 10'000));
+  return {.dwLowDateTime = due.LowPart, .dwHighDateTime = due.HighPart};
+}
+
+void FreeAppId(FWP_BYTE_BLOB* appId) { FwpmFreeMemory0(reinterpret_cast<void**>(&appId)); }
+
+}  // namespace
+
 // One lock in force: its engine session, and the wait for its holder's end.
 struct WfpLanGuard::Session {
   std::mutex mutex;  // engine, between Holding() and the wait's callback
@@ -400,19 +414,21 @@ struct WfpLanGuard::Session {
   // which touches all of the above.
   wil::unique_threadpool_wait wait;
 
-  static void CALLBACK HolderGone(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WAIT, TP_WAIT_RESULT) {
+  // The holder's end, or the limit's: whichever came, the lock is over.
+  static void CALLBACK Over(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WAIT, TP_WAIT_RESULT) {
     auto* session = static_cast<Session*>(context);
     const std::scoped_lock lock(session->mutex);
     session->engine.reset();
   }
 };
 
-WfpLanGuard::WfpLanGuard() = default;
+WfpLanGuard::WfpLanGuard(std::wstring corePath) : corePath_(std::move(corePath)) {}
 WfpLanGuard::~WfpLanGuard() = default;
 
-std::string WfpLanGuard::Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder) {
+std::string WfpLanGuard::Hold(const std::vector<KillSwitchRule>& rules, ProcessRef holder,
+                              std::optional<std::chrono::milliseconds> limit) {
   if (!holder) {
-    return "whose the local network's lock is to be isn't known";
+    return "whose the lock is to be isn't known";
   }
   if (std::string refused = Refused(rules); !refused.empty()) {
     return refused;
@@ -424,9 +440,17 @@ std::string WfpLanGuard::Hold(const std::vector<KillSwitchRule>& rules, ProcessR
     return Failed("opening the filtering engine", engine.Status());
   }
   // Keys of its own every time: the session before is still there with its.
-  FilterSet set{.prefix = L"Sovereign without VPN: "};
+  const bool restart = !corePath_.empty();
+  FilterSet set{.prefix = restart ? L"Sovereign restarting: " : L"Sovereign without VPN: "};
   if (FAILED(CoCreateGuid(&set.provider)) || FAILED(CoCreateGuid(&set.sublayer))) {
-    return "no keys for the local network lock's filters";
+    return "no keys for the lock's filters";
+  }
+  wil::unique_any<FWP_BYTE_BLOB*, decltype(&FreeAppId), FreeAppId> appId;
+  if (restart) {
+    if (const DWORD got = FwpmGetAppIdFromFileName0(corePath_.c_str(), &appId); got != ERROR_SUCCESS) {
+      return Failed("the core's app id", got);
+    }
+    set.appId = appId.get();
   }
   next->sublayer = set.sublayer;
   if (const DWORD begun = engine.Begin(); begun != ERROR_SUCCESS) {
@@ -437,30 +461,31 @@ std::string WfpLanGuard::Hold(const std::vector<KillSwitchRule>& rules, ProcessR
   wchar_t providerName[] = L"Sovereign";
   provider.displayData.name = providerName;
   if (const DWORD added = FwpmProviderAdd0(engine.Handle(), &provider, nullptr); added != ERROR_SUCCESS) {
-    return Failed("adding the local network lock's provider", added);
+    return Failed("adding the lock's provider", added);
   }
   FWPM_SUBLAYER0 sublayer{};
   sublayer.subLayerKey = set.sublayer;
-  wchar_t sublayerName[] = L"Sovereign local network lock";
-  sublayer.displayData.name = sublayerName;
+  std::wstring sublayerName = restart ? L"Sovereign restart hold" : L"Sovereign local network lock";
+  sublayer.displayData.name = sublayerName.data();
   sublayer.providerKey = &set.provider;
   sublayer.weight = 0xFFFF;  // as the kill switch's: a block holds in any
   if (const DWORD added = FwpmSubLayerAdd0(engine.Handle(), &sublayer, nullptr); added != ERROR_SUCCESS) {
-    return Failed("adding the local network lock's sublayer", added);
+    return Failed("adding the lock's sublayer", added);
   }
   if (std::string error = AddFilters(engine.Handle(), rules, set); !error.empty()) {
     return error;
   }
   if (const DWORD committed = engine.Commit(); committed != ERROR_SUCCESS) {
-    return Failed("committing the local network's lock", committed);
+    return Failed("committing the lock", committed);
   }
   // From here the session may end by itself: a holder already gone answers
   // the wait at once.
-  next->wait.reset(CreateThreadpoolWait(&Session::HolderGone, next.get(), nullptr));
+  next->wait.reset(CreateThreadpoolWait(&Session::Over, next.get(), nullptr));
   if (!next->wait) {
     return Failed("watching for the client's end", GetLastError());
   }
-  SetThreadpoolWait(next->wait.get(), next->holder.get(), nullptr);
+  FILETIME due = FromNow(limit.value_or(std::chrono::milliseconds{0}));
+  SetThreadpoolWait(next->wait.get(), next->holder.get(), limit ? &due : nullptr);
   session_ = std::move(next);  // the old one goes now, the new one in force
   return {};
 }

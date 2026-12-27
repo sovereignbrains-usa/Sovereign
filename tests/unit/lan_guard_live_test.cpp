@@ -1,7 +1,7 @@
 // The local network's lock with the VPN off (WfpLanGuard) on the real filtering
 // engine: that it shuts the neighbours and leaves the internet and its names,
-// and that it goes by itself - with the client that asked for it, and with the
-// process that put it up. Needs an administrator (the CI runner is one); run
+// and that it goes by itself - with the client that asked for it, with the
+// process that put it up, and when its time is out. Needs an administrator (the CI runner is one); run
 // without, it checks only that a refusal is told and holds nothing.
 //
 // What it asks of the network is whether Windows refuses a connection itself
@@ -32,6 +32,7 @@
 namespace {
 
 using sovereign::service::BuildLanGuardRules;
+using sovereign::service::KillSwitchRule;
 using sovereign::service::ProcessRef;
 using sovereign::service::WfpLanGuard;
 
@@ -114,7 +115,7 @@ ProcessRef Waitable(DWORD pid) {
 
 void TestNotElevated() {
   WfpLanGuard guard;
-  CHECK(!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty());
+  CHECK(!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId()), {}).empty());
   CHECK(!guard.Holding());
   guard.Release();
 }
@@ -127,7 +128,7 @@ void TestShutsNeighboursOnly() {
   WfpLanGuard guard;
   CHECK(!guard.Holding());
   const ProcessRef self = Waitable(GetCurrentProcessId());
-  const std::string error = guard.Hold(BuildLanGuardRules({}), self);
+  const std::string error = guard.Hold(BuildLanGuardRules({}), self, {});
   CHECK(error.empty());
   if (!error.empty()) {
     std::cerr << error << "\n";
@@ -148,14 +149,14 @@ void TestShutsNeighboursOnly() {
   CHECK(!Refused(kInternet, 443));
 
   // An address let in, and out again: each set in place of the last.
-  CHECK(guard.Hold(BuildLanGuardRules({kNeighbour}), self).empty());
+  CHECK(guard.Hold(BuildLanGuardRules({kNeighbour}), self, {}).empty());
   CHECK(!Refused(kNeighbour, 445));
   CHECK(Refused("192.168.255.1", 80));
-  CHECK(guard.Hold(BuildLanGuardRules({}), self).empty());
+  CHECK(guard.Hold(BuildLanGuardRules({}), self, {}).empty());
   CHECK(Refused(kNeighbour, 445));
 
   // One that can't be: the one held stays.
-  CHECK(!guard.Hold(BuildLanGuardRules({kNeighbour}), {}).empty());
+  CHECK(!guard.Hold(BuildLanGuardRules({kNeighbour}), {}, {}).empty());
   CHECK(guard.Holding() && Refused(kNeighbour, 445));
 
   guard.Release();
@@ -167,14 +168,14 @@ void TestShutsNeighboursOnly() {
 void TestGoesWithTheClient() {
   WfpLanGuard guard;
   const wil::unique_process_information client = Child(L"--wait");
-  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(client.dwProcessId)).empty());
+  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(client.dwProcessId), {}).empty());
   CHECK(guard.Holding() && Refused(kNeighbour, 445));
   CHECK(TerminateProcess(client.hProcess, 1));
   CHECK(Eventually([&] { return !guard.Holding(); }));
   CHECK(!Refused(kNeighbour, 445));
 
   // The next client's is as good as the first's.
-  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty());
+  CHECK(guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId()), {}).empty());
   CHECK(guard.Holding() && Refused(kNeighbour, 445));
   guard.Release();
 
@@ -183,7 +184,7 @@ void TestGoesWithTheClient() {
   const ProcessRef gone = Waitable(brief.dwProcessId);
   CHECK(TerminateProcess(brief.hProcess, 1));
   CHECK(WaitForSingleObject(brief.hProcess, 20000) == WAIT_OBJECT_0);
-  CHECK(guard.Hold(BuildLanGuardRules({}), gone).empty());
+  CHECK(guard.Hold(BuildLanGuardRules({}), gone, {}).empty());
   CHECK(Eventually([&] { return !guard.Holding(); }));
   CHECK(!Refused(kNeighbour, 445));
 }
@@ -196,6 +197,41 @@ void TestGoesWithTheService() {
   CHECK(Eventually([] { return !Refused(kNeighbour, 445); }));
 }
 
+// The internet held over a restart of the box: the kill switch's rules - this
+// program the core's part, let through - over by itself once its time is out.
+// One address is shut here, not the machine's internet.
+void TestTimedHold() {
+  std::wstring image(32768, L'\0');
+  image.resize(GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size())));
+  const ProcessRef self = Waitable(GetCurrentProcessId());
+  KillSwitchRule block;
+  block.weight = 1;
+  block.remotePrefixes = {sovereign::service::ParsePrefix(kInternet).value_or(sovereign::service::Prefix{.bits = 32})};
+  block.name = "the test's address";
+  KillSwitchRule core;
+  core.permit = true;
+  core.weight = 9;
+  core.coreApp = true;
+  core.name = "the core";
+
+  WfpLanGuard hold(image);
+  CHECK(!Refused(kInternet, 443));
+  const std::string error = hold.Hold({block}, self, std::chrono::seconds(3));
+  CHECK(error.empty());
+  CHECK(hold.Holding() && Refused(kInternet, 443));
+  CHECK(Eventually([&] { return !hold.Holding(); }));
+  CHECK(!Refused(kInternet, 443));
+
+  // The core's own connections pass, and its rule needs a guard that knows it.
+  CHECK(hold.Hold({block, core}, self, std::chrono::seconds(30)).empty());
+  CHECK(hold.Holding() && !Refused(kInternet, 443));
+  hold.Release();
+  CHECK(!hold.Holding());
+  WfpLanGuard lan;
+  CHECK(!lan.Hold({block, core}, self, {}).empty());
+  CHECK(!lan.Holding() && !Refused(kInternet, 443));
+}
+
 int Run(std::string_view mode) {
   if (mode == "--wait") {
     Sleep(60000);
@@ -203,7 +239,7 @@ int Run(std::string_view mode) {
   }
   if (mode == "--hold") {
     WfpLanGuard guard;
-    if (!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId())).empty()) {
+    if (!guard.Hold(BuildLanGuardRules({}), Waitable(GetCurrentProcessId()), {}).empty()) {
       return 1;
     }
     Sleep(60000);
@@ -218,6 +254,7 @@ int Run(std::string_view mode) {
     TestShutsNeighboursOnly();
     TestGoesWithTheClient();
     TestGoesWithTheService();
+    TestTimedHold();
     std::cout << "the lock tried on the filtering engine\n";
   } else {
     TestNotElevated();

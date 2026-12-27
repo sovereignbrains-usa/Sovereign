@@ -273,6 +273,7 @@ struct UiChip {
   // Telegram), folded into it - one thing on the board, its menu moves and
   // removes both; -1: none.
   int program = -1;
+  bool vpnMeanwhile = false;  // Service: sent through WARP, which isn't up, and through the VPN till then (routing.h WaitsViaVpn)
   std::wstring sites;  // Pass: the names let through, ", "-separated ("login.live.com, config.edge.skype.com")
   std::vector<std::wstring> programs;  // Rule, Service (not one through a country): the exes that go by it
 };

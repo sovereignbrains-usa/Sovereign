@@ -17,6 +17,7 @@
 #include <wincrypt.h>
 
 #include <wil/resource.h>
+#include <wil/result.h>
 
 #include <algorithm>
 #include <array>
@@ -622,16 +623,22 @@ PoolResult RunPool(std::size_t count, std::size_t threads, const AskFn& ask, con
       if (i >= count || stop.load()) {
         return;
       }
-      result.probes[i] = ask(i, credentials, stop);  // each index by one thread only
-      if (result.probes[i].reached == Reached::Trusted) {
-        seen.fetch_add(1);
+      try {
+        result.probes[i] = ask(i, credentials, stop);  // each index by one thread only
+        if (result.probes[i].reached == Reached::Trusted) {
+          seen.fetch_add(1);
+        }
+      } catch (...) {  // one site not looked at (a thread's exception would end the client)
+        LOG_CAUGHT_EXCEPTION_MSG("a site's check failed");
       }
       done.fetch_add(1);
     }
   };
-  std::vector<std::thread> workers;
+  std::vector<std::jthread> workers;
   const std::size_t wanted = std::min(threads, count);
   workers.reserve(wanted);
+  // `tell` may throw: the threads are told to stop before their vector waits for them.
+  const auto halt = wil::scope_exit([&stop] { stop = true; });
   for (std::size_t i = 0; i < wanted; ++i) {
     alive.fetch_add(1);
     try {
@@ -654,7 +661,7 @@ PoolResult RunPool(std::size_t count, std::size_t threads, const AskFn& ask, con
       }
     }
   }
-  for (std::thread& worker : workers) {
+  for (std::jthread& worker : workers) {
     worker.join();
   }
   result.stopped = stop.load();

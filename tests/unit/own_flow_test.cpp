@@ -110,6 +110,11 @@ void TestParseLook() {
   CHECK(more.packetlab && more.packetlabRef == "62f9410abcdef" && more.packetlabDomain.empty());
   CHECK(more.modules.size() == 2 && more.modules[0].id == "hy2" && more.modules[0].status == "up" &&
         more.modules[0].can && more.modules[0].port == "9445/udp" && more.modules[0].name == "Hysteria2");
+  CHECK(!more.foreignUnread);
+
+  // A config there that couldn't be read: not known, which isn't "none".
+  const ServerLook unread = ParseLook("@@look 1\nsingbox=1.12.4\nforeign=?\n@@look end\n");
+  CHECK(unread.foreignUnread && unread.foreign.empty());
 }
 
 void TestLookFacts() {
@@ -145,13 +150,29 @@ void TestLookFacts() {
   CHECK(!blocks("@@look 1\nos=debian\nver=12\narch=x86_64\nuid=0\n@@look end\n"));      // 12: a warning only
   CHECK(!blocks("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nlisten=t 443 haproxy\n@@look end\n"));
 
-  // In by password, the key not put: said, not blocking.
+  // Somebody's sing-box with a config that can't be read: a warning, as with inbounds that were.
+  {
+    bool b = true;
+    const std::vector<OwnFact> said = LookFacts(
+        ParseLook("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\nsingbox=1.12.4\nforeign=?\n@@look end\n"), login, b);
+    CHECK(!b && std::any_of(said.begin(), said.end(), [](const OwnFact& f) {
+      return f.mark == OwnMark::Warn && f.detail.find("не разобрать") != std::string::npos;
+    }));
+  }
+
+  // In by password, the key not put or not taken: the install goes by it, there's nothing to go on with.
   OwnFlow byPassword;
   byPassword.byPassword = true;
   const std::vector<OwnFact> failedKey =
       LookFacts(ParseLook("@@key failed\n@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\n@@look end\n"), byPassword,
                 blocked);
-  CHECK(!blocked && !failedKey.empty() && failedKey[0].mark == OwnMark::Warn);
+  CHECK(blocked && !failedKey.empty() && failedKey[0].mark == OwnMark::Fail);
+  ServerLook refused = ParseLook("@@key added\n@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\n@@look end\n");
+  LookFacts(refused, byPassword, blocked);
+  CHECK(!blocked);
+  refused.authorizedKey = "refused";
+  const std::vector<OwnFact> refusedKey = LookFacts(refused, byPassword, blocked);
+  CHECK(blocked && !refusedKey.empty() && refusedKey[0].detail.find("PubkeyAuthentication") != std::string::npos);
 }
 
 void TestPlan() {
@@ -541,7 +562,9 @@ void TestHostKey() {
   CHECK(KnownHostState(other + ed + "\n", ed) == 1);
   CHECK(KnownHostState("198.51.100.2,203.0.113.7 ssh-ed25519 " + std::string(kEd25519) + "\n", ed) == 1);
   CHECK(KnownHostState("203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 2);
-  CHECK(KnownHostState("203.0.113.7 ecdsa-sha2-nistp256 AAAAE2Vj\n", ed) == 0);  // another kind of key: not a change
+  CHECK(KnownHostState("203.0.113.7 ecdsa-sha2-nistp256 AAAAE2Vj\n", ed) == 2);
+  // Another kind of key for a server that is known: somebody in between may offer just that, asked again.
+  CHECK(KnownHostState("203.0.113.7 ecdsa-sha2-nistp256 AAAAE2Vj\n" + ed + "\n", ed) == 1);
   CHECK(KnownHostState("# 203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 0);
   CHECK(KnownHostState("@revoked 203.0.113.7 ssh-ed25519 " + std::string(kEd25519) + "\n", ed) == 0);
   CHECK(KnownHostState("[203.0.113.7]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChanged\n", ed) == 0);
@@ -644,6 +667,12 @@ void TestFollow() {
   CHECK(RunLine("ADDR=1.2.3.4 sh -s", "").empty() && RunLine("ADDR=1.2.3.4 sh -s", "AB").empty());
   CHECK(RunLine("ADDR=1.2.3.4 sh -s", "a;reboot").empty() && RunLine("", "ab").empty());
   CHECK(RunLine("x", std::string(33, 'a')).empty() && !RunLine("x", std::string(32, 'a')).empty());
+  // The stop names the run it's for: one left from another run stops nothing.
+  CHECK(StopLine("0a1b2c3d4e5f6a7b") == "echo 0a1b2c3d4e5f6a7b >/run/sovereign-install.stop");
+  CHECK(StopLine("").empty() && StopLine("a;reboot").empty());
+  CHECK(InstallScriptV3().find("[ \"$(cat \"$STOP\" 2>/dev/null)\" = \"$SOV_RUN\" ]") != std::string_view::npos);
+  // Taken away only once it's obeyed, not at the start: a stop asked for before that was lost.
+  CHECK(InstallScriptV3().find("rm -f \"$STOP\"") == InstallScriptV3().rfind("rm -f \"$STOP\""));
   CHECK(FollowLine("ab12", 37) == "SOV_RUN=ab12 SOV_FROM=37 sh -s");
   CHECK(FollowLine("ab12", -3) == "SOV_RUN=ab12 SOV_FROM=0 sh -s" && FollowLine("a b", 1).empty());
 
@@ -764,6 +793,10 @@ void TestScreens() {
   ReadInstallLine(reader, flow, "@@sov step check", 1010);
   ReadInstallLine(reader, flow, "the server says", 1020);
   CHECK(flow.steps[0].mark == OwnMark::Ok);  // a server step doesn't touch it
+  flow.message = "Остановить не вышло: сервер не ответил. Установка идёт дальше";
+  ui = ScreenOf(flow, server, false, false, true, 1050);
+  CHECK(!ui.stopAsked && ui.message.starts_with(L"Остановить не вышло"));
+  flow.message.clear();
   flow.stopAsked = true;
   ui = ScreenOf(flow, server, false, false, true, 1050);
   CHECK(ui.strip == 3 && ui.stopAsked && ui.rows.size() == flow.steps.size());

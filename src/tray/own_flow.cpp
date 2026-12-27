@@ -331,7 +331,10 @@ look() {
       echo "sbcustom=nodeb"
     fi
     rm -f "$t"
-    python3 -c 'import json; d = json.load(open("/etc/sing-box/config.json")); print("foreign=" + " ".join("%s:%s" % (i.get("type"), i.get("listen_port")) for i in d.get("inbounds", []) if not i.get("tag")))'
+    # "?": a config that couldn't be read (no python3, comments in it) is not one with nothing foreign in it.
+    if [ -e /etc/sing-box/config.json ]; then
+      python3 -c 'import json; d = json.load(open("/etc/sing-box/config.json")); print("foreign=" + " ".join("%s:%s" % (i.get("type"), i.get("listen_port")) for i in d.get("inbounds", []) if not i.get("tag")))' || echo "foreign=?"
+    fi
   fi
   if ! command -v ufw >/dev/null; then
     echo "ufw=none"
@@ -406,9 +409,10 @@ work=
 
 say() { echo "@@sov $*"; }
 
-# A step begins - unless the client asked to stop: then it stops between two steps.
+# A step begins - unless the client asked to stop: then it stops between two steps. The stop names its
+# run (own_flow.h StopLine): one put before this script began counts, one left by another run doesn't.
 go() {
-  if [ -e "$STOP" ]; then
+  if [ -n "${SOV_RUN:-}" ] && [ "$(cat "$STOP" 2>/dev/null)" = "$SOV_RUN" ]; then
     rm -f "$STOP"
     said=1
     say stopped "$1"
@@ -612,16 +616,22 @@ back() {
   up || end "lost $1; прежний вернул, но и он не поднялся: $(said)"
   end "back $1"
 }
+ver() { /usr/bin/sing-box version 2>/dev/null | awk 'NR == 1 {print $3}'; }
 echo "installing $(basename "$1")"
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=120 \
+# dpkg may hold this version for installed already (an earlier try put the old binary back by hand):
+# apt left to itself would touch nothing, and the old one restarted would pass for the new.
+DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -qq -o DPkg::Lock::Timeout=120 \
   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$1" || back "пакет не встал"
+[ "$(ver)" = "$2" ] || DEBIAN_FRONTEND=noninteractive dpkg -i --force-confdef --force-confold "$1" ||
+  back "пакет не встал"
+[ "$(ver)" = "$2" ] || back "пакет встал, а sing-box прежний"
 systemctl restart sing-box || back "sing-box не перезапустился: $(said)"
 up || back "новый не поднялся как прежний: $(said)"
-echo "sing-box $(sing-box version | awk 'NR == 1 {print $3}') is up"
+echo "sing-box $(ver) is up"
 end ok
 SWAP
     systemctl reset-failed sovereign-core >/dev/null 2>&1
-    systemd-run --quiet --unit=sovereign-core --collect /bin/sh "$CORE_DIR/swap.sh" "$CORE_DIR/sing-box.deb" ||
+    systemd-run --quiet --unit=sovereign-core --collect /bin/sh "$CORE_DIR/swap.sh" "$CORE_DIR/sing-box.deb" "$CORE" ||
       { say warn core "systemd-run не запустил обновление"; return 0; }
     echo "sing-box restarts in a moment: the VPN through this server drops for a few seconds"
   fi
@@ -649,7 +659,6 @@ SWAP
 )sh"
                                     R"sh(
 main() {
-  rm -f "$STOP"
   go check
   [ "$(id -u)" = 0 ] || fail "Нужен вход под root"
   [ -r /etc/os-release ] || fail "Не понять, что за система: нет /etc/os-release"
@@ -822,11 +831,25 @@ command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 |
 case "${SOV_RUN:-}" in "" | *[!a-z0-9]*) nope "У установки нет имени" ;; esac
 umask 077
 mkdir -p "$D" && chmod 700 "$D" || nope "Не создать папку $D"
+# Asked thrice before it's over: systemd re-executing itself (its package in an upgrade) or a bus
+# restarted answers nothing for a moment.
+running() {
+  for t in 1 2 3; do
+    systemctl is-active -q sovereign-install </dev/null && return 0
+    [ "$t" = 3 ] || sleep 1
+  done
+  return 1
+}
 i=0
-while systemctl is-active -q sovereign-install </dev/null; do
+while running; do
   [ "$i" != 0 ] || echo "an install begun before is still going: waiting for its end"
   i=$((i + 1))
   [ "$i" -le 600 ] || nope "Прежняя установка на сервере идёт уже больше 20 минут: дождись её конца"
+  if [ "$(cat /run/sovereign-install.stop 2>/dev/null)" = "$SOV_RUN" ]; then
+    rm -f /run/sovereign-install.stop
+    echo "@@sov stopped check"
+    exit 3
+  fi
   sleep 2
 done
 {
@@ -859,9 +882,18 @@ if [ "$(cat "$D/id" 2>/dev/null)" != "$RUN" ] || [ ! -f "$D/out" ]; then
   echo "@@sov lost"
   exit 0
 fi
+# Asked thrice before it's over: systemd re-executing itself (its package in an upgrade) or a bus
+# restarted answers nothing for a moment, and the install read as cut off went on by itself.
+running() {
+  for t in 1 2 3; do
+    systemctl is-active -q sovereign-install </dev/null && return 0
+    [ "$t" = 3 ] || sleep 1
+  done
+  return 1
+}
 echo "@@sov run $RUN"
 while :; do
-  systemctl is-active -q sovereign-install </dev/null
+  running
   alive=$?
   total="$(wc -l 2>/dev/null <"$D/out")" || total=$n
   if [ "$total" -gt "$n" ] 2>/dev/null; then
@@ -1057,6 +1089,8 @@ ServerLook ParseLook(std::string_view output) {
       look.singbox = std::string(value.substr(0, 32));
     } else if (key == "sbcustom") {
       look.singboxCustom = std::string(value.substr(0, 16));
+    } else if (key == "foreign" && value == "?") {
+      look.foreignUnread = true;
     } else if (key == "foreign") {
       while (!value.empty()) {
         const std::string_view inbound = NextWord(value);
@@ -1136,7 +1170,13 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
   if (look.uid != 0) {
     add(OwnMark::Fail, "Вошёл не под root", "packetlab ставится только под root: войди как root");
   } else if (login.byPassword && look.authorizedKey == "failed") {
-    add(OwnMark::Warn, "Вошёл как root", how + " · ключ Sovereign положить не вышло: в следующий раз снова пароль");
+    add(OwnMark::Fail, "Вошёл как root, но ключ не лёг",
+        "записать ключ Sovereign в /root/.ssh/authorized_keys не вышло, а установка идёт по ключу: проверь, что "
+        "файл не защищён от записи (lsattr) и на диске есть место");
+  } else if (login.byPassword && look.authorizedKey == "refused") {
+    add(OwnMark::Fail, "Вошёл как root, но по ключу сервер не пускает",
+        "ключ Sovereign на сервере лежит, а установка идёт по нему: проверь в sshd_config PubkeyAuthentication и "
+        "AuthorizedKeysFile, права на /root и /root/.ssh");
   } else {
     add(OwnMark::Ok, "Вошёл как root", how);
   }
@@ -1200,6 +1240,9 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
             (KeepMode(look) ? std::string(": packetlab с доменом, не трогаю")
                             : std::string(": установщик уберёт из конфига, копия останется рядом")) +
             core);
+  } else if (look.foreignUnread && !look.packetlab) {
+    add(OwnMark::Warn, "Уже стоит sing-box " + look.singbox,
+        "его конфиг не разобрать: если в нём есть чужие инбаунды, установка может их убрать" + core);
   } else {
     add(OwnMark::Info, "Уже стоит sing-box " + look.singbox,
         (look.packetlab ? std::string("его ставил packetlab") : std::string("чужих инбаундов нет, конфиг оставлю как есть")) +
@@ -1371,6 +1414,8 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
   const bool keep = KeepMode(look);
   if (!keep && !look.foreign.empty()) {
     parts.push_back(ForeignText(look.foreign) + " будет убран из sing-box, копия конфига останется на сервере.");
+  } else if (!keep && !look.packetlab && look.foreignUnread) {
+    parts.push_back("Конфиг sing-box на сервере не разобрать: чужие инбаунды в нём установка может убрать.");
   }
   std::vector<std::string> drops;
   for (const OwnChoice& choice : choices) {
@@ -1537,6 +1582,13 @@ std::string FollowLine(std::string_view run, int had) {
     return {};
   }
   return std::format("SOV_RUN={} SOV_FROM={} sh -s", run, std::max(had, 0));
+}
+
+std::string StopLine(std::string_view run) {
+  if (!RunName(run)) {
+    return {};
+  }
+  return std::format("echo {} >/run/sovereign-install.stop", run);
 }
 
 bool ReadFollowLine(InstallFollow& follow, std::string_view line) {
@@ -1970,9 +2022,7 @@ int KnownHostState(std::string_view knownHosts, std::string_view hostLine) {
     }
     const std::string_view lineAlg = NextWord(rest);
     const std::string_view lineBlob = NextWord(rest);
-    if (lineAlg == alg) {
-      state = lineBlob == blob ? 1 : 2;
-    }
+    state = lineAlg == alg && lineBlob == blob ? 1 : 2;
   });
   return state;
 }
@@ -2060,7 +2110,9 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
       ui.rows.push_back(Row(OwnMark::Info, login, PortText(server) + " · ключ сервера совпал"));
       ui.rows.push_back(Row(OwnMark::Warn, "Ключи не подошли", tried));
       if (!flow.message.empty()) {
-        ui.rows.push_back(Row(OwnMark::Fail, flow.message));
+        ui.rows.push_back(Row(OwnMark::Fail, flow.message,
+                              "или сервер не пускает root по паролю, даже верному: у Debian так из коробки. Тогда "
+                              "положи свой открытый ключ в /root/.ssh/authorized_keys через панель хостера"));
       }
       ui.message = L"Клиент зайдёт с паролем, положит на сервер ключ Sovereign и дальше будет входить по нему. "
                    L"Пароль никуда не записывается, вход по паролю на сервере остаётся как был.";
@@ -2103,6 +2155,8 @@ UiOwnFlow ScreenOf(const OwnFlow& flow, const OwnServer& server, bool subscripti
       LogOf(flow, now, ui);
       if (flow.stopAsked) {
         ui.message = L"Остановится после текущего шага.";
+      } else {
+        ui.message = WidenUtf8(flow.message);  // the stop that didn't get there
       }
       break;
     case OwnStage::Done: {

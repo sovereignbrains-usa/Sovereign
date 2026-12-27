@@ -156,6 +156,12 @@ std::string SshFailure(std::string_view error, int exitCode, bool timedOut) {
     return "Ключ сервера не тот, которому ты доверился: сервер переустановили или это не он. Войди заново — "
            "клиент покажет новый отпечаток";
   }
+  // Many hosters hand the first password out expired: sshd lets it in and wants a new one, at a terminal.
+  if (Contains(low, "password change required") || Contains(low, "password has expired") ||
+      Contains(low, "required to change your password")) {
+    return "Сервер требует сначала сменить пароль root: зайди один раз обычным ssh или через консоль хостера, "
+           "задай новый и вернись";
+  }
   if (Contains(low, "permission denied")) {
     return "Сервер не пустил: ни ключ, ни пароль не подошли";
   }

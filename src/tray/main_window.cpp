@@ -6722,7 +6722,7 @@ class Painter {
       case OwnStage::Installing:
         rows(f.rows);
         log();
-        paragraph(f.message, Kind::Caption);
+        paragraph(f.message, f.stopAsked ? Kind::Caption : Kind::ErrorText);
         keys({{Kind::Button, f.stopAsked ? L"Остановится после шага" : L"Остановить после шага", UiCommand::OwnStop,
                !f.stopAsked, L"Сервер закончит текущий шаг и остановится; «Повторить» продолжит"},
               {Kind::Button, L"Весь журнал", UiCommand::OwnLog, true, L"install.log в папке конфигурации"}});

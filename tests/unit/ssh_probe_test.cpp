@@ -106,6 +106,9 @@ void TestFailure() {
         std::string::npos);
   CHECK(SshFailure("Host key verification failed.", 255, false).find("отпечаток") != std::string::npos);
   CHECK(SshFailure("Connection closed by 203.0.113.7 port 22", 255, false).find("оборвал") != std::string::npos);
+  // A hoster's one-time password, sshd wants another first: not "не пустил".
+  CHECK(SshFailure("Password change required but no TTY available.\nroot@h: Permission denied (publickey).", 1, false)
+            .find("сменить пароль") != std::string::npos);
   CHECK(SshFailure("something new\nmore", 7, false) == "ssh завершился с кодом 7: something new");
 }
 

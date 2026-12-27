@@ -7,6 +7,7 @@
 
 #include <shellapi.h>
 #include <wil/resource.h>
+#include <wil/result.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <system_error>
@@ -52,7 +54,11 @@ void Drain(HANDLE pipe, std::string& into, const SshLine& onLine) {
     }
     for (const char c : chunk) {
       if (c == '\n') {
-        onLine(line);
+        try {
+          onLine(line);
+        } catch (...) {  // that line's loss: out of this thread it would be the program's end
+          LOG_CAUGHT_EXCEPTION_MSG("a line of ssh's was lost");
+        }
         line.clear();
       } else if (line.size() < kMaxLine) {
         line.push_back(c);
@@ -126,8 +132,9 @@ std::wstring EnvironmentBlock(const std::vector<EnvChange>& changes) {
   }
   for (const auto& [name, value] : changes) {
     if (!value.empty()) {
-      std::wstring entry = name;
-      entry.append(L"=").append(value);
+      std::wstring entry;
+      entry.reserve(name.size() + 1 + value.size());
+      entry.append(name).append(L"=").append(value);
       entries.push_back(std::move(entry));
     }
   }
@@ -137,10 +144,17 @@ std::wstring EnvironmentBlock(const std::vector<EnvChange>& changes) {
     return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(), static_cast<int>(right.size()),
                                 TRUE) == CSTR_LESS_THAN;
   });
-  std::wstring block;
+  // A password may be among them: the block made in one piece (the caller zeroes it), the parts zeroed.
+  std::size_t size = 1;
   for (const std::wstring& entry : entries) {
+    size += entry.size() + 1;
+  }
+  std::wstring block;
+  block.reserve(size);
+  for (std::wstring& entry : entries) {
     block += entry;
     block.push_back(L'\0');
+    SecureZeroMemory(entry.data(), entry.size() * sizeof(wchar_t));
   }
   block.push_back(L'\0');
   return block;
@@ -243,7 +257,12 @@ SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& ar
   errWrite.reset();
   in.reset();
   // The input written and its end closed on a thread: a pipe holds 4 KB, the child reads it as it goes.
-  std::thread feed([&inWrite, input] {
+  std::jthread feed;
+  std::jthread out;
+  std::jthread err;
+  // A thread that doesn't start throws: the child gone first, or the ones that did would wait for it.
+  auto unread = wil::scope_exit([&process] { TerminateProcess(process.hProcess, 255); });
+  feed = std::jthread([&inWrite, input] {
     std::string_view rest = input;
     DWORD put = 0;
     while (!rest.empty() &&
@@ -253,8 +272,9 @@ SshResult RunProcess(const std::wstring& exe, const std::vector<std::string>& ar
     inWrite.reset();
   });
   const SshLine none;
-  std::thread out([&outRead, &result, &onLine] { Drain(outRead.get(), result.output, onLine); });
-  std::thread err([&errRead, &result, &none] { Drain(errRead.get(), result.error, none); });
+  out = std::jthread([&outRead, &result, &onLine] { Drain(outRead.get(), result.output, onLine); });
+  err = std::jthread([&errRead, &result, &none] { Drain(errRead.get(), result.error, none); });
+  unread.release();
   if (WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::max(1, timeoutSeconds)) * 1000) == WAIT_TIMEOUT) {
     TerminateProcess(process.hProcess, 255);
     WaitForSingleObject(process.hProcess, 5000);
@@ -371,17 +391,26 @@ std::string HostFingerprint(std::string_view hostLine) {
 
 std::string ReadKnownHosts() { return ReadText(SshFolder() / L"known_hosts"); }
 
-bool WriteKnownHosts(std::string_view text) {
-  const std::filesystem::path path = SshFolder() / L"known_hosts";
-  std::filesystem::path temporary = path;
-  temporary += L".new";
-  {
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    if (!file || !file.write(text.data(), static_cast<std::streamsize>(text.size()))) {
+bool TrustHostKey(std::string_view hostLine) {
+  static std::mutex mutex;  // two servers trusted at once: each adds to what the other wrote
+  const std::scoped_lock lock(mutex);
+  try {
+    const std::filesystem::path path = SshFolder() / L"known_hosts";
+    const std::string known = ReadText(path);
+    std::error_code error;
+    // There and not read (held by another program): written over it would forget every other server.
+    if (known.empty() && std::filesystem::exists(path, error) && std::filesystem::file_size(path, error) != 0) {
       return false;
     }
+    if (error && error != std::errc::no_such_file_or_directory) {
+      return false;
+    }
+    WriteWhole(path, WithHostKey(known, hostLine));
+    return true;
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("known_hosts not written");
+    return false;
   }
-  return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }
 
 int AnswerAskpass() {
@@ -400,7 +429,9 @@ int AnswerAskpass() {
     }
     LocalFree(static_cast<HLOCAL>(argv));
   }
-  const bool asksPassword = prompt.find(L"assword") != std::wstring::npos;
+  // "New password:" (an expired one to be changed, PAM) isn't answered with the old one.
+  const bool asksPassword =
+      prompt.find(L"assword") != std::wstring::npos && prompt.find(L"ew password") == std::wstring::npos;
   std::string answer = asksPassword ? Utf8(password) + "\n" : std::string();
   SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
   if (!asksPassword) {

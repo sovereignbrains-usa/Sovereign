@@ -72,9 +72,11 @@ std::string HostKeyScan(const OwnServer& server, int timeoutSeconds);
 // "ED25519 SHA256:..." for a known_hosts line.
 std::string HostFingerprint(std::string_view hostLine);
 
-// known_hosts' text, "" when there's none yet; and written whole (false: couldn't).
+// known_hosts' text, "" when there's none yet.
 std::string ReadKnownHosts();
-bool WriteKnownHosts(std::string_view text);
+// The server's key ("host alg blob") into known_hosts, its older ones out, the other servers' kept.
+// False: it couldn't be read or written, and is as it was.
+bool TrustHostKey(std::string_view hostLine);
 
 // Started by ssh as its SSH_ASKPASS: answers and returns the exit code. -1: this isn't that, go on.
 int AnswerAskpass();

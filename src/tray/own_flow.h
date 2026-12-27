@@ -85,6 +85,7 @@ struct ServerLook {
   std::string singbox;      // its version; empty: none
   std::string singboxCustom;  // "mieru": a build with Mieru; "nodeb": not the package's; empty: the official package
   std::vector<std::string> foreign;  // sing-box inbounds not packetlab's: "shadowsocks:8080"
+  bool foreignUnread = false;        // its config is there and couldn't be read: whether there are any isn't known
   std::string ufw;          // "none", "inactive", "active"
   int ufwRules = 0;
   int upgrades = -1;        // -1: not known
@@ -101,7 +102,9 @@ struct ServerLook {
     std::string name;
   };
   std::vector<Module> modules;
-  std::string authorizedKey;  // KeyThenLookScript: "added", "had", "failed"; empty: not asked
+  // KeyThenLookScript: "added", "had", "failed"; empty: not asked. "refused": there, and the client,
+  // trying it at once, wasn't let in by it.
+  std::string authorizedKey;
 };
 
 struct OwnFlow {
@@ -126,6 +129,7 @@ struct OwnFlow {
   std::vector<OwnChoice> choices;
   bool blocked = false;  // a Fail among the facts: nothing to install
   // The install.
+  std::string serverRun;  // its name on the server (InstallFollow::run), a new one each time
   std::vector<OwnStep> steps;
   std::vector<std::string> tail;  // the server's last lines
   int lines = 0;
@@ -208,6 +212,9 @@ std::string_view FollowInput();
 // "SOV_RUN=<run> <line>"; "" when `run` isn't [0-9a-z] (1 to 32) or the line is empty.
 std::string RunLine(std::string_view line, std::string_view run);
 std::string FollowLine(std::string_view run, int had);
+// The stop a second ssh leaves for the script to find between two steps: the run's name in a file, so
+// one asked for before the script began holds, and one left behind stops nobody else. "" as above.
+std::string StopLine(std::string_view run);
 
 // An ssh to the run, as its lines come: "@@sov run <name>" opens the run's own lines (counted, for a
 // later ssh to go on from), "@@sov lost" says the server has no run by that name; the lines before
@@ -276,7 +283,9 @@ std::string PickHostKey(std::string_view keyscan);
 std::string HostKeyAlgorithms(std::string_view hostLine);
 // The name a known_hosts line has for this server: host, or [host]:port.
 std::string KnownHostName(const OwnServer& server);
-// known_hosts against what keyscan saw: 0 not there, 1 the same key, 2 another key for it.
+// known_hosts against what keyscan saw: 0 not there, 1 the same key, 2 another key for it - one of
+// another kind too: whoever stands between can choose the kind it shows, and "seen the first time"
+// would hide that the server was known by another.
 int KnownHostState(std::string_view knownHosts, std::string_view hostLine);
 // known_hosts with the server's lines replaced by `hostLine`.
 std::string WithHostKey(std::string_view knownHosts, std::string_view hostLine);

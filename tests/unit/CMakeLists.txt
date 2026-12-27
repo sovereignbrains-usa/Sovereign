@@ -94,6 +94,11 @@ target_link_libraries(unit-relay PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-relay)
 add_test(NAME unit-relay COMMAND unit-relay)
 
+add_executable(unit-web-address web_address_test.cpp check.h)
+target_link_libraries(unit-web-address PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-web-address)
+add_test(NAME unit-web-address COMMAND unit-web-address)
+
 add_executable(unit-app-rules app_rules_test.cpp check.h)
 target_link_libraries(unit-app-rules PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-app-rules)

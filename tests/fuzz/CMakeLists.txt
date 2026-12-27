@@ -42,6 +42,7 @@ sovereign_fuzz_target(fuzz-config config_fuzz.cpp)
 # responses, the saved config.
 sovereign_fuzz_target(fuzz-tray-input tray_input_fuzz.cpp
   "${CMAKE_SOURCE_DIR}/src/tray/subscription.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/web_address.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/app_rules.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/protocol_choice.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/log_lines.cpp"
@@ -62,7 +63,7 @@ sovereign_fuzz_target(fuzz-tray-input tray_input_fuzz.cpp
   "${CMAKE_SOURCE_DIR}/src/tray/tray_model.cpp"
   "${CMAKE_SOURCE_DIR}/src/tray/diagnostics.cpp")
 target_include_directories(fuzz-tray-input PRIVATE "${CMAKE_SOURCE_DIR}/src/tray")
-target_link_libraries(fuzz-tray-input PRIVATE yaml-cpp::yaml-cpp)
+target_link_libraries(fuzz-tray-input PRIVATE yaml-cpp::yaml-cpp normaliz)
 
 # The service's control protocol: what any local user can send a SYSTEM service.
 sovereign_fuzz_target(fuzz-control control_fuzz.cpp

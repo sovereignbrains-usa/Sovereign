@@ -1486,7 +1486,7 @@ class Worker {
     }
     SyncBoot();
     ScheduleProtectionCheck(stats);
-    // The box runs this very config: its subscription hosts go through the proxy.
+    // The box runs this very config: its subscription hosts go through the VPN.
     if (stats && stats->running && !expected.empty() && stats->configSha256 == expected) {
       runningHosts_ = combinedHosts_;
     } else if (!stats || !stats->running) {
@@ -1595,6 +1595,8 @@ class Worker {
   struct FetchedSubscription {
     std::expected<sovereign::tray::FetchResult, std::string> got =
         std::unexpected(std::string("не удалось скачать подписку"));
+    // Redirected, through the VPN, to a host the box has no rule for: nothing went to it.
+    std::string needsHost;
   };
 
   // A subscription asked for, until what came is taken. Off the worker's
@@ -1787,23 +1789,18 @@ class Worker {
     notes.insert(notes.end(), combined.notes.begin(), combined.notes.end());
     combineNotes_ = std::move(notes);
     if (combined.config) {
-      // The subscription servers through the proxy, ahead of every rule - a
+      // The subscription servers through the VPN, ahead of every rule - a
       // Russian one too, and one the user sends directly: a panel sees the
-      // proxy's address, not the user's. (With the box off a fetch goes
-      // directly; nothing to route it through then.) Where WARP's devices are
-      // registered too: directly Cloudflare may be blocked, and it would see
-      // the user (RegisterWarpDue).
+      // VPN's address, not the user's. Where WARP's devices are registered
+      // too: directly Cloudflare may be blocked, and it would see the user
+      // (RegisterWarpDue).
       auto hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
       std::erase_if(hosts, [this](const std::string& host) { return FetchedPastBox(host); });
       hosts.emplace_back(sovereign::tray::kWarpRegisterHost);
-      combinedHosts_ = hosts;
-      std::string list;
-      for (const std::string& host : hosts) {
-        list += (list.empty() ? "" : ", ") + host;
+      if (auto throughVpn = sovereign::tray::HostsRule(hosts, sovereign::tray::RouteRule::Action::Proxy)) {
+        routing.rules.insert(routing.rules.begin(), std::move(*throughVpn));
       }
-      if (auto viaProxy = sovereign::tray::ParseRule(list, sovereign::tray::RouteRule::Action::Proxy)) {
-        routing.rules.insert(routing.rules.begin(), std::move(*viaProxy));
-      }
+      combinedHosts_ = std::move(hosts);  // the ones the rule holds, no others (BoxCovers)
       // The client's rules first in whatever runs (routing.h).
       quicBlocked_ = sovereign::tray::QuicBlocked(routing, *combined.config);
       routing.directIpv4Only = !sovereign::tray::HasNativeIpv6();
@@ -2514,7 +2511,7 @@ class Worker {
 
   // The box runs a config that sends `host` through the VPN.
   bool BoxCovers(std::string_view host) const {
-    return std::find(runningHosts_.begin(), runningHosts_.end(), host) != runningHosts_.end();
+    return sovereign::tray::HostsCover(runningHosts_, host);
   }
 
   // `host` is being asked past the running box, by the relay or directly: its
@@ -2530,7 +2527,7 @@ class Worker {
         return false;
       }
       const auto hosts = sovereign::tray::SubscriptionHosts({profile});
-      return !hosts.empty() && hosts.front() == host;
+      return std::find(hosts.begin(), hosts.end(), host) != hosts.end();
     });
   }
 
@@ -2551,8 +2548,9 @@ class Worker {
   }
 
   // Who sees the user's address decides how a subscription is fetched:
-  //  * the box runs a config whose rules send its host through the VPN:
-  //    straight from here - it goes through the VPN;
+  //  * the box runs a config whose rules send its host through the VPN, and
+  //    those it's known to redirect to: straight from here - it goes through
+  //    the VPN;
   //  * else directly, if the user said so for this one;
   //  * else through the relay, if there is one (the user's own, or Sovereign's
   //    when chosen): its server sees Cloudflare;
@@ -2561,7 +2559,8 @@ class Worker {
   FetchWay WayOf(const Profile& profile, SubscriptionFetch& fetch, bool relay) {
     const Display display = model_.GetDisplay();
     const auto hosts = sovereign::tray::SubscriptionHosts({profile});
-    if (display == Display::On && !hosts.empty() && BoxCovers(hosts.front())) {
+    if (display == Display::On && !hosts.empty() &&
+        std::all_of(hosts.begin(), hosts.end(), [this](const std::string& host) { return BoxCovers(host); })) {
       return FetchWay::Vpn;
     }
     if (fetch.direct) {
@@ -2610,11 +2609,24 @@ class Worker {
       fetch.waitsSince.reset();
       fetch.throughVpn = way == FetchWay::Vpn;
       try {
+        // Through the VPN: only to the hosts the running box sends there, wherever the panel redirects.
         fetch.errand.Start([url = Widen(profile->url), hwid = profile->hwid,
-                            via = way == FetchWay::Relay ? relay : std::nullopt](const std::stop_token& stop) {
-          return FetchedSubscription{
-              .got = via ? sovereign::tray::FetchSubscriptionViaRelay(via->url, via->key, url, kUserAgent, hwid, stop)
-                         : sovereign::tray::FetchSubscription(url, kUserAgent, hwid, stop)};
+                            via = way == FetchWay::Relay ? relay : std::nullopt, throughVpn = fetch.throughVpn,
+                            covered = runningHosts_](const std::stop_token& stop) {
+          FetchedSubscription came;
+          if (via) {
+            came.got = sovereign::tray::FetchSubscriptionViaRelay(via->url, via->key, url, kUserAgent, hwid, stop);
+            return came;
+          }
+          const auto mayAsk = [&](const std::string& host) {
+            if (!throughVpn || sovereign::tray::HostsCover(covered, host)) {
+              return true;
+            }
+            came.needsHost = host;
+            return false;
+          };
+          came.got = sovereign::tray::FetchSubscription(url, kUserAgent, hwid, mayAsk, stop);
+          return came;
         });
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("a subscription's download didn't start");
@@ -2650,6 +2662,21 @@ class Worker {
     }
   }
 
+  // `host`, where a subscription's panel redirected to, gets the rule its own
+  // host has. False: it's known already, or there's no room (LearnRedirectHosts).
+  bool LearnRedirect(const std::string& id, const std::string& host) {
+    Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
+    if (profile == nullptr || host.empty()) {
+      return false;
+    }
+    const std::size_t known = profile->redirectHosts.size();
+    if (!sovereign::tray::LearnRedirectHosts(*profile, {host}) || profile->redirectHosts.size() == known) {
+      return false;
+    }
+    Save();
+    return true;
+  }
+
   // What came is taken: what the user asked for at once, the rest together
   // (kRefreshesTogether).
   void TakeFetched() {
@@ -2678,8 +2705,13 @@ class Worker {
         continue;
       }
       const RefreshReason reason = it->second.reason;
+      const bool direct = it->second.direct;
       FetchedSubscription came = std::move(*it->second.came);
       fetches_.erase(it);
+      if (LearnRedirect(id, came.needsHost)) {
+        AskRefresh(id, reason, direct);  // once more, when the box has the rule for it
+        continue;
+      }
       FinishRefresh(id, reason, std::move(came.got));
     }
   }
@@ -2895,6 +2927,8 @@ class Worker {
       error = check.error;
       if (const std::string notice = sovereign::tray::ProviderNotice(fetched->body); error.empty() && !notice.empty()) {
         error = "провайдер прислал вместо серверов сообщение: «" + notice + "»";
+      } else if (error.empty() && sovereign::tray::ListServers(fetched->body).empty()) {
+        error = "в подписке нет ни одного сервера";
       }
     }
     if (!error.empty()) {
@@ -2960,6 +2994,8 @@ class Worker {
     profile->trafficUsed = usage.upload + usage.download;
     profile->trafficTotal = usage.total;
     profile->expire = usage.expire;
+    // (No room for all of them: the next fetch through the VPN says so.)
+    (void)sovereign::tray::LearnRedirectHosts(*profile, fetched->redirectHosts);
     // The panel's own name for the subscription, when it sends one - until
     // the user names it themselves.
     if (fetched->title && !profile->userNamed && *fetched->title != profile->name) {
@@ -5288,7 +5324,7 @@ class Worker {
   std::vector<std::string> combineNotes_;
   std::string rejectedRouting_;
   std::string rejectedWhy_;
-  // The subscription hosts the tray's rules send through the proxy: in the
+  // The subscription hosts the tray's rules send through the VPN: in the
   // config last combined, and in the one the box is confirmed to run (its
   // hash) - a subscription added since isn't covered by the running box yet.
   std::vector<std::string> combinedHosts_;

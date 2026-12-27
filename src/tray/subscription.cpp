@@ -12,6 +12,38 @@
 #include <vector>
 
 namespace sovereign::tray {
+namespace {
+
+// Latin and Russian capitals as small ones, the rest as it is: enough to look for a word in a server's name.
+std::string Small(std::string_view utf8) {
+  std::string out(utf8);
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const auto c = static_cast<unsigned char>(out[i]);
+    if (c >= 'A' && c <= 'Z') {
+      out[i] = static_cast<char>(c - 'A' + 'a');
+    } else if (c == 0xD0 && i + 1 < out.size()) {
+      const auto next = static_cast<unsigned char>(out[++i]);
+      if (next >= 0x90 && next <= 0x9F) {  // А-П
+        out[i] = static_cast<char>(next + 0x20);
+      } else if (next >= 0xA0 && next <= 0xAF) {  // Р-Я
+        out[i - 1] = static_cast<char>(0xD1);
+        out[i] = static_cast<char>(next - 0x20);
+      } else if (next == 0x81) {  // Ё
+        out[i - 1] = static_cast<char>(0xD1);
+        out[i] = static_cast<char>(0x91);
+      }
+    }
+  }
+  return out;
+}
+
+// A server nothing can be reached at: what a panel puts its message on.
+bool GoesNowhere(const nlohmann::json& outbound) {
+  const std::string address = Field<std::string>(outbound, "server", "?");
+  return address.empty() || address == "0.0.0.0" || address == "::" || Field<std::int64_t>(outbound, "server_port", 443) <= 1;
+}
+
+}  // namespace
 
 bool IsHttpsUrl(std::wstring_view url) {
   constexpr std::wstring_view kScheme = L"https://";
@@ -65,27 +97,46 @@ std::string ProviderNotice(std::string_view config) {
     return {};
   }
   std::vector<std::string> servers;
+  bool nowhere = true;
   for (const auto& o : json["outbounds"]) {
     const std::string type = Field<std::string>(o, "type", {});
     if (!type.empty() && type != "selector" && type != "urltest" && type != "direct" && type != "block" &&
         type != "dns") {
       servers.push_back(Field<std::string>(o, "tag", {}));
+      nowhere = nowhere && GoesNowhere(o);
     }
+  }
+  if (servers.empty()) {
+    return {};
+  }
+  // A message of several lines is a server for each of them, none with an address of its own.
+  if (nowhere) {
+    constexpr std::size_t kMaxLines = 4;
+    std::string notice;
+    for (std::size_t i = 0; i < std::min(servers.size(), kMaxLines); ++i) {
+      if (!servers[i].empty()) {
+        notice += (notice.empty() ? "" : " · ") + servers[i];
+      }
+    }
+    return notice.empty() ? "у серверов подписки нет адреса" : notice;
   }
   if (servers.size() != 1) {
     return {};
   }
   // Panels' stubs (08.10.2026, SPACE VPN: "🔴 Приложение не поддерживает
   // HWID"): a warning sign, or the words such messages are made of.
-  static constexpr std::array<std::string_view, 16> kMarks = {
-      "\xF0\x9F\x94\xB4" /* 🔴 */, "\xE2\x9A\xA0" /* ⚠ */,      "\xE2\x9D\x8C" /* ❌ */, "\xE2\x9B\x94" /* ⛔ */,
-      "\xF0\x9F\x9A\xAB" /* 🚫 */, "HWID",                       "hwid",                  "не поддерж",
-      "лимит",                     "истек",                      "истёк",                 "обновите",
-      "продлите",                  "оплатите",                   "заблокир",              "expired"};
-  const std::string& name = servers.front();
+  static constexpr std::array<std::string_view, 15> kMarks = {
+      "\xF0\x9F\x94\xB4" /* 🔴 */, "\xE2\x9A\xA0" /* ⚠ */, "\xE2\x9D\x8C" /* ❌ */, "\xE2\x9B\x94" /* ⛔ */,
+      "\xF0\x9F\x9A\xAB" /* 🚫 */, "hwid",                  "не поддерж",            "лимит",
+      "истек",                     "истёк",                 "обновите",              "продлите",
+      "оплатите",                  "заблокир",              "expired"};
+  std::string name = Small(servers.front());
+  if (const std::size_t unlimited = name.find("безлимит"); unlimited != std::string::npos) {
+    name.erase(unlimited, std::string_view("безлимит").size());  // a plan's name, not a message
+  }
   const bool notice = std::any_of(kMarks.begin(), kMarks.end(),
                                   [&](std::string_view mark) { return name.find(mark) != std::string::npos; });
-  return notice ? name : std::string();
+  return notice ? servers.front() : std::string();
 }
 
 std::optional<std::chrono::hours> ParseUpdateInterval(std::string_view header) {
@@ -120,12 +171,22 @@ std::optional<SubscriptionUsage> ParseSubscriptionUserinfo(std::string_view head
     if (eq == std::string_view::npos) {
       continue;
     }
-    const std::string_view key = part.substr(0, eq);
-    const std::string_view value = part.substr(eq + 1);
-    // Some panels send a float ("1.073741824e+10"): the integer part is enough.
+    std::string_view key = part.substr(0, eq);
+    std::string_view value = part.substr(eq + 1);
+    while (!key.empty() && key.back() == ' ') {
+      key.remove_suffix(1);
+    }
+    while (!value.empty() && value.front() == ' ') {
+      value.remove_prefix(1);
+    }
     std::uint64_t n = 0;
     const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
-    if (ec != std::errc{} || end == value.data()) {
+    // Some panels send a float: "1.073741824e+10" is ten gigabytes, not the one byte before its point.
+    double real = 0;
+    const auto [realEnd, realEc] = std::from_chars(value.data(), value.data() + value.size(), real);
+    if (realEc == std::errc{} && realEnd > end && real >= 0 && real < 1e19) {
+      n = static_cast<std::uint64_t>(real);
+    } else if (ec != std::errc{} || end == value.data()) {
       continue;
     }
     if (key == "upload") {

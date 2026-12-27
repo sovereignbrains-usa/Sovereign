@@ -1004,6 +1004,35 @@ std::optional<RouteRule> ParseRule(std::string_view text, RouteRule::Action acti
   return rule;
 }
 
+std::optional<RouteRule> HostsRule(std::vector<std::string>& hosts, RouteRule::Action action) {
+  RouteRule rule;
+  rule.action = action;
+  std::erase_if(hosts, [&rule](const std::string& host) {
+    if (const auto ip = IpCidr(host)) {
+      if (!ip->empty()) {
+        rule.ips.push_back(*ip);
+      }
+      return ip->empty();  // an address sing-box would refuse
+    }
+    if (host.empty() || host.size() > 253 || !std::all_of(host.begin(), host.end(), IsDomainChar)) {
+      return true;
+    }
+    rule.domains.push_back(host);
+    return false;
+  });
+  return hosts.empty() ? std::nullopt : std::optional(std::move(rule));
+}
+
+bool HostsCover(const std::vector<std::string>& hosts, std::string_view host) {
+  return std::any_of(hosts.begin(), hosts.end(), [host](const std::string& covered) {
+    if (host == covered) {
+      return true;
+    }
+    return host.size() > covered.size() && host.ends_with(covered) && host[host.size() - covered.size() - 1] == '.' &&
+           !IpCidr(host) && !IpCidr(covered);
+  });
+}
+
 std::string RuleText(const RouteRule& rule) {
   std::string text;
   const auto add = [&](const std::vector<std::string>& values, std::string_view prefix) {

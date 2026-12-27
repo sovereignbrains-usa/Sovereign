@@ -191,7 +191,7 @@ void TestVia() {
   CHECK(read.size() == 4 && read[0].via.empty() && read[1].via.empty() && read[2].via == "gone9" && read[3].via.empty());
 }
 
-// The hosts routed through the proxy: no port, no user info, no path, each once.
+// The hosts routed through the VPN: no port, no user info, no path, each once.
 void TestSubscriptionHosts() {
   const std::vector<Profile> profiles = {
       Make("p1", "A", "https://Sub.Example.com:8443/s/token?x=1"),
@@ -214,6 +214,33 @@ void TestSubscriptionHosts() {
     CHECK(rule->domains == std::vector<std::string>({"sub.example.com", "panel.example.ru"}));
     CHECK(rule->ips == std::vector<std::string>({"203.0.113.7/32", "2001:db8::1/128"}));
   }
+  // A name in letters of its own: by the one that goes over the wire.
+  CHECK(SubscriptionHosts({Make("p1", "A", "https://Подписка.РФ/s")}) ==
+        std::vector<std::string>({"xn--80ahmirfcr.xn--p1ai"}));
+}
+
+// Where a panel redirected to is asked through the VPN too, and kept.
+void TestRedirectHosts() {
+  Profile p = Make("p1", "A", "https://sub.example.com/s");
+  CHECK(LearnRedirectHosts(p, {}));
+  CHECK(LearnRedirectHosts(p, {"sub.example.com", "cdn.example.net", "cdn.example.net", ""}));
+  CHECK(p.redirectHosts == std::vector<std::string>({"cdn.example.net"}));  // its own host isn't one of them
+  CHECK(SubscriptionHosts({p, Make("p2", "B", "https://cdn.example.net/s")}) ==
+        std::vector<std::string>({"sub.example.com", "cdn.example.net"}));
+
+  const auto back = ProfilesFromJson(nlohmann::json::parse(ProfilesToJson({p}).dump()), {});
+  CHECK(back.size() == 1 && back.front().redirectHosts == p.redirectHosts);
+  auto damaged = ProfilesToJson({p});
+  damaged[0]["redirectHosts"] = {"ok.example", "Not A Host", 7, "", "127.1", "https://x.example/", "ok.example"};
+  const auto read = ProfilesFromJson(damaged, {});
+  CHECK(read.size() == 1 && read.front().redirectHosts == std::vector<std::string>({"ok.example"}));
+
+  for (std::size_t n = p.redirectHosts.size(); n < kMaxRedirectHosts; ++n) {
+    CHECK(LearnRedirectHosts(p, {"h" + std::to_string(n) + ".example"}));
+  }
+  CHECK(LearnRedirectHosts(p, {"cdn.example.net"}));  // known: takes no room
+  CHECK(!LearnRedirectHosts(p, {"one.more.example"}));
+  CHECK(p.redirectHosts.size() == kMaxRedirectHosts);
 }
 
 // Nothing to run: the VPN turns off by the user's hand, or where there was never anything - not because a
@@ -286,6 +313,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestHwid();
     TestVia();
     TestSubscriptionHosts();
+    TestRedirectHosts();
     TestTurnsOffWithNothing();
     TestOwnServer();
   } catch (const std::exception& e) {

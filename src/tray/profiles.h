@@ -49,6 +49,9 @@ struct Profile {
   int userHours = 0;             // the interval the user set; 0 = the server's (updateHours)
   std::vector<std::string> disabled;  // tags of its servers switched off
   std::string hwid;  // the x-hwid its subscription gets: random, its own (IsHwid); empty until the first fetch
+  // Where its panel's address sent the fetch on to (web_address.h HostName's):
+  // these are asked through the VPN as well as the address's own host.
+  std::vector<std::string> redirectHosts;
   // The configuration its servers connect through (combine.h's chains): its
   // servers see that one's address, not the user's. Empty: directly.
   std::string via;
@@ -72,10 +75,16 @@ struct Profile {
 // device to the panel. 32 hex digits, as the random bytes are made by the tray.
 bool IsHwid(std::string_view hwid);
 
-// The hosts of the subscriptions (names or address literals, without port),
-// each once: the tray's rules send them through the proxy, so a panel sees
-// the proxy's address, not the user's.
+// The hosts of the subscriptions (web_address.h HostName's), each once: a link's
+// own first, then those it redirected to. The tray's rules send them through
+// the VPN, so a panel sees the VPN's address, not the user's.
 std::vector<std::string> SubscriptionHosts(const std::vector<Profile>& profiles);
+
+// `hosts` (a fetch's redirects) remembered for the profile, the ones it knows
+// already left out. False: there's no room - a panel that sends every fetch to
+// another address would have the box restarted for a new rule every time.
+inline constexpr std::size_t kMaxRedirectHosts = 8;
+[[nodiscard]] bool LearnRedirectHosts(Profile& profile, const std::vector<std::string>& hosts);
 
 // Nothing to run while the VPN is wanted: does it turn off, the kill switch
 // with it? By the user's own hand (`byUser`: the switch, a configuration or a

@@ -1,6 +1,6 @@
 # Subscription relay
 
-With no connection up, a subscription can't be fetched through the proxy, and
+With no connection up, a subscription can't be fetched through the VPN, and
 fetched directly its server learns the user's real IP address. Sovereign then
 fetches it through this relay: a Cloudflare Worker in **your own** Cloudflare
 account. The subscription's server sees a Cloudflare address
@@ -17,7 +17,7 @@ opt-in for those who have none (below).
 fetches the subscription once, passing on only those headers. A small answer
 (up to 16000 bytes) comes back whole, with the subscription's own headers
 (`Profile-Title`, `Profile-Update-Interval`, `Subscription-Userinfo`...) and
-`X-Relay-Status`. A bigger one is kept for five minutes in a Durable Object and
+`X-Relay-Status`; of one that isn't a 200 only the status does. A bigger one is kept for five minutes in a Durable Object and
 fetched piece by piece (`GET /chunk?job=...&n=...`), **each piece over a
 connection of its own**: Russian networks cut connections to Cloudflare after
 about 24 KB (measured 03.10.2026 - 12 KB came whole, 60 KB and 200 KB stopped
@@ -26,8 +26,9 @@ no key, a wrong key, another method or path - gets a plain 404.
 
 Free plan limits are far beyond what this needs (100 000 requests a day).
 
-It is a subscription fetcher, not an open proxy: only a host *name* (no IP
-addresses, no local names, no credentials in the link), the headers above, 4 MB
+It is a subscription fetcher, not an open proxy: only https and a host *name* (no
+IP addresses, no local names, no credentials in the link), the same for every
+address a redirect leads to (five at most), the headers above, 4 MB and 25 seconds
 at most, and a limit per address (12 fetches a minute; Cloudflare's rate limit
 binding is approximate, a soft guard). It logs nothing and keeps nothing but a
 big answer's pieces, for five minutes.
@@ -59,7 +60,9 @@ address to Cloudflare. Redeploying it (e.g. a new key, then a release):
 ## How the tray uses it
 
 - The connection is up and runs a config whose rules send the subscription's
-  host through the proxy: fetched as before, through the proxy.
+  host through the VPN: fetched through it. Where the subscription's server
+  redirects to is asked only when the rules cover that host too: a new one gets
+  its rule first, and the fetch is made again.
 - Otherwise, with a relay set (your own, or Sovereign's if chosen): through the relay.
 - Otherwise not at all. A scheduled refresh waits quietly for a connection or a
   relay; a new subscription is asked about right away - through Sovereign's

@@ -32,6 +32,7 @@
 #include "update.h"
 #include "way_history.h"
 #include "way_trace.h"
+#include "web_address.h"
 
 namespace {
 
@@ -103,6 +104,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)sovereign::ParseVersion(text);
   (void)IsHttpsUrl(std::wstring(text.begin(), text.end()));
   (void)UrlHost(std::wstring(text.begin(), text.end()));
+  // A host has one name, whatever it was made of; a redirect leads to https or nowhere.
+  if (const std::string host = HostName(WideText(text)); HostName(WideText(host)) != host) {
+    std::abort();
+  }
+  if (const auto target = RedirectTarget(L"https://a.example/sub/list?t=1", text); target && !IsHttpsUrl(*target)) {
+    std::abort();
+  }
+  (void)ProviderNotice(text);
+  (void)ParseSubscriptionUserinfo(text);
 
   // What the user pastes, or a QR code holds - keys, Clash YAML, Xray JSON,
   // deep links: the servers found must make a config the tray takes, and

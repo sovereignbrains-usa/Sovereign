@@ -104,6 +104,7 @@ void TestPlan() {
   CHECK(!ParseRelayPlan(kJob, std::to_string(kMaxSubscriptionBytes + 1), "16000", kMaxSubscriptionBytes));
   CHECK(!ParseRelayPlan(kJob, "100000", "1", kMaxSubscriptionBytes));  // 100000 pieces: no
   CHECK(!ParseRelayPlan(kJob, "99999999999999999999999", "16000", kMaxSubscriptionBytes));
+  CHECK(!ParseRelayPlan(kJob, "100", "4000000000", kMaxSubscriptionBytes));  // no piece is larger than the whole may be
 }
 
 }  // namespace

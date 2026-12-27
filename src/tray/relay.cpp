@@ -110,7 +110,7 @@ std::optional<RelayPlan> ParseRelayPlan(std::string_view job, std::string_view s
                                         std::size_t maxBytes) {
   const auto bytes = Number(size);
   const auto piece = Number(chunk);
-  if (!IsUuid(job) || !bytes || !piece || *bytes == 0 || *piece == 0 || *bytes > maxBytes) {
+  if (!IsUuid(job) || !bytes || !piece || *bytes == 0 || *piece == 0 || *bytes > maxBytes || *piece > maxBytes) {
     return std::nullopt;
   }
   RelayPlan plan{.job = std::string(job), .size = *bytes, .chunk = *piece, .count = (*bytes + *piece - 1) / *piece};

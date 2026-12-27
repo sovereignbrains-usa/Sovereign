@@ -253,7 +253,13 @@ RoutingSettings RoutingFromJson(const nlohmann::json& json);
 // names, address ranges and programs told apart; a program with a space in
 // its name goes in quotes ("SSH Client.exe"). Nothing usable: nullopt.
 std::optional<RouteRule> ParseRule(std::string_view text, RouteRule::Action action);
-// A rule for one program by its exe's name as it is - "SSH Client.exe" with
+// A rule for `hosts` (web_address.h HostName's: names and address literals),
+// and `hosts` left with the ones it really holds - whoever asks whether a host
+// goes through the VPN (main.cpp BoxCovers) goes by that. Nullopt: none of them.
+std::optional<RouteRule> HostsRule(std::vector<std::string>& hosts, RouteRule::Action action);
+// Whether such a rule, made of `hosts`, takes `host`: a name with everything
+// under it, an address itself.
+bool HostsCover(const std::vector<std::string>& hosts, std::string_view host);// A rule for one program by its exe's name as it is - "SSH Client.exe" with
 // its space, which typed text would split (there it takes quotes). Nullopt
 // if it isn't an exe's name.
 std::optional<RouteRule> ProgramRule(std::string_view exe, RouteRule::Action action);

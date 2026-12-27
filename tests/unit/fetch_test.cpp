@@ -120,7 +120,7 @@ void TestStoppedAtOnce() {
     return sovereign::tray::Download(url, L"test", 1024, {}, stop).error_or("");
   });
   StoppedWhileItWaits([](const std::wstring& url, const std::stop_token& stop) {
-    const auto got = sovereign::tray::FetchSubscription(url, L"test", {}, stop);
+    const auto got = sovereign::tray::FetchSubscription(url, L"test", {}, {}, stop);
     return got ? std::string() : got.error();
   });
   StoppedWhileItWaits([](const std::wstring& url, const std::stop_token& stop) {
@@ -136,6 +136,19 @@ void TestStoppedBeforeItBegan() {
   const auto got = sovereign::tray::Download(server.Url(), L"test", 1024, {}, stop.get_token());
   CHECK(!got && got.error().contains(kCancelled));
   CHECK(!server.Called(300ms));  // not even a connection
+}
+
+// The host that isn't let through hears nothing, not even a connection.
+void TestNothingGoesPastTheGate() {
+  SilentServer server;
+  std::string asked;
+  const auto got = sovereign::tray::FetchSubscription(server.Url(), L"test", {}, [&asked](const std::string& host) {
+    asked = host;
+    return false;
+  });
+  CHECK(!got && got.error().contains("не удаётся направить через VPN"));
+  CHECK(asked == "127.0.0.1");
+  CHECK(!server.Called(300ms));
 }
 
 void TestAFailureSaysWhy() {
@@ -169,6 +182,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     }
     TestStoppedAtOnce();
     TestStoppedBeforeItBegan();
+    TestNothingGoesPastTheGate();
     TestAFailureSaysWhy();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

@@ -5,7 +5,7 @@ enable_language(RC)
 # tests/unit (tray_model_test, subscription_test, app_rules_test,
 # protocol_choice_test, log_lines_test, delays_test, way_trace_test, dns_times_test, dns_fallback_test,
 # network_watch_test, way_history_test,
-# update_test, config_sync_test, exit_ip_test, log_level_test, share_links_test,
+# update_test, web_address_test, config_sync_test, exit_ip_test, log_level_test, share_links_test,
 # import_formats_test, qr_codes_test, profiles_test, effective_config_test,
 # log_events_test, config_text_test, sni_scan_test).
 add_library(sovereign_tray_lib STATIC
@@ -14,6 +14,8 @@ add_library(sovereign_tray_lib STATIC
   errand.h
   subscription.cpp
   subscription.h
+  web_address.cpp
+  web_address.h
   app_rules.cpp
   app_rules.h
   protocol_choice.cpp
@@ -90,7 +92,7 @@ add_library(sovereign_tray_lib STATIC
   autostart_command.h
 )
 target_include_directories(sovereign_tray_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(sovereign_tray_lib PUBLIC sovereign_common PRIVATE ZXing::ZXing yaml-cpp::yaml-cpp)
+target_link_libraries(sovereign_tray_lib PUBLIC sovereign_common PRIVATE ZXing::ZXing yaml-cpp::yaml-cpp normaliz)
 
 # The window, drawn with Direct2D - linked by
 # the tray and by tests/ui's snapshot tool.

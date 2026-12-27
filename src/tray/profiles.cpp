@@ -2,6 +2,7 @@
 
 #include "share_links.h"
 #include "subscription.h"
+#include "web_address.h"
 
 #include <algorithm>
 #include <array>
@@ -204,31 +205,34 @@ bool TurnsOffWithNothing(const std::vector<Profile>& profiles, bool byUser) {
 
 std::vector<std::string> SubscriptionHosts(const std::vector<Profile>& profiles) {
   std::vector<std::string> hosts;
+  const auto add = [&hosts](const std::string& host) {
+    if (!host.empty() && std::find(hosts.begin(), hosts.end(), host) == hosts.end()) {
+      hosts.push_back(host);
+    }
+  };
   for (const Profile& p : profiles) {
-    const std::string_view url = p.url;
-    const std::size_t scheme = url.find("://");
-    if (scheme == std::string_view::npos) {
+    if (p.url.empty()) {
       continue;
     }
-    std::string_view host = url.substr(scheme + 3);
-    host = host.substr(0, host.find_first_of("/?#"));
-    if (const std::size_t at = host.rfind('@'); at != std::string_view::npos) {
-      host.remove_prefix(at + 1);
-    }
-    if (host.starts_with('[')) {  // an IPv6 literal: [::1]:443
-      const std::size_t close = host.find(']');
-      host = close == std::string_view::npos ? std::string_view() : host.substr(1, close - 1);
-    } else {
-      host = host.substr(0, host.find(':'));
-    }
-    std::string name(host);
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
-    if (!name.empty() && std::find(hosts.begin(), hosts.end(), name) == hosts.end()) {
-      hosts.push_back(std::move(name));
-    }
+    add(UrlHostName(WideText(p.url)));
+    std::for_each(p.redirectHosts.begin(), p.redirectHosts.end(), add);
   }
   return hosts;
+}
+
+bool LearnRedirectHosts(Profile& profile, const std::vector<std::string>& hosts) {
+  const auto known = SubscriptionHosts({profile});
+  for (const std::string& host : hosts) {
+    if (host.empty() || std::find(known.begin(), known.end(), host) != known.end() ||
+        std::find(profile.redirectHosts.begin(), profile.redirectHosts.end(), host) != profile.redirectHosts.end()) {
+      continue;
+    }
+    if (profile.redirectHosts.size() >= kMaxRedirectHosts) {
+      return false;
+    }
+    profile.redirectHosts.push_back(host);
+  }
+  return true;
 }
 
 nlohmann::json ProfilesToJson(const std::vector<Profile>& profiles) {
@@ -245,6 +249,7 @@ nlohmann::json ProfilesToJson(const std::vector<Profile>& profiles) {
                     {"userHours", p.userHours},
                     {"disabled", p.disabled},
                     {"hwid", p.hwid},
+                    {"redirectHosts", p.redirectHosts},
                     {"via", p.via},
                     {"supportUrl", p.supportUrl},
                     {"webPageUrl", p.webPageUrl},
@@ -314,6 +319,15 @@ std::vector<Profile> ProfilesFromJson(const nlohmann::json& json, std::string_vi
     }
     if (const auto hwid = text(entry, "hwid"); hwid && IsHwid(*hwid)) {
       p.hwid = *hwid;  // anything else: a new one at the next fetch
+    }
+    // (Checked again: these become a rule of the box.)
+    if (const auto it = entry.find("redirectHosts"); it != entry.end() && it->is_array()) {
+      for (const auto& host : *it) {
+        if (host.is_string() && HostName(WideText(host.get<std::string>())) == host.get<std::string>() &&
+            !LearnRedirectHosts(p, {host.get<std::string>()})) {
+          break;
+        }
+      }
     }
     if (const auto via = text(entry, "via"); via && IsProfileId(*via) && *via != p.id) {
       p.via = *via;  // one that's gone by now is left to the combine: its servers dropped, not direct

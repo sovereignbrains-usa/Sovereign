@@ -168,6 +168,36 @@ void TestJsonAndParse() {
   CHECK(named.has_value() && named->domains == std::vector<std::string>({"cafe.de", "ad"}) && named->ips.empty());
 }
 
+// The rule of the client's own hosts, and what it covers of what's to be asked (main.cpp BoxCovers).
+void TestHostsRule() {
+  std::vector<std::string> hosts = {"sub.example.com", "203.0.113.7", "", "2001:db8::1", "1:2", "a b"};
+  const auto rule = HostsRule(hosts, RouteRule::Action::Proxy);
+  CHECK(rule.has_value());
+  if (rule) {
+    CHECK(rule->action == RouteRule::Action::Proxy && rule->processes.empty() && rule->keywords.empty());
+    CHECK(rule->domains == std::vector<std::string>({"sub.example.com"}));
+    CHECK(rule->ips == std::vector<std::string>({"203.0.113.7/32", "2001:db8::1/128"}));
+  }
+  CHECK(hosts == std::vector<std::string>({"sub.example.com", "203.0.113.7", "2001:db8::1"}));  // what it holds, no more
+
+  // A host that reads as a program's name is a host here: the rule typed by hand would take it for one.
+  std::vector<std::string> exe = {"panel.exe"};
+  const auto named = HostsRule(exe, RouteRule::Action::Proxy);
+  CHECK(named && named->domains == exe && named->processes.empty());
+
+  std::vector<std::string> none = {"", "a b"};
+  CHECK(!HostsRule(none, RouteRule::Action::Proxy));
+  CHECK(none.empty());
+
+  CHECK(HostsCover(hosts, "sub.example.com"));
+  CHECK(HostsCover(hosts, "cdn.sub.example.com"));  // the rule is by the suffix
+  CHECK(!HostsCover(hosts, "example.com"));
+  CHECK(!HostsCover(hosts, "evilsub.example.com"));
+  CHECK(HostsCover(hosts, "203.0.113.7") && HostsCover(hosts, "2001:db8::1"));
+  CHECK(!HostsCover(hosts, "203.0.113.70") && !HostsCover(hosts, "1.203.0.113.7"));
+  CHECK(!HostsCover(hosts, "") && !HostsCover({}, "sub.example.com"));
+}
+
 void TestImport() {
   const auto rules = ImportRules(kSubscription);
   CHECK(rules.size() == 3);
@@ -1905,6 +1935,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
       }
     }
     TestJsonAndParse();
+    TestHostsRule();
     TestImport();
     TestOwn();
     TestSubscriptionRulesDropped();

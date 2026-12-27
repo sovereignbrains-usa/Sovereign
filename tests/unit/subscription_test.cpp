@@ -75,7 +75,11 @@ void TestPanelHeaders() {
   const auto unlimited = ParseSubscriptionUserinfo("upload=0;download=5;total=0;expire=0");  // no spaces, no limit
   CHECK(unlimited && unlimited->download == 5 && unlimited->total == 0 && unlimited->expire == 0);
   const auto floaty = ParseSubscriptionUserinfo("upload=12.5; download=1e3; total=10737418240");
-  CHECK(floaty && floaty->upload == 12 && floaty->total == 10737418240ULL);  // the integer part
+  CHECK(floaty && floaty->upload == 12 && floaty->download == 1000 && floaty->total == 10737418240ULL);
+  const auto written = ParseSubscriptionUserinfo("upload = 0; download = 7 ; total=1.073741824e+10; expire=1.7987616e9");
+  CHECK(written && written->download == 7 && written->total == 10737418240ULL && written->expire == 1798761600);
+  const auto absurd = ParseSubscriptionUserinfo("upload=1; download=1e400; total=nan; expire=-5");
+  CHECK(absurd && absurd->upload == 1 && absurd->total == 0 && absurd->expire == 0);
   CHECK(!ParseSubscriptionUserinfo(""));
   CHECK(!ParseSubscriptionUserinfo("hello; world=x"));
 
@@ -100,6 +104,17 @@ void TestProviderNotice() {
   CHECK(ProviderNotice(R"({"outbounds":[{"type":"vless","tag":"🇩🇪 Germany"}]})").empty());  // one real server
   CHECK(ProviderNotice(R"({"outbounds":[{"type":"vless","tag":"🔴 a"},{"type":"trojan","tag":"b"}]})").empty());
   CHECK(ProviderNotice("not json").empty());
+  CHECK(!ProviderNotice(R"({"outbounds":[{"type":"vless","tag":"ЛИМИТ устройств исчерпан"}]})").empty());  // any case
+  CHECK(ProviderNotice(R"({"outbounds":[{"type":"vless","tag":"🇳🇱 Безлимит"}]})").empty());  // a tariff, not a limit
+  // Several of them, each a line of the message: their address leads nowhere.
+  CHECK(ProviderNotice(
+            R"({"outbounds":[{"type":"vless","tag":"Подписка закончилась","server":"0.0.0.0","server_port":1},)"
+            R"({"type":"vless","tag":"Продлите её в боте","server":"0.0.0.0","server_port":1},)"
+            R"({"type":"direct","tag":"direct"}]})") == "Подписка закончилась · Продлите её в боте");
+  // One real server among them: a subscription, its message is a line of the list.
+  CHECK(ProviderNotice(R"({"outbounds":[{"type":"vless","tag":"До конца 3 дня","server":"0.0.0.0","server_port":1},)"
+                       R"({"type":"vless","tag":"nl","server":"nl.example.com","server_port":443}]})")
+            .empty());
 }
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below

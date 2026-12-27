@@ -38,9 +38,10 @@ struct ConfigCheck {
 ConfigCheck CheckSubscriptionConfig(std::string_view body);
 
 // A panel's message dressed as a server - the subscription's one server named
-// "🔴 Приложение не поддерживает HWID", "лимит устройств" and the like: its
-// name, for the user; empty for a real subscription. Taking it would replace
-// the working servers with one that connects nowhere.
+// "🔴 Приложение не поддерживает HWID", "лимит устройств" and the like, or
+// several, one a line of it, none with an address to connect to (0.0.0.0:1):
+// the text, for the user; empty for a real subscription. Taking it would
+// replace the working servers with ones that connect nowhere.
 std::string ProviderNotice(std::string_view config);
 
 // Profile-Update-Interval (hours), the de-facto header subscription servers

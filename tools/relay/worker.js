@@ -6,8 +6,9 @@
 //
 // POST / with header X-Relay-Key: <the KEY secret> and a JSON body
 //   {"url": "https://...", "headers": {"User-Agent": "...", "x-hwid": "..."}}
-// fetches it once. A small answer comes back right away: the subscription's
-// status and body, and the headers that describe a subscription. A bigger one
+// fetches it once. A small answer comes back right away: its body and the
+// headers that describe a subscription; one that isn't a 200, its status alone
+// (X-Relay-Status tells it from the relay's own refusals). A bigger one
 // is kept for a few minutes and the answer says so (X-Relay-Job, -Size,
 // -Chunk, empty body): GET /chunk?job=<id>&n=<k> (same key) gives its pieces.
 // Why pieces: Russian networks cut connections to Cloudflare after about
@@ -32,6 +33,9 @@ const PASSED_RESPONSE_HEADERS = [
   "routing",
 ];
 const MAX_BODY = 4 * 1024 * 1024;
+const MAX_REQUEST = 64 * 1024;  // a link and four headers
+const MAX_REDIRECTS = 5;
+const FETCH_MS = 25 * 1000;     // redirects and the body included: the tray waits 30 s for an answer
 const CHUNK = 16000;           // well under the ~24 KB a throttled connection lets through
 const KEEP_MS = 5 * 60 * 1000;  // a job's pieces are gone after this
 
@@ -51,15 +55,16 @@ function sameKey(a, b) {
   return diff === 0;
 }
 
-// Only a public host name: no addresses, no local names, no credentials in the link.
+// Only a public host name, over https: no addresses, no local names, no
+// credentials in the link. Asked of every address a redirect leads to as well.
 function allowedTarget(target) {
-  if (target.protocol !== "https:" && target.protocol !== "http:") {
+  if (target.protocol !== "https:") {
     return false;
   }
   if (target.username !== "" || target.password !== "") {
     return false;
   }
-  const host = target.hostname.toLowerCase();
+  const host = target.hostname.toLowerCase().replace(/\.+$/, "");  // "localhost." is localhost
   if (host.startsWith("[") || /^[0-9.x]+$/.test(host) || !host.includes(".")) {
     return false;  // an IPv6 or IPv4 literal (any spelling), or a name without a dot
   }
@@ -103,45 +108,72 @@ async function readCapped(response) {
   return body;
 }
 
+// The answer at the end of the redirects. Followed here, not by fetch(): it
+// went wherever a redirect said, past allowedTarget().
+async function ask(target, headers, signal) {
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const answer = await fetch(target, { headers, redirect: "manual", signal });
+    const location = answer.headers.get("location");
+    if (![301, 302, 303, 307, 308].includes(answer.status) || location === null) {
+      return answer;
+    }
+    await answer.body?.cancel();
+    target = new URL(location, target);
+    if (!allowedTarget(target)) {
+      throw new Error("redirected to an address that isn't asked");
+    }
+  }
+  throw new Error("too many redirects");
+}
+
 async function fetchSubscription(job) {
   let target;
+  const headers = new Headers();
   try {
     target = new URL(job.url);
+    for (const [name, value] of Object.entries(job.headers ?? {})) {
+      if (PASSED_REQUEST_HEADERS.has(name.toLowerCase()) && typeof value === "string") {
+        headers.set(name, value);
+      }
+    }
   } catch {
-    return { error: plain("bad url", 400) };
+    return { error: plain("bad url or headers", 400) };
   }
   if (!allowedTarget(target)) {
     return { error: plain("bad url", 400) };
   }
-  const headers = new Headers();
-  for (const [name, value] of Object.entries(job.headers ?? {})) {
-    if (PASSED_REQUEST_HEADERS.has(name.toLowerCase()) && typeof value === "string") {
-      headers.set(name, value);
-    }
-  }
   let upstream;
+  let body = null;
   try {
-    upstream = await fetch(target, { headers, redirect: "follow" });
-  } catch (e) {
+    upstream = await ask(target, headers, AbortSignal.timeout(FETCH_MS));
+    if (upstream.status !== 200) {
+      // The status is all the tray needs, and some of them can't have a body.
+      await upstream.body?.cancel();
+      const status = upstream.status >= 200 && upstream.status <= 599 ? upstream.status : 502;
+      return { error: plain(null, status, { "X-Relay-Status": String(upstream.status) }) };
+    }
+    body = await readCapped(upstream);
+  } catch (e) {  // unreachable, too slow, or cut in the middle of the body
     return { error: plain("fetch failed: " + e.message, 502) };
   }
-  const body = await readCapped(upstream);
   if (body === null) {
     return { error: plain("too large", 502) };
   }
-  const out = { "X-Relay-Status": String(upstream.status) };
+  const out = { "X-Relay-Status": "200" };
   for (const name of PASSED_RESPONSE_HEADERS) {
     const value = upstream.headers.get(name);
     if (value !== null) {
       out[name] = value;
     }
   }
-  return { status: upstream.status, headers: out, body };
+  return { headers: out, body };
 }
 
 // One big answer's pieces, for a few minutes.
 export class Job extends DurableObject {
   async keep(body) {
+    // First: whatever of it gets stored is gone by then, a failure halfway too.
+    await this.ctx.storage.setAlarm(Date.now() + KEEP_MS);
     let pieces = {};
     let count = 0;
     for (let n = 0; n * CHUNK < body.byteLength; n++) {
@@ -155,7 +187,6 @@ export class Job extends DurableObject {
     if (count > 0) {
       await this.ctx.storage.put(pieces);
     }
-    await this.ctx.storage.setAlarm(Date.now() + KEEP_MS);
   }
 
   async piece(n) {
@@ -191,10 +222,16 @@ export default {
     if (env.LIMIT && !(await env.LIMIT.limit({ key: request.headers.get("CF-Connecting-IP") ?? "-" })).success) {
       return plain("slow down", 429);
     }
+    if (Number(request.headers.get("content-length")) > MAX_REQUEST) {
+      return plain("bad request", 400);
+    }
     let job;
     try {
       job = await request.json();
     } catch {
+      return plain("bad request", 400);
+    }
+    if (job === null || typeof job !== "object") {
       return plain("bad request", 400);
     }
     const result = await fetchSubscription(job);
@@ -202,11 +239,15 @@ export default {
       return result.error;
     }
     if (result.body.byteLength <= CHUNK) {
-      return plain(result.body, result.status, result.headers);
+      return plain(result.body, 200, result.headers);
     }
     const id = crypto.randomUUID();
-    await env.JOBS.get(env.JOBS.idFromName(id)).keep(result.body);
-    return plain(null, result.status, {
+    try {
+      await env.JOBS.get(env.JOBS.idFromName(id)).keep(result.body);
+    } catch (e) {
+      return plain("not kept: " + e.message, 503);
+    }
+    return plain(null, 200, {
       ...result.headers,
       "X-Relay-Job": id,
       "X-Relay-Size": String(result.body.byteLength),

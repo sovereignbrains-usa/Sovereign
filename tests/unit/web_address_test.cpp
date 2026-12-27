@@ -1,0 +1,99 @@
+// A host by the one name the box's rule and the wire both know it by, and where
+// a redirect leads (src/tray/web_address.h).
+
+#include <exception>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#include "check.h"
+#include "web_address.h"
+
+namespace {
+
+using namespace sovereign::tray;
+
+void TestHostName() {
+  CHECK(HostName(L"Sub.Example.COM") == "sub.example.com");
+  CHECK(HostName(L"sub.example.com.") == "sub.example.com");  // the root's dot: the same name
+  CHECK(HostName(L"my_panel.example.com") == "my_panel.example.com");
+  CHECK(HostName(L"xn--p1ai") == "xn--p1ai");
+  CHECK(HostName(L"пример.рф") == "xn--e1afmkfd.xn--p1ai");
+  CHECK(HostName(L"ПРИМЕР.РФ") == "xn--e1afmkfd.xn--p1ai");
+  CHECK(HostName(L"\uFF45\uFF58.example") == "ex.example");  // fullwidth letters
+
+  CHECK(HostName(L"203.0.113.7") == "203.0.113.7");
+  CHECK(HostName(L"[2001:DB8::1]") == "2001:db8::1");
+  CHECK(HostName(L"2001:db8::1") == "2001:db8::1");
+
+  // What Windows takes for an address and a rule by that text wouldn't cover.
+  for (const wchar_t* odd : {L"127.1", L"0x7f.0.0.1", L"0x7f000001", L"2130706433", L"010.0.0.1", L"1.2.3.256", L"1.2.3.4.5"}) {
+    CHECK(HostName(odd).empty());
+  }
+  for (const wchar_t* bad : {L"", L".", L".example.com", L"a b", L"local%68ost", L"a.example\\b", L"[example.com]", L"[]",
+                             L"fe80::1%eth0", L"a/b"}) {
+    CHECK(HostName(bad).empty());
+  }
+  CHECK(HostName(std::wstring(300, L'a')).empty());
+}
+
+void TestUrlHostName() {
+  CHECK(UrlHostName(L"https://Sub.Example.com:8443/s/token?x=1") == "sub.example.com");
+  CHECK(UrlHostName(L"https://user:pass@panel.example.ru/sub#frag") == "panel.example.ru");
+  CHECK(UrlHostName(L"https://a.example@b.example/") == "b.example");
+  CHECK(UrlHostName(L"https://[2001:db8::1]:443/sub") == "2001:db8::1");
+  CHECK(UrlHostName(L"https://sub.example.com?x=@other.example") == "sub.example.com");
+  CHECK(UrlHostName(L"https://[2001:db8::1").empty());
+  CHECK(UrlHostName(L"not a link").empty());
+  CHECK(UrlHostName(L"https:///path").empty());
+  CHECK(UrlHostName(L"").empty());
+}
+
+void TestWithoutFragment() {
+  CHECK(WithoutFragment(L"https://a.example/s?t=1#My VPN") == L"https://a.example/s?t=1");
+  CHECK(WithoutFragment(L"https://a.example/s") == L"https://a.example/s");
+  CHECK(WithoutFragment(L"").empty());
+}
+
+// Where `location` leads from an address in the middle of a site.
+std::wstring Led(std::string_view location, std::wstring_view from = L"https://a.example:8443/sub/list?t=1#x") {
+  return RedirectTarget(from, location).value_or(L"");
+}
+
+void TestRedirectTarget() {
+  CHECK(Led("https://b.example/x?y=1") == L"https://b.example/x?y=1");
+  CHECK(Led("HTTPS://b.example/x") == L"HTTPS://b.example/x");
+  CHECK(Led("  https://b.example/x#part ") == L"https://b.example/x");
+  CHECK(Led("//b.example/x") == L"https://b.example/x");
+  CHECK(Led("/x/y") == L"https://a.example:8443/x/y");
+  CHECK(Led("?t=2") == L"https://a.example:8443/sub/list?t=2");
+  CHECK(Led("other") == L"https://a.example:8443/sub/other");
+  CHECK(Led("./other/") == L"https://a.example:8443/sub/other/");
+  CHECK(Led("../up?u=http://c.example") == L"https://a.example:8443/up?u=http://c.example");
+  CHECK(Led("../../../top") == L"https://a.example:8443/top");
+  CHECK(Led("a b") == L"https://a.example:8443/sub/a%20b");
+  CHECK(Led("x", L"https://a.example") == L"https://a.example/x");
+  CHECK(Led("?x=1", L"https://a.example") == L"https://a.example/?x=1");
+  CHECK(Led("/путь") == L"https://a.example:8443/путь");
+
+  CHECK(RedirectTarget(L"https://a.example/", "http://a.example/").error_or("").contains("без шифрования"));
+  for (const char* nowhere : {"", " ", "#part", "ftp://b.example/", "javascript:alert(1)", "file:///C:/x", "https://", "https:x"}) {
+    CHECK(!RedirectTarget(L"https://a.example/", nowhere));
+  }
+  CHECK(!RedirectTarget(L"http://a.example/", "/x"));
+}
+
+}  // namespace
+
+int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
+  try {
+    TestHostName();
+    TestUrlHostName();
+    TestWithoutFragment();
+    TestRedirectTarget();
+  } catch (const std::exception& e) {
+    std::cerr << "unexpected exception: " << e.what() << "\n";
+    return 2;
+  }
+  return sovereign::test::Failures() == 0 ? 0 : 1;
+}

@@ -1,7 +1,9 @@
 // Who the service takes requests from on its control pipe (src/service/pipe_access.h):
 // the decision as such, and then a real PipeServer on a pipe of its own - a client
 // of the trusted image is served, a stranger is cut off before it is read (as long
-// as this test doesn't run elevated: an elevated client is served by design).
+// as this test doesn't run elevated: an elevated client is served by design); and
+// what a client or another program can't do to the server: hold it, end it, keep
+// it from stopping.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -12,6 +14,7 @@
 #include <wil/resource.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <iostream>
@@ -19,6 +22,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -126,19 +130,22 @@ struct Served {
   std::atomic<int> calls{0};
   std::string sid;  // the last client's, as the server saw it (written before `calls` counts it)
   sovereign::service::ProcessRef process;  // the same
+  std::string answer = "served";
   std::jthread thread;
-  Served(const std::wstring& pipeName, const std::optional<std::wstring>& trusted) {
+  Served(const std::wstring& pipeName, const std::optional<std::wstring>& trusted,
+         std::chrono::milliseconds clientLimit = std::chrono::seconds(10), std::string reply = "served")
+      : answer(std::move(reply)) {
     // An exception out of the server ends the run (std::terminate) - loud, as it should be.
-    thread = std::jthread([this, pipeName, trusted](const std::stop_token& stop) {  // NOLINT(bugprone-exception-escape)
+    thread = std::jthread([this, pipeName, trusted, clientLimit](const std::stop_token& stop) {  // NOLINT(bugprone-exception-escape)
       PipeServer server(
           pipeName,
           [this](const std::string&, const PipeClient& client) {
             sid = client.sid;
             process = client.process;
             ++calls;
-            return std::string("served");
+            return answer;
           },
-          trusted);
+          trusted, clientLimit);
       server.Run(stop);
     });
   }
@@ -186,12 +193,137 @@ void TestServer() {
   std::cout << "pipe server tested " << (elevated ? "elevated" : "not elevated") << "\n";
 }
 
+// A client's end of the pipe, open and nothing more.
+wil::unique_hfile Open(const std::wstring& pipeName) {
+  wil::unique_hfile pipe;
+  for (int attempt = 0; attempt < 100 && !pipe; ++attempt) {
+    pipe.reset(CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!pipe) {
+      Sleep(20);
+    }
+  }
+  return pipe;
+}
+
+// Asks the server to stop and says how long it took to.
+std::chrono::milliseconds StopTime(Served& served) {
+  const auto start = std::chrono::steady_clock::now();
+  served.thread.request_stop();
+  served.thread.join();
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+}
+
+void TestClientsThatHoldThePipe() {
+  using std::chrono::milliseconds;
+  using std::chrono::seconds;
+  const std::wstring base = L"\\\\.\\pipe\\sovereign-pipe-hold-test-" + std::to_wstring(GetCurrentProcessId());
+
+  {  // One that says nothing: the next is served once its time is up.
+    Served served(base + L"-silent", std::nullopt, milliseconds(300));
+    const wil::unique_hfile silent = Open(base + L"-silent");
+    CHECK(silent.is_valid());
+    CHECK(Request(base + L"-silent", "{}") == "served");
+    CHECK(served.calls == 1);
+  }
+  {  // One that asks and never reads an answer bigger than the pipe's buffer.
+    Served served(base + L"-unread", std::nullopt, milliseconds(300), std::string(65'536, 'x'));
+    const wil::unique_hfile unread = Open(base + L"-unread");
+    DWORD written = 0;
+    CHECK(WriteFile(unread.get(), "{}", 2, &written, nullptr));
+    const auto next = Request(base + L"-unread", "{}");
+    CHECK(!next || next->starts_with('x'));  // its small buffer isn't the point here
+    CHECK(served.calls == 2);
+  }
+  {  // The same with an answer that fits it: the write ends, the reading doesn't.
+    Served served(base + L"-kept", std::nullopt, milliseconds(300));
+    const wil::unique_hfile kept = Open(base + L"-kept");
+    DWORD written = 0;
+    CHECK(WriteFile(kept.get(), "{}", 2, &written, nullptr));
+    CHECK(Request(base + L"-kept", "{}") == "served");
+    CHECK(served.calls == 2);
+  }
+  {  // An answer read late, but in time, comes whole.
+    Served served(base + L"-late", std::nullopt, seconds(20));
+    const wil::unique_hfile late = Open(base + L"-late");
+    DWORD written = 0;
+    CHECK(WriteFile(late.get(), "{}", 2, &written, nullptr));
+    Sleep(200);
+    char buffer[64]{};
+    DWORD read = 0;
+    CHECK(ReadFile(late.get(), buffer, sizeof buffer, &read, nullptr));
+    CHECK(std::string(buffer, read) == "served");
+  }
+  {  // The stop doesn't wait for a client: neither a silent one...
+    Served served(base + L"-stop", std::nullopt, seconds(20));
+    const wil::unique_hfile silent = Open(base + L"-stop");
+    CHECK(silent.is_valid());
+    Sleep(100);
+    CHECK(StopTime(served) < seconds(5));
+  }
+  {  // ... nor one that has its answer waiting.
+    Served served(base + L"-stop2", std::nullopt, seconds(20));
+    const wil::unique_hfile kept = Open(base + L"-stop2");
+    DWORD written = 0;
+    CHECK(WriteFile(kept.get(), "{}", 2, &written, nullptr));
+    while (served.calls == 0) {
+      Sleep(10);
+    }
+    CHECK(StopTime(served) < seconds(5));
+  }
+}
+
+void TestPipeThatCantBeServed() {
+  const std::wstring base = L"\\\\.\\pipe\\sovereign-pipe-taken-test-" + std::to_wstring(GetCurrentProcessId());
+  {  // The name is another program's: the server doesn't join its pipe, lives on, and serves once it's free.
+    wil::unique_hfile taken(CreateNamedPipeW((base + L"-taken").c_str(), PIPE_ACCESS_DUPLEX,
+                                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                             PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nullptr));
+    CHECK(taken.is_valid());
+    Served served(base + L"-taken", std::nullopt);
+    Sleep(300);
+    {
+      // The only instance there is is the other program's.
+      const wil::unique_hfile first(CreateFileW((base + L"-taken").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                                OPEN_EXISTING, 0, nullptr));
+      CHECK(first.is_valid());
+      const wil::unique_hfile second(CreateFileW((base + L"-taken").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                                 OPEN_EXISTING, 0, nullptr));
+      CHECK(!second.is_valid());
+    }
+    CHECK(served.calls == 0);
+    taken.reset();
+    CHECK(Request(base + L"-taken", "{}") == "served");
+  }
+  {  // The same, stopped while it waits for the name.
+    const wil::unique_hfile taken(CreateNamedPipeW((base + L"-stop").c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 1,
+                                                   4096, 4096, 0, nullptr));
+    Served served(base + L"-stop", std::nullopt);
+    Sleep(100);
+    CHECK(StopTime(served) < std::chrono::seconds(5));
+  }
+  {  // Clients that open the pipe the moment it's there and leave: some before the server listens.
+    const std::wstring name = base + L"-gone";
+    const std::jthread hammer([&name](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        const wil::unique_hfile gone(
+            CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+      }
+    });
+    for (int round = 0; round < 300; ++round) {
+      const Served served(name, std::nullopt);
+      Sleep(1);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestDecision();
     TestServer();
+    TestClientsThatHoldThePipe();
+    TestPipeThatCantBeServed();
   } catch (const std::exception& e) {
     std::cerr << "exception: " << e.what() << "\n";
     return 2;

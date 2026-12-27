@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,7 +66,16 @@ Json LogsResponse(LogRing& log, std::uint64_t since) {
     if (entry.repeats > 0) {
       item["repeats"] = entry.repeats;
     }
-    const std::size_t itemSize = Dump(item).size() + 1;
+    std::size_t itemSize = Dump(item).size() + 1;
+    // A line that doesn't fit even alone: the ring's limit is in bytes, and one
+    // of control characters takes six in the answer for each. It goes cut, or
+    // the reader would ask for it again and again and never see the next.
+    for (std::string text = entry.message;
+         entries.empty() && size + itemSize > ControlHandler::kMaxLogsResponseBytes && !text.empty();) {
+      text.resize(text.size() / 2);
+      item["message"] = text;
+      itemSize = Dump(item).size() + 1;
+    }
     if (size + itemSize > ControlHandler::kMaxLogsResponseBytes) {
       more = true;
       break;
@@ -316,7 +326,14 @@ ControlHandler::BootOutcome ControlHandler::StartAtBoot() {
 std::string ControlHandler::Handle(const std::string& request, std::string_view caller, ProcessRef process) {
   const auto started = std::chrono::steady_clock::now();
   Outcome outcome;
-  std::string response = Dispatch(request, caller, std::move(process), outcome);
+  std::string response;
+  try {
+    response = Dispatch(request, caller, std::move(process), outcome);
+  } catch (const std::exception& e) {
+    // Said, not dropped: without an answer the tray takes the service for dead.
+    outcome.error = std::string("the service failed on it: ") + e.what();
+    response = Dump(Error(outcome.error));
+  }
   if (observer_) {
     observer_(CommandRecord{
         .cmd = outcome.cmd,
@@ -487,12 +504,17 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       EndRestartHold();  // off after all: the restart it was held for won't come
     }
     const std::string error = core_->Stop();
+    // A stop that ended with an error left no box all the same (gocore lets go
+    // of it before it closes it): its config kept, the next wake-up from sleep
+    // turned the VPN on again after the user turned it off.
+    if (error.empty() || !core_->Stats().running) {
+      lastConfig_.reset();
+      startedAtBoot_ = false;
+    }
     if (!error.empty()) {
       EndRestartHold();
       return fail(error);
     }
-    lastConfig_.reset();
-    startedAtBoot_ = false;
     Json response;
     response["cmd"] = "box_stopped";
     return Dump(response);
@@ -1084,10 +1106,16 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
         }
       }
     }
-    if (const std::string error =
-            updates_->Install(version.get<std::string>(), installer.get<std::string>(),
-                              static_cast<std::uint32_t>(session.get<std::uint64_t>()), signedRelease);
-        !error.empty()) {
+    // An exception is a refusal like any other: the hold below is to be put back.
+    const auto install = [&]() -> std::string {
+      try {
+        return updates_->Install(version.get<std::string>(), installer.get<std::string>(),
+                                 static_cast<std::uint32_t>(session.get<std::uint64_t>()), signedRelease);
+      } catch (const std::exception& e) {
+        return std::string("the update failed: ") + e.what();
+      }
+    };
+    if (const std::string error = install(); !error.empty()) {
       std::string reply = error;
       if (before) {
         const std::scoped_lock lock(stateMutex_);

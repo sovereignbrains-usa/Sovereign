@@ -143,6 +143,7 @@ struct World {
     log.Append(LogLevel::Info, "started");
     log.Append(LogLevel::Error, "bad \xFF\xFE bytes from the network");
     log.Append(LogLevel::Warn, std::string(3000, 'x'));
+    log.Append(LogLevel::Warn, std::string(3000, '\x01'));  // six bytes in the answer for each
   }
 };
 

@@ -4,7 +4,9 @@
 
 #include <wil/resource.h>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -12,14 +14,26 @@
 
 namespace sovereign::service {
 
+// How long the DLL's box_start and box_stop may take before the core is taken
+// for hung. With the TUN a good pair of them is 25-30 s together.
+struct HangLimits {
+  std::chrono::milliseconds start{std::chrono::seconds(120)};
+  std::chrono::milliseconds stop{std::chrono::seconds(60)};
+};
+
+// Told what hung: "box_start_hung" or "box_stop_hung". Runs on a thread of its
+// own while the call is still in the DLL, which can't be made to return.
+using HangHandler = std::function<void(const char* what)>;
+
 // ICore backed by sovereign-gocore.dll: sing-box hosted as a c-shared Go DLL
 // (see gocore/). Talks to it only through its C exports.
 class GoCore final : public ICore {
  public:
   // Loads the DLL from `dllPath` (an absolute path — see the comment on
   // ResolveGoCoreDllPath in go_core.cpp for why we don't rely on implicit
-  // DLL search order). Throws wil::ResultException on failure.
-  explicit GoCore(const std::wstring& dllPath);
+  // DLL search order). Throws wil::ResultException on failure. Without
+  // `onHang` a start or a stop that never returns is waited for forever.
+  explicit GoCore(const std::wstring& dllPath, HangHandler onHang = {}, HangLimits limits = {});
 
   // Unregisters the log callback before the object goes away; the DLL
   // guarantees no callback into `this` is running or can start afterward.
@@ -84,6 +98,8 @@ class GoCore final : public ICore {
   // a new method.
   std::string TakeOwnedString(char* dllString);
 
+  HangHandler onHang_;
+  HangLimits limits_;
   wil::unique_hmodule module_;
   BoxPingFn boxPing_ = nullptr;
   BoxStartFn boxStart_ = nullptr;

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,6 +39,9 @@ class FakeCore final : public ICore {
   std::string Ping() override { return "fake pong"; }
 
   std::string Start(const std::string& configJson) override {
+    if (throws) {
+      throw std::runtime_error("the core threw");
+    }
     if (running) {
       return "already running";
     }
@@ -56,7 +60,7 @@ class FakeCore final : public ICore {
     if (onStop) {
       onStop();
     }
-    running = false;
+    running = running && stuck;
     return stopError;
   }
 
@@ -95,6 +99,8 @@ class FakeCore final : public ICore {
     dnsAsked = {servers, start};
     return dns;
   }
+  bool throws = false;
+  bool stuck = false;             // a stop that fails leaves the box running
   std::function<void()> onStart;  // what's in force while the box starts, and while it stops
   std::function<void()> onStop;
   sovereign::service::DnsTimes dns;
@@ -182,6 +188,9 @@ class FakeUpdates final : public sovereign::service::IUpdateRunner {
     asked = {version, installer, session, signedRelease};
     // What the service had done before the installer ran.
     heldAtInstall = held.has_value();
+    if (throws) {
+      throw std::runtime_error("no memory for it");
+    }
     return error;
   }
   std::optional<std::chrono::system_clock::time_point> HeldSince() override { return held; }
@@ -195,6 +204,7 @@ class FakeUpdates final : public sovereign::service::IUpdateRunner {
 
   std::optional<std::chrono::system_clock::time_point> held;
   bool heldAtInstall = false;
+  bool throws = false;
 
   struct Asked {
     std::string version;
@@ -1050,12 +1060,41 @@ void TestLifecycleAndLastConfig() {
   CHECK(stopped["running"] == false);
   CHECK(!stopped.contains("config_sha256"));
 
-  // A failing stop keeps the config: the box may well still be running.
+  // A stop that failed and left the box running keeps its config.
   core.running = true;
+  core.stuck = true;
   lastConfig = "{}";
   core.stopError = "cannot stop";
   CHECK(IsError(Send(handler, R"({"cmd":"box_stop"})"), "cannot stop"));
   CHECK(lastConfig.has_value());
+
+  // One that ended with an error and no box doesn't: the user turned it off,
+  // and the next wake-up from sleep mustn't turn it on again.
+  core.stuck = false;
+  CHECK(IsError(Send(handler, R"({"cmd":"box_stop"})"), "cannot stop"));
+  CHECK(!core.running && !lastConfig.has_value());
+  CHECK(!handler.ResumeAfterSleep().replayed && !core.running);
+}
+
+// What throws in a command is an answer like any other: without one the tray
+// takes the service for dead. The record of it is made too.
+void TestExceptionIsAnswered() {
+  LogRing log(10);
+  std::optional<std::string> lastConfig;
+  FakeCore core;
+  std::vector<std::string> errors;
+  ControlHandler handler(&core, log, lastConfig, [&errors](const sovereign::service::CommandRecord& record) {
+    errors.emplace_back(record.error);
+  });
+  core.throws = true;
+  const std::string said = "the service failed on it: the core threw";
+  CHECK(IsError(Send(handler, R"({"cmd":"box_start","config":{}})"), said));
+  CHECK(errors.size() == 1 && errors[0] == said);
+  CHECK(!lastConfig.has_value());
+
+  // And the lock is free after it.
+  core.throws = false;
+  CHECK(Send(handler, R"({"cmd":"box_start","config":{}})").value("cmd", "") == "box_started");
 }
 
 void TestLogsPaging() {
@@ -1098,6 +1137,37 @@ void TestLogsPaging() {
   const json firstPage = Send(handler, R"({"cmd":"box_logs","since":0})");
   CHECK(firstPage["entries"][0]["level"] == "info");
   CHECK(firstPage["entries"][1]["level"] == "warn");
+}
+
+// A line of control characters is six times its size in the answer, more than
+// the whole answer may be: it comes cut, and the reader gets past it.
+void TestLogsLineTooLongForAnAnswer() {
+  LogRing log(10);
+  log.Append(LogLevel::Info, "before");
+  log.Append(LogLevel::Error, std::string(LogRing::kMaxMessageBytes, '\x01'));
+  log.Append(LogLevel::Info, "after");
+  std::optional<std::string> lastConfig;
+  ControlHandler handler(nullptr, log, lastConfig);
+
+  std::uint64_t since = 0;
+  std::vector<std::string> seen;
+  for (int page = 0; page < 10; ++page) {
+    const std::string raw = handler.Handle(json{{"cmd", "box_logs"}, {"since", since}}.dump());
+    CHECK(raw.size() <= ControlHandler::kMaxLogsResponseBytes);
+    const json response = json::parse(raw);
+    for (const json& entry : response["entries"]) {
+      seen.push_back(entry["message"].get<std::string>());
+    }
+    since = response["next"].get<std::uint64_t>();
+    if (response["more"] == false) {
+      break;
+    }
+  }
+  CHECK(since == 3 && seen.size() == 3);
+  if (seen.size() == 3) {
+    CHECK(seen[0] == "before" && seen[2] == "after");
+    CHECK(seen[1].size() >= 256 && seen[1].size() < LogRing::kMaxMessageBytes);
+  }
 }
 
 void TestLogsSurviveBadUtf8() {
@@ -1454,6 +1524,18 @@ void TestUpdateHoldsKillSwitch() {
     CHECK(updates.heldAtInstall && !updates.held && !killSwitch.active);
     CHECK(Send(handler, R"({"cmd":"box_stats"})").value("kill_switch", true) == false);
   }
+  // It threw: the same, or the machine would stay shut with no update coming.
+  {
+    std::optional<std::string> lastConfig;
+    FakeCore core;
+    FakeKillSwitch killSwitch;
+    FakeUpdates updates;
+    updates.throws = true;
+    ControlHandler handler(&core, log, lastConfig, {}, &killSwitch, nullptr, &updates);
+    Send(handler, start);
+    CHECK(IsError(Send(handler, install), "the update failed: no memory for it"));
+    CHECK(updates.heldAtInstall && !updates.held && !killSwitch.active);
+  }
 
   // Held: on before the installer runs.
   std::optional<std::string> lastConfig;
@@ -1632,7 +1714,9 @@ int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
     TestLifecycleAndLastConfig();
     TestCommandRecords();
     TestSha256KnownVectors();
+    TestExceptionIsAnswered();
     TestLogsPaging();
+    TestLogsLineTooLongForAnAnswer();
     TestLogsSurviveBadUtf8();
     TestLogsRepeats();
     TestReaderBehindRingDrop();

@@ -64,6 +64,7 @@ struct StubControls {
   void(__cdecl* lastUrlTest)(char*, std::size_t) = nullptr;
   void(__cdecl* emitLog)(int, const char*) = nullptr;
   void(__cdecl* emitLogFromThread)(int, const char*) = nullptr;
+  void(__cdecl* hangUntil)(HANDLE) = nullptr;
 };
 
 StubControls ResolveControls(HMODULE stub) {
@@ -74,6 +75,7 @@ StubControls ResolveControls(HMODULE stub) {
   c.lastUrlTest = StubExport<decltype(c.lastUrlTest)>(stub, "stub_last_urltest");
   c.emitLog = StubExport<decltype(c.emitLog)>(stub, "stub_emit_log");
   c.emitLogFromThread = StubExport<decltype(c.emitLogFromThread)>(stub, "stub_emit_log_from_thread");
+  c.hangUntil = StubExport<decltype(c.hangUntil)>(stub, "stub_hang_until");
   return c;
 }
 
@@ -266,12 +268,50 @@ void TestBridge(const std::wstring& stubPath) {
   CHECK(seen.size() == 2);
 }
 
+// A start and a stop that don't come back within their limits are told of
+// while the call is still in the DLL; ones that do come back aren't.
+void TestHangIsNoticed(const std::wstring& stubPath) {
+  using namespace std::chrono_literals;
+  const wil::unique_hmodule keepLoaded(LoadLibraryW(stubPath.c_str()));
+  THROW_LAST_ERROR_IF(!keepLoaded);
+  const StubControls stub = ResolveControls(keepLoaded.get());
+
+  const wil::unique_event release(wil::EventOptions::ManualReset);
+  std::mutex toldMutex;
+  std::vector<std::string> told;
+  // The service ends its process there; here the call is let go, so a guard
+  // that never speaks up shows as a test that hangs.
+  const auto onHang = [&](const char* what) {
+    const std::scoped_lock lock(toldMutex);
+    told.emplace_back(what);
+    release.SetEvent();
+  };
+
+  {
+    GoCore quick(stubPath, onHang, {.start = 60s, .stop = 60s});
+    const auto before = std::chrono::steady_clock::now();
+    CHECK(quick.Start("{}").empty() && quick.Stop().empty());
+    CHECK(std::chrono::steady_clock::now() - before < 30s);  // the guard goes with the call
+    CHECK(told.empty());
+  }
+
+  GoCore core(stubPath, onHang, {.start = 100ms, .stop = 200ms});
+  stub.hangUntil(release.get());
+  CHECK(core.Start("{}").empty());
+  CHECK(told == std::vector<std::string>{"box_start_hung"});
+  release.ResetEvent();
+  CHECK(core.Stop().empty());
+  CHECK((told == std::vector<std::string>{"box_start_hung", "box_stop_hung"}));
+  stub.hangUntil(nullptr);
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catches below
   try {
     TestLoadFailures();
     TestBridge(ExeDir() + L"\\gocore-stub.dll");
+    TestHangIsNoticed(ExeDir() + L"\\gocore-stub.dll");
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

@@ -17,7 +17,10 @@ std::optional<std::string> RequestService(const std::string& json) {
 
   wil::unique_hfile pipe;
   for (int attempt = 0; attempt < 2; ++attempt) {
-    pipe.reset(CreateFileW(ipc::kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+    // IDENTIFICATION: whoever serves the pipe may see whose request it is, not
+    // act as that user - without it CreateFileW allows both.
+    pipe.reset(CreateFileW(ipc::kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
     if (pipe || GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(ipc::kPipeName, kBusyWaitMs)) {
       break;
     }

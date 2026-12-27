@@ -4,9 +4,9 @@
 #include <wil/result.h>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -40,9 +40,10 @@ constexpr wchar_t kServiceDisplayName[] = L"Sovereign Core";
 // How many of the core's recent log lines the service keeps for the tray.
 constexpr std::size_t kCoreLogCapacity = 2000;
 
-// How long the core's stop and start after a resume may take (a good one:
-// 25-30 s with the TUN) before the service restarts itself.
-constexpr std::chrono::seconds kResumeLimit{60};
+// How many seconds the service's own stop may take before the process ends
+// without it: less than StopService below waits (30), or an update and an
+// uninstall would give up on a service that was about to go.
+constexpr DWORD kStopLimitSeconds = 25;
 
 // The core's DLL at the service's start: tries, 2 s apart (ServiceMain).
 constexpr DWORD kCoreLoadTries = 5;
@@ -61,6 +62,9 @@ class ServiceState {
   std::stop_source stopSource;
   SERVICE_STATUS_HANDLE statusHandle = nullptr;
 
+  // The machine woke up: the SCM's thread sets it, RestartOnResume waits on it.
+  wil::unique_event_nothrow resumed;
+
   // Declared before `core` so it is destroyed after it: the core's log sink
   // points into this ring, and ~GoCore is what guarantees no further calls.
   sovereign::service::LogRing coreLog{kCoreLogCapacity};
@@ -75,10 +79,9 @@ class ServiceState {
   // touches it, under its lock.
   std::optional<std::string> lastConfig;
 
-  // The control protocol, shared by the pipe (main thread) and power events
-  // (the SCM's thread). Created before the service reports RUNNING - from
-  // then on the SCM may deliver power events - and published by handlerReady.
-  // Declared after what it points into, so it goes first.
+  // The control protocol, shared by the pipe, the start at boot and the
+  // restart after sleep, each on its thread. Declared after what it points
+  // into, so it goes first.
   std::optional<sovereign::service::WfpKillSwitch> killSwitch;  // the handler's; holds only a path
   std::optional<sovereign::service::FileBootStore> bootStore;   // the handler's: the config started at boot
   std::optional<sovereign::service::SelfUpdate> selfUpdate;     // the handler's: update_install
@@ -86,7 +89,6 @@ class ServiceState {
   sovereign::service::WfpLanGuard lanGuard;                     // the handler's: the local network's lock with the VPN off
   std::optional<sovereign::service::WfpLanGuard> restartHold;   // the handler's: the internet's over a restart of the box
   std::optional<sovereign::service::ControlHandler> handler;
-  std::atomic<bool> handlerReady{false};
 };
 
 // This process as something to wait on, for filters held as long as it runs: a
@@ -97,6 +99,35 @@ sovereign::service::ProcessRef OwnProcess() {
                          : sovereign::service::ProcessRef(self, [](void* handle) { CloseHandle(handle); });
 }
 
+void ReportStatus(SERVICE_STATUS_HANDLE handle, DWORD state,
+                   DWORD exitCode = NO_ERROR, DWORD waitHint = 0, DWORD checkPoint = 0) {
+  SERVICE_STATUS status{};
+  status.dwCheckPoint = checkPoint;
+  status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+  status.dwCurrentState = state;
+  status.dwControlsAccepted = (state == SERVICE_RUNNING) ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_POWEREVENT : 0;
+  status.dwWin32ExitCode = exitCode;
+  status.dwWaitHint = waitHint;
+  SetServiceStatus(handle, &status);
+}
+
+// The way out of a core that never comes back (22.10.2026: the close of
+// sing-box's wireguard endpoint hung after sleep, "take too much time to
+// finish"): the thread in it can't be ended alone, it holds the control
+// protocol's lock, every request of the tray waits behind it, and the TUN stays
+// half-closed - no internet, dead buttons. The process goes with all of it. One
+// that was asked to stop is stopped then; any other the SCM starts again
+// (failure actions, --install), and StartAtBoot or the tray brings the VPN back.
+void EndHungProcess(const char* what) {
+  const auto& state = ServiceState::Instance();
+  trace::Power(what);
+  const bool stopping = state.stopSource.stop_requested();
+  if (stopping && state.statusHandle != nullptr) {
+    ReportStatus(state.statusHandle, SERVICE_STOPPED);
+  }
+  TerminateProcess(GetCurrentProcess(), stopping ? 0 : 1);
+}
+
 // The core is optional at this stage; if the DLL is missing or fails to
 // load, the service still starts and the pipe still answers everything
 // except the core commands — a missing dev-time artifact shouldn't take
@@ -104,7 +135,7 @@ sovereign::service::ProcessRef OwnProcess() {
 void TryLoadCore(ServiceState& state) {
   try {
     state.core = std::make_unique<sovereign::service::GoCore>(
-        sovereign::service::ResolveGoCoreDllPath());
+        sovereign::service::ResolveGoCoreDllPath(), EndHungProcess);
     // The ring feeds the tray (box_logs); ETW keeps them after the fact.
     state.core->SetLogSink(
         [&log = state.coreLog](sovereign::service::LogLevel reported, std::string_view message) {
@@ -116,20 +147,6 @@ void TryLoadCore(ServiceState& state) {
   } catch (const wil::ResultException& e) {
     trace::CoreLoadFailed(e.GetErrorCode(), e.what());
   }
-}
-
-void ReportStatus(SERVICE_STATUS_HANDLE handle, DWORD state,
-                   DWORD exitCode = NO_ERROR, DWORD waitHint = 0, DWORD checkPoint = 0) {
-  SERVICE_STATUS status{};
-  status.dwCheckPoint = checkPoint;
-  status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-  status.dwCurrentState = state;
-  status.dwControlsAccepted = (state == SERVICE_START_PENDING)
-                                   ? 0
-                                   : SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_POWEREVENT;
-  status.dwWin32ExitCode = exitCode;
-  status.dwWaitHint = waitHint;
-  SetServiceStatus(handle, &status);
 }
 
 DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID, LPVOID) {
@@ -148,39 +165,10 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID, LPVOID) 
         case PBT_APMSUSPEND:
           trace::Power("suspend");
           break;
-        case PBT_APMRESUMEAUTOMATIC: {
+        case PBT_APMRESUMEAUTOMATIC:
           trace::Power("resume");
-          // Through the handler, under the lock its pipe requests take (see
-          // ControlHandler::ResumeAfterSleep): this is the SCM's thread, and
-          // a box_start/box_stop from the tray may be in flight right now.
-          // A core that never comes back from Stop() (22.10.2026: sing-box's
-          // wireguard endpoint close hung after sleep, "take too much time to
-          // finish") keeps the handler's lock for good: every pipe request of
-          // the tray waits behind it and the TUN stays half-closed - no
-          // internet, dead buttons. Past the limit the service dies on
-          // purpose: the SCM restarts it (failure actions, --install) and
-          // StartAtBoot brings the VPN back from the boot config.
-          std::jthread watchdog([](const std::stop_token& stop) {
-            std::mutex mutex;
-            std::condition_variable_any cv;
-            std::unique_lock lock(mutex);
-            cv.wait_for(lock, stop, kResumeLimit, [] { return false; });
-            if (!stop.stop_requested()) {
-              trace::Power("resume_hung");
-              TerminateProcess(GetCurrentProcess(), 1);
-            }
-          });
-          const auto outcome = state.handlerReady.load(std::memory_order_acquire) && state.handler.has_value()
-                                   ? state.handler->ResumeAfterSleep(OwnProcess())
-                                   : sovereign::service::ControlHandler::ResumeOutcome{};
-          if (outcome.replayed) {
-            trace::Power("restart_stop", outcome.stopError);
-            trace::Power("restart_start", outcome.startError);
-          } else {
-            trace::Power("restart_skipped");  // no core, or no remembered config
-          }
+          state.resumed.SetEvent();
           break;
-        }
         default:
           break;
       }
@@ -210,18 +198,20 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
       state.core.get(), state.coreLog, state.lastConfig,
       [](const sovereign::service::CommandRecord& record) { trace::Command(record); }, &killSwitch, &bootStore,
       &selfUpdate, &state.sealer, &state.lanGuard, &restartHold);
-  state.handlerReady.store(true, std::memory_order_release);
   return handler;
 }
 
 // The config kept for boot (boot_store.h), started without waiting for
 // anyone to sign in. Early in the boot the network may not be there yet: a
-// failed start is tried again every few seconds for two minutes - until the
-// tray, once it runs, takes over (StartAtBoot then does nothing).
+// failed start is tried again every few seconds for two minutes, then once a
+// minute - until the tray, once it runs, takes over (StartAtBoot then does
+// nothing). It used to give up after the two minutes: with a router that came
+// up later than the machine there was no VPN till someone signed in.
 void StartAtBoot(const std::stop_token& stop, sovereign::service::ControlHandler& handler) {
-  constexpr int kTries = 24;
-  constexpr auto kPause = std::chrono::seconds(5);
-  for (int i = 0; i < kTries && !stop.stop_requested(); ++i) {
+  constexpr int kQuickTries = 24;
+  constexpr std::chrono::seconds kQuickPause{5};
+  constexpr std::chrono::seconds kPause{60};
+  for (int quick = kQuickTries; !stop.stop_requested(); quick = quick > 0 ? quick - 1 : 0) {
     const auto outcome = handler.StartAtBoot();
     if (!outcome.tried) {
       return;
@@ -233,9 +223,69 @@ void StartAtBoot(const std::stop_token& stop, sovereign::service::ControlHandler
     std::mutex mutex;
     std::condition_variable_any wake;
     std::unique_lock lock(mutex);
-    wake.wait_for(lock, stop, kPause, [] { return false; });
+    wake.wait_for(lock, stop, quick > 0 ? kQuickPause : kPause, [] { return false; });
   }
 }
+
+// The box's restart after sleep (ControlHandler::ResumeAfterSleep), on a thread
+// of its own: with the TUN it takes up to 30 s, and the SCM's thread - the
+// power event's - has to take the stop meanwhile. A start or a stop of the box
+// that never ends is GoCore's to notice.
+void RestartOnResume(const std::stop_token& stop, sovereign::service::ControlHandler& handler) {
+  auto& state = ServiceState::Instance();
+  const std::stop_callback wake(stop, [&state] { state.resumed.SetEvent(); });
+  while (WaitForSingleObject(state.resumed.get(), INFINITE) == WAIT_OBJECT_0 && !stop.stop_requested()) {
+    const auto outcome = handler.ResumeAfterSleep(OwnProcess());
+    if (outcome.replayed) {
+      trace::Power("restart_stop", outcome.stopError);
+      trace::Power("restart_start", outcome.startError);
+    } else {
+      trace::Power("restart_skipped");  // no core, or no remembered config
+    }
+  }
+}
+
+// From the moment a stop is asked for till this is gone: tells the SCM every
+// second that the service is on its way out (the core's stop takes longer than
+// the 3 s promised once, and a service that says nothing is one that "did not
+// respond"), and ends the process if it doesn't get there.
+class StopWatch {
+ public:
+  StopWatch(const std::stop_token& stop, SERVICE_STATUS_HANDLE handle)
+      : stopping_(wil::EventOptions::ManualReset),
+        done_(wil::EventOptions::ManualReset),
+        onStop_(stop, [this] { stopping_.SetEvent(); }),
+        thread_([this, handle] { Run(handle); }) {}
+  ~StopWatch() {
+    done_.SetEvent();
+    thread_.join();
+  }
+  StopWatch(const StopWatch&) = delete;
+  StopWatch& operator=(const StopWatch&) = delete;
+  StopWatch(StopWatch&&) = delete;
+  StopWatch& operator=(StopWatch&&) = delete;
+
+ private:
+  void Run(SERVICE_STATUS_HANDLE handle) const {
+    const std::array<HANDLE, 2> either{done_.get(), stopping_.get()};
+    if (WaitForMultipleObjects(static_cast<DWORD>(either.size()), either.data(), FALSE, INFINITE) !=
+        WAIT_OBJECT_0 + 1) {
+      return;
+    }
+    for (DWORD second = 1; second <= kStopLimitSeconds; ++second) {
+      ReportStatus(handle, SERVICE_STOP_PENDING, NO_ERROR, 3000, second);
+      if (WaitForSingleObject(done_.get(), 1000) != WAIT_TIMEOUT) {
+        return;
+      }
+    }
+    EndHungProcess("stop_hung");
+  }
+
+  wil::unique_event stopping_;
+  wil::unique_event done_;
+  std::stop_callback<std::function<void()>> onStop_;
+  std::thread thread_;
+};
 
 // `trustedClientImage`: see PipeServer. The service passes its tray; the
 // console mode for development none - there the service is the developer's
@@ -266,6 +316,7 @@ void StopCoreOnShutdown(ServiceState& state) {
 
 void WINAPI ServiceMain(DWORD, LPWSTR*) {
   auto& state = ServiceState::Instance();
+  THROW_IF_FAILED(state.resumed.create(wil::EventOptions::None));  // before the SCM can set it
   state.statusHandle =
       RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandler, nullptr);
   if (!state.statusHandle) {
@@ -294,18 +345,22 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     TryLoadCore(state);
   }
   auto& handler = CreateHandler(state);
-  ReportStatus(state.statusHandle, SERVICE_RUNNING);
-  trace::ProcessState("service", "running");
-
   {
-    // Beside the pipe, not before it: a start waits on the network up to
-    // seconds, and the tray must get its answers meanwhile.
-    std::jthread boot([&handler](const std::stop_token& stop) { StartAtBoot(stop, handler); });
-    RunPipeServer(state.stopSource.get_token(), handler, sovereign::service::TrayExecutable());
-    boot.request_stop();
-  }  // joined before the core is stopped
-  trace::ProcessState("service", "stopping");
-  StopCoreOnShutdown(state);
+    const StopWatch watch(state.stopSource.get_token(), state.statusHandle);
+    ReportStatus(state.statusHandle, SERVICE_RUNNING);
+    trace::ProcessState("service", "running");
+    {
+      // Beside the pipe, not before it: a start waits on the network up to
+      // seconds, and the tray must get its answers meanwhile.
+      std::jthread boot([&handler](const std::stop_token& stop) { StartAtBoot(stop, handler); });
+      std::jthread resume([&handler](const std::stop_token& stop) { RestartOnResume(stop, handler); });
+      RunPipeServer(state.stopSource.get_token(), handler, sovereign::service::TrayExecutable());
+      boot.request_stop();
+      resume.request_stop();
+    }  // joined before the core is stopped
+    trace::ProcessState("service", "stopping");
+    StopCoreOnShutdown(state);
+  }  // no more "stopping" after "stopped"
 
   trace::ProcessState("service", "stopped");
   ReportStatus(state.statusHandle, SERVICE_STOPPED);
@@ -320,9 +375,9 @@ void InstallService() {
       OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE));
   THROW_LAST_ERROR_IF(!scm);
 
-  wchar_t path[MAX_PATH]{};
-  THROW_LAST_ERROR_IF(GetModuleFileNameW(nullptr, path, MAX_PATH) == 0);
-  const std::wstring quotedPath = L"\"" + std::wstring(path) + L"\"";
+  const std::wstring path = OwnPath();
+  THROW_WIN32_IF(ERROR_INSUFFICIENT_BUFFER, path.empty());  // not half a path, for the SCM to run what's there
+  const std::wstring quotedPath = L"\"" + path + L"\"";
 
   wil::unique_schandle service(CreateServiceW(
       scm.get(), kServiceName, kServiceDisplayName, SERVICE_ALL_ACCESS,

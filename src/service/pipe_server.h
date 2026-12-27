@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <stop_token>
@@ -24,15 +25,24 @@ class PipeServer {
 
   // `trustedClientImage`: the one program that may use the pipe besides
   // elevated processes (pipe_access.h); none - anyone the DACL lets in.
-  PipeServer(std::wstring pipeName, RequestHandler handler, std::optional<std::wstring> trustedClientImage = std::nullopt);
+  // `clientLimit`: how long a client may keep the only instance waiting - for
+  // the next part of its request, or for it to take its answer and leave. The
+  // handler's own time isn't limited here.
+  PipeServer(std::wstring pipeName, RequestHandler handler, std::optional<std::wstring> trustedClientImage = std::nullopt,
+             std::chrono::milliseconds clientLimit = std::chrono::seconds(10));
 
-  // Блокирует вызывающий поток до stopToken.stop_requested().
+  // Блокирует вызывающий поток до stopToken.stop_requested(). What goes wrong
+  // with the pipe itself is tried again, not thrown.
   void Run(const std::stop_token& stopToken);
 
  private:
+  // One connected client, from who it is to its answer; its failures stay here.
+  void Serve(HANDLE pipe, HANDLE stopEvent);
+
   std::wstring pipeName_;
   RequestHandler handler_;
   std::optional<std::wstring> trustedClientImage_;
+  DWORD clientLimit_;
 };
 
 }  // namespace sovereign::service

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace sovereign::service {
@@ -47,6 +49,43 @@ void FlushSystemDnsCache() noexcept {
   FreeLibrary(dnsapi);
 }
 
+// Around a call into the DLL that may never return: sing-box waits for its
+// parts to close, and one that doesn't keeps the caller - with the control
+// protocol's lock - for good. The wait is Windows' own, which doesn't count
+// the time the machine slept: a laptop closed during a start isn't a hang.
+class HangGuard {
+ public:
+  HangGuard(const HangHandler& onHang, const char* what, std::chrono::milliseconds limit) {
+    if (!onHang || !done_.try_create(wil::EventOptions::ManualReset, nullptr)) {
+      return;
+    }
+    try {
+      thread_ = std::thread([&onHang, what, limit, done = done_.get()] {
+        if (WaitForSingleObject(done, static_cast<DWORD>(limit.count())) == WAIT_TIMEOUT) {
+          onHang(what);
+        }
+      });
+    } catch (const std::system_error&) {
+      // No thread to be had: the call goes unguarded, as it's needed more.
+      LOG_CAUGHT_EXCEPTION_MSG("no thread to watch the core's call");
+    }
+  }
+  ~HangGuard() {
+    if (thread_.joinable()) {
+      done_.SetEvent();
+      thread_.join();
+    }
+  }
+  HangGuard(const HangGuard&) = delete;
+  HangGuard& operator=(const HangGuard&) = delete;
+  HangGuard(HangGuard&&) = delete;
+  HangGuard& operator=(HangGuard&&) = delete;
+
+ private:
+  wil::unique_event_nothrow done_;
+  std::thread thread_;
+};
+
 }  // namespace
 
 std::wstring ResolveGoCoreDllPath() {
@@ -59,7 +98,8 @@ std::wstring ResolveGoCoreDllPath() {
   return dir + L"\\sovereign-gocore.dll";
 }
 
-GoCore::GoCore(const std::wstring& dllPath) {
+GoCore::GoCore(const std::wstring& dllPath, HangHandler onHang, HangLimits limits)
+    : onHang_(std::move(onHang)), limits_(limits) {
   // LoadLibraryW with an absolute path we computed ourselves (never a
   // bare filename) — deliberately sidesteps Windows' default DLL search
   // order, which would otherwise probe the current working directory and
@@ -152,6 +192,7 @@ std::string GoCore::TakeOwnedString(char* dllString) {
 std::string GoCore::Ping() { return TakeOwnedString(boxPing_()); }
 
 std::string GoCore::Start(const std::string& configJson) {
+  const HangGuard guard(onHang_, "box_start_hung", limits_.start);
   std::string error = TakeOwnedString(boxStart_(configJson.c_str()));
   if (error.empty()) {
     FlushSystemDnsCache();  // after: the apps ask again of the box that runs now
@@ -160,10 +201,11 @@ std::string GoCore::Start(const std::string& configJson) {
 }
 
 std::string GoCore::Stop() {
+  const HangGuard guard(onHang_, "box_stop_hung", limits_.stop);
   std::string error = TakeOwnedString(boxStop_());
-  if (error.empty()) {
-    FlushSystemDnsCache();  // what the box answered while it ran isn't true without it
-  }
+  // What the box answered while it ran isn't true without it - after a stop
+  // that ended with an error too: the box is gone all the same.
+  FlushSystemDnsCache();
   return error;
 }
 

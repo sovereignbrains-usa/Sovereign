@@ -45,6 +45,7 @@ bool running = false;
 std::int64_t generation = 0;
 std::string lastConfig;
 std::string lastUrlTest;
+HANDLE hangUntil = nullptr;  // box_start and box_stop come back once it's set; null: at once
 
 // Held for the whole callback invocation and for the swap - the same
 // guarantee gocore gives with its RWMutex (gocore/log_bridge.go).
@@ -69,6 +70,12 @@ void Emit(int level, const char* message) {
   }
 }
 
+void Hang() {
+  if (hangUntil != nullptr) {
+    WaitForSingleObject(hangUntil, INFINITE);
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -78,6 +85,7 @@ extern "C" {
 __declspec(dllexport) char* __cdecl box_ping() { return Allocate("pong (stub)"); }
 
 __declspec(dllexport) char* __cdecl box_start(const char* configJson) {
+  Hang();
   const std::scoped_lock lock(stateMutex);
   if (running) {
     return Allocate("box already started; call box_stop first");
@@ -89,6 +97,7 @@ __declspec(dllexport) char* __cdecl box_start(const char* configJson) {
 }
 
 __declspec(dllexport) char* __cdecl box_stop() {
+  Hang();
   const std::scoped_lock lock(stateMutex);
   running = false;
   return Allocate("");
@@ -236,6 +245,9 @@ __declspec(dllexport) int __cdecl stub_has_log_callback() {
   const std::scoped_lock lock(logMutex);
   return logCallback != nullptr ? 1 : 0;
 }
+
+// box_start and box_stop called from now on don't return till `event` is set.
+__declspec(dllexport) void __cdecl stub_hang_until(HANDLE event) { hangUntil = event; }
 
 // Copies the config of the last successful box_start into `buffer`.
 __declspec(dllexport) void __cdecl stub_last_config(char* buffer, std::size_t size) {

@@ -25,8 +25,7 @@ package main
 //
 // A slowdown (records that come in drops: YouTube held to ~16 KB/s) is read
 // the same way, from the waits in the middle of records (cutConn, 04.11.2026).
-// Not yet: a site refusing the server's country; and the memory
-// is one for every network.
+// Not yet: a site refusing the server's country.
 
 /*
 #include <stdlib.h>
@@ -35,8 +34,10 @@ import "C"
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"sort"
@@ -68,9 +69,10 @@ const (
 	smartHelloMax  = 16 * 1024       // a ClientHello with a post-quantum share is ~1.8 KB
 	smartRemember  = 6 * time.Hour   // a verdict asked again after this
 	smartKeep      = 4096            // names remembered
-	smartWatchMax  = 64 * 1024       // the cut is looked for in the server's first bytes, this many
-	tlsRecordMax   = 18432           // 2^14 and the most a cipher adds
-	tlsHandshake   = 0x16            // TLS record type of a ServerHello
+	smartKeepLow   = smartKeep * 7 / 8
+	smartWatchMax  = 64 * 1024 // the cut is looked for in the server's first bytes, this many
+	tlsRecordMax   = 18432     // 2^14 and the most a cipher adds
+	tlsHandshake   = 0x16      // TLS record type of a ServerHello
 	tlsAlert       = 0x15
 )
 
@@ -91,12 +93,7 @@ func registerSmart(registry *outbound.Registry) {
 // doesn't hold the start (warpstart.go):
 // a config without it parses and runs exactly as `sing-box run` would.
 func coreContext(ctx context.Context) context.Context {
-	smartLiveMu.Lock()
-	smartLive = map[string]*smartOutbound{} // a new box: the old one's are gone
-	smartLiveMu.Unlock()
-	autoLiveMu.Lock()
-	autoLive = map[string]*autoOutbound{}
-	autoLiveMu.Unlock()
+	forgetLive() // a new box: the old one's are gone
 	outbounds := include.OutboundRegistry()
 	registerSmart(outbounds)
 	registerAuto(outbounds)
@@ -186,14 +183,17 @@ var (
 )
 
 // smartWay: for a connection a rule sent to the smart outbound `tag`, the
-// way it goes - the one remembered for its name, else the preferred.
-// False: `tag` is no smart outbound.
+// way it went (taken.go); not noted, the one it would go - remembered for its
+// name, else the preferred. False: `tag` is no smart outbound.
 func smartWay(tag string, metadata *adapter.InboundContext) (adapter.Outbound, bool) {
 	smartLiveMu.Lock()
 	s := smartLive[tag]
 	smartLiveMu.Unlock()
 	if s == nil || len(s.ways) == 0 {
 		return nil, false
+	}
+	if taken := s.indexOf(takenSmart.of(metadata)); taken >= 0 {
+		return s.ways[taken], true
 	}
 	return s.wayOf(metadata), true
 }
@@ -221,10 +221,13 @@ func (s *smartOutbound) wayOf(metadata *adapter.InboundContext) adapter.Outbound
 
 // way: wayOf the connection in ctx.
 func (s *smartOutbound) way(ctx context.Context) adapter.Outbound {
-	if metadata := adapter.ContextFrom(ctx); metadata != nil {
-		return s.wayOf(metadata)
+	metadata := adapter.ContextFrom(ctx)
+	if metadata == nil {
+		return s.ways[0]
 	}
-	return s.ways[0]
+	way := s.wayOf(metadata)
+	takenSmart.note(metadata, way.Tag())
+	return way
 }
 
 // smartIPKey: the connection's address as a memory key, "ip:1.2.3.4", or "".
@@ -241,7 +244,36 @@ func (s *smartOutbound) watched(index int, key string, metadata *adapter.Inbound
 	if index < 0 || index+1 >= len(s.ways) {
 		return s.ways[max(index, 0)]
 	}
-	return &cutWatchDialer{Dialer: s.ways[index], stall: s.wait, onCut: s.onCut(index, key, metadata), onSlow: s.onSlow(index, key, metadata)}
+	return s.watch(index, key, metadata)
+}
+
+func (s *smartOutbound) watch(index int, key string, metadata *adapter.InboundContext) *cutWatchDialer {
+	way, network := s.ways[index], smartMemo.network()
+	return &cutWatchDialer{
+		Dialer:  way,
+		stall:   s.wait,
+		onCut:   s.onCut(index, key, metadata),
+		onSlow:  s.onSlow(index, key, metadata),
+		onMute:  func() { smartMemo.doubt(network, key, way.Tag()) },
+		answers: func(destination M.Socksaddr) (bool, bool) { return s.answers(index, key, destination) },
+	}
+}
+
+// answers: whether `destination` still says a word by the way `index`, and
+// whether quickly (wayAnswers). The way after it is asked at the same time:
+// that one quick and this one silent, the line is up and it is this way that
+// is dead - as good as a quick answer after which nothing comes.
+func (s *smartOutbound) answers(index int, key string, destination M.Socksaddr) (up, quick bool) {
+	next := make(chan bool, 1)
+	go func() {
+		_, quick := wayAnswers(s.ctx, s.ways[index+1], key, destination, s.wait)
+		next <- quick
+	}()
+	up, quick = wayAnswers(s.ctx, s.ways[index], key, destination, s.wait)
+	if !up && <-next {
+		return true, true
+	}
+	return up, quick
 }
 
 // onCut: what a cut on the index-th way does - the name and the address
@@ -266,11 +298,12 @@ func (s *smartOutbound) stopped(index int, key string, metadata *adapter.Inbound
 	if s.ways[index].Type() == constant.TypeDirect {
 		hoster = smartHosterKey(metadata)
 	}
+	network := smartMemo.network()
 	return func() {
 		now := time.Now()
-		smartMemo.remember(key, next, why, now)
-		smartMemo.remember(ip, next, why, now)
-		smartMemo.remember(hoster, next, why, now)
+		smartMemo.rememberOn(network, key, next, why, now)
+		smartMemo.rememberOn(network, ip, next, why, now)
+		smartMemo.rememberOn(network, hoster, next, why, now)
 		s.logger.Info("smart: ", key, " ", ip, " ", hoster, " ", why, " after the handshake on ", from, ", now via ", next)
 	}
 }
@@ -317,7 +350,9 @@ func (s *smartOutbound) NewConnection(ctx context.Context, conn net.Conn, metada
 	})
 	key := smartKey(&metadata)
 	now := time.Now()
+	network := smartMemo.network()
 	if tag, ok := verdictOf(&metadata, now); ok {
+		takenSmart.note(&metadata, s.byTag(tag).Tag())
 		var dialer N.Dialer = s.byTag(tag)
 		if metadata.Protocol == constant.ProtocolTLS {
 			dialer = s.watched(s.indexOf(tag), key, &metadata)
@@ -345,11 +380,12 @@ func (s *smartOutbound) NewConnection(ctx context.Context, conn net.Conn, metada
 	for i, way := range s.ways {
 		dialers[i] = way
 	}
-	result := raceWays(ctx, dialers, metadata.Destination, hello.Bytes(), s.wait)
+	result := raceWays(adapter.WithContext(ctx, &metadata), dialers, metadata.Destination, hello.Bytes(), s.wait)
 	if result.index < 0 {
 		// Nothing answered: the preferred way as usual, its error the one
 		// the user sees; nothing remembered, the next connection races again.
 		s.logger.InfoContext(ctx, "smart: ", key, " answered by no way (", strings.Join(result.why, ", "), ")")
+		takenSmart.note(&metadata, s.ways[0].Tag())
 		s.connections.NewConnection(ctx, s.ways[0], bufio.NewCachedConn(conn, hello), metadata, onClose)
 		return
 	}
@@ -359,13 +395,14 @@ func (s *smartOutbound) NewConnection(ctx context.Context, conn net.Conn, metada
 	if result.index > 0 {
 		why = strings.Join(result.why[:result.index], ", ")
 	}
-	smartMemo.remember(key, tag, why, now)
+	takenSmart.note(&metadata, tag)
+	smartMemo.rememberOn(network, key, tag, why, now)
 	if why != "" {
 		s.logger.InfoContext(ctx, "smart: ", key, " via ", tag, ": ", why)
 	}
 	won := result.conn
 	if result.index+1 < len(s.ways) {
-		won = watchSlow(won, s.wait, s.onCut(result.index, key, &metadata), s.onSlow(result.index, key, &metadata))
+		won = s.watch(result.index, key, &metadata).over(won, metadata.Destination)
 	}
 	s.connections.NewConnection(ctx, &preDialed{conn: won}, conn, metadata, onClose)
 }
@@ -376,7 +413,8 @@ func (s *smartOutbound) dialFallback(metadata *adapter.InboundContext) N.Dialer 
 	if len(s.ways) < 2 {
 		return s.ways[0]
 	}
-	return &fallbackDialer{ways: s.ways, wait: s.wait, ip: smartIPKey(metadata), logger: s.logger}
+	return &fallbackDialer{ways: s.ways, wait: s.wait, ip: smartIPKey(metadata), network: smartMemo.network(), logger: s.logger,
+		took: func(tag string) { takenSmart.note(metadata, tag) }}
 }
 
 // fallbackDialer: each way in turn, the connect given `wait` (the last, the
@@ -386,10 +424,12 @@ func (s *smartOutbound) dialFallback(metadata *adapter.InboundContext) N.Dialer 
 // straight. Nothing is learned of a name: what answered on the way is not
 // known to be the same site, only the address.
 type fallbackDialer struct {
-	ways   []adapter.Outbound
-	wait   time.Duration
-	ip     string
-	logger log.ContextLogger
+	ways    []adapter.Outbound
+	wait    time.Duration
+	ip      string
+	network string // the one the machine was on as the connection came (smartMemory.network)
+	logger  log.ContextLogger
+	took    func(tag string) // nil: nobody asks
 }
 
 func (d *fallbackDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -402,8 +442,11 @@ func (d *fallbackDialer) DialContext(ctx context.Context, network string, destin
 		conn, err := way.DialContext(attempt, network, destination)
 		cancel()
 		if err == nil {
+			if d.took != nil {
+				d.took(way.Tag())
+			}
 			if i > 0 && d.ip != "" {
-				smartMemo.remember(d.ip, way.Tag(), "dial", time.Now())
+				smartMemo.rememberOn(d.network, d.ip, way.Tag(), "dial", time.Now())
 				d.logger.InfoContext(ctx, "smart: ", d.ip, " did not connect on ", d.ways[0].Tag(), " (", failure(last), "), now via ", way.Tag())
 			}
 			return conn, nil
@@ -423,17 +466,73 @@ func (d *fallbackDialer) ListenPacket(ctx context.Context, destination M.Socksad
 // cutWatchDialer: a way whose connections are watched for the cut.
 type cutWatchDialer struct {
 	N.Dialer
-	stall  time.Duration
-	onCut  func()
-	onSlow func()
+	stall   time.Duration
+	onCut   func()
+	onSlow  func()
+	onMute  func()                                         // cutConn's; also a connection that does not open. nil: nobody asks
+	answers func(destination M.Socksaddr) (up, quick bool) // smartOutbound.answers; nil: a stall is a cut
 }
 
 func (d *cutWatchDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := d.Dialer.DialContext(ctx, network, destination)
-	if err != nil || N.NetworkName(network) != N.NetworkTCP {
-		return conn, err
+	if err != nil {
+		if d.onMute != nil && ctx.Err() == nil {
+			d.onMute()
+		}
+		return nil, err
 	}
-	return watchSlow(conn, d.stall, d.onCut, d.onSlow), nil
+	if N.NetworkName(network) != N.NetworkTCP {
+		return conn, nil
+	}
+	return d.over(conn, destination), nil
+}
+
+// over: `conn`, a connection this way made to `destination`, watched.
+func (d *cutWatchDialer) over(conn net.Conn, destination M.Socksaddr) net.Conn {
+	c := newCutConn(conn, d.stall, d.onCut, d.onSlow)
+	c.onMute = d.onMute
+	if d.answers != nil {
+		c.alive = func() (bool, bool) { return d.answers(destination) }
+	}
+	return c
+}
+
+// wayAnswers: whether a word comes back from `destination` by `way` within
+// `wait`, and whether it came sooner than a lost packet is sent again. Asked
+// with a TLS hello for the same name: a proxy's dial alone may succeed with
+// nobody there. What the server is doesn't matter, so nothing is verified.
+func wayAnswers(ctx context.Context, way N.Dialer, name string, destination M.Socksaddr, wait time.Duration) (up, quick bool) {
+	defer catchPanic("smart: a way asked again", func(string) { up, quick = false, false })
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	conn, err := way.DialContext(ctx, N.NetworkTCP, destination)
+	if err != nil {
+		return false, false
+	}
+	defer conn.Close()
+	heard := &heardConn{Conn: conn}
+	//nolint:gosec // nothing is sent by it or believed of it
+	_ = tls.Client(heard, &tls.Config{ServerName: name, InsecureSkipVerify: true}).HandshakeContext(ctx)
+	if heard.first.IsZero() {
+		return false, false
+	}
+	return true, heard.first.Sub(started) < smartGrace(wait)
+}
+
+// heardConn: when the first byte came back; it ends there, nothing more is asked.
+type heardConn struct {
+	net.Conn
+	first time.Time
+}
+
+func (h *heardConn) Read(p []byte) (int, error) {
+	n, err := h.Conn.Read(p)
+	if n > 0 {
+		h.first = time.Now()
+		return 0, io.EOF
+	}
+	return n, err
 }
 
 // cutConn: a server's connection whose first smartWatchMax bytes are read as
@@ -442,10 +541,23 @@ func (d *cutWatchDialer) DialContext(ctx context.Context, network string, destin
 // (its own Read not called) is no stall. onCut is called once and the
 // connection closed - the client sees it end, and its next one goes the
 // next way.
+//
+// The user's own line gone for a few seconds stops a record in the middle
+// too, and one such stop sent every Cloudflare site the other way for six
+// hours. So the way is asked first (alive): not a word by it is no cut, and a
+// word slow to come is an outage just over or a poor line - the connection
+// has another `stall` to go on by itself.
+//
+// A server that says nothing to the hello, or hangs up on it, by a way
+// remembered as good for the name: onMute, and the next connection asks every
+// way again. A site blocked in the middle of the day didn't open for six
+// hours.
 type cutConn struct {
 	net.Conn
-	stall time.Duration
-	onCut func()
+	stall  time.Duration
+	onCut  func()
+	onMute func()                  // nil: nobody asks
+	alive  func() (up, quick bool) // nil: taken for alive
 
 	mu      sync.Mutex
 	timer   *time.Timer
@@ -482,6 +594,10 @@ func watchCut(conn net.Conn, stall time.Duration, onCut func()) net.Conn {
 // watchSlow: watchCut that also calls onSlow (once, the connection closed)
 // on a slowdown; nil onSlow looks for the cut only.
 func watchSlow(conn net.Conn, stall time.Duration, onCut, onSlow func()) net.Conn {
+	return newCutConn(conn, stall, onCut, onSlow)
+}
+
+func newCutConn(conn net.Conn, stall time.Duration, onCut, onSlow func()) *cutConn {
 	c := &cutConn{Conn: conn, stall: stall, onCut: onCut, onSlow: onSlow}
 	c.timer = time.AfterFunc(time.Hour, c.check)
 	c.timer.Stop()
@@ -506,7 +622,7 @@ func (c *cutConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	c.reading = false
 	c.timer.Stop()
-	slow := false
+	slow, mute := false, false
 	if !c.done {
 		if mid && c.onSlow != nil {
 			c.waitMid += time.Since(c.since)
@@ -515,6 +631,7 @@ func (c *cutConn) Read(p []byte) (int, error) {
 		c.feed(p[:n])
 		if err != nil || c.total > smartWatchMax {
 			c.done = true
+			mute = c.total == 0 && c.onMute != nil
 		} else if c.slowNow() {
 			c.done = true
 			slow = true
@@ -524,6 +641,9 @@ func (c *cutConn) Read(p []byte) (int, error) {
 	if slow {
 		c.onSlow()
 		_ = c.Conn.Close() // what came is given; the next Read ends
+	}
+	if mute {
+		c.onMute()
 	}
 	return n, err
 }
@@ -559,16 +679,40 @@ func (c *cutConn) feed(b []byte) {
 	}
 }
 
+// stalled: the Read begun at `since` still waits. The lock is held.
+func (c *cutConn) stalled(since time.Time) bool {
+	return !c.done && c.reading && c.since.Equal(since) && time.Since(since) >= c.stall-50*time.Millisecond
+}
+
 func (c *cutConn) check() {
 	c.mu.Lock()
-	cut := !c.done && c.reading && (c.left > 0 || c.headN > 0) && time.Since(c.since) >= c.stall-50*time.Millisecond
-	if cut {
-		c.done = true
+	since := c.since
+	stalled, silent, mid := c.stalled(since), c.total == 0, c.left > 0 || c.headN > 0
+	c.mu.Unlock()
+	if stalled && silent && c.onMute != nil {
+		c.onMute()
+	}
+	if !stalled || !mid {
+		return
+	}
+	up, quick := true, true
+	if c.alive != nil {
+		up, quick = c.alive()
+	}
+	if up && !quick {
+		time.Sleep(c.stall)
+	}
+	c.mu.Lock()
+	cut := up && c.stalled(since)
+	if cut || !quick {
+		c.done = true // after an outage the waits say nothing of a slowdown either
 	}
 	c.mu.Unlock()
 	if cut {
 		c.onCut()
 		_ = c.Conn.Close()
+	} else if !up && c.onMute != nil {
+		c.onMute()
 	}
 }
 
@@ -579,6 +723,13 @@ func (c *cutConn) Close() error {
 	c.mu.Unlock()
 	return c.Conn.Close()
 }
+
+// Only the server's side is watched: what the client sends goes to the connection itself. sing-box
+// looks for its CloseWrite through these two; without them a client that closed its side after the
+// request had the whole connection closed, the answer lost. No Upstream(): that would take the
+// Reads past the watch as well.
+func (c *cutConn) UpstreamWriter() any     { return c.Conn }
+func (c *cutConn) WriterReplaceable() bool { return true }
 
 func (s *smartOutbound) byTag(tag string) adapter.Outbound {
 	for _, way := range s.ways {
@@ -681,17 +832,24 @@ func smartGrace(wait time.Duration) time.Duration {
 }
 
 func tryWay(ctx context.Context, index int, dialer N.Dialer, destination M.Socksaddr, hello []byte, wait time.Duration) (answer wayAnswer) {
+	var conn net.Conn
 	// A goroutine of raceWays, around the outbound's code: a panic in it is
 	// this way failing, not the service.
-	defer catchPanic("smart: a way", func(string) { answer = wayAnswer{index: index, why: "panic"} })
+	defer catchPanic("smart: a way", func(string) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		answer = wayAnswer{index: index, why: "panic"}
+	})
 	conn, err := dialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return wayAnswer{index: index, why: "dial"}
 	}
-	// The deadline before the cancel hook: a hook run at once (the race
-	// already decided) must not be overwritten by it.
-	_ = conn.SetDeadline(time.Now().Add(wait))
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	// The end of the wait closes the connection rather than setting it a
+	// deadline: gRPC, WebSocket and HTTP/2 have none (os.ErrInvalid), and with
+	// a server that says nothing the race never ended.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(wait)) // where there is one: "silent" is told from "reset" by it
 	first := buf.NewSize(smartHelloMax)
 	why := ""
 	if _, err = conn.Write(hello); err != nil {
@@ -703,9 +861,9 @@ func tryWay(ctx context.Context, index int, dialer N.Dialer, destination M.Socks
 	} else if first.Byte(0) != tlsHandshake {
 		why = "not tls"
 	}
-	// The hook stopped before the deadline is lifted; if it already ran, the
-	// connection's deadline is spent - the answer came too late to keep.
-	if !stop() && why == "" {
+	// The hook has run: the wait is over (or another way was chosen), and the
+	// connection is closed. Whatever the Read said then, it was the silence.
+	if !stop() && (why == "" || why == "reset") {
 		why = "silent"
 	}
 	if why != "" {
@@ -752,6 +910,8 @@ func (d *preDialed) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, 
 // smartMemory: what the races decided, by name. It outlives a restart of the
 // core (a reconnect shouldn't forget), not the service.
 type smartMemory struct {
+	saving sync.Mutex // one write at a time; taken before mu
+
 	mu    sync.Mutex
 	items map[string]smartVerdict // the current network's (smart_store.go)
 
@@ -776,18 +936,55 @@ func (m *smartMemory) verdict(key string, now time.Time) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v, ok := m.items[key]
-	if !ok || now.Sub(v.At) >= smartRemember {
+	if !ok || !fresh(v.At, now, smartRemember) {
 		return "", false
 	}
 	return v.Way, true
 }
 
+// network: the one the machine is on, "" while it isn't known.
+func (m *smartMemory) network() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cur
+}
+
+// rememberOn: remember, for what began on `network`. The machine having moved
+// to another since, it is dropped: the move breaks connections by itself, and
+// what a way did there says nothing of it here.
+func (m *smartMemory) rememberOn(network, key, way, why string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if network == "" || network == m.cur {
+		m.rememberLocked(key, way, why, now)
+	}
+}
+
+// doubt: the way remembered for the name brought nothing this time; the next
+// connection asks every way again. As rememberOn, only on the same network.
+func (m *smartMemory) doubt(network, key, way string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.items[key]
+	if !ok || v.Way != way || (network != "" && network != m.cur) {
+		return
+	}
+	delete(m.items, key)
+	if v.Why != "" {
+		m.touchLocked()
+	}
+}
+
 func (m *smartMemory) remember(key, way, why string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rememberLocked(key, way, why, now)
+}
+
+func (m *smartMemory) rememberLocked(key, way, why string, now time.Time) {
 	if key == "" {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if why != "" || m.items[key].Why != "" {
 		m.touchLocked() // only what the preferred way failed is kept on disk
 	}
@@ -795,13 +992,21 @@ func (m *smartMemory) remember(key, way, why string, now time.Time) {
 	if len(m.items) <= smartKeep {
 		return
 	}
-	// Over the cap: the oldest go.
+	// Over the cap: what has expired goes, then the oldest - to an eighth
+	// under it, so that not every new name past the cap sorts the whole.
 	keys := make([]string, 0, len(m.items))
-	for k := range m.items {
-		keys = append(keys, k)
+	for k, v := range m.items {
+		if fresh(v.At, now, smartRemember) {
+			keys = append(keys, k)
+		} else {
+			delete(m.items, k)
+		}
+	}
+	if len(keys) <= smartKeepLow {
+		return
 	}
 	sort.Slice(keys, func(a, b int) bool { return m.items[keys[a]].At.Before(m.items[keys[b]].At) })
-	for _, k := range keys[:len(keys)-smartKeep] {
+	for _, k := range keys[:len(keys)-smartKeepLow] {
 		delete(m.items, k)
 	}
 }
@@ -813,7 +1018,7 @@ func (m *smartMemory) learned(now time.Time) map[string]smartVerdict {
 	defer m.mu.Unlock()
 	out := map[string]smartVerdict{}
 	for k, v := range m.items {
-		if v.Why != "" && now.Sub(v.At) < smartRemember {
+		if v.Why != "" && fresh(v.At, now, smartRemember) {
 			out[k] = v
 		}
 	}

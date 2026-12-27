@@ -93,7 +93,7 @@ func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata)
 		if newest.Metadata.Network == N.NetworkUDP {
 			network = N.NetworkUDP
 		}
-		if way := a.byTag(autoWay(a.Tag(), network)); way != nil {
+		if way := a.byTag(autoWay(a.Tag(), network, &newest.Metadata)); way != nil {
 			seen.Outbound, seen.Type = way.Tag(), way.Type()
 			seen.Chain = append([]string{way.Tag()}, seen.Chain...)
 		}

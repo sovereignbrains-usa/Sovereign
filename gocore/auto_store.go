@@ -13,6 +13,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -51,6 +52,7 @@ type autoFile struct {
 
 // autoMemory: the file's content in memory, kept by reported().
 type autoMemory struct {
+	saving  sync.Mutex // one write at a time; taken before mu
 	mu      sync.Mutex
 	path    string
 	nets    map[string]map[string]autoStored
@@ -83,7 +85,7 @@ func (m *autoMemory) open(path string, now time.Time) {
 	}
 	for key, ways := range file.Nets {
 		for tag, record := range ways {
-			if record.Strikes >= autoKeepStrikes && now.Sub(time.Unix(record.At, 0)) < autoHold(record.Strikes) {
+			if record.Strikes >= autoKeepStrikes && fresh(time.Unix(record.At, 0), now, autoHold(record.Strikes)) {
 				if m.nets[key] == nil {
 					m.nets[key] = map[string]autoStored{}
 				}
@@ -130,13 +132,15 @@ func (m *autoMemory) note(network, tag string, d autoDown, ok bool) {
 }
 
 func (m *autoMemory) flush() {
+	m.saving.Lock() // over the snapshot too: an older one never lands on a newer
+	defer m.saving.Unlock()
 	m.mu.Lock()
 	m.pending = false
 	file := autoFile{Version: 1, Nets: map[string]map[string]autoStored{}}
 	now := time.Now()
 	for key, ways := range m.nets {
 		for tag, record := range ways {
-			if now.Sub(time.Unix(record.At, 0)) < autoHold(record.Strikes) {
+			if fresh(time.Unix(record.At, 0), now, autoHold(record.Strikes)) {
 				if file.Nets[key] == nil {
 					file.Nets[key] = map[string]autoStored{}
 				}
@@ -146,15 +150,8 @@ func (m *autoMemory) flush() {
 	}
 	path := m.path
 	m.mu.Unlock()
-	data, err := json.Marshal(file)
-	if err != nil || path == "" || os.MkdirAll(filepath.Dir(path), 0o755) != nil {
+	if path == "" {
 		return
 	}
-	partial := path + ".part"
-	if os.WriteFile(partial, data, 0o600) != nil {
-		return
-	}
-	if os.Rename(partial, path) != nil {
-		_ = os.Remove(partial)
-	}
+	_ = replaceFile(path, func(out io.Writer) error { return json.NewEncoder(out).Encode(file) })
 }

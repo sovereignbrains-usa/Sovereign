@@ -160,8 +160,11 @@ func box_sites(requestJSON *C.char) (reply *C.char) {
 	entry.pending = true
 	entry.results = nil
 	go func() {
-		sitesSlots <- struct{}{}
-		defer func() { <-sitesSlots }()
+		select {
+		case sitesSlots <- struct{}{}:
+			defer func() { <-sitesSlots }()
+		case <-ctx.Done(): // the box is stopped: its checks end at once, below
+		}
 		var wg sync.WaitGroup
 		for _, site := range sitesList {
 			wg.Add(1)

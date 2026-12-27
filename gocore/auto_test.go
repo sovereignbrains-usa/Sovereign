@@ -472,4 +472,13 @@ func TestAutoInRealBox(t *testing.T) {
 	if seen == nil || seen.Outbound != "alive" || seen.Type != "socks" || seen.Chain[0] != "alive" {
 		t.Fatalf("route: %+v", seen)
 	}
+	// The next connection went by another: these stay where they were (taken.go).
+	a := liveAuto("auto")
+	a.mu.Lock()
+	a.lastTCP = "dead"
+	a.mu.Unlock()
+	deltas, _ := SeenDeltas(nil, traffic.Connections(), traffic.ClosedConnections())
+	if deltas["alive"][1] == 0 || deltas["dead"] != [2]int64{} {
+		t.Fatalf("the bytes moved to the last way: %v", deltas)
+	}
 }

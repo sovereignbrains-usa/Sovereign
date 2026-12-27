@@ -138,13 +138,17 @@ func box_exitip(requestJSON *C.char) (reply *C.char) {
 	entry.round = round
 	entry.state = exitIPState{Tag: request.Tag, Pending: true}
 	go func() {
-		exitSlots <- struct{}{}
 		var result exitIPState
-		func() {
-			defer catchPanic("exit lookup", func(message string) { result = exitIPState{Error: message} })
-			result = lookupExitIP(ctx, outbound)
-		}()
-		<-exitSlots
+		select {
+		case exitSlots <- struct{}{}:
+			func() {
+				defer catchPanic("exit lookup", func(message string) { result = exitIPState{Error: message} })
+				result = lookupExitIP(ctx, outbound)
+			}()
+			<-exitSlots
+		case <-ctx.Done(): // the box is stopped: nobody waits for this one
+			result = exitIPState{Error: ctx.Err().Error()}
+		}
 		result.Tag = request.Tag
 		exitMu.Lock()
 		defer exitMu.Unlock()

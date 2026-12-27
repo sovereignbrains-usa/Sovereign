@@ -29,6 +29,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
 )
@@ -43,7 +44,8 @@ var (
 	boxInstance     *box.Box
 	boxTraffic      *trafficcontrol.Manager
 	boxTrafficScope *adapter.Scope
-	boxContext      context.Context
+	boxContext      context.Context    // what the tray's tests and probes run in: ends with the box
+	boxEnd          context.CancelFunc // ends it
 	boxGeneration   int64
 )
 
@@ -70,11 +72,15 @@ func box_ping() (reply *C.char) {
 //export box_start
 func box_start(configJSON *C.char) (reply *C.char) {
 	defer catchPanic("box_start", func(message string) { reply = C.CString(message) })
+	return C.CString(startCore([]byte(C.GoString(configJSON))))
+}
+
+func startCore(config []byte) string {
 	boxMu.Lock()
 	defer boxMu.Unlock()
 
 	if boxInstance != nil {
-		return C.CString("box already started; call box_stop first")
+		return "box already started; call box_stop first"
 	}
 
 	blocked.forgetRefused()
@@ -86,15 +92,51 @@ func box_start(configJSON *C.char) (reply *C.char) {
 		autoMemo.open(path, time.Now()) // the ways a network cut (once)
 	}
 	var options option.Options
-	if err := singjson.UnmarshalContext(ctx, prepareBlocker([]byte(C.GoString(configJSON))), &options); err != nil {
-		return C.CString(fmt.Sprintf("parse config: %s", err))
+	if err := singjson.UnmarshalContext(ctx, prepareBlocker(config), &options); err != nil {
+		return fmt.Sprintf("parse config: %s", err)
 	}
 	// Source rule-sets read as compiled binaries (ruleset_cache.go).
 	compileSourceRuleSets(&options)
 
-	instance, err := box.New(box.Options{Context: ctx, Options: options})
+	instance, traffic, trafficScope, err := runBox(ctx, options)
 	if err != nil {
-		return C.CString(fmt.Sprintf("create box: %s", err))
+		return err.Error()
+	}
+
+	boxInstance = instance
+	boxTraffic = traffic
+	boxTrafficScope = trafficScope
+	boxContext, boxEnd = context.WithCancel(ctx)
+	setUDPStreams(options.Outbounds)
+	resetDelays()
+	resetExitIP()
+	resetSites()
+	resetSpeed()
+	resetTrace(options.Outbounds)
+	resetDns()
+	startSeen()
+	boxGeneration++
+	return ""
+}
+
+// failedCloseWait: how long what a failed start left is waited for.
+const failedCloseWait = 10 * time.Second
+
+// runBox makes a box of `options` and starts it, the traffic manager and the
+// log hook with it. A start that fails, or panics, leaves nothing running: a
+// box half-started, its adapter and ports open and nobody holding it to
+// close, would fail every start after it until the service is restarted.
+func runBox(ctx context.Context, options option.Options) (instance *box.Box, traffic *trafficcontrol.Manager, trafficScope *adapter.Scope, err error) {
+	started := false
+	defer func() {
+		if !started {
+			closeFailed(instance, trafficScope)
+			forgetLive()
+		}
+	}()
+	instance, err = box.New(box.Options{Context: ctx, Options: options})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create box: %w", err)
 	}
 
 	// Traffic accounting and the log hook are attached here, between New and
@@ -110,38 +152,58 @@ func box_start(configJSON *C.char) (reply *C.char) {
 	// own and closing that scope is what closes the manager. Since 1.14.4 the
 	// router hands trackers the resolved outbound chain in the metadata, so
 	// the manager no longer takes the outbound manager.
-	traffic := trafficcontrol.NewManager()
+	traffic = trafficcontrol.NewManager()
 	instance.Router().AppendTracker(traffic)
 	instance.LogFactory().AttachPlatformWriter(platformWriter{factory: instance.LogFactory()})
-	trafficScope := adapter.NewScope(ctx, instance.LogFactory().Logger())
-	if err := traffic.Start(adapter.StartStateInitialize, trafficScope); err != nil {
-		trafficScope.Close()
-		instance.Close()
-		return C.CString(fmt.Sprintf("start traffic manager: %s", err))
+	trafficScope = adapter.NewScope(ctx, instance.LogFactory().Logger())
+	if err = traffic.Start(adapter.StartStateInitialize, trafficScope); err != nil {
+		return instance, traffic, trafficScope, fmt.Errorf("start traffic manager: %w", err)
 	}
-
-	if err := instance.Start(); err != nil {
-		// box.Start already closes the half-started box on failure (checked:
-		// a second inbound failing to bind leaves the first one's port free).
-		// The traffic manager is ours, outside the box's lifecycle — close it.
-		trafficScope.Close()
-		return C.CString(fmt.Sprintf("start box: %s", err))
+	// box.Start closes the box itself when it fails (checked: a second inbound
+	// failing to bind leaves the first one's port free), but not when it
+	// panics; closed twice is closed once.
+	if err = instance.Start(); err != nil {
+		return instance, traffic, trafficScope, fmt.Errorf("start box: %w", err)
 	}
+	started = true
+	return instance, traffic, trafficScope, nil
+}
 
-	boxInstance = instance
-	boxTraffic = traffic
-	boxTrafficScope = trafficScope
-	boxContext = ctx
-	setUDPStreams(options.Outbounds)
-	resetDelays()
-	resetExitIP()
-	resetSites()
-	resetSpeed()
-	resetTrace(options.Outbounds)
-	resetDns()
-	startSeen()
-	boxGeneration++
-	return C.CString("")
+// closeFailed closes what a failed start made. In a goroutine, waited for
+// failedCloseWait at most: a part that panicked may hold the very lock its
+// Close asks for.
+func closeFailed(instance *box.Box, trafficScope *adapter.Scope) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if trafficScope != nil {
+			func() {
+				defer catchPanic("closing the traffic of a failed start", nil)
+				_ = trafficScope.Close()
+			}()
+		}
+		if instance != nil {
+			defer catchPanic("closing a failed start", nil)
+			_ = instance.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(failedCloseWait):
+		sayToHost(log.LevelError, "a failed start is still closing")
+	}
+}
+
+// forgetLive: the box is gone, and its smart and auto outbounds with it. Left
+// in the maps they kept the whole of it in memory, and box_delays told of the
+// failures of a box that no longer ran.
+func forgetLive() {
+	smartLiveMu.Lock()
+	smartLive = map[string]*smartOutbound{}
+	smartLiveMu.Unlock()
+	autoLiveMu.Lock()
+	autoLive = map[string]*autoOutbound{}
+	autoLiveMu.Unlock()
 }
 
 // box_stop closes the running instance (if any) and clears it, so a later
@@ -152,23 +214,28 @@ func box_start(configJSON *C.char) (reply *C.char) {
 //export box_stop
 func box_stop() (reply *C.char) {
 	defer catchPanic("box_stop", func(message string) { reply = C.CString(message) })
+	return C.CString(stopCore())
+}
+
+func stopCore() string {
 	boxMu.Lock()
 	defer boxMu.Unlock()
 
 	if boxInstance == nil {
-		return C.CString("")
+		return ""
 	}
 	resetDns() // its run is on this box's connections
-	err := boxInstance.Close()
-	boxTrafficScope.Close()
-	boxInstance = nil
-	boxTraffic = nil
-	boxTrafficScope = nil
-	boxContext = nil
-	if err != nil {
-		return C.CString(fmt.Sprintf("stop box: %s", err))
+	// Forgotten first: a Close that panics must not leave a box that is
+	// neither running nor stopped, every box_start after it refused.
+	instance, trafficScope := boxInstance, boxTrafficScope
+	boxEnd() // the tests and probes of this box
+	boxInstance, boxTraffic, boxTrafficScope, boxContext, boxEnd = nil, nil, nil, nil, nil
+	defer forgetLive()
+	defer trafficScope.Close()
+	if err := instance.Close(); err != nil {
+		return fmt.Sprintf("stop box: %s", err)
 	}
-	return C.CString("")
+	return ""
 }
 
 // box_stats reports the running instance's traffic: total bytes up/down

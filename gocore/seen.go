@@ -7,7 +7,7 @@ package main
 // video, an update, a download. Once a second the traffic manager's
 // connections are read, each one's bytes since the second before added to
 // the server it went through (the end of its chain; for the smart outbound,
-// the way it takes, down its groups), and the rate over the last few
+// the way it took, down its groups), and the rate over the last few
 // seconds kept as the peak of its five minutes. box_delays reports the
 // highest of the last hour (seen_down, seen_up) - a floor of what the server
 // can do, never a guess above it: a page that came down at 2 Mbit/s says
@@ -41,10 +41,16 @@ type seenPeak struct {
 }
 
 type seenTagState struct {
-	window [seenWindow][2]int64 // the last ticks' bytes, up and down
+	window [seenWindow]seenStep // the last ticks
 	at     int                  // where the next goes
 	filled int
 	peaks  [seenBuckets]seenPeak
+}
+
+// seenStep: a tick's bytes, up and down, and the time they came in.
+type seenStep struct {
+	bytes [2]int64
+	took  time.Duration
 }
 
 var (
@@ -54,6 +60,7 @@ var (
 	seenLast   = map[uuid.UUID][2]int64{} // each connection's bytes at the last tick
 	seenOf     *trafficcontrol.Manager    // the manager seenLast belongs to
 	seenTickAt time.Time
+	takenKept  time.Time // when the notes of the ways taken were last gone through
 )
 
 // startSeen starts the sampler, once for the process.
@@ -62,13 +69,13 @@ func startSeen() {
 		go func() {
 			ticker := time.NewTicker(seenTick)
 			defer ticker.Stop()
-			for now := range ticker.C {
+			for range ticker.C {
 				boxMu.Lock()
 				traffic := boxTraffic
 				boxMu.Unlock()
 				func() {
 					defer catchPanic("seen sampler", nil) // a tick lost, not the service
-					sampleSeen(traffic, now)
+					sampleSeen(traffic, time.Now())       // not the ticker's time: a tick may have waited for the lock
 				}()
 			}
 		}()
@@ -88,7 +95,13 @@ func sampleSeen(traffic *trafficcontrol.Manager, now time.Time) {
 		return
 	}
 	var deltas map[string][2]int64
-	deltas, seenLast = SeenDeltas(seenLast, traffic.Connections(), traffic.ClosedConnections())
+	open, closed := traffic.Connections(), traffic.ClosedConnections()
+	deltas, seenLast = SeenDeltas(seenLast, open, closed)
+	if !fresh(takenKept, now, takenGrace) {
+		takenKept = now
+		takenSmart.keep(now, open, closed)
+		takenAuto.keep(now, open, closed)
+	}
 	elapsed := now.Sub(seenTickAt)
 	first := seenTickAt.IsZero()
 	seenTickAt = now
@@ -107,18 +120,20 @@ func addSeen(deltas map[string][2]int64, elapsed time.Duration, now time.Time) {
 	}
 	slot := now.Unix() / int64(seenBucket/time.Second)
 	for tag, state := range seenTags {
-		state.window[state.at] = deltas[tag] // nothing this tick counts as nothing
+		state.window[state.at] = seenStep{deltas[tag], elapsed} // nothing this tick counts as nothing
 		state.at = (state.at + 1) % seenWindow
 		state.filled = min(state.filled+1, seenWindow)
 		if state.filled < seenWindow {
 			continue
 		}
 		var up, down int64
-		for _, d := range state.window {
-			up += d[0]
-			down += d[1]
+		var took time.Duration
+		for _, step := range state.window {
+			up += step.bytes[0]
+			down += step.bytes[1]
+			took += step.took
 		}
-		seconds := float64(seenWindow) * elapsed.Seconds()
+		seconds := took.Seconds()
 		rateUp, rateDown := float64(up)/seconds, float64(down)/seconds
 		peak := &state.peaks[slot%seenBuckets]
 		if peak.slot != slot {
@@ -168,8 +183,8 @@ func SeenDeltas(last map[uuid.UUID][2]int64, connections ...[]*trafficcontrol.Tr
 
 // seenServer: the outbound a connection left through - the first of its
 // chain (sing-box keeps it from the server back to the rule's outbound); for
-// the smart outbound, the way it takes now, down its groups; for the core's
-// auto, the server it carries by now.
+// the smart outbound, the way it took, down its groups; for the core's
+// auto, the server it took (taken.go).
 func seenServer(m *trafficcontrol.TrackerMetadata) string {
 	if len(m.Chain) == 0 {
 		return m.Outbound
@@ -180,7 +195,7 @@ func seenServer(m *trafficcontrol.TrackerMetadata) string {
 	}
 	way, smart := smartWay(m.Chain[len(m.Chain)-1], &m.Metadata)
 	if !smart || way == nil {
-		return autoWay(m.Chain[0], network) // the core's auto: the server it carries by
+		return autoWay(m.Chain[0], network, &m.Metadata)
 	}
 	for range seenGroups {
 		group, isGroup := way.(adapter.OutboundGroup)
@@ -193,7 +208,7 @@ func seenServer(m *trafficcontrol.TrackerMetadata) string {
 		}
 		way = next
 	}
-	return autoWay(way.Tag(), network)
+	return autoWay(way.Tag(), network, &m.Metadata)
 }
 
 // seenRate: the highest rate `tag` carried in the last hour, kbit/s, down

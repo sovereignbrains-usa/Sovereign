@@ -1,9 +1,11 @@
 package main
 
 import (
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,18 +44,21 @@ func compileSourceRuleSets(options *option.Options) {
 		set.LocalOptions.Path = compiled
 		keep[filepath.Base(compiled)] = true
 	}
-	// The ones of sources since changed, or gone.
+	// The ones of sources since changed, or gone; and what a run cut short
+	// (a blue screen in the middle of a write) left half-made.
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), ".srs") && !keep[entry.Name()] {
-				_ = os.Remove(filepath.Join(dir, entry.Name()))
+			name := entry.Name()
+			left := strings.HasSuffix(name, ".srs"+partialSuffix) || strings.HasSuffix(name, ".srs.partial") // up to 0.6.105
+			if left || (strings.HasSuffix(name, ".srs") && !keep[name]) {
+				_ = os.Remove(filepath.Join(dir, name))
 			}
 		}
 	}
 }
 
 // compiledRuleSet: the binary of the source rule-set at `source`, in `dir` -
-// made now unless it's there already.
+// made now unless it's there already, and whole.
 func compiledRuleSet(dir, source string) (string, error) {
 	info, err := os.Stat(source)
 	if err != nil {
@@ -61,7 +66,7 @@ func compiledRuleSet(dir, source string) (string, error) {
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", source, info.Size(), info.ModTime().UnixNano())))
 	target := filepath.Join(dir, hex.EncodeToString(sum[:8])+".srs")
-	if _, err := os.Stat(target); err == nil {
+	if intactRuleSet(target) {
 		return target, nil
 	}
 	content, err := os.ReadFile(source)
@@ -72,24 +77,32 @@ func compiledRuleSet(dir, source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	partial := target + ".partial"
-	file, err := os.Create(partial)
-	if err != nil {
-		return "", err
-	}
-	err = srs.Write(file, plain.Options, plain.Version)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(partial, target)
-	}
-	if err != nil {
-		_ = os.Remove(partial)
+	if err := replaceFile(target, func(out io.Writer) error { return srs.Write(out, plain.Options, plain.Version) }); err != nil {
 		return "", err
 	}
 	return target, nil
+}
+
+// intactRuleSet: the compiled rule-set at `path` is one the box will read. A
+// damaged one failed the start of the box - and every start after it, the
+// name being the same while the source is. The stream is read to its end: only
+// there is its checksum, and the box itself stops short of it, taking wrong
+// bytes for rules. ~20 ms for the AdGuard list.
+func intactRuleSet(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var head [4]byte
+	if _, err := io.ReadFull(file, head[:]); err != nil || [3]byte(head[:3]) != srs.MagicBytes || head[3] > constant.RuleSetVersionCurrent {
+		return false
+	}
+	stream, err := zlib.NewReader(file)
+	if err != nil {
+		return false
+	}
+	defer stream.Close()
+	_, err = io.Copy(io.Discard, stream)
+	return err == nil
 }

@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -131,7 +132,7 @@ func (m *smartMemory) open(path string, now time.Time) {
 		}
 		kept := map[string]smartVerdict{}
 		for name, v := range net.Items {
-			if v.Why != "" && v.Way != "" && now.Sub(v.At) < smartRemember {
+			if v.Why != "" && v.Way != "" && fresh(v.At, now, smartRemember) {
 				kept[name] = v
 			}
 		}
@@ -152,6 +153,8 @@ func (m *smartMemory) touchLocked() {
 }
 
 func (m *smartMemory) flush() {
+	m.saving.Lock() // over the snapshot too: an older one never lands on a newer
+	defer m.saving.Unlock()
 	m.mu.Lock()
 	m.pending = false
 	path := m.path
@@ -160,7 +163,7 @@ func (m *smartMemory) flush() {
 	for key, net := range m.nets {
 		kept := map[string]smartVerdict{}
 		for name, v := range net.Items {
-			if v.Why != "" && now.Sub(v.At) < smartRemember {
+			if v.Why != "" && fresh(v.At, now, smartRemember) {
 				kept[name] = v
 			}
 		}
@@ -172,20 +175,7 @@ func (m *smartMemory) flush() {
 	if path == "" {
 		return
 	}
-	data, err := json.Marshal(file)
-	if err != nil {
-		return
-	}
-	if os.MkdirAll(filepath.Dir(path), 0o755) != nil {
-		return
-	}
-	partial := path + ".part"
-	if os.WriteFile(partial, data, 0o600) != nil {
-		return
-	}
-	if os.Rename(partial, path) != nil {
-		_ = os.Remove(partial)
-	}
+	_ = replaceFile(path, func(out io.Writer) error { return json.NewEncoder(out).Encode(file) })
 }
 
 // smartStorePath: %ProgramData%\Sovereign\smart-memory.json (the service runs

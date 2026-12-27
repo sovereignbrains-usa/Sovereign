@@ -175,13 +175,16 @@ func liveAuto(tag string) *autoOutbound {
 	return autoLive[tag]
 }
 
-// autoWay: for `tag`, a sov-auto's, the server it carries `network` by now -
-// the one the last connection went by, else the one the next would try
-// first; any other tag as it is.
-func autoWay(tag string, network string) string {
+// autoWay: for `tag`, a sov-auto's, the server it took the connection to
+// (taken.go); not noted, the one it carries `network` by now - the last
+// connection's, else the one the next would try first. Any other tag as it is.
+func autoWay(tag string, network string, metadata *adapter.InboundContext) string {
 	a := liveAuto(tag)
 	if a == nil {
 		return tag
+	}
+	if server := takenAuto.of(metadata); server != "" && a.byTag(server) != nil {
+		return server
 	}
 	a.mu.Lock()
 	last := a.lastTCP
@@ -198,7 +201,7 @@ func autoWay(tag string, network string) string {
 	return tag
 }
 
-// byTag: the way 	ag, or nil.
+// byTag: the way `tag`, or nil.
 func (a *autoOutbound) byTag(tag string) adapter.Outbound {
 	for _, way := range a.ways {
 		if way.Tag() == tag {
@@ -284,7 +287,7 @@ func (a *autoOutbound) order(network string, now time.Time) []adapter.Outbound {
 	down := a.down[a.network]
 	isDown := make(map[string]bool, len(down))
 	for tag, d := range down {
-		isDown[tag] = now.Sub(d.at) < autoHold(d.strikes)
+		isDown[tag] = fresh(d.at, now, autoHold(d.strikes))
 	}
 	a.mu.Unlock()
 
@@ -361,11 +364,21 @@ func staggerOf(way adapter.Outbound) time.Duration {
 }
 
 // reported: what a way's dial says of it - a failure remembered for this
-// network (and logged when it is new), an opened connection clears it.
+// network (and logged when it is new), an opened connection clears it. A dial
+// the network changed under says nothing: the machine leaving the Wi-Fi fails
+// every dial begun on it, and the servers were held down for it on the
+// network it came to.
 func (a *autoOutbound) reported(network string) func(adapter.Outbound, error) {
+	a.mu.Lock()
+	began := a.network
+	a.mu.Unlock()
 	return func(way adapter.Outbound, err error) {
 		now := time.Now()
 		a.mu.Lock()
+		if a.network != began {
+			a.mu.Unlock()
+			return
+		}
 		down := a.down[a.network]
 		if down == nil {
 			down = map[string]autoDown{}
@@ -386,7 +399,7 @@ func (a *autoOutbound) reported(network string) func(adapter.Outbound, error) {
 		strikes := 1
 		if known {
 			strikes = was.strikes
-			if now.Sub(was.at) >= autoStrikeGap {
+			if !fresh(was.at, now, autoStrikeGap) {
 				strikes++
 			}
 		}
@@ -394,7 +407,7 @@ func (a *autoOutbound) reported(network string) func(adapter.Outbound, error) {
 		down[way.Tag()] = record
 		a.mu.Unlock()
 		autoMemo.note(net, way.Tag(), record, false)
-		if !known || now.Sub(was.at) >= autoHold(was.strikes) {
+		if !known || !fresh(was.at, now, autoHold(was.strikes)) {
 			a.logger.Info("auto: ", way.Tag(), " did not open a ", network, " connection (", why, ": ", err, "), the next way takes them")
 		}
 	}
@@ -416,6 +429,7 @@ func (a *autoOutbound) DialContext(ctx context.Context, network string, destinat
 	a.mu.Lock()
 	a.lastTCP = way
 	a.mu.Unlock()
+	takenAuto.note(adapter.ContextFrom(ctx), way)
 	return conn, nil
 }
 
@@ -434,6 +448,7 @@ func (a *autoOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr
 	a.mu.Lock()
 	a.lastUDP = way
 	a.mu.Unlock()
+	takenAuto.note(adapter.ContextFrom(ctx), way)
 	return conn, nil
 }
 
@@ -552,7 +567,7 @@ func autoStates(now time.Time) map[string]autoState {
 	for _, a := range live {
 		a.mu.Lock()
 		for tag, d := range a.down[a.network] {
-			if now.Sub(d.at) < autoHold(d.strikes) {
+			if fresh(d.at, now, autoHold(d.strikes)) {
 				s := states[tag]
 				if at := d.at.Unix(); at > s.failedAt { // in several autos: the latest
 					s.failedAt, s.failedWhy = at, d.why

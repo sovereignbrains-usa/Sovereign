@@ -166,6 +166,7 @@ func (t *blockTransport) Exchange(ctx context.Context, message *mDNS.Msg) (answe
 	return refusal(message), nil
 }
 
+// Nothing here waits: no need for a goroutine of its own.
 func (t *blockTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
 	callback(t.Exchange(ctx, message))
 }
@@ -188,7 +189,9 @@ func newGuard(ctx context.Context, logger log.ContextLogger, tag string, options
 	}
 	skip := make([]string, 0, len(options.Skip))
 	for _, name := range options.Skip {
-		skip = append(skip, strings.TrimSuffix(strings.ToLower(name), "."))
+		if name = strings.Trim(strings.ToLower(name), "."); name != "" { // ".shop.example" is a suffix too
+			skip = append(skip, name)
+		}
 	}
 	return &guardTransport{
 		TransportAdapter: dns.NewTransportAdapter(guardType, tag, []string{options.Inner}),
@@ -256,8 +259,14 @@ func (t *guardTransport) Exchange(ctx context.Context, message *mDNS.Msg) (answe
 		return nil, E.New("DNS server ", t.inner, " is not there")
 	}
 	response, err := inner.Exchange(ctx, message)
-	if err != nil || response == nil || len(response.Answer) == 0 {
-		return response, err
+	return t.judge(ctx, message, response, err)
+}
+
+// judge: what the real server said, or "no addresses" for a cloaked name.
+func (t *guardTransport) judge(ctx context.Context, message, response *mDNS.Msg, failure error) (answer *mDNS.Msg, err error) {
+	defer catchPanic("dns guard", func(why string) { answer, err = nil, E.New(why) })
+	if failure != nil || response == nil || len(response.Answer) == 0 {
+		return response, failure
 	}
 	name := questionName(message)
 	if name == "" || t.letThrough(name) {
@@ -270,8 +279,22 @@ func (t *guardTransport) Exchange(ctx context.Context, message *mDNS.Msg) (answe
 	return response, nil
 }
 
+// ExchangeAsync comes back at once, as the real servers' do: the goroutine that asks may be the
+// one that reads the TUN's packets (hijack-dns), and a guard that waited for the answer in it
+// stopped the whole machine's traffic for each lookup, for the whole timeout with a server that
+// says nothing (27.12.2026).
 func (t *guardTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
-	callback(t.Exchange(ctx, message))
+	var once sync.Once
+	answer := func(response *mDNS.Msg, err error) { once.Do(func() { callback(response, err) }) }
+	defer catchPanic("dns guard", func(why string) { answer(nil, E.New(why)) })
+	inner := t.innerTransport()
+	if inner == nil {
+		answer(nil, E.New("DNS server ", t.inner, " is not there"))
+		return
+	}
+	inner.ExchangeAsync(ctx, message, func(response *mDNS.Msg, err error) {
+		answer(t.judge(ctx, message, response, err))
+	})
 }
 
 // programName: what the tray shows for a program's path.

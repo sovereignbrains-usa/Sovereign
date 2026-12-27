@@ -78,3 +78,23 @@ func TestSeenRate(t *testing.T) {
 		t.Fatal("a server nothing went through")
 	}
 }
+
+// Ticks that come late and then in a hurry (the lock was held): the bytes of
+// a long one are over its own time, not over the short one's after it.
+func TestSeenRateOfUnevenTicks(t *testing.T) {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	seenTags = map[string]*seenTagState{}
+	defer func() { seenTags = map[string]*seenTagState{} }()
+	at := time.Unix(1_800_000_000, 0)
+	for _, took := range []time.Duration{time.Second, 2500 * time.Millisecond, 500 * time.Millisecond, time.Second} {
+		at = at.Add(took)
+		addSeen(map[string][2]int64{"nl": {0, int64(2_500_000 * took.Seconds())}}, took, at)
+	}
+	seenMu.Unlock()
+	down, _ := seenRate("nl", at)
+	seenMu.Lock()
+	if down != 20_000 {
+		t.Fatalf("an even 20 Mbit/s seen as %d kbit/s", down)
+	}
+}

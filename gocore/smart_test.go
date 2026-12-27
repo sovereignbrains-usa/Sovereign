@@ -43,7 +43,7 @@ func (f fakeWay) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.
 	client, server := net.Pipe()
 	go func() {
 		defer server.Close()
-		hello := make([]byte, 64)
+		hello := make([]byte, 4096) // a real one too: the pipe holds its Write until all of it is read
 		if _, err := server.Read(hello); err != nil {
 			return
 		}
@@ -412,6 +412,13 @@ func TestSmartInRealBox(t *testing.T) {
 	seen := RouteOf([]string{name}, traffic.Connections(), traffic.ClosedConnections())
 	if seen == nil || seen.Outbound != "direct" || seen.Type != "direct" || strings.Join(seen.Chain, ",") != "direct,smart" {
 		t.Fatalf("route: %+v", seen)
+	}
+	// Decided otherwise since: what went direct stays direct (taken.go).
+	smartMemo.remember(name, "dpi", "", time.Now())
+	defer forget(name)
+	after := FlowTotals(traffic.Connections(), traffic.ClosedConnections())
+	if after["direct"] != flows["direct"] || after["dpi"] != [2]int64{} {
+		t.Fatalf("the bytes moved to the new way: %v, were %v", after, flows)
 	}
 }
 

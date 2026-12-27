@@ -417,7 +417,7 @@ func TestSmartInRealBox(t *testing.T) {
 	smartMemo.remember(name, "dpi", "", time.Now())
 	defer forget(name)
 	after := FlowTotals(traffic.Connections(), traffic.ClosedConnections())
-	if after["direct"] != flows["direct"] || after["dpi"] != [2]int64{} {
+	if after["direct"][0] < flows["direct"][0] || after["direct"][1] < flows["direct"][1] || after["dpi"] != [2]int64{} { // its last bytes may still be coming
 		t.Fatalf("the bytes moved to the new way: %v, were %v", after, flows)
 	}
 }

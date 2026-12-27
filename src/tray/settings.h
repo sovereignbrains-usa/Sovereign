@@ -32,6 +32,10 @@ namespace sovereign::tray {
 //                 "appPaths", "hideExitIp", "delaysDetailed", "routeDetailed", "serversByDelay", "connectAtStartup",
 //                 "pageSizes", "logLevel", "killSwitch", "killSwitchChosen", "lanClosed",
 //                 "lanClosedAlways", "lanAllowed", "updates"}
+//   tray.bak.json          tray.json once more, for when Windows finds it empty
+//                          or not JSON (a blue screen, a failing disk). Written
+//                          after it, and only with every secret in it sealed:
+//                          with one in the clear the copy before stays
 //   profiles\<id>\         one configuration (profiles.h), each with:
 //     config.json            the sing-box config: the subscription's copy,
 //                            the user's edits on it, or the user's own; the
@@ -104,6 +108,13 @@ bool SealLeftovers();
 [[nodiscard]] int TakeRefused();
 
 std::filesystem::path DataDir();  // created if missing
+// The file there whole or not at all: written beside it, on the disk before it
+// takes the name - or a blue screen a moment later leaves the name with
+// nothing under it. Throws; the file from before stays then.
+// Later: not waited for till it's on the disk, which a busy one makes seconds
+// of - for what's written on the disk right after.
+enum class Flush : std::uint8_t { Now, Later };
+void WriteWhole(const std::filesystem::path& path, std::string_view bytes, Flush how = Flush::Now);
 // profiles\<id>\, created if missing; `id` must be IsProfileId.
 std::filesystem::path ProfileDir(const std::string& id);
 // The folder and all in it; no error if it isn't there.
@@ -182,6 +193,13 @@ struct TraySettings {
   // own field is empty meanwhile. SaveSettings writes them back as they were;
   // UnlockSettings opens them.
   std::vector<std::pair<std::string, std::string>> locked;
+  // Where this load got all this; not saved. The user is told of the last two.
+  enum class Loaded : std::uint8_t {
+    AsSaved,   // tray.json, or a first start's defaults
+    FromCopy,  // tray.json is gone or isn't JSON: its copy
+    Lost,      // it isn't JSON, and there's no copy: the defaults
+  };
+  Loaded loaded = Loaded::AsSaved;
 };
 
 inline constexpr std::string_view kLockedRelayKey = "relay:key";
@@ -219,15 +237,17 @@ void ApplyAppsChange(TraySettings& settings, const AppsChange& change);
 // LoadSettings.
 void MoveAppsToRules(TraySettings& settings);
 
-// A missing tray.json, or one that isn't JSON, gives the defaults: a broken
-// settings file must not keep the tray from starting. One that's there but
+// A missing tray.json, or one that isn't JSON, is read from its copy; with
+// none, it gives the defaults (`loaded` says which): a broken settings file
+// must not keep the tray from starting. One that's there but
 // stays unreadable for a few seconds throws FileBusy: on the defaults the
 // kill switch would go off and the next save would write over everything the
 // user has set. Moves a tray's single configuration from before profiles into
 // one (see above).
 TraySettings LoadSettings();
-// Atomic (write + rename), so a crash mid-save leaves the old file.
-void SaveSettings(const TraySettings& settings);
+// WriteWhole: a crash mid-save leaves the old file. The copy after it (Later:
+// the one from before stays, for a blue screen before the save that follows).
+void SaveSettings(const TraySettings& settings, Flush how = Flush::Now);
 // The settings as tray.json has them, the secrets in the clear - what is still
 // locked isn't there. For the file that takes them to another PC
 // (settings_file.h), never for the disk as it is.
@@ -237,7 +257,8 @@ void SaveSettings(const TraySettings& settings);
 
 // The routing's lists (routing.h): rules\<tag>.srs (or another `extension`:
 // AdGuard's, made a source rule-set, is .json) - its path, written
-// atomically, and how old it is (nullopt: not there).
+// atomically, and how old it is (nullopt: not there; hours::max(): dated
+// ahead of the clock).
 std::filesystem::path RuleSetPath(const std::string& tag, std::string_view extension = ".srs");
 void SaveRuleSet(const std::string& tag, const std::string& bytes, std::string_view extension = ".srs");
 std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string_view extension = ".srs");

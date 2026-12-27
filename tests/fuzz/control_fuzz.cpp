@@ -117,9 +117,13 @@ class FakeSealer final : public sovereign::service::ISealer {
   std::optional<std::string> Seal(std::string_view data, std::string_view owner) override {
     return std::string(owner) + '|' + std::string(data);
   }
-  std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) override {
+  std::expected<std::string, sovereign::service::UnsealError> Unseal(std::string_view blob,
+                                                                     std::string_view owner) override {
     const std::string prefix = std::string(owner) + '|';
-    return blob.starts_with(prefix) ? std::optional<std::string>(blob.substr(prefix.size())) : std::nullopt;
+    if (!blob.starts_with(prefix)) {
+      return std::unexpected(sovereign::service::UnsealError::Refused);
+    }
+    return std::string(blob.substr(prefix.size()));
   }
 };
 

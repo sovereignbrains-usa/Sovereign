@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "data_folder.h"
 #include "protocol.h"
 
 namespace sovereign::service {
@@ -31,12 +32,8 @@ std::string Failed(const char* what) { return std::format("{}: error {}", what, 
 }  // namespace
 
 std::wstring BootStorePath() {
-  wchar_t programData[MAX_PATH]{};
-  const DWORD n = ExpandEnvironmentStringsW(L"%ProgramData%", programData, MAX_PATH);
-  if (n == 0 || n > MAX_PATH || programData[0] == L'%') {
-    return {};
-  }
-  return std::wstring(programData) + L"\\Sovereign\\boot-config.bin";
+  const std::wstring folder = DataFolder();
+  return folder.empty() ? folder : folder + L"\\boot-config.bin";
 }
 
 FileBootStore::FileBootStore(std::wstring path, std::wstring sddl) : path_(std::move(path)), sddl_(std::move(sddl)) {}
@@ -106,6 +103,14 @@ std::optional<std::string> FileBootStore::Load() {
   const wil::unique_hfile file(
       CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!file) {
+    return std::nullopt;
+  }
+  // Ours: SYSTEM's and administrators' (a file SYSTEM makes is theirs), and
+  // of whoever this process runs as - SYSTEM again, but in a test and in
+  // --run the user.
+  std::vector<std::wstring> owners = ServiceFolderSecurity().owners;
+  owners.push_back(ProcessUser());
+  if (!OwnedBy(file.get(), owners)) {
     return std::nullopt;
   }
   LARGE_INTEGER size{};

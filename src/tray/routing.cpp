@@ -816,12 +816,12 @@ RoutingSettings RoutingFromJson(const nlohmann::json& json) {
   flag("ipv4Only", s.ipv4Only);
   if (const auto it = json.find("services"); it != json.end() && it->is_array()) {
     for (const nlohmann::json& item : *it) {
-      const std::string id = item.is_object() ? item.value("id", std::string()) : std::string();
+      const std::string id = Str(item, "id");
       const bool known = FindService(id) != nullptr;
       const bool twice = std::any_of(s.services.begin(), s.services.end(), [&](const ServiceRoute& r) { return r.id == id; });
       if (known && !twice) {
-        const std::string way = item.value("way", std::string());
-        const std::string country = item.value("country", std::string());
+        const std::string way = Str(item, "way");
+        const std::string country = Str(item, "country");
         if (way == "country" && IsCountryCode(country)) {
           s.services.push_back({.id = id, .way = ServiceRoute::Way::Country, .country = country});
         } else {
@@ -1596,7 +1596,7 @@ BlockedPrograms ParseBlockedPrograms(std::string_view response) {
         continue;
       }
       BlockedProgram& program = out.apps.emplace_back(BlockedProgram{.app = entry["app"].get<std::string>(),
-                                                                     .path = entry.value("path", std::string()),
+                                                                     .path = Str(entry, "path"),
                                                                      .count = entry["count"].get<std::uint64_t>(),
                                                                      .names = {}});
       if (const auto names = entry.find("names"); names != entry.end() && names->is_array()) {

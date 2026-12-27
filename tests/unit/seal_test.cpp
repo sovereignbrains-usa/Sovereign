@@ -5,6 +5,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
+
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -68,14 +70,36 @@ void TestRefused() {
   CHECK(!sealer.Seal("secret", "").has_value());
   CHECK(!sealer.Seal("secret", "Everyone").has_value());
   CHECK(!sealer.Unseal(*blob, "").has_value());
+
+  // Each of them for good, whatever words DPAPI has for it.
+  using sovereign::service::UnsealError;
+  CHECK(sealer.Unseal(*blob, kOther).error_or(UnsealError::NotNow) == UnsealError::Refused);
+  CHECK(sealer.Unseal("not a blob at all", kOwner).error_or(UnsealError::NotNow) == UnsealError::Refused);
+  CHECK(sealer.Unseal(blob->substr(0, blob->size() - 1), kOwner).error_or(UnsealError::NotNow) == UnsealError::Refused);
 }
 
+// An error of the moment isn't a refusal: the tray gives a refused file up.
+void TestNotNow() {
+  using sovereign::service::UnsealError;
+  using sovereign::service::UnsealErrorOf;
+  for (const DWORD error : {ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_NO_SYSTEM_RESOURCES,
+                            ERROR_SHARING_VIOLATION, ERROR_SHUTDOWN_IN_PROGRESS}) {
+    CHECK(UnsealErrorOf(error) == UnsealError::NotNow);
+  }
+  CHECK(UnsealErrorOf(RPC_S_SERVER_UNAVAILABLE) == UnsealError::NotNow);
+  CHECK(UnsealErrorOf(RPC_S_CALL_FAILED) == UnsealError::NotNow);
+  for (const DWORD error : {ERROR_INVALID_DATA, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER}) {
+    CHECK(UnsealErrorOf(error) == UnsealError::Refused);
+  }
+  CHECK(UnsealErrorOf(static_cast<DWORD>(NTE_BAD_KEY_STATE)) == UnsealError::Refused);
+}
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestRoundTrip();
     TestRefused();
+    TestNotNow();
   } catch (const std::exception& e) {
     std::cerr << "exception: " << e.what() << "\n";
     return 2;

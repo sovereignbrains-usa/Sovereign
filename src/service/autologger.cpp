@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "data_folder.h"
 #include "trace.h"
 
 namespace sovereign::service {
@@ -39,9 +40,9 @@ std::wstring GuidString(const GUID& g) {
 }
 
 // The recorder holds hosts and sing-box's error text: SYSTEM and administrators
-// only, inherited by the files in it. ProgramData's own ACL lets every user
-// read what is made under it. Applied to what is there already, too (an older
-// install's folder and its .etl files).
+// only, inherited by the files in it, whatever became of the folder around it
+// (data_folder.h). Applied to what is there already, too (an older install's
+// folder and its .etl files).
 void RestrictToAdministrators(const std::wstring& directory) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   THROW_IF_WIN32_BOOL_FALSE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -62,10 +63,8 @@ void RestrictToAdministrators(const std::wstring& directory) {
 // directory to exist; it doesn't create it), and closed to everyone but SYSTEM
 // and administrators.
 std::wstring EnsureLogDirectory() {
-  wchar_t programData[MAX_PATH]{};
-  const DWORD n = ExpandEnvironmentStringsW(L"%ProgramData%", programData, MAX_PATH);
-  THROW_LAST_ERROR_IF(n == 0 || n > MAX_PATH);
-  std::wstring dir = std::wstring(programData) + L"\\Sovereign";
+  const std::wstring dir = DataFolder();
+  THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND), dir.empty());
   for (const std::wstring& d : {dir, dir + L"\\Logs"}) {
     if (!CreateDirectoryW(d.c_str(), nullptr)) {
       THROW_LAST_ERROR_IF(GetLastError() != ERROR_ALREADY_EXISTS);

@@ -371,10 +371,20 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     if (!bytes || bytes->size() > limit || (!sealing && bytes->empty())) {
       return fail(std::string(field) + " must be base64 of up to " + std::to_string(limit) + " bytes");
     }
-    std::optional<std::string> result = sealing ? sealer_->Seal(*bytes, caller) : sealer_->Unseal(*bytes, caller);
+    // The refusal is for good, and the tray gives such a file up; anything
+    // else only says that it didn't work this time.
+    std::string_view why = "sealing failed";
+    std::optional<std::string> result;
+    if (sealing) {
+      result = sealer_->Seal(*bytes, caller);
+    } else if (auto opened = sealer_->Unseal(*bytes, caller)) {
+      result = std::move(*opened);
+    } else {
+      why = opened.error() == UnsealError::Refused ? kUnsealRefused : std::string_view("unsealing failed");
+    }
     std::fill(bytes->begin(), bytes->end(), '\0');
     if (!result) {
-      return fail(sealing ? std::string("sealing failed") : std::string(kUnsealRefused));
+      return fail(std::string(why));
     }
     Json response;
     response["cmd"] = sealing ? "sealed" : "unsealed";

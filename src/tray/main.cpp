@@ -1140,6 +1140,9 @@ class Worker {
       std::unique_lock lock(shared.mutex);
       shared.wake.wait_for(lock, stop, std::chrono::seconds(1), [&] { return shared.HasRequests(); });
     }
+    if (saveOwed_) {
+      Save();  // the last try: what it doesn't take goes with the tray
+    }
   }
 
  private:
@@ -1179,6 +1182,18 @@ class Worker {
       wayHistory_ = sovereign::tray::ParseWayHistory(sovereign::tray::LoadWayHistory());
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("reading way-history.json failed");  // starts anew
+    }
+    if (settings_.loaded == TraySettings::Loaded::FromCopy) {
+      Save();  // tray.json whole again: said once
+      Notify(L"Sovereign: настройки взяты из копии",
+             L"Их файл повреждён или пропал. Последнее изменение могло не попасть в копию — проверь, всё ли на месте.",
+             true, UiPage::Settings);
+    } else if (settings_.loaded == TraySettings::Loaded::Lost) {
+      Save();
+      Notify(L"Sovereign: настройки начаты заново",
+             L"Их файл повреждён, а копии нет. Добавь подписки и конфиги ещё раз или восстанови всё из своего файла "
+             L"в настройках.",
+             true, UiPage::Subscription);
     }
     if (settings_.killSwitchTurnedOn) {
       Save();  // said once: on in the file now
@@ -1266,7 +1281,9 @@ class Worker {
       settings_.wantOn = *want;
       const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
       PublishToggle();  // the window turns now; the service's stop or start may take a moment
-      Save();
+      // Kept first - a service that hangs mustn't lose the click - and on the disk after it's
+      // done: a disk busy with something else holds that up for seconds.
+      Save(sovereign::tray::Flush::Later);
       // All of the click, not its half: what followed at the round's end waited there as long as
       // the rest of it took. The computer restarted five seconds after the user turned the VPN off
       // - the service hadn't been told yet and turned it on at boot (25.12.2026).
@@ -1280,6 +1297,7 @@ class Worker {
       if (action == Action::Stop) {
         UpdateKillSwitch(PollStats());  // off: the internet is back with the stop
       }
+      Save();
     }
     if (restoreAll) {
       RestoreSettings(std::move(*restoreAll));
@@ -1364,6 +1382,7 @@ class Worker {
       PickAutoServer();
     }
     KeepSealed();
+    SaveOwed();
     auto config = EffectiveConfig();
     // Nothing left to run - every configuration off, every server off: the
     // box stops rather than go on with a config that isn't wanted any more.
@@ -2297,12 +2316,33 @@ class Worker {
     }
   }
 
-  void Save() {
+  void Save(sovereign::tray::Flush how = sovereign::tray::Flush::Now) {
     try {
-      sovereign::tray::SaveSettings(settings_);
+      sovereign::tray::SaveSettings(settings_, how);
+      saveOwed_.reset();
+      saveTold_ = false;
     } catch (...) {
       // Still applies for this session; WIL has reported the cause.
       LOG_CAUGHT_EXCEPTION_MSG("saving tray.json failed");
+      if (!saveOwed_) {
+        saveOwed_ = TrayModel::Clock::now() + kSaveRetry;
+      }
+    }
+  }
+
+  // A save that failed, again (an antivirus holds the file for a moment); one
+  // that fails again is told of, once: closed now, the tray forgets the change.
+  void SaveOwed() {
+    if (!saveOwed_ || TrayModel::Clock::now() < *saveOwed_) {
+      return;
+    }
+    saveOwed_.reset();
+    Save();
+    if (saveOwed_ && !std::exchange(saveTold_, true)) {
+      Notify(L"Sovereign: настройки не сохраняются",
+             L"Windows не даёт записать их в %LOCALAPPDATA%\\Sovereign: проверь, есть ли место на диске. Пока Sovereign "
+             L"запущен, они действуют, и он пробует дальше; закроешь — последние изменения пропадут.",
+             true, UiPage::Settings);
     }
   }
 
@@ -2344,7 +2384,9 @@ class Worker {
       if (failure && TrayModel::Clock::now() - *failure < kRefreshRetry) {
         continue;
       }
-      if (std::time(nullptr) - profile.lastRefresh >= std::int64_t{sovereign::tray::RefreshHours(profile)} * 3600) {
+      // Before the last one: that one was dated by a clock since set back, and "due" would wait for its day.
+      const std::int64_t since = std::time(nullptr) - profile.lastRefresh;
+      if (since < 0 || since >= std::int64_t{sovereign::tray::RefreshHours(profile)} * 3600) {
         AskRefresh(profile.id, RefreshReason::Due);
       }
     }
@@ -3199,16 +3241,13 @@ class Worker {
 
   // The file there whole or not at all: one from before stays if this one fails.
   static bool WriteWhole(const std::wstring& path, const std::string& bytes) {
-    const std::wstring part = path + L".part";
-    std::ofstream out(std::filesystem::path(part), std::ios::binary | std::ios::trunc);
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    out.close();
-    if (!out.fail() && MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+    try {
+      sovereign::tray::WriteWhole(path, bytes);
       return true;
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("the settings' file wasn't written");
+      return false;
     }
-    LOG_LAST_ERROR_MSG("the settings' file wasn't written");
-    DeleteFileW(part.c_str());
-    return false;
   }
 
   // "Восстановить из файла", asked about by the window already. The new
@@ -3270,12 +3309,13 @@ class Worker {
     fetches_.clear();
     settings_ = std::move(plan.settings);
     for (const std::string& id : plan.removed) {
+      runtime_.erase(id);
       try {
         sovereign::tray::ArchiveConfig(sovereign::tray::ProfileDir(id));
       } catch (...) {
-        LOG_CAUGHT_EXCEPTION_MSG("keeping the replaced configuration failed");
+        LOG_CAUGHT_EXCEPTION_MSG("keeping the replaced configuration failed: its folder stays");
+        continue;
       }
-      runtime_.erase(id);
       DropFolder(id);
     }
     // As after a change of each of these by hand; the box itself follows its config's hash.
@@ -3310,9 +3350,11 @@ class Worker {
   }
 
   // A configuration out of the list and its folder gone - its config.json
-  // kept in the data folder's history\ first, in case it was a mistake.
+  // kept in the data folder's history\ first, in case it was a mistake. One
+  // that can't be kept stays, and goes when it's asked for again.
   void RemoveProfile(const std::string& id) {
-    if (sovereign::tray::FindProfile(settings_.profiles, id) == nullptr) {
+    const Profile* profile = sovereign::tray::FindProfile(settings_.profiles, id);
+    if (profile == nullptr) {
       return;
     }
     try {
@@ -3321,20 +3363,30 @@ class Worker {
       }
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("keeping the removed configuration failed");
+      if (unkeptRemoval_ != id) {
+        unkeptRemoval_ = id;
+        Notify(L"Sovereign: конфигурация не удалена",
+               L"Не вышло сохранить копию «" + Widen(profile->name) +
+                   L"» в истории: её файл занят или на диске нет места. Удали ещё раз — уйдёт без копии.",
+               true, UiPage::Subscription);
+        return;
+      }
     }
+    unkeptRemoval_.clear();
     sovereign::tray::DropLocked(settings_, sovereign::tray::LockedUrlKey(id));
     ForgetProfile(id);
     delays_.clear();
     lastDelays_.clear();
   }
 
-  // Out of the list, its folder removed.
+  // Out of the list, its folder removed - after it: cut short between the
+  // two, a folder is left over, not a configuration with nothing in it.
   void ForgetProfile(const std::string& id) {
     std::erase_if(settings_.profiles, [&](const Profile& p) { return p.id == id; });
     fetches_.erase(id);
     runtime_.erase(id);
-    DropFolder(id);
     Save();
+    DropFolder(id);
   }
 
   void Choose(const std::string& id, ConfigChoice choice) {
@@ -5092,6 +5144,10 @@ class Worker {
   bool configsHeld_ = false;    // ...and it's its file that is held, for less than kUnreadHold
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
   TrayModel::Clock::time_point nextSealTry_{};  // and seals what's in the clear then
+  static constexpr auto kSaveRetry = std::chrono::seconds(10);
+  std::optional<TrayModel::Clock::time_point> saveOwed_;  // tray.json isn't what settings_ are: written again then
+  bool saveTold_ = false;                                 // ...and the user knows
+  std::string unkeptRemoval_;  // the configuration not removed for its config.json couldn't be kept: asked again, it goes
   std::vector<std::string> combineNotes_;
   std::string rejectedRouting_;
   std::string rejectedWhy_;
@@ -11094,24 +11150,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   sovereign::tray::SetSealer(ServiceSealer());
   TraySettings settings;
   for (bool read = false; !read;) {
-    read = true;
     try {
       settings = sovereign::tray::LoadSettings();
-    } catch (const sovereign::tray::FileBusy& e) {
-      // Not on the defaults: they'd take the kill switch and the service's box
-      // down, and the first save would write over what the user has.
-      LOG_HR_MSG(E_FAIL, "tray.json %hs", e.what());
-      const std::wstring text = L"Настройки не читаются: файл занят другой программой или повреждён.\n" +
-                                (sovereign::tray::DataDir() / L"tray.json").wstring() +
-                                L"\n\nЧтобы их не потерять, Sovereign не запустится, пока файл не откроется. "
-                                L"Если он повреждён, переименуй его — Sovereign начнёт с пустыми настройками.";
-      if (MessageBoxW(nullptr, text.c_str(), L"Sovereign", MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) !=
-          IDRETRY) {
+      read = true;
+    } catch (...) {
+      // Not on the defaults, whatever it was: they'd take the kill switch and
+      // the service's box down, and the first save would write over what the
+      // user has.
+      LOG_CAUGHT_EXCEPTION_MSG("reading tray.json failed");
+      if (MessageBoxW(nullptr,
+                      L"Настройки не читаются: файл занят другой программой или повреждён.\n"
+                      L"%LOCALAPPDATA%\\Sovereign\\tray.json\n\n"
+                      L"Чтобы их не потерять, Sovereign не запустится, пока файл не откроется. "
+                      L"Если он повреждён, переименуй его — Sovereign возьмёт настройки из копии рядом, tray.bak.json.",
+                      L"Sovereign", MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) != IDRETRY) {
         return 1;
       }
-      read = false;
-    } catch (...) {
-      LOG_CAUGHT_EXCEPTION_MSG("reading tray settings failed; starting turned off");
     }
   }
   if (background && !updated && !settings.connectAtStartup) {

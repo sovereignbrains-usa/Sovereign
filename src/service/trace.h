@@ -67,6 +67,10 @@ void Power(std::string_view action, std::string_view error = {}) noexcept;
 
 void CoreLog(LogLevel level, std::string_view message) noexcept;
 
+// What of %ProgramData%\Sovereign couldn't be closed to other users at the
+// service's start (data_folder.h).
+void DataFolderNotClosed(std::string_view error) noexcept;
+
 // The box couldn't be stopped when the service shut down (TUN and routes may
 // be left behind).
 void ShutdownStopFailed(std::string_view error) noexcept;

@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "check.h"
 #include "sealing.h"
@@ -516,6 +517,242 @@ void TestSealed(const fs::path& data) {
   fs::remove_all(data, ec);
 }
 
+// tray.json emptied by a blue screen, zeroed by a disk, or gone: its copy, and
+// said so; with none, the defaults, said too. The copy holds no secret in the
+// clear, nor one this user's programs open.
+void TestCopy(const fs::path& data) {
+  using Loaded = TraySettings::Loaded;
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  const fs::path tray = data / "tray.json";
+  const fs::path copy = data / "tray.bak.json";
+  SetSealer({});
+  CHECK(LoadSettings().loaded == Loaded::AsSaved);  // a first start
+
+  // One from before copies: made at the first start.
+  Write(tray, R"({"wantOn":true,"protocol":"NL","profiles":[{"id":"c1","name":"C","url":""}]})");
+  CHECK(LoadSettings().loaded == Loaded::AsSaved);
+  CHECK(fs::exists(copy) && Read(copy) == Read(tray));
+
+  for (const std::string& damaged : {std::string(), std::string(512, '\0'), std::string(R"({"wantOn":tr)"),
+                                     std::string("[]"), std::string("null")}) {
+    Write(tray, damaged);
+    const TraySettings s = LoadSettings();
+    CHECK(s.loaded == Loaded::FromCopy);
+    CHECK(s.wantOn && s.protocol == "NL" && s.profiles.size() == 1);
+  }
+  fs::remove(tray);
+  CHECK(LoadSettings().loaded == Loaded::FromCopy);
+  Write(tray, "");
+  Write(copy, "");
+  CHECK(LoadSettings().loaded == Loaded::Lost);
+  fs::remove(copy);
+  {
+    TraySettings s = LoadSettings();
+    CHECK(s.loaded == Loaded::Lost && s.profiles.empty());
+    SaveSettings(s);
+    CHECK(LoadSettings().loaded == Loaded::AsSaved);  // said once
+
+    // Flush::Later: saved, and the copy waits for the save that follows.
+    const std::string whole = Read(copy);
+    s.wantOn = !s.wantOn;
+    SaveSettings(s, Flush::Later);
+    CHECK(Read(tray) != whole && Read(copy) == whole);
+    SaveSettings(s);
+    CHECK(Read(copy) == Read(tray));
+  }
+
+  // A link in the clear: the copy from before stays, without it.
+  const std::string url = "https://sub.example.com/s?token=copy-secret";
+  const std::string before = Read(copy);
+  {
+    TraySettings s = LoadSettings();
+    s.profiles.push_back({.id = "c2", .name = "D", .url = url, .enabled = true});
+    SaveSettings(s);
+    CHECK(Read(tray).find(url) != std::string::npos);
+    CHECK(!before.empty() && Read(copy) == before);
+    (void)LoadSettings();  // nor at a start
+    CHECK(Read(copy) == before);
+
+    // The relay's key under the user's own DPAPI, all else empty: not copied either.
+    s.profiles.back().url.clear();
+    s.relayUrl = "https://fetch.example.workers.dev/";
+    s.relayKey = "abcdefghijkmnpqrstuvwxyz23456789abcdefgh";
+    SaveSettings(s);
+    CHECK(nlohmann::json::parse(Read(tray)).contains("relay"));
+    CHECK(Read(copy) == before);
+
+    // WARP's device in the clear.
+    s.relayUrl.clear();
+    s.relayKey.clear();
+    WarpAccount warp;
+    warp.privateKey = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+    warp.peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+    warp.address4 = "172.16.0.2";
+    s.routing.warpAccount = warp;
+    SaveSettings(s);
+    CHECK(Read(tray).find(warp.privateKey) != std::string::npos);
+    CHECK(Read(copy) == before);
+
+    // All of it sealed: copied, and it opens from there.
+    SetSealer(FakeService());
+    g_service = Service::Up;
+    s.profiles.back().url = url;
+    SaveSettings(s);
+    CHECK(Read(copy) == Read(tray));
+    CHECK(!AnywhereInClear(data, url) && !AnywhereInClear(data, warp.privateKey));
+    Write(tray, "");
+    const TraySettings back = LoadSettings();
+    CHECK(back.loaded == Loaded::FromCopy);
+    CHECK(back.profiles.size() == 1 && back.profiles.front().url == url);
+    CHECK(back.routing.warpAccount && back.routing.warpAccount->privateKey == warp.privateKey);
+  }
+  SetSealer({});
+  fs::remove_all(data, ec);
+}
+
+// One field of another type is that field's loss, not the whole start's.
+void TestForeignTypes(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  Write(data / "tray.json",
+        R"({"wantOn":true,"lanAllowed":[{"address":5},{"address":"192.168.1.7","name":[]},7,null],)"
+        R"("profiles":[5,{"id":"f1","name":"F","url":"","updateHours":[]}],"relay":[],)"
+        R"("routing":{"services":[{"id":5},{"id":"netflix","way":7,"country":[]},"x"],"warpAccount":5}})");
+  const TraySettings s = LoadSettings();
+  CHECK(s.wantOn && s.loaded == TraySettings::Loaded::AsSaved);
+  CHECK(s.lanAllowed.size() == 1);
+  CHECK(!s.lanAllowed.empty() && s.lanAllowed.front().address == "192.168.1.7" && s.lanAllowed.front().name.empty());
+  CHECK(std::ranges::any_of(s.profiles, [](const Profile& p) { return p.id == "f1"; }));
+  CHECK(!s.routing.warpAccount);
+  fs::remove_all(data, ec);
+}
+
+// A config.json from before profiles beside a tray.json with rules and WARP:
+// tray.json is written on the way, with them in it.
+void TestAdoptKeepsRouting(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  SetSealer({});
+  {
+    TraySettings s;
+    s.routing.rules.push_back({.domains = {"example.org"}});
+    s.routing.warp = true;
+    WarpAccount warp;
+    warp.privateKey = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+    warp.peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+    warp.address4 = "172.16.0.2";
+    s.routing.warpAccount = warp;
+    fs::create_directories(data);
+    SaveSettings(s);
+  }
+  Write(data / "config.json", R"({"outbounds":[{"type":"direct","tag":"dropped"}]})");
+  CHECK(LoadSettings().profiles.size() == 1);
+  // As another start reads it: this one's never saved.
+  const TraySettings s = LoadSettings();
+  CHECK(s.profiles.size() == 1);
+  CHECK(std::ranges::any_of(s.routing.rules, [](const RouteRule& r) {
+    return r.domains == std::vector<std::string>{"example.org"};
+  }));
+  CHECK(s.routing.warp && s.routing.warpAccount);
+  fs::remove_all(data, ec);
+}
+
+// What a write cut short left is gone at the next start - what else ends in
+// .tmp isn't ours.
+void TestTornWrites(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  const fs::path torn[] = {data / "tray.json.tmp",
+                           data / "way-history.json.tmp",
+                           data / "history" / "20261201-120000-000.json.tmp",
+                           data / "rules" / "geosite-x.srs.tmp",
+                           data / "profiles" / "t1" / "config.json.tmp",
+                           data / "profiles" / "t1" / "history" / "20261201-120000-000.json.tmp"};
+  const fs::path kept[] = {data / "notes.tmp", data / "profiles" / "t1" / "config.json", data / "rules" / "geosite-x.srs"};
+  for (const fs::path& path : torn) {
+    Write(path, "HALF");
+  }
+  for (const fs::path& path : kept) {
+    Write(path, "{}");
+  }
+  (void)LoadSettings();
+  for (const fs::path& path : torn) {
+    CHECK(!fs::exists(path));
+  }
+  for (const fs::path& path : kept) {
+    CHECK(fs::exists(path));
+  }
+
+  // One that fails leaves neither a half nor the file from before spoilt.
+  const fs::path target = data / "whole.json";
+  WriteWhole(target, "before");
+  {
+    const auto held = Hold(target);
+    bool threw = false;
+    try {
+      WriteWhole(target, "after");
+    } catch (...) {
+      threw = true;
+    }
+    CHECK(held && threw);
+  }
+  CHECK(Read(target) == "before" && !fs::exists(data / "whole.json.tmp"));
+  WriteWhole(target, "");
+  CHECK(fs::exists(target) && Read(target).empty());
+  fs::remove_all(data, ec);
+}
+
+std::size_t Files(const fs::path& dir) {
+  std::error_code ec;
+  return static_cast<std::size_t>(std::distance(fs::directory_iterator(dir, ec), fs::directory_iterator()));
+}
+
+// History when the clock was ahead and has been set right, and when several
+// are put away within one millisecond: what was just put away is there.
+void TestHistory(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  const fs::path history = data / "history";
+  for (std::size_t i = 0; i < kHistoryKeep; ++i) {
+    Write(history / ("20990101-000000-" + std::to_string(100 + i) + ".json"), "AHEAD");
+  }
+  const auto holds = [&](const std::string& text) {
+    return std::ranges::any_of(fs::directory_iterator(history),
+                               [&](const fs::directory_entry& e) { return Read(e.path()) == text; });
+  };
+  SaveHistory(data, "NOW");
+  CHECK(holds("NOW"));
+  CHECK(Files(history) == kHistoryKeep);
+
+  fs::remove_all(history, ec);
+  for (std::size_t i = 0; i < kHistoryKeep; ++i) {
+    SaveHistory(data, "FAST" + std::to_string(i));
+  }
+  CHECK(Files(history) == kHistoryKeep);
+  for (std::size_t i = 0; i < kHistoryKeep; ++i) {
+    CHECK(holds("FAST" + std::to_string(i)));
+  }
+  SaveHistory(data, "ONE MORE");
+  CHECK(Files(history) == kHistoryKeep && holds("ONE MORE") && !holds("FAST0"));
+  fs::remove_all(data, ec);
+}
+
+// A list dated ahead of the clock is due, not fresh until that day.
+void TestRuleSetAge(const fs::path& data) {
+  std::error_code ec;
+  fs::remove_all(data, ec);
+  CHECK(!RuleSetAge("geosite-x"));
+  SaveRuleSet("geosite-x", "SRS");
+  CHECK(RuleSetAge("geosite-x") == std::chrono::hours(0));
+  const fs::path file = data / "rules" / "geosite-x.srs";
+  fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(30));
+  CHECK(RuleSetAge("geosite-x") == std::chrono::hours(30));
+  fs::last_write_time(file, fs::file_time_type::clock::now() + std::chrono::hours(24 * 300));
+  CHECK(RuleSetAge("geosite-x") == (std::chrono::hours::max)());
+  fs::remove_all(data, ec);
+}
+
 // A program typed in another case never matched its rule: the core compares names letter for letter.
 void TestSpelling() {
   TraySettings s;
@@ -593,6 +830,12 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestFiles(data);
     TestBusyFiles(data);
     TestSealed(data);
+    TestCopy(data);
+    TestForeignTypes(data);
+    TestAdoptKeepsRouting(data);
+    TestTornWrites(data);
+    TestHistory(data);
+    TestRuleSetAge(data);
     TestSpelling();
     TestAppsChange();
   } catch (const std::exception& e) {

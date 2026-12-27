@@ -10,6 +10,7 @@
 param([Parameter(Mandatory)][string]$Installer)
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $env:ProgramFiles 'Sovereign'
+$data = Join-Path $env:ProgramData 'Sovereign'
 $failures = 0
 
 function Expect([bool]$ok, [string]$what) {
@@ -73,17 +74,42 @@ function Check-Installed([string]$when) {
   Expect ($unblock.ExitCode -eq 0) '--unblock opens the filtering engine'
   $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Sovereign.lnk'
   Expect (Test-Path $shortcut) 'a Start menu shortcut'
+  # The service's folder (src/service/data_folder.h): SYSTEM's and administrators', and nobody else's.
+  $acl = Get-Acl $data
+  $who = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+  Expect ($acl.AreAccessRulesProtected -and "$who" -eq 'S-1-5-18 S-1-5-32-544') "the data folder is closed to other users ($($acl.Sddl))"
 }
+
+# LocalService stands in for another user: any of them may make a folder in ProgramData.
+function Give-Away([string]$path) {
+  icacls $path /setowner '*S-1-5-19' /T /Q | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls /setowner on ${path}: $LASTEXITCODE" }
+}
+
+# The folder made by another user before Sovereign came: moved aside whole.
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+Set-Content -Path (Join-Path $data 'planted.txt') -Value 'planted'
+Give-Away $data
 
 Write-Host "== install $Installer"
 Expect ((Run-Setup $Installer '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup-install.log') -eq 0) 'setup exit code 0'
 Check-Installed 'first install'
+Expect (-not (Test-Path (Join-Path $data 'planted.txt'))) "another user's data folder isn't taken as ours"
+Expect (Test-Path "$data.not-ours-1\planted.txt") 'it is beside, whole'
+
+# What an older version left open: another user's file goes, ours stays.
+foreach ($name in 'planted.txt', 'ours.txt') { Set-Content -Path (Join-Path $data $name) -Value $name }
+icacls (Join-Path $data 'ours.txt') /setowner '*S-1-5-32-544' /Q | Out-Null
+Give-Away (Join-Path $data 'planted.txt')
+icacls $data /inheritance:e /Q | Out-Null
 
 # What the tray's updater runs; the running service and tray must be stopped
 # and brought back by the installer itself.
 Write-Host "== update over a running install"
 Expect ((Run-Setup $Installer '/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=setup-update.log') -eq 0) 'setup exit code 0'
 Check-Installed 'after the update'
+Expect (-not (Test-Path (Join-Path $data 'planted.txt'))) "another user's file in the data folder is gone"
+Expect (Test-Path (Join-Path $data 'ours.txt')) 'ours is there'
 
 # Other users' autostart (sovereign.iss, DeleteAutostarts): LocalService's and
 # NetworkService's hives stand in for them - always loaded on the runner. Ours

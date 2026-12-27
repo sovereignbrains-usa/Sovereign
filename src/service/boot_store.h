@@ -11,8 +11,10 @@
 // sign-in - a browser in the Startup folder was faster (16.10.2026).
 //
 // The config holds the servers' keys: the file is encrypted with DPAPI's
-// machine key and readable by SYSTEM and Administrators only - the folder
-// itself (%ProgramData%\Sovereign) lets every user read.
+// machine key and readable by SYSTEM and Administrators only, like the folder
+// it is in (data_folder.h). That key any process on the machine can encrypt
+// with, and what is kept here SYSTEM runs: a file that isn't the service's or
+// an administrator's own is as good as none.
 
 namespace sovereign::service {
 
@@ -29,7 +31,8 @@ class IBootStore {
   [[nodiscard]] virtual std::string Save(const std::string& config) = 0;
   // No config at boot any more. Nothing kept is fine.
   virtual void Forget() = 0;
-  // The kept config; nullopt - none, or unreadable (then it's as if none).
+  // The kept config; nullopt - none, unreadable or another user's (then it's
+  // as if none).
   [[nodiscard]] virtual std::optional<std::string> Load() = 0;
 };
 

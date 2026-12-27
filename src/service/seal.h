@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +29,13 @@
 
 namespace sovereign::service {
 
+// Why a blob didn't open. The tray gives up a file that is Refused, so only
+// what trying again can't change is that.
+enum class UnsealError : std::uint8_t {
+  Refused,  // not a blob, altered, another owner's or another machine's
+  NotNow,   // Windows couldn't just now: no memory, its key service not answering
+};
+
 class ISealer {
  public:
   ISealer() = default;
@@ -38,10 +47,14 @@ class ISealer {
 
   // `data` sealed for `owner`; nullopt if it couldn't be.
   [[nodiscard]] virtual std::optional<std::string> Seal(std::string_view data, std::string_view owner) = 0;
-  // What Seal(data, owner) sealed; nullopt if `blob` isn't one, was altered,
-  // or was sealed for another owner or on another machine.
-  [[nodiscard]] virtual std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) = 0;
+  // What Seal(data, owner) sealed, or why it didn't open.
+  [[nodiscard]] virtual std::expected<std::string, UnsealError> Unseal(std::string_view blob,
+                                                                       std::string_view owner) = 0;
 };
+
+// What CryptUnprotectData's `error` (GetLastError) says: of the blob, or only
+// of the moment.
+[[nodiscard]] UnsealError UnsealErrorOf(unsigned long error);
 
 // DPAPI under the service's account (LocalSystem), in its user scope - not
 // CRYPTPROTECT_LOCAL_MACHINE, which any process on the machine can open. The
@@ -50,7 +63,7 @@ class ISealer {
 class DpapiSealer final : public ISealer {
  public:
   [[nodiscard]] std::optional<std::string> Seal(std::string_view data, std::string_view owner) override;
-  [[nodiscard]] std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) override;
+  [[nodiscard]] std::expected<std::string, UnsealError> Unseal(std::string_view blob, std::string_view owner) override;
 };
 
 }  // namespace sovereign::service

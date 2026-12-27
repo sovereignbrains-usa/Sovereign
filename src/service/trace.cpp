@@ -148,6 +148,12 @@ void CoreLog(LogLevel level, std::string_view message) noexcept {
   }
 }
 
+void DataFolderNotClosed(std::string_view error) noexcept {
+  TraceLoggingWrite(g_sovereignProvider, "DataFolderNotClosed", TraceLoggingLevel(WINEVENT_LEVEL_ERROR),
+                    TraceLoggingKeyword(kLifecycle),
+                    TraceLoggingCountedUtf8String(Counted::Of(error).data, Counted::Of(error).size, "Error"));
+}
+
 void ShutdownStopFailed(std::string_view error) noexcept {
   TraceLoggingWrite(g_sovereignProvider, "ShutdownStopFailed", TraceLoggingLevel(WINEVENT_LEVEL_ERROR),
                     TraceLoggingKeyword(kLifecycle),

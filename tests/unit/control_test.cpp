@@ -1392,15 +1392,20 @@ class FakeSealer final : public sovereign::service::ISealer {
     blob.append(data.rbegin(), data.rend());
     return blob;
   }
-  std::optional<std::string> Unseal(std::string_view blob, std::string_view owner) override {
+  std::expected<std::string, sovereign::service::UnsealError> Unseal(std::string_view blob,
+                                                                     std::string_view owner) override {
+    if (busy) {
+      return std::unexpected(sovereign::service::UnsealError::NotNow);
+    }
     const std::string prefix = std::string(owner) + '|';
     if (!blob.starts_with(prefix)) {
-      return std::nullopt;
+      return std::unexpected(sovereign::service::UnsealError::Refused);
     }
     const std::string_view body = blob.substr(prefix.size());
     return std::string(body.rbegin(), body.rend());
   }
   bool fail = false;
+  bool busy = false;  // Windows can't just now, whatever the blob
 };
 
 void TestBase64() {
@@ -1467,6 +1472,13 @@ void TestSeal() {
   // Another user's tray, or a blob that isn't one: refused, in the words the tray tells apart.
   CHECK(IsError(unseal(handler, blob.value_or(""), "S-1-5-21-1-2-3-1002"), std::string(ControlHandler::kUnsealRefused)));
   CHECK(IsError(unseal(handler, "garbage", owner), std::string(ControlHandler::kUnsealRefused)));
+
+  // What only didn't work this time isn't said in those words: the tray would
+  // give the file up.
+  sealer.busy = true;
+  CHECK(IsError(unseal(handler, blob.value_or(""), owner), "unsealing failed"));
+  sealer.busy = false;
+  CHECK(base64::Decode(unseal(handler, blob.value_or(""), owner).value("data", "")) == secret);
 
   const std::string dataError = "data must be base64 of up to " + std::to_string(ControlHandler::kMaxSealBytes) + " bytes";
   const std::string blobError =

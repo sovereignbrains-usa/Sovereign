@@ -74,6 +74,8 @@ add_library(sovereign_service_lib STATIC
   core.h
   control.cpp
   control.h
+  data_folder.cpp
+  data_folder.h
   kill_switch.cpp
   kill_switch.h
   log_ring.cpp

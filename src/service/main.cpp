@@ -20,6 +20,7 @@
 #include "boot_store.h"
 #include "control.h"
 #include "core.h"
+#include "data_folder.h"
 #include "go_core.h"
 #include "kill_switch_wfp.h"
 #include "log_ring.h"
@@ -263,6 +264,14 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
   ReportStatus(state.statusHandle, SERVICE_START_PENDING, NO_ERROR, 3000);
   trace::ProcessState("service", "starting");
+  // Before the core and the boot's config: both take what is in there as
+  // theirs. Not closed is said and no more - a VPN that doesn't start for it
+  // would be worse.
+  if (const std::string error = sovereign::service::CloseFolder(sovereign::service::DataFolder(),
+                                                                sovereign::service::ServiceFolderSecurity());
+      !error.empty()) {
+    trace::DataFolderNotClosed(error);
+  }
   TryLoadCore(state);
   // A core that didn't load is tried again a few times, still starting: the
   // handler takes it once, and without it nothing connects - neither at boot
@@ -330,6 +339,12 @@ void InstallService() {
   failure.lpsaActions = actions.data();
   THROW_IF_WIN32_BOOL_FALSE(ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_FAILURE_ACTIONS, &failure));
 
+  // The service does it again at its start, and says so if it doesn't work.
+  if (const std::string error = sovereign::service::CloseFolder(sovereign::service::DataFolder(),
+                                                                sovereign::service::ServiceFolderSecurity());
+      !error.empty()) {
+    std::cerr << error << "\n";
+  }
   sovereign::service::InstallAutoLogger();
   std::wcout << L"ETW flight recorder " << sovereign::service::kAutoLoggerName
              << L" -> %ProgramData%\\Sovereign\\Logs\\sovereign.etl (tools/trace/sovtrace.ps1).\n";

@@ -18,6 +18,13 @@ target_link_libraries(unit-boot-store PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-boot-store)
 add_test(NAME unit-boot-store COMMAND unit-boot-store)
 
+# The service's folder closed to other users, on a folder of the test's own.
+# With an administrator's rights (CI) another user's files in it, too.
+add_executable(unit-data-folder data_folder_test.cpp check.h)
+target_link_libraries(unit-data-folder PRIVATE sovereign_service_lib)
+sovereign_copy_asan_runtime(unit-data-folder)
+add_test(NAME unit-data-folder COMMAND unit-data-folder)
+
 # The tray's files sealed by the service (seal.h) - the real DPAPI, as the
 # test's user: Windows only, control_test drives seal/unseal with a fake.
 add_executable(unit-seal seal_test.cpp check.h)

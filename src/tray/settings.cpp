@@ -24,10 +24,8 @@
 #include <chrono>
 #include <ctime>
 #include <format>
-#include <fstream>
 #include <map>
 #include <mutex>
-#include <sstream>
 #include <system_error>
 #include <vector>
 
@@ -78,20 +76,33 @@ std::optional<std::string> ReadTextPatiently(const std::filesystem::path& path) 
   }
 }
 
-void WriteTextAtomically(const std::filesystem::path& path, const std::string& text) {
-  const std::filesystem::path temp = path.wstring() + L".tmp";
-  // Not left behind by a failure: nothing would seal what's in it (SealLeftovers looks at the files themselves).
-  auto drop = wil::scope_exit([&] { DeleteFileW(temp.c_str()); });
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    THROW_HR_IF(E_FAIL, !out);
-    out << text;
-    out.close();
-    THROW_HR_IF(E_FAIL, !out);
+// What WriteWhole left when it was cut short (the power, a blue screen):
+// nothing reads them, and what's in them may be in the clear.
+void DropTornWrites(const std::filesystem::path& data) {
+  const auto drop = [](const std::filesystem::path& dir) {
+    std::error_code ec;
+    const std::filesystem::directory_iterator end;
+    for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != end; it.increment(ec)) {
+      const std::filesystem::path& path = it->path();
+      const std::filesystem::path written = path.stem().extension();
+      if (path.extension() == L".tmp" && (written == L".json" || written == L".srs")) {
+        DeleteFileW(path.c_str());  // one that stays is tried again at the next start
+      }
+    }
+  };
+  drop(data);
+  drop(data / L"history");
+  drop(data / L"rules");
+  std::error_code ec;
+  const std::filesystem::directory_iterator end;
+  for (auto it = std::filesystem::directory_iterator(data / L"profiles", ec); !ec && it != end; it.increment(ec)) {
+    drop(it->path());
+    drop(it->path() / L"history");
   }
-  THROW_IF_WIN32_BOOL_FALSE(MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING));
-  drop.release();
 }
+
+constexpr const wchar_t* kSettingsName = L"tray.json";
+constexpr const wchar_t* kCopyName = L"tray.bak.json";
 
 // Sealing (settings.h). A file: the header, base64 of the service's blob, a
 // newline. A tray.json field: the prefix, base64.
@@ -198,7 +209,7 @@ std::optional<std::string> ReadSecret(const std::filesystem::path& path) {
 // later: PlainLeft). `remember`: read again soon, keep it opened.
 void WriteSecret(const std::filesystem::path& path, const std::string& text, bool remember) {
   auto sealed = SealedFile(text);
-  WriteTextAtomically(path, sealed ? *sealed : text);
+  WriteWhole(path, sealed ? *sealed : text);
   SealState& state = Seal();
   const std::scoped_lock lock(state.mutex);
   if (sealed && remember) {
@@ -257,7 +268,75 @@ const std::string* LockedValue(const TraySettings& settings, std::string_view ke
   return it == settings.locked.end() ? nullptr : &it->second;
 }
 
+// tray.json as it's stored holds no secret in the clear, nor one this user's
+// programs open (the relay's key under the user's DPAPI).
+bool AllSealed(const nlohmann::json& stored) {
+  const auto sealed = [](const std::string& secret) { return secret.empty() || secret.starts_with(kSealedField); };
+  if (stored.contains("subscriptionUrl")) {
+    return false;  // from before profiles
+  }
+  if (const auto profiles = stored.find("profiles"); profiles != stored.end() && profiles->is_array()) {
+    for (const auto& entry : *profiles) {
+      if (!sealed(Field<std::string>(entry, "url", {}))) {
+        return false;
+      }
+    }
+  }
+  if (const auto relay = stored.find("relay"); relay != stored.end() && !sealed(Field<std::string>(*relay, "key", {}))) {
+    return false;
+  }
+  const auto routing = stored.find("routing");
+  if (routing == stored.end() || !routing->is_object()) {
+    return true;
+  }
+  const auto warp = routing->find("warpAccount");
+  return warp == routing->end() || warp->is_null() || (warp->is_string() && sealed(warp->get<std::string>()));
+}
+
+// tray.json's copy (settings.h): `text`, which `stored` is, when nothing in it
+// is in the clear - else the one there stays. One that isn't written is no
+// loss yet: the next save tries again.
+void KeepCopy(const nlohmann::json& stored, const std::string& text) {
+  if (!AllSealed(stored)) {
+    return;
+  }
+  try {
+    const std::filesystem::path copy = DataDir() / kCopyName;
+    if (ReadText(copy) != text) {
+      WriteWhole(copy, text);
+    }
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("keeping tray.json's copy failed");
+  }
+}
+
 }  // namespace
+
+void WriteWhole(const std::filesystem::path& path, std::string_view bytes, Flush how) {
+  const std::filesystem::path temp = path.wstring() + L".tmp";
+  // Not left behind by a failure: nothing would seal what's in it (SealLeftovers looks at the files themselves).
+  auto drop = wil::scope_exit([&] { DeleteFileW(temp.c_str()); });
+  {
+    const wil::unique_hfile file(
+        CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    THROW_LAST_ERROR_IF(!file);
+    constexpr std::size_t kPart = std::size_t{1} << 20;
+    for (std::string_view left = bytes; !left.empty();) {
+      DWORD written = 0;
+      THROW_IF_WIN32_BOOL_FALSE(
+          WriteFile(file.get(), left.data(), static_cast<DWORD>(std::min(left.size(), kPart)), &written, nullptr));
+      THROW_HR_IF(E_FAIL, written == 0);
+      left.remove_prefix(written);
+    }
+    // A disk that has no such thing (a mounted cloud, for a file saved there) isn't a failure.
+    THROW_LAST_ERROR_IF(how == Flush::Now && !FlushFileBuffers(file.get()) &&
+                        GetLastError() != ERROR_INVALID_FUNCTION);
+  }
+  THROW_IF_WIN32_BOOL_FALSE(
+      MoveFileExW(temp.c_str(), path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | (how == Flush::Now ? MOVEFILE_WRITE_THROUGH : 0)));
+  drop.release();
+}
 
 void SetSealer(Sealer sealer) {
   SealState& state = Seal();
@@ -291,6 +370,8 @@ std::filesystem::path DataDir() {
   wchar_t localAppData[MAX_PATH]{};
   const DWORD n = ExpandEnvironmentStringsW(L"%LOCALAPPDATA%", localAppData, MAX_PATH);
   THROW_LAST_ERROR_IF(n == 0 || n > MAX_PATH);
+  // No such variable: left as it's written, and a folder of that name would be made wherever the tray runs.
+  THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND), localAppData[0] == L'%');
   std::filesystem::path dir = std::filesystem::path(localAppData) / L"Sovereign";
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
@@ -390,8 +471,9 @@ namespace {
 // A config.json in the folder itself - a tray's one configuration from
 // before profiles, or one put there by hand - becomes a profile: its files
 // move into the profile's folder. `legacy` is tray.json from before profiles
-// (its subscription and choices go with the config), or null.
-void AdoptRootConfig(TraySettings& settings, const nlohmann::json& legacy) {
+// (its subscription and choices go with the config), or null. True: one is -
+// tray.json is to know it, or its files are nobody's.
+bool AdoptRootConfig(TraySettings& settings, const nlohmann::json& legacy) {
   const std::filesystem::path root = DataDir();
   std::error_code ec;
   const bool hasConfig = std::filesystem::is_regular_file(root / L"config.json", ec);
@@ -401,7 +483,7 @@ void AdoptRootConfig(TraySettings& settings, const nlohmann::json& legacy) {
   };
   const std::string url = field("subscriptionUrl").is_string() ? field("subscriptionUrl").get<std::string>() : "";
   if (!hasConfig && url.empty()) {
-    return;
+    return false;
   }
   Profile profile;
   profile.id = legacy.is_object() && FindProfile(settings.profiles, "p1") == nullptr
@@ -438,14 +520,10 @@ void AdoptRootConfig(TraySettings& settings, const nlohmann::json& legacy) {
     }
   } catch (...) {
     LOG_CAUGHT_EXCEPTION_MSG("moving the configuration into its profile failed");
-    return;  // tried again on the next start
+    return false;  // tried again on the next start
   }
   settings.profiles.push_back(profile);
-  try {
-    SaveSettings(settings);  // tray.json knows the profile now: nothing is moved twice
-  } catch (...) {
-    LOG_CAUGHT_EXCEPTION_MSG("saving tray.json after moving the configuration failed");
-  }
+  return true;
 }
 
 }  // namespace
@@ -563,9 +641,9 @@ void ReadSimpleFields(TraySettings& settings, const nlohmann::json& json) {
   }
   if (const auto v = json.find("lanAllowed"); v != json.end() && v->is_array()) {
     for (const auto& host : *v) {
-      const std::string address = host.is_object() ? host.value("address", std::string()) : std::string();
+      std::string address = Field<std::string>(host, "address", {});
       if (!address.empty() && settings.lanAllowed.size() < kMaxLanAllowed) {
-        settings.lanAllowed.push_back({.address = address, .name = host.value("name", std::string())});
+        settings.lanAllowed.push_back({.address = std::move(address), .name = Field<std::string>(host, "name", {})});
       }
     }
   }
@@ -577,15 +655,11 @@ void ReadSimpleFields(TraySettings& settings, const nlohmann::json& json) {
   }
 }
 
-}  // namespace
-
-TraySettings LoadSettings() {
-  TraySettings settings;
-  const auto text = ReadTextPatiently(DataDir() / L"tray.json");
-  const auto json = text ? nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
+// tray.json's own fields into `settings`. True: a configuration was adopted
+// on the way (AdoptRootConfig), and tray.json is to be written.
+bool ReadSettings(TraySettings& settings, const nlohmann::json& json) {
   if (!json.is_object()) {
-    AdoptRootConfig(settings, nlohmann::json());
-    return settings;
+    return AdoptRootConfig(settings, nlohmann::json());
   }
   // Field by field: one wrong type doesn't cost the others.
   if (const auto v = json.find("wantOn"); v != json.end() && v->is_boolean()) {
@@ -655,7 +729,7 @@ TraySettings LoadSettings() {
       settings.relayKey = key;
     }
   }
-  AdoptRootConfig(settings, profiles == json.end() ? json : nlohmann::json());
+  const bool adopted = AdoptRootConfig(settings, profiles == json.end() ? json : nlohmann::json());
   if (const auto v = json.find("routing"); v != json.end()) {
     settings.routing = RoutingFromJson(*v);
     // The WARP device: sealed whole (a string), or an object from before sealing.
@@ -684,6 +758,40 @@ TraySettings LoadSettings() {
     }
   }
   MoveAppsToRules(settings);
+  return adopted;
+}
+
+}  // namespace
+
+TraySettings LoadSettings() {
+  const std::filesystem::path data = DataDir();
+  DropTornWrites(data);
+  const auto parsed = [](const std::optional<std::string>& text) {
+    return text ? nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false) : nlohmann::json();
+  };
+  TraySettings settings;
+  const auto text = ReadTextPatiently(data / kSettingsName);
+  auto json = parsed(text);
+  if (json.is_object()) {
+    KeepCopy(json, *text);  // the first start with one; or the copy is what got damaged
+  } else {
+    json = parsed(ReadTextPatiently(data / kCopyName));
+    if (json.is_object()) {
+      settings.loaded = TraySettings::Loaded::FromCopy;
+    } else if (text) {
+      settings.loaded = TraySettings::Loaded::Lost;
+    }
+  }
+  if (ReadSettings(settings, json)) {
+    try {
+      // tray.json knows the profile now: nothing is moved twice. After all of
+      // it is read: written before its routing was, it lost the rules and WARP
+      // to a tray that didn't get to its next save.
+      SaveSettings(settings);
+    } catch (...) {
+      LOG_CAUGHT_EXCEPTION_MSG("saving tray.json after moving the configuration failed");
+    }
+  }
   return settings;
 }
 
@@ -772,7 +880,7 @@ TraySettings SettingsFromJson(const nlohmann::json& json) {
   return settings;
 }
 
-void SaveSettings(const TraySettings& settings) {
+void SaveSettings(const TraySettings& settings, Flush how) {
   nlohmann::json json = SettingsToJson(settings);
   for (auto& entry : json["profiles"]) {
     const std::string url = Field<std::string>(entry, "url", {});
@@ -807,7 +915,11 @@ void SaveSettings(const TraySettings& settings) {
     json["relay"] = {{"url", settings.relayUrl}, {"key", *locked}};
   }
   // Names came from subscription servers: not UTF-8 must not throw.
-  WriteTextAtomically(DataDir() / L"tray.json", json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
+  const std::string text = json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+  WriteWhole(DataDir() / kSettingsName, text, how);
+  if (how == Flush::Now) {
+    KeepCopy(json, text);
+  }
 }
 
 std::filesystem::path RuleSetPath(const std::string& tag, std::string_view extension) {
@@ -820,7 +932,7 @@ std::filesystem::path RuleSetPath(const std::string& tag, std::string_view exten
 }
 
 void SaveRuleSet(const std::string& tag, const std::string& bytes, std::string_view extension) {
-  WriteTextAtomically(RuleSetPath(tag, extension), bytes);
+  WriteWhole(RuleSetPath(tag, extension), bytes);
 }
 
 std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string_view extension) {
@@ -829,13 +941,16 @@ std::optional<std::chrono::hours> RuleSetAge(const std::string& tag, std::string
   if (ec) {
     return std::nullopt;
   }
-  const auto age = std::filesystem::file_time_type::clock::now() - written;
-  return std::chrono::duration_cast<std::chrono::hours>(age);
+  const auto age =
+      std::chrono::duration_cast<std::chrono::hours>(std::filesystem::file_time_type::clock::now() - written);
+  // Written by a clock that was ahead and has been set right: how old it is isn't known, and it
+  // wouldn't be fetched again until that day comes.
+  return age < std::chrono::hours(0) ? std::chrono::hours::max() : age;
 }
 
 std::string LoadWayHistory() { return ReadTextPatiently(DataDir() / L"way-history.json").value_or(std::string()); }
 
-void SaveWayHistory(const std::string& text) { WriteTextAtomically(DataDir() / L"way-history.json", text); }
+void SaveWayHistory(const std::string& text) { WriteWhole(DataDir() / L"way-history.json", text); }
 
 std::filesystem::path ProfileDir(const std::string& id) {
   THROW_HR_IF(E_INVALIDARG, !IsProfileId(id));
@@ -901,23 +1016,36 @@ void WriteHistory(const std::filesystem::path& base, const std::string& stored) 
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
-  SYSTEMTIME now{};
-  GetSystemTime(&now);
-  WriteTextAtomically(dir / std::format(L"{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.json", now.wYear, now.wMonth, now.wDay,
-                                         now.wHour, now.wMinute, now.wSecond, now.wMilliseconds),
-                      stored);
-
-  // The names sort by time: drop the oldest. A file that won't go stays for
-  // the next time.
-  std::vector<std::filesystem::path> kept;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (entry.path().extension() == L".json") {
-      kept.push_back(entry.path());
+  // The name is the time to a millisecond, and several removed at once (a
+  // restore) come faster than that: the next one free, not one over another.
+  std::filesystem::path path;
+  for (auto time = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());;
+       time += std::chrono::milliseconds(1)) {
+    const auto day = std::chrono::floor<std::chrono::days>(time);
+    const std::chrono::year_month_day date(day);
+    const std::chrono::hh_mm_ss ofDay(time - day);
+    path = dir / std::format(L"{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.json", static_cast<int>(date.year()),
+                             static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
+                             ofDay.hours().count(), ofDay.minutes().count(), ofDay.seconds().count(),
+                             ofDay.subseconds().count());
+    if (!std::filesystem::exists(path, ec)) {
+      break;
     }
   }
-  std::sort(kept.begin(), kept.end());
-  for (std::size_t i = 0; i + kHistoryKeep < kept.size(); ++i) {
-    std::filesystem::remove(kept[i], ec);
+  WriteWhole(path, stored);
+
+  // The names sort by time: drop the oldest - never the one just written, which
+  // a clock set back makes the oldest. A file that won't go stays for the next
+  // time.
+  std::vector<std::filesystem::path> others;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (entry.path().extension() == L".json" && entry.path().filename() != path.filename()) {
+      others.push_back(entry.path());
+    }
+  }
+  std::sort(others.begin(), others.end());
+  for (std::size_t i = 0; i + (kHistoryKeep - 1) < others.size(); ++i) {
+    std::filesystem::remove(others[i], ec);
   }
 }
 
@@ -950,7 +1078,7 @@ std::optional<std::string> LoadPast(const std::filesystem::path& path) {
 }
 
 void ArchiveConfig(const std::filesystem::path& dir) {
-  const auto stored = ReadText(dir / L"config.json");
+  const auto stored = ReadTextPatiently(dir / L"config.json");  // what isn't kept now is gone with its folder
   if (!stored) {
     return;
   }
@@ -988,7 +1116,7 @@ bool SealLeftovers() {
       return;
     }
     try {
-      WriteTextAtomically(path, *sealed);
+      WriteWhole(path, *sealed);
     } catch (...) {
       LOG_CAUGHT_EXCEPTION_MSG("sealing a configuration file failed");
       sealedAll = false;

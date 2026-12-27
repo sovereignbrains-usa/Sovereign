@@ -1023,7 +1023,9 @@ void TestServices() {
   CHECK(back.services.size() == 1 && back.services[0].id == "netflix");
   CHECK(RoutingFromJson(json{{"services", json::array({json{{"id", "nope"}}, json{{"id", "netflix"}}, json{{"id", "netflix"}}})}})
             .services.size() == 1);  // unknown and repeated ones dropped
-  bool list = false;
+  // Of another type: that one's loss, not the whole tray.json's.
+  CHECK(RoutingFromJson(json::parse(R"({"services":[{"id":5},{"id":"netflix","way":7,"country":[]},"x",null]})"))
+            .services.size() <= 1);  bool list = false;
   for (const RuleSetSource& set : NeededRuleSets(s)) {
     list = list || (set.tag == "sov-svc-netflix" && set.url.ends_with("/geosite-netflix.srs"));
   }
@@ -1813,7 +1815,9 @@ void TestBlockedAnswer() {
   CHECK(who.apps[0].app == "brave.exe" && who.apps[0].count == 9 && who.apps[0].path == "C:\\B\\brave.exe");
   CHECK(who.apps[1].app == "svchost.exe" && who.apps[1].path.empty() && who.apps[1].count == 2);
   CHECK(who.recent.empty());  // an answer from before "recent"
-  const auto recent = ParseBlockedPrograms(R"({"cmd":"box_blocked","recent":["a.example.com",7,"","b.example.net"]})");
+  const auto pathless =
+      ParseBlockedPrograms(R"({"cmd":"box_blocked","apps":[{"app":"a.exe","path":7,"count":1},{"app":"b.exe","count":2}]})");
+  CHECK(pathless.apps.size() == 2 && pathless.apps[0].path.empty());  const auto recent = ParseBlockedPrograms(R"({"cmd":"box_blocked","recent":["a.example.com",7,"","b.example.net"]})");
   CHECK(recent.recent == std::vector<std::string>({"a.example.com", "b.example.net"}));
   CHECK(recent.recentRussia.empty() && who.recentRussia.empty());  // an answer from before "recent_ru"
   const auto russian =

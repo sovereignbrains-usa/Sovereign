@@ -194,7 +194,7 @@ sovereign-core.exe --run         run in a console instead, for debugging
 sovereign-tray.exe               the tray and its window; copy a subscription link and use "+"
 ```
 
-Settings and the configurations live in `%LOCALAPPDATA%\Sovereign`, the configs, subscription links and history sealed there by the service (SYSTEM's DPAPI, bound to your Windows account: a program running as you can't open them, another account or machine neither — keep a copy with «Сохранить копию…», not by copying the folder); the week's comparison of the ways (`way-history.json`: the servers' names and averages, no sites) lies open; the service's logs, cache, rule sets and boot config in `%ProgramData%\Sovereign`. `tools/trace/sovtrace.ps1 dump` decodes the flight recorder.
+Settings and the configurations live in `%LOCALAPPDATA%\Sovereign`, the configs, subscription links and history sealed there by the service (SYSTEM's DPAPI, bound to your Windows account: a program running as you can't open them, another account or machine neither — keep a copy with «Сохранить копию…», not by copying the folder); beside `tray.json` is its copy, `tray.bak.json`, which the settings are read from if the file is damaged or gone; the week's comparison of the ways (`way-history.json`: the servers' names and averages, no sites) lies open; the service's logs, cache, rule sets and boot config in `%ProgramData%\Sovereign`, a folder only administrators can open. `tools/trace/sovtrace.ps1 dump` decodes the flight recorder.
 
 ## License
 

@@ -60,16 +60,48 @@ std::optional<std::string> DpapiSealer::Seal(std::string_view data, std::string_
   return std::string(reinterpret_cast<const char*>(out.pbData), out.cbData);
 }
 
-std::optional<std::string> DpapiSealer::Unseal(std::string_view blob, std::string_view owner) {
+// Listed are the errors of the moment, not the refusals: DPAPI names a refusal
+// in too many ways (ERROR_INVALID_DATA, NTE_BAD_KEY_STATE, a master key that
+// isn't there...), and one taken for "not now" would be asked again for ever.
+UnsealError UnsealErrorOf(unsigned long error) {
+  switch (error) {
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+    case ERROR_NO_SYSTEM_RESOURCES:
+    case ERROR_NOT_ENOUGH_QUOTA:
+    case ERROR_COMMITMENT_LIMIT:
+    case ERROR_TOO_MANY_OPEN_FILES:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_BUSY:
+    case ERROR_IO_DEVICE:
+    case ERROR_NOT_READY:
+    case ERROR_SHUTDOWN_IN_PROGRESS:
+    case ERROR_TIMEOUT:
+    // LSA's side of it, over RPC.
+    case RPC_S_SERVER_UNAVAILABLE:
+    case RPC_S_SERVER_TOO_BUSY:
+    case RPC_S_CALL_FAILED:
+    case RPC_S_CALL_FAILED_DNE:
+    case RPC_S_OUT_OF_RESOURCES:
+    case RPC_S_UNKNOWN_IF:
+    case RPC_S_NOT_LISTENING:
+      return UnsealError::NotNow;
+    default:
+      return UnsealError::Refused;
+  }
+}
+
+std::expected<std::string, UnsealError> DpapiSealer::Unseal(std::string_view blob, std::string_view owner) {
   if (!IsOwner(owner) || blob.empty() || blob.size() > 0x7FFF'FFFF) {
-    return std::nullopt;
+    return std::unexpected(UnsealError::Refused);
   }
   const std::string entropyText = Entropy(owner);
   DATA_BLOB in = Blob(blob.data(), blob.size());
   DATA_BLOB entropy = Blob(entropyText.data(), entropyText.size());
   DATA_BLOB out{};
   if (!CryptUnprotectData(&in, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-    return std::nullopt;
+    return std::unexpected(UnsealErrorOf(GetLastError()));
   }
   const wil::unique_hlocal opened(out.pbData);
   // Wiped before it goes back to the heap: the caller keeps its own copy.

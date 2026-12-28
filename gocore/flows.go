@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 )
 
@@ -134,11 +135,17 @@ func RecentSites(since time.Time, limit int, connections ...[]*trafficcontrol.Tr
 }
 
 // FlowTotals sums connections by the outbound their rule picked (wayTag). A
-// connection with no chain counts under "".
+// connection with no chain counts under ""; one listed as open and as closed
+// (it closed between the two reads) counts once.
 func FlowTotals(connections ...[]*trafficcontrol.TrackerMetadata) map[string][2]int64 {
 	flows := map[string][2]int64{}
+	counted := map[uuid.UUID]bool{}
 	for _, list := range connections {
 		for _, m := range list {
+			if counted[m.ID] {
+				continue
+			}
+			counted[m.ID] = true
 			tag := wayTag(m)
 			f := flows[tag]
 			if m.Upload != nil {

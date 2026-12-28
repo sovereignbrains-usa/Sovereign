@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	M "github.com/sagernet/sing/common/metadata"
@@ -17,7 +18,7 @@ func tracked(up, down int64, chain ...string) *trafficcontrol.TrackerMetadata {
 	u.Store(up)
 	d := new(atomic.Int64)
 	d.Store(down)
-	return &trafficcontrol.TrackerMetadata{Upload: u, Download: d, Chain: chain}
+	return &trafficcontrol.TrackerMetadata{ID: uuid.Must(uuid.NewV4()), Upload: u, Download: d, Chain: chain}
 }
 
 func TestFlowTotalsByTheRulesOutbound(t *testing.T) {
@@ -42,6 +43,16 @@ func TestFlowTotalsByTheRulesOutbound(t *testing.T) {
 	}
 	if got := flows[""]; got != [2]int64{0, 0} {
 		t.Fatalf("no chain = %v", got)
+	}
+}
+
+// Closed between the read of the open ones and of the closed: in both lists.
+func TestFlowTotalsCountsAConnectionOnce(t *testing.T) {
+	open := tracked(10, 100, "direct")
+	closed := *open // the manager keeps a copy
+	flows := FlowTotals([]*trafficcontrol.TrackerMetadata{open}, []*trafficcontrol.TrackerMetadata{&closed, tracked(1, 5, "direct")})
+	if got := flows["direct"]; got != [2]int64{11, 105} {
+		t.Fatalf("direct = %v", got)
 	}
 }
 

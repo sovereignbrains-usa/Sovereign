@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <expected>
 #include <filesystem>
@@ -129,8 +130,11 @@ class Folder {
   Folder(const Folder&) = delete;
   Folder& operator=(const Folder&) = delete;
   ~Folder() {
-    std::error_code ignored;
-    std::filesystem::remove_all(path_, ignored);
+    try {
+      std::filesystem::remove_all(path_);
+    } catch (...) {
+      static_cast<void>(std::fputs("the test's folder stays in %TEMP%\n", stderr));
+    }
   }
   std::filesystem::path Installer(const Version& version) const { return path_ / InstallerName(version); }
   const std::filesystem::path& Path() const { return path_; }

@@ -10,6 +10,7 @@
 #include <wil/resource.h>
 
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -43,8 +44,11 @@ class Folder {
     std::filesystem::create_directories(path_);
   }
   ~Folder() {
-    std::error_code ignored;
-    std::filesystem::remove_all(path_, ignored);
+    try {
+      std::filesystem::remove_all(path_);
+    } catch (...) {
+      static_cast<void>(std::fputs("the test's folder stays in %TEMP%\n", stderr));
+    }
   }
   Folder(const Folder&) = delete;
   Folder& operator=(const Folder&) = delete;
@@ -74,7 +78,7 @@ bool Says(const std::string& answer, std::string_view what) {
   return false;
 }
 
-const std::string kRelease(kSignedByPrimary);
+std::string Release() { return std::string(kSignedByPrimary); }
 
 void TestRefusals() {
   const Folder folder;
@@ -85,27 +89,27 @@ void TestRefusals() {
   SelfUpdate runner(kBefore, update.wstring());
 
   // The version: a real one, not a step back, not over a build of one's own.
-  CHECK(Says(runner.Install("0.2", path, 1, kRelease), "непонятная версия"));
-  CHECK(Says(SelfUpdate({0, 3, 0}, update.wstring()).Install("0.2.0", path, 1, kRelease), "старее"));
-  CHECK(Says(SelfUpdate({0, 0, 0}, update.wstring()).Install("0.2.0", path, 1, kRelease), "для разработки"));
+  CHECK(Says(runner.Install("0.2", path, 1, Release()), "непонятная версия"));
+  CHECK(Says(SelfUpdate({0, 3, 0}, update.wstring()).Install("0.2.0", path, 1, Release()), "старее"));
+  CHECK(Says(SelfUpdate({0, 0, 0}, update.wstring()).Install("0.2.0", path, 1, Release()), "для разработки"));
 
   // The description: none at all (all there was to check then came from the network, unsigned), another
   // key's, changed after it was signed, another release's.
   CHECK(Says(runner.Install("0.2.0", path, 1, ""), "подписи"));
   CHECK(Says(runner.Install("0.2.0", path, 1, "{}"), "подписи"));
   CHECK(Says(runner.Install("0.2.0", path, 1, std::string(kSignedByTest)), "подписи"));
-  std::string changed = kRelease;
+  std::string changed = Release();
   changed.replace(changed.find("0.2.0"), 5, "0.3.0");
   CHECK(Says(runner.Install("0.3.0", path, 1, changed), "подписи"));
-  CHECK(Says(runner.Install("0.3.0", path, 1, kRelease), "другой версии"));
+  CHECK(Says(runner.Install("0.3.0", path, 1, Release()), "другой версии"));
 
   // The file: missing, a folder, of another size, of the same size with other bytes.
-  CHECK(Says(runner.Install("0.2.0", (folder / L"none.exe").string(), 1, kRelease), "не прочитала"));
-  CHECK(Says(runner.Install("0.2.0", (folder / L"").string(), 1, kRelease), "не прочитала"));
+  CHECK(Says(runner.Install("0.2.0", (folder / L"none.exe").string(), 1, Release()), "не прочитала"));
+  CHECK(Says(runner.Install("0.2.0", (folder / L"").string(), 1, Release()), "не прочитала"));
   Write(file, "installer and more");
-  CHECK(Says(runner.Install("0.2.0", path, 1, kRelease), "размером"));
+  CHECK(Says(runner.Install("0.2.0", path, 1, Release()), "размером"));
   Write(file, "Installer");
-  CHECK(Says(runner.Install("0.2.0", path, 1, kRelease), "контрольной суммой"));
+  CHECK(Says(runner.Install("0.2.0", path, 1, Release()), "контрольной суммой"));
 
   // Nothing of all that got as far as the service's folder.
   CHECK(!std::filesystem::exists(update));
@@ -120,10 +124,10 @@ void TestCopied() {
   const auto copied = update / L"Sovereign-Setup-0.2.0.exe";
   Write(file, kInstaller);
   SelfUpdate runner(kBefore, update.wstring());
-  CHECK(Says(runner.Install("0.2.0", file.string(), 1, kRelease), "не запустился"));
+  CHECK(Says(runner.Install("0.2.0", file.string(), 1, Release()), "не запустился"));
   CHECK(Read(copied) == kInstaller);
   // The same version again is a repair.
-  CHECK(Says(SelfUpdate({0, 2, 0}, update.wstring()).Install("0.2.0", file.string(), 1, kRelease), "не запустился"));
+  CHECK(Says(SelfUpdate({0, 2, 0}, update.wstring()).Install("0.2.0", file.string(), 1, Release()), "не запустился"));
 
   // The next service clears it and leaves the rest: the log of that update, the hold.
   Write(update / L"setup.log", "log");
@@ -158,7 +162,7 @@ void TestForeignPaths() {
         std::string("//localhost/share/setup.exe"), "\\\\?\\" + local, "\\\\.\\" + local, std::string("setup.exe"),
         std::string("C:setup.exe"), std::string("C:\\"), std::string("C:/setup.exe"), std::string("\xFF\xFE"),
         std::string()}) {
-    CHECK(Says(runner.Install("0.2.0", path, 1, kRelease), "не на диске этого компьютера"));
+    CHECK(Says(runner.Install("0.2.0", path, 1, Release()), "не на диске этого компьютера"));
   }
   CHECK(nobodyCame());
 
@@ -166,7 +170,7 @@ void TestForeignPaths() {
   const DWORD drives = GetLogicalDrives();
   for (char letter = 'A'; letter <= 'Z'; ++letter) {
     if ((drives >> (letter - 'A') & 1U) == 0) {
-      CHECK(Says(runner.Install("0.2.0", std::string(1, letter) + ":\\setup.exe", 1, kRelease),
+      CHECK(Says(runner.Install("0.2.0", std::string(1, letter) + ":\\setup.exe", 1, Release()),
                  "не на диске этого компьютера"));
       break;
     }
@@ -196,7 +200,7 @@ void TestHold() {
   CHECK(!nowhere.HeldSince());
   const auto file = folder / L"setup.exe";
   Write(file, kInstaller);
-  CHECK(Says(nowhere.Install("0.2.0", file.string(), 1, kRelease), "не создала папку"));
+  CHECK(Says(nowhere.Install("0.2.0", file.string(), 1, Release()), "не создала папку"));
 }
 
 }  // namespace

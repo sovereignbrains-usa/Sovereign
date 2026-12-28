@@ -50,7 +50,7 @@ function Check-Installed([string]$when) {
   Expect ($null -ne $service) 'the service is registered'
   if ($service) {
     Expect ($service.StartType -eq 'Automatic') 'it starts with Windows'
-    Expect ($service.Status -eq 'Running') 'it runs'
+    Expect ($service.Status -eq 'Running') "it runs ($($service.Status))"
   }
   $pong = ''
   try { $pong = Send-PipeCommand '{"cmd":"box_ping"}' } catch { Write-Host "  pipe: $_" }
@@ -141,6 +141,8 @@ foreach ($attempt in 1..40) {
 Expect ($trayAfter.Count -gt 0) 'the tray is back'
 $after = Get-CimInstance Win32_Service -Filter "Name='SovereignCore'"
 Expect ($after.ProcessId -ne $service.ProcessId) 'the service was stopped'
+# Setup ends once the service is told to start, not once it has.
+try { (Get-Service SovereignCore).WaitForStatus('Running', [TimeSpan]::FromSeconds(15)) } catch { Write-Host "  service: $_" }
 Check-Installed 'after the update that failed'
 
 # Other users' autostart (sovereign.iss, DeleteAutostarts): LocalService's and

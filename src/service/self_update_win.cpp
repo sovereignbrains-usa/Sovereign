@@ -12,7 +12,6 @@
 #include <optional>
 #include <utility>
 
-#include "fetch.h"
 #include "sha256.h"
 #include "update.h"
 
@@ -20,7 +19,6 @@ namespace sovereign::service {
 
 namespace {
 
-constexpr std::size_t kMaxChecksumBytes = std::size_t{1024} * 1024;
 constexpr std::uint64_t kMaxInstallerBytes = 512ULL * 1024 * 1024;
 
 std::wstring Widen(const std::string& utf8) {
@@ -36,10 +34,25 @@ std::wstring Widen(const std::string& utf8) {
   return wide;
 }
 
-// The whole file, if it is a plain file of at most `limit` bytes.
+// "C:\..." on a disk of this computer. The path is another's word, and this is SYSTEM: a share's
+// server would be shown the computer's own account, a pipe's or a device's owner more than that.
+bool IsLocalPath(const std::wstring& path) {
+  const wchar_t letter = path.empty() ? L'\0' : path[0];
+  if (path.size() < 4 || !((letter >= L'A' && letter <= L'Z') || (letter >= L'a' && letter <= L'z')) ||
+      path[1] != L':' || path[2] != L'\\') {
+    return false;
+  }
+  const UINT drive = GetDriveTypeW(path.substr(0, 3).c_str());
+  return drive == DRIVE_FIXED || drive == DRIVE_REMOVABLE || drive == DRIVE_RAMDISK;
+}
+
+// The whole file, if it is a plain file of at most `limit` bytes. Whoever is at the other end, if the
+// path leads to something else after all (a link), may learn who asks and not act as them.
 std::optional<std::string> ReadFileAll(const std::wstring& path, std::uint64_t limit) {
   const wil::unique_hfile file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | SECURITY_SQOS_PRESENT |
+                                               SECURITY_IDENTIFICATION,
+                                           nullptr));
   LARGE_INTEGER size{};
   if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileSizeEx(file.get(), &size) || size.QuadPart <= 0 ||
       static_cast<std::uint64_t>(size.QuadPart) > limit) {
@@ -78,8 +91,7 @@ bool WriteFileAll(const std::wstring& path, const std::string& data) {
 
 }  // namespace
 
-SelfUpdate::SelfUpdate(Version current, std::wstring directory, std::wstring userAgent)
-    : current_(current), directory_(std::move(directory)), userAgent_(std::move(userAgent)) {
+SelfUpdate::SelfUpdate(Version current, std::wstring directory) : current_(current), directory_(std::move(directory)) {
   // The installers of the updates before: the last one ran from here and was
   // still running when this service was started again, so it goes now.
   if (directory_.empty()) {
@@ -109,50 +121,34 @@ std::string SelfUpdate::Install(const std::string& version, const std::string& i
   if (*wanted < current_) {
     return "эта версия старее установленной";
   }
-  // What the installer must be. A tray that sends update.json is checked against that signature
-  // again: the address it fetched is not trusted. One that sends none (older than 0.6.3, or a
-  // repair asked by the old tray) is checked against the release's checksum on GitHub.
-  const std::string name = tray::InstallerName(*wanted);
-  std::string expected;
-  std::optional<std::uint64_t> expectedSize;
-  if (!signedRelease.empty()) {
-    const auto described = tray::ParseSignedRelease(signedRelease);
-    if (!described) {
-      return "описание релиза не прошло проверку подписи";
-    }
-    if (described->version != *wanted) {
-      return "описание релиза другой версии";
-    }
-    expected = described->sha256;
-    expectedSize = described->installerSize;
-  } else {
-    const auto checksumText = tray::Download(Widen(tray::ChecksumUrl(*wanted)), userAgent_, kMaxChecksumBytes);
-    if (!checksumText) {
-      return "контрольная сумма не скачалась: " + checksumText.error();
-    }
-    const auto checksum = tray::ParseChecksum(*checksumText, name);
-    if (!checksum) {
-      return "в файле контрольной суммы нет установщика";
-    }
-    expected = *checksum;
+  // What the installer must be: update.json's word, its signature checked again here. The tray that
+  // sends it checked it too, but what runs next runs as SYSTEM.
+  const auto described = tray::ParseSignedRelease(signedRelease);
+  if (!described) {
+    return "описание релиза не прошло проверку подписи";
+  }
+  if (described->version != *wanted) {
+    return "описание релиза другой версии";
   }
   const std::wstring source = Widen(installer);
-  const auto bytes = source.empty() ? std::nullopt : ReadFileAll(source, kMaxInstallerBytes);
+  if (!IsLocalPath(source)) {
+    return "установщик не на диске этого компьютера — не запускаю";
+  }
+  const auto bytes = ReadFileAll(source, kMaxInstallerBytes);
   if (!bytes) {
     return "служба не прочитала скачанный установщик";
   }
-  if (expectedSize.has_value() && bytes->size() != *expectedSize) {
+  if (bytes->size() != described->installerSize) {
     return "установщик не совпал с подписанным размером — не запускаю";
   }
   bool matches = false;
   try {
-    matches = Sha256Hex(*bytes) == expected;
+    matches = Sha256Hex(*bytes) == described->sha256;
   } catch (...) {
     LOG_CAUGHT_EXCEPTION_MSG("hashing the installer failed");
   }
   if (!matches) {
-    return expectedSize.has_value() ? std::string("установщик не совпал с подписанной контрольной суммой — не запускаю")
-                                    : std::string("установщик не совпал с контрольной суммой — не запускаю");
+    return "установщик не совпал с подписанной контрольной суммой — не запускаю";
   }
   // Run from the program's own folder, not the user's: only administrators
   // may write there, so what was checked is what runs.
@@ -160,7 +156,7 @@ std::string SelfUpdate::Install(const std::string& version, const std::string& i
       (!CreateDirectoryW(directory_.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)) {
     return "служба не создала папку для установщика";
   }
-  const std::wstring path = directory_ + L"\\" + Widen(name);
+  const std::wstring path = directory_ + L"\\" + Widen(tray::InstallerName(*wanted));
   if (!WriteFileAll(path, *bytes)) {
     return "служба не сохранила установщик";
   }

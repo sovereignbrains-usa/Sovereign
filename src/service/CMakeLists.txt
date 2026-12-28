@@ -115,8 +115,8 @@ add_executable(sovereign-core
 target_compile_definitions(sovereign-core PRIVATE "SOVEREIGN_VERSION_A=\"${SOVEREIGN_VERSION}\""
                                                   "SOVEREIGN_VERSION_W=L\"${SOVEREIGN_VERSION}\"")
 
-# The update's checks are the tray's (update.h) and its download (fetch.h).
-target_link_libraries(sovereign-core PRIVATE sovereign_gocore_host sovereign_service_lib sovereign_tray_net sovereign_tray_lib
+# The update's checks are the tray's (update.h).
+target_link_libraries(sovereign-core PRIVATE sovereign_gocore_host sovereign_service_lib sovereign_tray_lib
                                              sovereign_common advapi32 fwpuclnt wtsapi32 userenv)
 sovereign_copy_asan_runtime(sovereign-core)
 

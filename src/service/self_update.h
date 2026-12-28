@@ -20,12 +20,12 @@ class IUpdateRunner {
   IUpdateRunner& operator=(IUpdateRunner&&) = delete;
 
   // Runs the installer of release `version` the tray downloaded to
-  // `installer` (UTF-8), if it is that release's: newer than this one (or the
-  // same one again, a repair) and matching `signedRelease` when the tray sent
-  // one (update.json, checked again here), otherwise the checksum the release
-  // carries on GitHub. The tray's word is taken for nothing, any user may
-  // ask. Afterwards the tray comes back in `session`. "" once the installer
-  // runs (it stops this service next), or why not.
+  // `installer` (UTF-8, on a disk of this computer), if it is that release's:
+  // newer than this one (or the same one again, a repair) and matching
+  // `signedRelease` (update.json, its signature checked again here). The
+  // tray's word is taken for nothing, any user may ask. Afterwards the tray
+  // comes back in `session`. "" once the installer runs (it stops this
+  // service next), or why not.
   [[nodiscard]] virtual std::string Install(const std::string& version, const std::string& installer,
                                             std::uint32_t session, const std::string& signedRelease) = 0;
 

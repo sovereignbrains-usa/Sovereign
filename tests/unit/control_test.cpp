@@ -1688,15 +1688,17 @@ void TestUpdateInstall() {
   FakeUpdates updates;
   ControlHandler handler(nullptr, log, lastConfig, {}, nullptr, nullptr, &updates);
 
-  const json ok = Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"C:\\t\\s.exe","session":3})");
+  const json ok = Send(
+      handler,
+      R"({"cmd":"update_install","version":"0.5.46","installer":"C:\\t\\s.exe","session":3,"release":"abc"})");
   CHECK(ok.value("cmd", "") == "update_install");
   CHECK(updates.asked && updates.asked->version == "0.5.46" && updates.asked->installer == "C:\\t\\s.exe" &&
-        updates.asked->session == 3 && updates.asked->signedRelease.empty());
+        updates.asked->session == 3 && updates.asked->signedRelease == "abc");
 
   // The runner's refusal (a checksum that doesn't match...) reaches the tray as it is.
   updates.error = "установщик не совпал с контрольной суммой";
-  CHECK(IsError(Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})"),
-                updates.error));
+  const std::string asked = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":"abc"})";
+  CHECK(IsError(Send(handler, asked), updates.error));
 
   // Malformed: the runner is never asked.
   updates.asked.reset();
@@ -1716,8 +1718,12 @@ void TestUpdateInstall() {
                 "session must be a session id"));
   CHECK(!updates.asked);
 
-  // The signed description: missing is the legacy path (empty). A non-string, null or a huge one is
-  // refused and the runner is never asked. A short one is forwarded as it is.
+  // The signed description: missing, empty (the unsigned way there was before 0.6.113), not a string or a
+  // huge one is refused, and the runner is never asked.
+  CHECK(IsError(Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})"),
+                "release must be a signed description"));
+  CHECK(IsError(Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":""})"),
+                "release must be a signed description"));
   CHECK(IsError(Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":null})"),
                 "release must be a signed description"));
   CHECK(IsError(Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":1})"),
@@ -1729,28 +1735,17 @@ void TestUpdateInstall() {
                                   huge + R"("})"),
                 "release must be a signed description"));
   CHECK(!updates.asked);
-  // The refusal above left an error on the fake. These two are accepted and forwarded.
-  updates.error.clear();
-  const json forwarded =
-      Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":"abc"})");
-  CHECK(forwarded.value("cmd", "") == "update_install");
-  CHECK(updates.asked && updates.asked->signedRelease == "abc");
-  const json emptyRelease =
-      Send(handler, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":""})");
-  CHECK(emptyRelease.value("cmd", "") == "update_install");
-  CHECK(updates.asked && updates.asked->signedRelease.empty());
 
   // A service without a runner (tests, older wiring) says so.
   ControlHandler none(nullptr, log, lastConfig);
-  CHECK(IsError(Send(none, R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})"),
-                "updates unavailable"));
+  CHECK(IsError(Send(none, asked), "updates unavailable"));
 }
 
 // An update with nothing for the kill switch to hold, or none coming after
 // all: the filters stay as they were.
 void TestUpdateLeavesKillSwitch() {
   LogRing log(10);
-  const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})";
+  const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":"abc"})";
   const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
 
   // The box stopped: nothing to hold (the real address is what the user chose).
@@ -1807,7 +1802,7 @@ void TestUpdateLeavesKillSwitch() {
 // service's box is up - nothing goes out by the real address meanwhile.
 void TestUpdateHoldsKillSwitch() {
   LogRing log(10);
-  const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1})";
+  const std::string install = R"({"cmd":"update_install","version":"0.5.46","installer":"x","session":1,"release":"abc"})";
   const std::string start = R"({"cmd":"box_start","config":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}})";
   const std::string off = R"({"cmd":"kill_switch","enabled":false})";
 

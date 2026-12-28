@@ -17,13 +17,12 @@
 namespace sovereign::service {
 
 // The real IUpdateRunner: checks the tray's installer against the signed
-// release it sent, or, from a tray older than that, against the release's
-// checksum on GitHub. Copies it into `directory` (UpdateDirectory: under
+// release it sent, copies it into `directory` (UpdateDirectory: under
 // Program Files, where users can't write) and runs it silently as SYSTEM.
 class SelfUpdate final : public IUpdateRunner {
  public:
   // Clears the installers an update before left in `directory`.
-  SelfUpdate(Version current, std::wstring directory, std::wstring userAgent);
+  SelfUpdate(Version current, std::wstring directory);
   [[nodiscard]] std::string Install(const std::string& version, const std::string& installer, std::uint32_t session,
                                     const std::string& signedRelease) override;
   // A file `held` in `directory` (the installer leaves the folder alone):
@@ -34,7 +33,6 @@ class SelfUpdate final : public IUpdateRunner {
  private:
   const Version current_;
   const std::wstring directory_;
-  const std::wstring userAgent_;
 };
 
 // <the service's folder>\Update.
@@ -46,8 +44,9 @@ std::wstring UpdateDirectory();
 std::wstring TrayExecutable();
 
 // sovereign-core.exe --launch-tray <session>, run by the installer the
-// service started: the new tray in the user's session, as the user, without
-// its window. False if nobody is signed in there.
+// service started: the tray in the user's session, as the user, without its
+// window - the new one, or the one that was here if the installer failed.
+// False if nobody is signed in there.
 [[nodiscard]] bool LaunchTray(std::uint32_t session);
 
 }  // namespace sovereign::service

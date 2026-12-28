@@ -48,7 +48,7 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // box_trace {tag, via?, start?}, box_dns {servers?, start?}, box_route {targets} (a name and its
 // addresses, or one program: "Telegram.exe" -> program {"direct": 2}, its open connections), box_smart,
 // kill_switch {enabled, allow_lan?, lan_closed?, lan_guard?, lan_allowed?},
-// update_install {version, installer, session, release?},
+// update_install {version, installer, session, release},
 // seal {data} -> sealed {blob}, unseal {blob} -> unsealed {data} (base64 both ways; seal.h).
 class ControlHandler {
  public:
@@ -97,8 +97,8 @@ class ControlHandler {
   // user's "connect at startup" switched while connected.
   //
   // updates may be null too: update_install then answers an error. It runs
-  // outside the state lock. A signed description (release) is checked again
-  // there; without one, a tray from before that, it downloads a checksum.
+  // outside the state lock. The signed description (release) is checked again
+  // there; a request without one is refused.
   //
   // sealer may be null too: seal and unseal then answer an error. They need
   // to know whose files they serve - Handle's `caller`, the client's SID

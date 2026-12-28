@@ -192,7 +192,7 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
       state.bootStore.emplace(sovereign::service::BootStorePath(), sovereign::service::kBootStoreSddl);
   auto& selfUpdate = state.selfUpdate.emplace(
       sovereign::ParseVersion(SOVEREIGN_VERSION_A).value_or(sovereign::Version{}),
-      sovereign::service::UpdateDirectory(), L"Sovereign/" SOVEREIGN_VERSION_W);
+      sovereign::service::UpdateDirectory());
   auto& restartHold = state.restartHold.emplace(OwnPath());
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,
@@ -549,8 +549,14 @@ int wmain(int argc, wchar_t* argv[]) {
       RunInConsole();
       return 0;
     }
+    if (arg == L"--check") {
+      // The installer's (sovereign.iss, TryNewFiles), on the new files before
+      // the old ones are stopped: whether the core loads and answers here.
+      // Changes nothing, asks the service nothing.
+      return sovereign::service::GoCore(sovereign::service::ResolveGoCoreDllPath()).Ping().empty() ? 1 : 0;
+    }
     if (arg == L"--launch-tray" && argc > 2) {
-      // The installer the service ran (SelfUpdate), done: the tray back.
+      // The installer the service ran (SelfUpdate), done or failed: the tray back.
       const std::wstring session = argv[2];
       if (session.empty() || session.size() > 10 || session.find_first_not_of(L"0123456789") != std::wstring::npos) {
         return 1;

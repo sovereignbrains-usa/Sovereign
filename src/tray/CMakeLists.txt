@@ -137,6 +137,8 @@ target_link_libraries(sovereign_tray_settings PUBLIC sovereign_tray_lib sovereig
 add_library(sovereign_tray_net STATIC
   fetch.cpp
   fetch.h
+  updater.cpp
+  updater.h
   diagnose.cpp
   diagnose.h
   lan_devices.cpp
@@ -160,8 +162,6 @@ add_executable(sovereign-tray WIN32
   location.h
   pipe_client.cpp
   pipe_client.h
-  updater.cpp
-  updater.h
   resource.h
   tray.rc
 )

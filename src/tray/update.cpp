@@ -36,15 +36,6 @@ std::string Lower(std::string_view text) {
   return out;
 }
 
-std::string_view Trim(std::string_view text) {
-  const auto first = text.find_first_not_of(" \t\r\n");
-  if (first == std::string_view::npos) {
-    return {};
-  }
-  const auto last = text.find_last_not_of(" \t\r\n");
-  return text.substr(first, last - first + 1);
-}
-
 // Exactly size bytes of hex, either case; nullopt for anything else.
 std::optional<std::vector<unsigned char>> FromHex(std::string_view hex, std::size_t size) {
   if (hex.size() != size * 2 || !IsHex(hex)) {
@@ -116,8 +107,35 @@ UpdateMode ParseUpdateMode(std::string_view name) {
 
 std::string InstallerName(const Version& version) { return "Sovereign-Setup-" + ToString(version) + ".exe"; }
 
-std::string ChecksumUrl(const Version& version) {
-  return std::string(kReleaseDownloads) + "v" + ToString(version) + "/" + InstallerName(version) + ".sha256";
+std::optional<Version> InstallerVersion(std::string_view name) {
+  constexpr std::string_view kBefore = "Sovereign-Setup-";
+  constexpr std::string_view kAfter = ".exe";
+  if (name.size() <= kBefore.size() + kAfter.size() || !name.starts_with(kBefore) || !name.ends_with(kAfter)) {
+    return std::nullopt;
+  }
+  const auto version = ParseVersion(name.substr(kBefore.size(), name.size() - kBefore.size() - kAfter.size()));
+  return version && InstallerName(*version) == name ? version : std::nullopt;  // "v1.2.3" is a version too
+}
+
+std::chrono::minutes RetryAfter(int failures) {
+  constexpr std::array<std::chrono::minutes, 4> kWaits{std::chrono::minutes(5), std::chrono::minutes(15),
+                                                       std::chrono::minutes(60), std::chrono::minutes(180)};
+  if (failures < 1) {
+    return kWaits.front();
+  }
+  const auto at = static_cast<std::size_t>(failures) - 1;
+  return at < kWaits.size() ? kWaits.at(at) : std::chrono::minutes(kCheckEvery);
+}
+
+UpdateStep NextUpdateStep(const UpdateScene& scene) {
+  const bool wanted = scene.asked || (scene.mode == UpdateMode::Install && !scene.tried);
+  if (scene.launched || !wanted) {
+    return UpdateStep::None;
+  }
+  if (scene.ready) {
+    return !scene.installing && (scene.asked || scene.quiet) ? UpdateStep::Launch : UpdateStep::Wait;
+  }
+  return scene.available && !scene.failed ? UpdateStep::Download : UpdateStep::None;
 }
 
 int ClampQuietMinutes(int minutes) {
@@ -225,29 +243,6 @@ std::optional<Version> ParseUpstreamRelease(std::string_view json) {
     return std::nullopt;
   }
   return ParseVersion(Field<std::string>(root, "tag_name", {}));
-}
-
-std::optional<std::string> ParseChecksum(std::string_view text, std::string_view fileName) {
-  const std::string_view whole = Trim(text);
-  if (whole.size() == 64 && IsHex(whole)) {
-    return Lower(whole);
-  }
-  while (!text.empty()) {
-    const auto end = text.find('\n');
-    const std::string_view line = Trim(text.substr(0, end));
-    text = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
-    if (line.size() < 66 || !IsHex(line.substr(0, 64)) || (line[64] != ' ' && line[64] != '\t')) {
-      continue;
-    }
-    std::string_view name = Trim(line.substr(64));
-    if (name.starts_with('*')) {  // sha256sum's binary-mode marker
-      name.remove_prefix(1);
-    }
-    if (name == fileName) {
-      return Lower(line.substr(0, 64));
-    }
-  }
-  return std::nullopt;
 }
 
 }  // namespace sovereign::tray

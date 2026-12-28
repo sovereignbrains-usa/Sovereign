@@ -2,7 +2,9 @@
 .SYNOPSIS
   Installs Sovereign with the given installer the way the updater does
   (silently, elevated), checks the result, runs the same installer again as
-  an update, uninstalls, checks nothing is left. Needs admin (CI runners are).
+  an update, then as one that fails half-way, uninstalls, checks nothing is
+  left; then once more into a folder another user has made. Needs admin (CI
+  runners are).
 
 .EXAMPLE
   pwsh installer/smoke.ps1 -Installer out/Sovereign-Setup-0.2.0.exe
@@ -111,6 +113,36 @@ Check-Installed 'after the update'
 Expect (-not (Test-Path (Join-Path $data 'planted.txt'))) "another user's file in the data folder is gone"
 Expect (Test-Path (Join-Path $data 'ours.txt')) 'ours is there'
 
+# A setup that can't replace a file (sovereign.iss, DeinitializeSetup): it has stopped the tray and
+# the service by then, and brings them back. A text file is held: Setup closes whoever holds an exe
+# or a DLL.
+Write-Host "== an update that fails"
+$service = Get-CimInstance Win32_Service -Filter "Name='SovereignCore'"
+if (-not (Get-Process sovereign-tray -ErrorAction SilentlyContinue)) { Start-Process (Join-Path $app 'sovereign-tray.exe') '--background' }
+foreach ($attempt in 1..20) { if (Get-Process sovereign-tray -ErrorAction SilentlyContinue) { break }; Start-Sleep -Milliseconds 500 }
+$trayBefore = @(Get-Process sovereign-tray -ErrorAction SilentlyContinue | ForEach-Object Id)
+Expect ($trayBefore.Count -gt 0) 'the tray runs before it'
+$held = [IO.File]::Open((Join-Path $app 'LICENSE'), 'Open', 'Read', 'Read')
+try {
+  $code = Run-Setup $Installer '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup-failed.log'
+} finally {
+  $held.Dispose()
+}
+Expect ($code -ne 0) "setup says it failed ($code)"
+$log = Get-Content setup-failed.log -Raw
+Expect ($log -match 'sovereign-core\.exe --check: 0') 'the new core was tried'
+Expect ($log.IndexOf('--check') -lt $log.IndexOf('stop SovereignCore') -and $log.IndexOf('--check') -ge 0) 'before the old one was stopped'
+$trayAfter = @()
+foreach ($attempt in 1..40) {
+  $trayAfter = @(Get-Process sovereign-tray -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $trayBefore })
+  if ($trayAfter.Count -gt 0) { break }
+  Start-Sleep -Milliseconds 500
+}
+Expect ($trayAfter.Count -gt 0) 'the tray is back'
+$after = Get-CimInstance Win32_Service -Filter "Name='SovereignCore'"
+Expect ($after.ProcessId -ne $service.ProcessId) 'the service was stopped'
+Check-Installed 'after the update that failed'
+
 # Other users' autostart (sovereign.iss, DeleteAutostarts): LocalService's and
 # NetworkService's hives stand in for them - always loaded on the runner. Ours
 # (with Task Manager's mark) must go, a foreign value of the same name stay.
@@ -134,10 +166,57 @@ Expect ($null -eq (Get-ItemProperty -Path $ours -Name Sovereign -ErrorAction Sil
 Expect ($null -eq (Get-ItemProperty -Path $oursApproved -Name Sovereign -ErrorAction SilentlyContinue)) "another user's Task Manager mark is gone"
 Expect ($null -ne (Get-ItemProperty -Path $foreign -Name Sovereign -ErrorAction SilentlyContinue)) 'a foreign Run value of the same name stays'
 Remove-ItemProperty -Path $foreign -Name Sovereign -ErrorAction SilentlyContinue
+Expect (-not (Test-Path $app)) 'and their folder'
 Get-Process sovereign-tray -ErrorAction SilentlyContinue | Stop-Process -Force
 
+# A folder picked by hand, with someone's files in it: Sovereign takes one of its own inside. That
+# one another user has made already, open to everybody and theirs (sovereign.iss, LockAppDir).
+Write-Host '== install into a folder with other files in it'
+$picked = Join-Path $env:SystemDrive 'Sovereign smoke'
+$custom = Join-Path $picked 'Sovereign'
+New-Item -ItemType Directory -Path $custom -Force | Out-Null
+Set-Content -Path (Join-Path $picked 'mine.txt') -Value 'mine'
+icacls $custom /grant '*S-1-1-0:(OI)(CI)F' '*S-1-5-19:(OI)(CI)F' /Q | Out-Null
+icacls $custom /setowner '*S-1-5-19' /Q | Out-Null
+$pickedAcl = (Get-Acl $picked).Sddl
+
+function Check-Rights([string]$path, [string]$what) {
+  $acl = Get-Acl $path
+  $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+  $rights = @($acl.Access | ForEach-Object {
+      '{0}={1}' -f $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value, $_.FileSystemRights
+    } | Sort-Object -Unique)
+  Expect ("$rights" -eq 'S-1-5-18=FullControl S-1-5-32-544=FullControl S-1-5-32-545=ReadAndExecute, Synchronize') "${what}: nobody else writes ($($acl.Sddl))"
+  Expect ($owner -in 'S-1-5-32-544', 'S-1-5-18') "${what}: not another user's ($owner)"
+}
+
+Expect ((Run-Setup $Installer "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$picked`" /LOG=setup-custom.log") -eq 0) 'setup exit code 0'
+Expect (Test-Path (Join-Path $custom 'sovereign-core.exe')) 'it is in a folder of its own'
+Expect (-not (Test-Path (Join-Path $picked 'sovereign-core.exe'))) "not among the user's files"
+Expect ((Get-Acl $picked).Sddl -eq $pickedAcl) "the user's folder keeps its rights"
+Check-Rights $custom 'the folder'
+Check-Rights (Join-Path $custom 'sovereign-core.exe') 'the core'
+Expect ((Get-Service SovereignCore).Status -eq 'Running') 'the service runs from there'
+
+# What an older version left open to everybody is closed by an update.
+icacls $custom /grant '*S-1-1-0:(OI)(CI)F' /Q | Out-Null
+Set-Content -Path (Join-Path $custom 'mine.txt') -Value 'mine'
+Expect ((Run-Setup $Installer '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup-custom-update.log') -eq 0) 'setup exit code 0, the update'
+Expect (-not (Test-Path (Join-Path $custom 'Sovereign'))) 'the update is in the same folder'
+Check-Rights $custom 'after the update, the folder'
+
+Expect ((Run-Setup (Join-Path $custom 'unins000.exe') '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART') -eq 0) 'uninstaller exit code 0'
+Start-Sleep -Seconds 3
+$left = @(Get-ChildItem $picked -Recurse -Force | ForEach-Object { $_.FullName.Substring($picked.Length + 1) } | Sort-Object)
+Expect ("$left" -eq 'mine.txt Sovereign Sovereign\mine.txt') "the user's files are all that's left ($left)"
+Get-Process sovereign-tray -ErrorAction SilentlyContinue | Stop-Process -Force
+Remove-Item $picked -Recurse -Force
+
 if ($failures -gt 0) {
-  Get-Content setup-install.log, setup-update.log -ErrorAction SilentlyContinue | Select-Object -Last 80
+  foreach ($name in 'install', 'update', 'failed', 'custom', 'custom-update') {
+    Write-Host "-- setup-$name.log"
+    Get-Content "setup-$name.log" -ErrorAction SilentlyContinue | Select-Object -Last 60
+  }
   throw "$failures check(s) failed"
 }
 Write-Host 'installer smoke: OK'

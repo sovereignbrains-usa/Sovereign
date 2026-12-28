@@ -141,6 +141,9 @@ constexpr UINT_PTR kOwnTimer = 2;
 constexpr UINT_PTR kUpdateTimer = 1;
 // While a balloon of the worker's is up: the next one waits for it (ShowNextNotice).
 constexpr UINT_PTR kNoticeTimer = 3;
+// An installer launched closes this tray within seconds. Still here after that long, it isn't going to.
+constexpr UINT_PTR kUpdateStuckTimer = 4;
+constexpr UINT kUpdateStuckMs = 5 * 60 * 1000;
 constexpr UINT kNoticeMs = 6000;
 constexpr wchar_t kTrayClassName[] = L"SovereignTrayWindow";
 constexpr UINT kTrayIconId = 1;
@@ -7301,18 +7304,31 @@ sovereign::tray::Updater* g_updater = nullptr;  // the UI thread's; the updater 
 // the worker keeps (pendingUpdates) - a pick acts at once, before it's saved.
 sovereign::tray::UpdateMode g_updateMode = sovereign::tray::UpdateMode::Check;
 int g_updateQuietMinutes = static_cast<int>(sovereign::tray::kQuietInput.count());  // likewise (pendingUpdateQuiet)
-// The user asked for the update (the key, the button): it installs at once.
-// Not asked - installing unasked - it waits for a quiet moment (QuietForUpdate).
-bool g_updateAsked = false;
+bool g_installerLaunched = false;  // the installer is on its way: from the ask till it closes this tray
+std::string g_autoInstalled;       // the version whose installer ran already, this tray's or the one before's
 // The last time the box carried more than kBusyBytesPerSecond, as the UI
 // thread saw it; from the tray's start, so quiet needs that long watched.
 auto g_lastTraffic = std::chrono::steady_clock::now();
 
-// The downloaded update waits for a quiet moment rather than installing.
-bool UpdateWaits(const sovereign::tray::Updater::State& update) {
-  return update.status == sovereign::tray::Updater::Status::Ready && !g_updateAsked &&
-         g_updateMode == sovereign::tray::UpdateMode::Install;
+// What there is to do about the update (NextUpdateStep). `quiet`: nobody would notice now; the
+// window says false - what it shows is the wait.
+sovereign::tray::UpdateStep UpdateStepOf(const sovereign::tray::Updater::State& update, bool quiet) {
+  using Status = sovereign::tray::Updater::Status;
+  sovereign::tray::UpdateScene scene{};
+  scene.mode = g_updateMode;
+  scene.available = update.status == Status::Available;
+  scene.ready = update.status == Status::Ready;
+  scene.failed = !update.error.empty();
+  scene.asked = update.asked;
+  scene.tried = update.latest == g_autoInstalled;
+  scene.launched = g_installerLaunched;
+  scene.installing = AnyInstalling();
+  scene.quiet = quiet;
+  return sovereign::tray::NextUpdateStep(scene);
 }
+
+// Where the version an installer is launched for is kept, for the tray after it (RememberTried).
+std::wstring TriedUpdatePath() { return (sovereign::tray::DataDir() / L"update.tried").wstring(); }
 
 // The local network's list as the settings show it - the index a click on
 // it carries is into this.
@@ -8067,17 +8083,21 @@ UiContent ContentFrom(const View& v) {
       case Status::UpToDate: c.update = sovereign::tray::UiUpdate::UpToDate; break;
       case Status::Available: c.update = sovereign::tray::UiUpdate::Available; break;
       case Status::Downloading: c.update = sovereign::tray::UiUpdate::Downloading; break;
-      case Status::Ready:
-        c.update = UpdateWaits(update) || AnyInstalling() ? sovereign::tray::UiUpdate::Waiting
-                                                          : sovereign::tray::UiUpdate::Downloading;
+      case Status::Ready: {
+        using sovereign::tray::UpdateStep;
+        const auto step = UpdateStepOf(update, false);
+        c.updateInstalling = g_installerLaunched || step == UpdateStep::Launch;
+        c.update = c.updateInstalling         ? sovereign::tray::UiUpdate::Downloading
+                   : step == UpdateStep::Wait ? sovereign::tray::UiUpdate::Waiting
+                                              : sovereign::tray::UiUpdate::Available;
         break;
+      }
       case Status::Failed: c.update = sovereign::tray::UiUpdate::Failed; break;
       case Status::Off: c.update = sovereign::tray::UiUpdate::Off; break;
     }
     c.updateVersion = Widen(update.latest);
     c.updateError = Widen(update.error);
     c.updateCheckedAt = update.checkedAt;
-    c.updateInstalling = update.status == Status::Ready && c.update == sovereign::tray::UiUpdate::Downloading;
     if (update.status == Status::Downloading) {
       c.updateProgress = sovereign::tray::DownloadPercent(update.downloaded, update.total);
       c.updateSecondsLeft =
@@ -8096,8 +8116,6 @@ UiContent ContentFrom(const View& v) {
 
 sovereign::tray::MainWindow* g_mainWindow = nullptr;
 std::string g_announcedUpdate;       // the version the balloon already told about
-std::string g_autoInstalled;         // the version installing unasked went for (UpdateMode::Install)
-bool g_installerLaunched = false;
 std::vector<Notice> g_notices;  // the worker's still to be shown: one balloon at a time
 bool g_noticeUp = false;        // kNoticeTimer runs
 std::uint64_t g_logsShown = 0;  // Shared::logsAdded as of the main window's last log update
@@ -10864,16 +10882,11 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       break;
     case UiCommand::InstallUpdate:
       if (g_updater != nullptr) {
-        g_updateAsked = true;
         if (AnyInstalling() && g_trayIcon != nullptr) {
           g_trayIcon->Balloon(L"Sovereign: обновление подождёт",
                               L"Идёт установка на сервер: обновлюсь через минуту после её конца.", NIIF_INFO);
         }
-        if (g_updater->Get().status == sovereign::tray::Updater::Status::Ready) {
-          OnUpdateChanged(trayWindow);  // downloaded, waiting for quiet: now
-        } else {
-          g_updater->Install();
-        }
+        g_updater->Install(true);  // downloaded and waiting for quiet: it goes now
       }
       break;
     case UiCommand::ChooseUpdateQuiet: {
@@ -11004,7 +11017,8 @@ void ShowTrayMenu(HWND window) {
   }
 }
 
-std::jthread g_updateLaunch;  // asks the service to install (it checks the signature, or a checksum)
+std::jthread g_updateLaunch;  // asks the service to install (it checks the signature again)
+sovereign::tray::Updater::State g_launchedUpdate;  // what it asks about: the updater may have moved on by the answer
 std::optional<std::string> g_launchError;  // its answer: "" - the installer runs; nullopt - no service
 
 // Hands the verified installer to the service (update_install), off the UI
@@ -11017,11 +11031,9 @@ void LaunchUpdate(HWND trayWindow, const sovereign::tray::Updater::State& update
   request["version"] = update.latest;
   request["installer"] = Narrow(update.installer);
   request["session"] = session;
-  // Absent on purpose when empty: a service older than update.json ignores an unknown field, and
-  // an empty one would be the legacy path (the release's .sha256 on GitHub).
-  if (!update.signedRelease.empty()) {
-    request["release"] = update.signedRelease;
-  }
+  request["release"] = update.signedRelease;
+  g_launchedUpdate = update;
+  sovereign::tray::RememberTried(TriedUpdatePath(), update.latest);  // the answer may come too late to write it
   g_updateLaunch = std::jthread([trayWindow, request = request.dump()] {
     std::optional<std::string> error;
     if (const auto response = sovereign::tray::RequestService(request)) {
@@ -11041,6 +11053,14 @@ void LaunchUpdate(HWND trayWindow, const sovereign::tray::Updater::State& update
   });
 }
 
+// The installer didn't start, or never finished, and this tray is still here: said by the key.
+void UpdateNotInstalled(const std::string& why) {
+  sovereign::tray::RememberTried(TriedUpdatePath(), {});
+  g_installerLaunched = false;
+  g_updater->LaunchFailed(why);
+  UpdateWindows();
+}
+
 // The service answered update_install. It runs: the tray makes way (the
 // installer stops it next and the service brings the new one back). No
 // service to ask (it's stopped, or older than update_install): UAC, if the
@@ -11054,47 +11074,45 @@ void OnUpdateLaunched(HWND trayWindow) {
   if (g_updater == nullptr) {
     return;
   }
-  if (error && error->empty()) {
-    g_installerLaunched = true;  // the window stays with 'ставлю X': the installer closes it itself
+  const auto launched = [trayWindow] {
+    // The window stays with 'ставлю X': the installer closes it itself, and starts the new tray.
+    SetTimer(trayWindow, kUpdateStuckTimer, kUpdateStuckMs, nullptr);
     UpdateWindows();
+  };
+  if (error && error->empty()) {
+    launched();
     return;
   }
-  const auto update = g_updater->Get();
-  if (!error && g_updateAsked) {
+  std::string why = error.value_or("служба Sovereign не отвечает");
+  // Asked for at the launch, or since: the click on 'поставлю сам' while the service was silent.
+  if (!error && (g_launchedUpdate.asked || g_updater->Get().asked)) {
     HWND owner = g_mainWindow != nullptr && g_mainWindow->IsVisible() ? GetForegroundWindow() : trayWindow;
-    if (const std::string uac = sovereign::tray::LaunchInstaller(owner, update.installer, update.installerSha256);
-        !uac.empty()) {
-      g_updater->LaunchFailed(uac);
-    } else {
-      g_installerLaunched = true;  // the installer closes the tray and starts the new one when it's done
-      UpdateWindows();
+    why = sovereign::tray::LaunchInstaller(owner, g_launchedUpdate.installer, g_launchedUpdate.installerSha256);
+    if (why.empty()) {
+      launched();
       return;
     }
-  } else {
-    g_updater->LaunchFailed(error.value_or("служба Sovereign не отвечает"));
   }
-  g_installerLaunched = false;
-  UpdateWindows();
+  UpdateNotInstalled(why);
 }
 
-// The updater moved on: tell about a new version once - or, installing
-// unasked, download it, once a version: failed, it waits for a click like any
-// other - and have a downloaded installer run: asked for, now; unasked, once
-// the computer is quiet (a look a minute, kUpdateTimer). It replaces this
-// tray, so the tray makes way.
+// The updater moved on, or a minute of waiting did: tell about a new version once, and do what is to
+// be done about it (NextUpdateStep) - download it, wait for a quiet moment (a look a minute,
+// kUpdateTimer), have the installer run. It replaces this tray, so the tray makes way.
 void OnUpdateChanged(HWND trayWindow) {
   if (g_updater == nullptr) {
     return;
   }
+  using sovereign::tray::UpdateStep;
   const auto update = g_updater->Get();
   using Status = sovereign::tray::Updater::Status;
-  const bool install = g_updateMode == sovereign::tray::UpdateMode::Install && update.status == Status::Available &&
-                       update.error.empty() && update.latest != g_autoInstalled;
+  const auto step =
+      UpdateStepOf(update, update.status == Status::Ready && ComputerQuiet(g_lastTraffic, g_updateQuietMinutes));
+  const bool install = step == UpdateStep::Download;
   if (install) {
-    g_autoInstalled = update.latest;
-    g_updater->Install();
+    g_updater->Install(false);
   }
-  if (update.status == Status::Available && update.latest != g_announcedUpdate && g_trayIcon != nullptr) {
+  if (update.status == Status::Available && !update.asked && update.latest != g_announcedUpdate && g_trayIcon != nullptr) {
     g_announcedUpdate = update.latest;
     if (install) {
       g_trayIcon->Balloon(L"Sovereign: доступна версия " + Widen(update.latest),
@@ -11106,18 +11124,17 @@ void OnUpdateChanged(HWND trayWindow) {
                           L"Нажми, чтобы обновить — установщик скачается и проверится.", NIIF_INFO, UiPage::Settings);
     }
   }
-  // An own server's install is followed by this process, and its config comes to it: the installer
-  // closing the tray in the middle would leave the VPN on the server and nothing of it here.
-  const bool installing = update.status == Status::Ready && AnyInstalling();
-  const bool waits = UpdateWaits(update);
-  if (waits || installing) {
+  // An own server's install (AnyInstalling) is waited for too, asked or not: it is followed by this
+  // process, and its config comes to it - the installer closing the tray in the middle would leave
+  // the VPN on the server and nothing of it here.
+  if (step == UpdateStep::Wait) {
     SetTimer(trayWindow, kUpdateTimer, 60 * 1000, nullptr);
   } else {
     KillTimer(trayWindow, kUpdateTimer);
   }
-  if (update.status == Status::Ready && !g_installerLaunched && !installing && (!waits || ComputerQuiet(g_lastTraffic, g_updateQuietMinutes))) {
-    KillTimer(trayWindow, kUpdateTimer);
-    g_installerLaunched = true;  // till the service answers: one ask at a time
+  if (step == UpdateStep::Launch) {
+    g_installerLaunched = true;
+    g_autoInstalled = update.latest;
     LaunchUpdate(trayWindow, update);
   }
   UpdateWindows();
@@ -11230,6 +11247,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
       } else if (wParam == kNoticeTimer) {
         ShowNextNotice(window);
+      } else if (wParam == kUpdateStuckTimer) {
+        KillTimer(window, kUpdateStuckTimer);
+        if (g_updater != nullptr && g_installerLaunched) {
+          UpdateNotInstalled("установщик не закончил, его журнал — Update\\setup.log в папке программы");
+        }
       }
       return 0;
     case kUpdateLaunchedMessage:
@@ -11312,6 +11334,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
   // Started by ssh.exe as its SSH_ASKPASS (ssh_run.h): the password said and out, before anything else.
   if (const int code = sovereign::tray::AnswerAskpass(); code >= 0) {
     return code;
+  }
+  // Run by the installer (autostart.h kCheckArg): that it starts is all that's asked.
+  if (HasArg(GetCommandLineW(), sovereign::tray::kCheckArg)) {
+    return 0;
   }
   // Run by the uninstaller (ssh_agent.h kForgetKeyArg): the key out of the storage, and out - a tray
   // running or not, the mutex isn't this one's business.
@@ -11432,13 +11458,26 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
       g_updateMode != sovereign::tray::UpdateMode::Off, (sovereign::tray::DataDir() / L"update.json").wstring(),
       [window] { PostMessageW(window, kUpdateChangedMessage, 0, 0); });
   g_updater = &updater;
+  // An installer ran for a version newer than this one, and this one is here: it failed, or Windows
+  // was restarted under it. Not again on its own till the next start, and said.
+  const auto tried = sovereign::tray::TakeTried(TriedUpdatePath());
+  const bool notUpdated = tried && *tried > sovereign::ParseVersion(Narrow(SOVEREIGN_VERSION_W)).value_or(*tried);
+  if (notUpdated) {
+    g_autoInstalled = sovereign::ToString(*tried);
+  }
   g_mainWindow = &mainWindow;
   if (!background) {
     ShowMainWindow(UiPage::Overview);
   }
-  if (updated && g_trayIcon != nullptr) {
+  if (notUpdated && g_trayIcon != nullptr) {
+    g_trayIcon->Balloon(L"Sovereign: обновление не установилось",
+                        L"Осталась версия " + std::wstring(SOVEREIGN_VERSION_W) + L", хотел поставить " +
+                            Widen(g_autoInstalled) + L". Попробовать ещё раз можно в настройках.",
+                        NIIF_WARNING, UiPage::Settings);
+  } else if (updated && g_trayIcon != nullptr) {
     g_trayIcon->Balloon(L"Sovereign обновлён до " + std::wstring(SOVEREIGN_VERSION_W),
-                        L"Поставил, пока компьютер был свободен.", NIIF_INFO);
+                        settings.wantOn ? L"Настройки на месте, VPN подключается снова." : L"Настройки на месте.",
+                        NIIF_INFO);
   }
 
   int exitCode = 0;

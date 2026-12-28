@@ -1,2 +1,4 @@
 # Fuzz seeds are inputs, byte for byte: no line-ending conversion, no diffs.
 tests/fuzz/corpus/** binary
+# Shell scripts go to Linux as they are in the working copy: a CR in one breaks it there.
+*.sh text eol=lf

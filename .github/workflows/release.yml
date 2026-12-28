@@ -1,9 +1,11 @@
 name: Release
 
-# A release: the installer, its checksum (for clients older than 0.6.3) and a
-# signed update.json, which the tray's updater picks up (src/tray/updater.h). Either push a tag
+# A release: the installer, its checksum (for whoever checks a download by hand, and for clients
+# older than 0.6.3) and a signed update.json, which the tray's updater picks up (src/tray/updater.h).
+# Either push a tag
 #   git tag v0.2.0 && git push origin v0.2.0
-# or run this workflow by hand with the version: it tags the commit it runs on.
+# or run this workflow by hand with the version: it tags the commit it runs on. Every client takes
+# what comes out of here by itself, so the first job asks what a hand may have got wrong.
 on:
   push:
     tags: ['v*.*.*']
@@ -13,15 +15,61 @@ on:
         description: 'Version, MAJOR.MINOR.PATCH (the tag v<version> is created on the chosen branch)'
         required: true
 
-# Two jobs, so that the key that signs updates never shares a machine with the build - the build runs
+# Building and publishing are two jobs, so that the key that signs updates never shares a machine with the build - the build runs
 # other people's code (the toolchain actions, vcpkg ports, Go modules, sing-box); the job holding
 # the key runs only this repository's scripts, GitHub's own actions, and what the build handed over.
 permissions:
   contents: read
 
+# One at a time: the second would be asked about against a "latest" the first is about to change.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Version
+        id: version
+        shell: pwsh
+        env:
+          # Through the environment, not pasted into the script: the input is free text.
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME -replace '^v' }
+          if ($version -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$') { throw "not a MAJOR.MINOR.PATCH version: '$version'" }
+          # The clients go by releases/latest and take only what is newer than they are.
+          $tags = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+          if ($LASTEXITCODE -ne 0) { throw "the releases can't be listed (gh exit $LASTEXITCODE)" }
+          $newest = $tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | ForEach-Object { [version]$_.Substring(1) } | Sort-Object -Descending | Select-Object -First 1
+          if ($newest -and [version]$version -le $newest) { throw "$version isn't newer than the release $newest" }
+          Write-Host "$version after $newest"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+
+      - name: The commit is main's, and CI is green on it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $status = gh api "repos/$env:GITHUB_REPOSITORY/compare/main...$env:GITHUB_SHA" --jq .status
+          if ($LASTEXITCODE -ne 0) { throw "the commit can't be compared with main (gh exit $LASTEXITCODE)" }
+          if ($status -notin 'identical', 'behind') { throw "$env:GITHUB_SHA isn't on main ($status)" }
+          $green = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$env:GITHUB_SHA&status=success&per_page=1" --jq .total_count
+          if ($LASTEXITCODE -ne 0) { throw "CI's runs can't be listed (gh exit $LASTEXITCODE)" }
+          if ([int]$green -lt 1) { throw "CI hasn't passed on $env:GITHUB_SHA yet: when it has, run this again" }
+
   build:
+    needs: check
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
@@ -71,19 +119,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path vendor/wintun/amd64 | Out-Null
           Copy-Item "$env:RUNNER_TEMP\wintun-extracted\wintun\bin\amd64\wintun.dll" vendor/wintun/amd64/wintun.dll
 
-      # The conformance reference (tests/conformance): the official release of the pinned
-      # version, exactly the binary the golden ClientHellos were recorded from. A sing-box
-      # bump fails here until the pin and the golden files are renewed on purpose.
-      - name: Version
-        shell: pwsh
-        env:
-          # Through the environment, not pasted into the script: the input is free text.
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME.TrimStart('v') }
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "not a MAJOR.MINOR.PATCH version: '$version'" }
-          Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"
-
       - name: Build the installer
         shell: pwsh
         run: pwsh installer/build.ps1 -Version $env:VERSION -OutDir out
@@ -104,24 +139,16 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: build
+    needs: [check, build]
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-
-      - name: Version
-        shell: pwsh
-        env:
-          # Through the environment, not pasted into the script: the input is free text.
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME.TrimStart('v') }
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "not a MAJOR.MINOR.PATCH version: '$version'" }
-          Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

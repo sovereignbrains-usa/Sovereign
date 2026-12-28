@@ -29,6 +29,11 @@ hand. What the tray trusts when it updates is a signature of its own: a release 
 with ECDSA P-256. The tray fetches that file from GitHub or a mirror, but takes it only if one of the
 two release keys built into it signed it (`kUpdateKeys` in `src/tray/update.h`): the first signs in
 the release workflow, the second is kept offline for when the first is lost or leaked. The
-installer is then checked against the signed size and sha256, whoever served it. A tray older than
-0.6.3 checks only the release's `.sha256` on GitHub. To check an installer by hand, compare
-`Get-FileHash Sovereign-Setup-<version>.exe` with the release's `.sha256`.
+installer is then checked against the signed size and sha256, whoever served it, and once more by the
+service that runs it: the service takes no word of the tray's for what it runs as SYSTEM, reads the
+installer from this computer's own disk only, and never goes back to an older version. The mirror
+checks the signature before it publishes a release, and doesn't go back either.
+
+The release's `.sha256` is for a check by hand: compare it with
+`Get-FileHash Sovereign-Setup-<version>.exe`. The client itself doesn't read it; only a tray older than
+0.6.3 does.

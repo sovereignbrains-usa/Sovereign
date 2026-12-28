@@ -16,6 +16,10 @@ inline constexpr wchar_t kBackgroundArg[] = L"--background";
 // user left it, telling about the new version.
 inline constexpr wchar_t kUpdatedArg[] = L"--updated";
 
+// The argument the installer runs a new tray with before it stops the old one
+// (sovereign.iss, TryNewFiles): it starts and ends, nothing else.
+inline constexpr wchar_t kCheckArg[] = L"--check";
+
 // Whether the Run value exists (whatever path it holds).
 bool AutostartEnabled();
 

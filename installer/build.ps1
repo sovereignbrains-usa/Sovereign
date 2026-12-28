@@ -6,7 +6,8 @@
   Release build (preset dist: the CRT linked in, so no VC++ redistributable),
   the files the installer ships staged into one folder, Inno Setup's compiler
   over installer/sovereign.iss, and a sha256sum-style checksum next to the
-  installer - the tray's updater checks the download against it.
+  installer, for whoever checks a download by hand (and clients older than
+  0.6.3): the tray's updater goes by the signed update.json.
   Needs what the CI's build job needs (vendor/sing-box, vendor/wintun, MinGW
   gcc, vcpkg) plus Inno Setup 6 (installed with Chocolatey if missing).
 
@@ -63,7 +64,7 @@ try {
 
   $name = "Sovereign-Setup-$Version.exe"
   $hash = (Get-FileHash (Join-Path $out $name) -Algorithm SHA256).Hash.ToLower()
-  # LF, no BOM: the format sha256sum -c reads, and what the updater parses.
+  # LF, no BOM: the format sha256sum -c reads.
   [System.IO.File]::WriteAllText((Join-Path $out "$name.sha256"), "$hash  $name`n")
   Write-Host "$name  $hash"
 } finally {

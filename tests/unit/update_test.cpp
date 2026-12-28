@@ -8,11 +8,13 @@
 #include <string_view>
 
 #include "check.h"
+#include "signed_samples.h"
 #include "update.h"
 
 namespace {
 
 using namespace sovereign::tray;
+using namespace sovereign::test;
 using sovereign::ParseVersion;
 using sovereign::ToString;
 using sovereign::Version;
@@ -44,21 +46,6 @@ void TestModes() {
   CHECK(ParseUpdateMode("") == UpdateMode::Check);
   CHECK(ParseUpdateMode("Install") == UpdateMode::Check);
 }
-
-// update.json for the 9-byte sample, as tools/release/sign-update.ps1 writes it, including the
-// trailing newline. The primary and the spare are kUpdateKeys; the test key is not.
-constexpr std::string_view kSignedByPrimary =
-    R"upd({"signed":"{\"version\":\"0.2.0\",\"size\":9,\"sha256\":\"9c0d294c05fc1d88d698034609bb81c0c69196327594e4c69d2915c80fd9850c\",\"page\":\"https://github.com/sovereignbrains-usa/Sovereign/releases/tag/v0.2.0\",\"urls\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/download/v0.2.0/Sovereign-Setup-0.2.0.exe\",\"https://updates.packetlab.tech/v0.2.0/Sovereign-Setup-0.2.0.exe\"],\"sources\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/latest/download/update.json\",\"https://updates.packetlab.tech/update.json\"]}","signature":"0694e708cad2535d815f59951e53a86d280957b88c5fc4d41b7ad308508d5a61ab92039c9ac05e67e44152ae1f4a40c18f29ff16f3a5febb4e595014da01a042"})upd"
-    "\n";
-constexpr std::string_view kSignedBySpare =
-    R"upd({"signed":"{\"version\":\"0.2.0\",\"size\":9,\"sha256\":\"9c0d294c05fc1d88d698034609bb81c0c69196327594e4c69d2915c80fd9850c\",\"page\":\"https://github.com/sovereignbrains-usa/Sovereign/releases/tag/v0.2.0\",\"urls\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/download/v0.2.0/Sovereign-Setup-0.2.0.exe\",\"https://updates.packetlab.tech/v0.2.0/Sovereign-Setup-0.2.0.exe\"],\"sources\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/latest/download/update.json\",\"https://updates.packetlab.tech/update.json\"]}","signature":"70e0cfca745c06925a58b234ef9d29603161a4d8c52222f8481c0e4cf3d5dbf1c27ebe918f426323eed85b7ace0eb58c5aa2af0ff2c5f725d11163822dae54c6"})upd"
-    "\n";
-constexpr std::string_view kSignedByTest =
-    R"upd({"signed":"{\"version\":\"0.2.0\",\"size\":9,\"sha256\":\"9c0d294c05fc1d88d698034609bb81c0c69196327594e4c69d2915c80fd9850c\",\"page\":\"https://github.com/sovereignbrains-usa/Sovereign/releases/tag/v0.2.0\",\"urls\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/download/v0.2.0/Sovereign-Setup-0.2.0.exe\",\"https://updates.packetlab.tech/v0.2.0/Sovereign-Setup-0.2.0.exe\"],\"sources\":[\"https://github.com/sovereignbrains-usa/Sovereign/releases/latest/download/update.json\",\"https://updates.packetlab.tech/update.json\"]}","signature":"835e5eae1055cf11a31be044af229461cf366b4d50143a461f9293b45bd401bf4dfe82bbb691d7f7f1e1c775fb4a456941eb18cceac41844a2aaf649548fb588"})upd"
-    "\n";
-constexpr std::string_view kTestKey =
-    "8b6adc5c59b9e753354ce8322d9dd570b6cad43d19d05ffd4de682a4836381bf"
-    "03be33cbf2024da6f762b30c7f446f32d5c9f16b411728211837fc921edf3c22";
 
 void CheckSample(const std::optional<Release>& release, std::string_view file) {
   CHECK(release.has_value());
@@ -163,19 +150,64 @@ void TestSignedRelease() {
   CHECK(!IsUpdateUrl(longUrl + "a"));
 }
 
-void TestChecksum() {
-  const std::string hash = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
-  const std::string lower = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-  CHECK(ParseChecksum(hash + "\n", "x.exe") == lower);
-  CHECK(ParseChecksum(hash + "  Sovereign-Setup-0.2.0.exe\r\n", "Sovereign-Setup-0.2.0.exe") == lower);
-  CHECK(ParseChecksum(hash + " *Sovereign-Setup-0.2.0.exe\n", "Sovereign-Setup-0.2.0.exe") == lower);
-  CHECK(ParseChecksum("other  a.exe\n" + hash + "  b.exe\n", "b.exe") == lower);
-  CHECK(!ParseChecksum(hash + "  other.exe\n", "Sovereign-Setup-0.2.0.exe"));
-  CHECK(!ParseChecksum("zz" + hash.substr(2) + "  a.exe", "a.exe"));
-  CHECK(!ParseChecksum("", "a.exe"));
-  // The service fetches it itself: the release's own word, not the tray's.
-  CHECK(ChecksumUrl({0, 5, 46}) ==
-        "https://github.com/sovereignbrains-usa/Sovereign/releases/download/v0.5.46/Sovereign-Setup-0.5.46.exe.sha256");
+void TestInstallerNames() {
+  CHECK((InstallerVersion("Sovereign-Setup-0.6.113.exe") == Version{0, 6, 113}));
+  CHECK(InstallerVersion(InstallerName({1, 20, 3})) == ParseVersion("1.20.3"));
+  for (const std::string_view other : {"", ".exe", "Sovereign-Setup-.exe", "Sovereign-Setup-v0.6.113.exe",
+                                       "Sovereign-Setup-0.6.113.exe.sha256", "Sovereign-Setup-0.6.113", "x.exe",
+                                       "Sovereign-Setup-0.6.exe", "sovereign-setup-0.6.113.exe"}) {
+    CHECK(!InstallerVersion(other));
+  }
+}
+
+void TestRetries() {
+  using std::chrono::minutes;
+  CHECK(RetryAfter(1) == minutes(5));
+  CHECK(RetryAfter(2) == minutes(15));
+  CHECK(RetryAfter(3) == minutes(60));
+  CHECK(RetryAfter(4) == minutes(180));
+  CHECK(RetryAfter(5) == minutes(kCheckEvery));
+  CHECK(RetryAfter(1000) == minutes(kCheckEvery));
+  CHECK(RetryAfter(0) == minutes(5));
+}
+
+void TestSteps() {
+  using enum UpdateStep;
+  const UpdateScene found{.mode = UpdateMode::Install, .available = true};
+  const UpdateScene here{.mode = UpdateMode::Install, .ready = true};
+  const auto with = [](UpdateScene scene, const auto& change) {
+    change(scene);
+    return NextUpdateStep(scene);
+  };
+  CHECK(NextUpdateStep({}) == None);
+
+  // Installing unasked: fetched, then the quiet moment.
+  CHECK(NextUpdateStep(found) == Download);
+  CHECK(NextUpdateStep(here) == Wait);
+  CHECK(with(here, [](UpdateScene& s) { s.quiet = true; }) == Launch);
+  // The mode turned to another one while the installer waits is no word to install it now.
+  for (const UpdateMode mode : {UpdateMode::Check, UpdateMode::Off}) {
+    CHECK(with(found, [&](UpdateScene& s) { s.mode = mode; }) == None);
+    CHECK(with(here, [&](UpdateScene& s) { s.mode = mode; }) == None);
+    CHECK(with(here, [&](UpdateScene& s) { s.mode = mode; s.quiet = true; }) == None);
+    CHECK(with(here, [&](UpdateScene& s) { s.mode = mode; s.asked = true; }) == Launch);
+  }
+  // Asked for: at once, in any mode, tried before or not.
+  CHECK(with(here, [](UpdateScene& s) { s.asked = true; }) == Launch);
+  CHECK(with(here, [](UpdateScene& s) { s.asked = s.tried = true; }) == Launch);
+  // A newer one found while the asked for one waited: that one, then.
+  CHECK(with(found, [](UpdateScene& s) { s.asked = true; s.mode = UpdateMode::Check; }) == Download);
+  // A server being set up needs this tray: wait, asked or not.
+  CHECK(with(here, [](UpdateScene& s) { s.installing = s.asked = true; }) == Wait);
+  CHECK(with(here, [](UpdateScene& s) { s.installing = s.quiet = true; }) == Wait);
+  // Its installer ran and this is still the old version: not again on its own.
+  CHECK(with(found, [](UpdateScene& s) { s.tried = true; }) == None);
+  CHECK(with(here, [](UpdateScene& s) { s.tried = s.quiet = true; }) == None);
+  // A failure waits: a download's for the next check, a launch's for a click.
+  CHECK(with(found, [](UpdateScene& s) { s.failed = true; }) == None);
+  // One installer at a time.
+  CHECK(with(here, [](UpdateScene& s) { s.launched = s.asked = s.quiet = true; }) == None);
+  CHECK(with(found, [](UpdateScene& s) { s.launched = true; }) == None);
 }
 
 void TestUpstream() {
@@ -217,7 +249,9 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestVersions();
     TestModes();
     TestSignedRelease();
-    TestChecksum();
+    TestInstallerNames();
+    TestRetries();
+    TestSteps();
     TestQuiet();
     TestUpstream();
     TestDownloadProgress();

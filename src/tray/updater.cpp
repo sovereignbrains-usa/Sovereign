@@ -19,8 +19,10 @@ namespace sovereign::tray {
 
 namespace {
 
+// Minutes, of UpdaterParts::minute. The clock is looked at every kLook: Windows counts a wait's time
+// only while the computer is awake, and one that slept the night would look half a day after it woke.
 constexpr std::chrono::minutes kFirstCheck{1};
-constexpr std::chrono::hours kCheckEvery{12};
+constexpr std::chrono::minutes kLook{10};
 constexpr std::size_t kMaxInstallerBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t kMaxSmallBytes = std::size_t{1024} * 1024;
 // The places of update.json asked at most: the defaults and what the newest release names.
@@ -36,18 +38,11 @@ std::wstring Widen(const std::string& utf8) {
   return wide;
 }
 
-// %TEMP%\Sovereign-Update\<name>, the directory created; empty on failure.
-std::wstring TempPath(const std::string& name) {
+// %TEMP%\Sovereign-Update; empty when there is no %TEMP%.
+std::wstring DownloadFolder() {
   wchar_t temp[MAX_PATH + 1]{};
   const DWORD length = GetTempPathW(MAX_PATH + 1, temp);
-  if (length == 0 || length > MAX_PATH) {
-    return {};
-  }
-  std::wstring dir = std::wstring(temp, length) + L"Sovereign-Update";
-  if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-    return {};
-  }
-  return dir + L"\\" + Widen(name);
+  return length == 0 || length > MAX_PATH ? std::wstring() : std::wstring(temp, length) + L"Sovereign-Update";
 }
 
 bool WriteFileAll(const std::wstring& path, const std::string& data) {
@@ -65,33 +60,73 @@ bool WriteFileAll(const std::wstring& path, const std::string& data) {
     }
     offset += written;
   }
-  return true;
+  // The cache is renamed over the one before: not until its bytes are on the disk.
+  return FlushFileBuffers(file.get()) != FALSE;
 }
 
-// A plain file of at most kMaxSmallBytes, whole.
-std::optional<std::string> ReadSmallFile(const std::wstring& path) {
+// A plain file of at most `limit` bytes, whole.
+std::optional<std::string> ReadFileAll(const std::wstring& path, std::uint64_t limit) {
   const wil::unique_hfile file(
       CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   LARGE_INTEGER size{};
   if (!file || !GetFileSizeEx(file.get(), &size) || size.QuadPart <= 0 ||
-      static_cast<std::uint64_t>(size.QuadPart) > kMaxSmallBytes) {
+      static_cast<std::uint64_t>(size.QuadPart) > limit) {
     return std::nullopt;
   }
   std::string data(static_cast<std::size_t>(size.QuadPart), '\0');
-  DWORD read = 0;
-  if (!ReadFile(file.get(), data.data(), static_cast<DWORD>(data.size()), &read, nullptr) || read != data.size()) {
-    return std::nullopt;
+  for (std::size_t offset = 0; offset < data.size();) {
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(data.size() - offset, 1U << 20));
+    DWORD read = 0;
+    if (!ReadFile(file.get(), data.data() + offset, chunk, &read, nullptr) || read == 0) {
+      return std::nullopt;
+    }
+    offset += read;
   }
   return data;
 }
 
+// Whether `bytes` are the installer `release` describes.
+bool IsInstallerOf(const Release& release, const std::string& bytes) {
+  try {
+    return bytes.size() == release.installerSize && Sha256Hex(bytes) == release.sha256;
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("hashing the installer failed");
+    return false;
+  }
+}
+
+void ForgetInstaller(Updater::State& state) {
+  state.installer.clear();
+  state.signedRelease.clear();
+  state.installerSha256.clear();
+}
+
+// `parts` with the empty ones filled in.
+UpdaterParts Filled(UpdaterParts parts, const std::wstring& userAgent) {
+  if (!parts.download) {
+    parts.download = [agent = userAgent](const std::string& url, std::size_t maxBytes,
+                                         const std::function<void(std::size_t)>& progress,
+                                         const std::stop_token& stop) {
+      return Download(Widen(url), agent, maxBytes, progress, stop);
+    };
+  }
+  if (!parts.parse) {
+    parts.parse = [](std::string_view text) { return ParseSignedRelease(text); };
+  }
+  if (parts.folder.empty()) {
+    parts.folder = DownloadFolder();
+  }
+  return parts;
+}
+
 }  // namespace
 
-Updater::Updater(Version current, std::wstring userAgent, bool automatic, std::wstring cache, std::function<void()> changed)
+Updater::Updater(Version current, const std::wstring& userAgent, bool automatic, std::wstring cache,
+                 std::function<void()> changed, UpdaterParts parts)
     : current_(current),
-      userAgent_(std::move(userAgent)),
       cache_(std::move(cache)),
       changed_(std::move(changed)),
+      parts_(Filled(std::move(parts), userAgent)),
       automatic_(automatic),
       thread_([this](const std::stop_token& stop) { Run(stop); }) {}
 
@@ -120,21 +155,37 @@ void Updater::SetAutomatic(bool automatic) {
   wake_.notify_all();
 }
 
-void Updater::Install() {
-  {
-    const std::scoped_lock lock(mutex_);
+void Updater::Install(bool asked) {
+  // Downloading from here on, not from when the thread gets to it: another ask meanwhile adds nothing.
+  Set([&](State& s) {
+    if (s.status == Status::Off) {
+      return;
+    }
+    s.asked = s.asked || asked;
+    if (s.status == Status::Ready || s.status == Status::Downloading) {
+      return;
+    }
     installRequested_ = true;
-  }
+    s.status = Status::Downloading;
+    s.error.clear();
+    s.downloadFailed = false;
+    s.downloaded = 0;
+    s.total = 0;
+    s.bytesPerSecond = 0;
+  });
   wake_.notify_all();
 }
 
 void Updater::LaunchFailed(const std::string& why) {
   Set([&](State& s) {
+    if (s.status != Status::Ready) {
+      return;  // a newer version was found meanwhile: it isn't the one that failed
+    }
     s.status = Status::Available;
     s.error = why;
-    s.installer.clear();
-    s.signedRelease.clear();
-    s.installerSha256.clear();
+    s.downloadFailed = false;
+    s.asked = false;
+    ForgetInstaller(s);
   });
 }
 
@@ -158,8 +209,18 @@ void Updater::Run(const std::stop_token& stop) {
     wake_.wait(lock, stop, [] { return false; });  // asked or not: nothing to do till the end
     return;
   }
-  LoadCache();
-  auto next = std::chrono::steady_clock::now() + kFirstCheck;
+  const auto after = [this](std::chrono::minutes wait) {
+    return std::chrono::steady_clock::now() + parts_.minute * wait.count();
+  };
+  auto next = after(kFirstCheck);
+  int failures = 0;
+  bool installFails = false;
+  try {
+    LoadCache();
+    DropInstallers(current_);
+  } catch (...) {
+    LOG_CAUGHT_EXCEPTION_MSG("the updater's files");
+  }
   while (!stop.stop_requested()) {
     bool check = false;
     bool install = false;
@@ -169,7 +230,7 @@ void Updater::Run(const std::stop_token& stop) {
       std::unique_lock lock(mutex_);
       const auto woken = [&] { return checkRequested_ || installRequested_ || automaticChanged_; };
       if (automatic_) {
-        wake_.wait_until(lock, stop, next, woken);
+        wake_.wait_until(lock, stop, std::min(next, after(kLook)), woken);
       } else {
         wake_.wait(lock, stop, woken);
       }
@@ -180,20 +241,64 @@ void Updater::Run(const std::stop_token& stop) {
       check = std::exchange(checkRequested_, false) || (automatic_ && std::chrono::steady_clock::now() >= next);
       install = std::exchange(installRequested_, false);
     }
-    if (check) {
-      next = std::chrono::steady_clock::now() + kCheckEvery;
-      DoCheck();
+    if (!check && !install) {
+      continue;
     }
+    bool failed = false;
+    try {
+      failed = !(install ? DoInstall(stop) : DoCheck(stop)).empty();  // the install checks first
+    } catch (...) {
+      // No memory for the installer, say: an update that waits, not the end of the tray.
+      LOG_CAUGHT_EXCEPTION_MSG("the updater failed");
+      failed = true;
+      Set([this](State& s) {
+        if (s.status == Status::Downloading || s.status == Status::Checking) {
+          s.status = release_ ? Status::Available : Status::Failed;
+          s.error = "не хватило памяти";
+          s.downloadFailed = true;
+          s.asked = false;
+        }
+      });
+    }
+    // A check that works says nothing of the installer that doesn't download: that one is counted
+    // on, or 26 MB of a broken one would be fetched every five minutes.
     if (install) {
-      DoInstall();
+      installFails = failed;
     }
+    if (failed) {
+      ++failures;
+    } else if (!installFails) {
+      failures = 0;
+    }
+    next = after(failed ? RetryAfter(failures) : std::chrono::minutes(kCheckEvery));
   }
 }
 
 void Updater::LoadCache() {
-  if (const auto text = cache_.empty() ? std::nullopt : ReadSmallFile(cache_)) {
-    known_ = ParseSignedRelease(*text);
+  if (const auto text = cache_.empty() ? std::nullopt : ReadFileAll(cache_, kMaxSmallBytes)) {
+    known_ = parts_.parse(*text);
   }
+}
+
+void Updater::DropInstallers(const Version& newest) const {
+  if (parts_.folder.empty()) {
+    return;
+  }
+  WIN32_FIND_DATAW found{};
+  const wil::unique_hfind find(FindFirstFileW((parts_.folder + L"\\Sovereign-Setup-*.exe").c_str(), &found));
+  if (!find) {
+    return;
+  }
+  do {
+    std::string name;
+    for (const wchar_t c : std::wstring_view(found.cFileName)) {
+      name.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    }
+    const auto version = InstallerVersion(name);
+    if (!version || *version <= current_ || *version < newest) {
+      DeleteFileW((parts_.folder + L"\\" + found.cFileName).c_str());  // one that still runs goes the next time
+    }
+  } while (FindNextFileW(find.get(), &found));
 }
 
 std::vector<std::string> Updater::Sources() const {
@@ -210,7 +315,7 @@ std::vector<std::string> Updater::Sources() const {
   return sources;
 }
 
-void Updater::DoCheck() {
+std::string Updater::DoCheck(const std::stop_token& stop) {
   // A version found stays found while it's asked about again: its key in the
   // window doesn't blink, and an ask that fails doesn't lose it.
   Set([](State& s) {
@@ -219,7 +324,7 @@ void Updater::DoCheck() {
     }
   });
   // sing-box's newest, by the way: an ask that fails keeps what was known.
-  if (const auto box = Download(Widen(std::string(kSingBoxReleasesApi)), userAgent_, kMaxSmallBytes)) {
+  if (const auto box = parts_.download(std::string(kSingBoxReleasesApi), kMaxSmallBytes, {}, stop)) {
     if (const auto version = ParseUpstreamRelease(*box)) {
       Set([&](State& s) { s.boxLatest = ToString(*version); });
     }
@@ -232,14 +337,17 @@ void Updater::DoCheck() {
   std::string networkError;
   bool badSignature = false;
   for (std::size_t i = 0; i < sources.size(); ++i) {
-    const auto body = Download(Widen(sources[i]), userAgent_, kMaxSmallBytes);
+    const auto body = parts_.download(sources[i], kMaxSmallBytes, {}, stop);
+    if (stop.stop_requested()) {
+      return "остановлено";
+    }
     if (!body) {
       if (networkError.empty()) {
         networkError = body.error();
       }
       continue;
     }
-    auto found = ParseSignedRelease(*body);
+    auto found = parts_.parse(*body);
     if (!found) {
       badSignature = true;
       continue;
@@ -271,27 +379,35 @@ void Updater::DoCheck() {
     release = known_;  // the places that answered are behind one that said more before
   }
   if (!release) {
+    const std::string error = badSignature           ? "описание релиза не прошло проверку подписи"
+                              : networkError.empty() ? "негде узнать о новой версии"
+                                                     : networkError;
     Set([&](State& s) {
       if (s.status == Status::Checking) {
         s.status = Status::Failed;
-        s.error = badSignature             ? std::string("описание релиза не прошло проверку подписи")
-                  : networkError.empty() ? std::string("негде узнать о новой версии")
-                                         : networkError;
+        s.error = error;
       }
     });
-    return;
+    return error;
   }
   const bool newer = release->version > current_;
-  {
-    const std::scoped_lock lock(mutex_);
-    release_ = newer ? release : std::nullopt;
-  }
   Set([&](State& s) {
-    // A newer one than the one found: what failed with that one is over.
+    release_ = newer ? release : std::nullopt;
     const std::string latest = ToString(release->version);
-    if (s.status == Status::Checking || (s.status == Status::Available && (!newer || s.latest != latest))) {
+    const bool another = s.latest != latest;
+    if (s.status == Status::Ready && another) {
+      // The installer that waits here isn't the newest's any more. The state is of one version, and
+      // that is the new one: the old installer under its name the service refuses.
+      s.status = Status::Available;
+      s.error.clear();
+      ForgetInstaller(s);
+    } else if (s.status == Status::Checking ||
+               (s.status == Status::Available && (!newer || another || s.downloadFailed))) {
+      // A newer one than the one found: what failed with that one is over. So is a download that
+      // failed: it may be tried again.
       s.status = newer ? Status::Available : Status::UpToDate;
       s.error.clear();
+      s.downloadFailed = false;
     }
     s.latest = latest;
     // "обновлений нет" alone read as now, while it was said hours ago (11.11.2026).
@@ -301,40 +417,86 @@ void Updater::DoCheck() {
     swprintf_s(clock, L"%u:%02u", static_cast<unsigned>(local.wHour), static_cast<unsigned>(local.wMinute));
     s.checkedAt = clock;
   });
+  return {};
 }
 
-void Updater::DoInstall() {
+std::string Updater::DoInstall(const std::stop_token& stop) {
   // The release found by the last check may be hours old, and a newer one may
   // have come out since: ask again, so the click installs the latest, not the
   // one that was latest back then.
-  DoCheck();
+  std::string checkError = DoCheck(stop);
   std::optional<Release> release;
-  {
-    const std::scoped_lock lock(mutex_);
+  bool here = false;
+  Set([&](State& s) {
     release = release_;
-  }
-  if (!release) {
-    return;
-  }
-  Set([&release](State& s) {
+    here = s.status == Status::Ready;  // and of this release: the check has seen to that
+    if (here) {
+      return;
+    }
+    if (!release) {
+      s.status = checkError.empty() ? Status::UpToDate : Status::Failed;
+      s.error = checkError;
+      s.asked = false;
+      return;
+    }
     s.status = Status::Downloading;
-    s.error.clear();
-    s.downloaded = 0;
     s.total = release->installerSize;
-    s.bytesPerSecond = 0;
   });
-  const auto fail = [this](const std::string& why) {
+  if (here || !release || stop.stop_requested()) {
+    return checkError;
+  }
+  std::string why = "в описании релиза нет установщика";
+  const auto fail = [&] {
     Set([&](State& s) {
       s.status = Status::Available;
       s.error = why;
+      s.downloadFailed = true;
+      s.asked = false;
     });
+    return why;
   };
-  const std::string name = InstallerName(release->version);
+  if (parts_.folder.empty() ||
+      (!CreateDirectoryW(parts_.folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)) {
+    why = "не удалось создать временную папку";
+    return fail();
+  }
+  // Downloaded before, and the tray was started again since, or UAC was declined: the same file,
+  // not another 26 MB.
+  const std::wstring path = parts_.folder + L"\\" + Widen(InstallerName(release->version));
+  std::optional<std::string> installer = ReadFileAll(path, kMaxInstallerBytes);
+  const bool saved = installer && IsInstallerOf(*release, *installer);
+  if (!saved) {
+    installer.reset();
+    DownloadInstaller(*release, stop, installer, why);
+  }
+  if (stop.stop_requested()) {
+    return "остановлено";
+  }
+  if (!installer) {
+    return fail();
+  }
+  if (!saved && !WriteFileAll(path, *installer)) {
+    why = "не удалось сохранить установщик во временную папку";
+    return fail();
+  }
+  DropInstallers(release->version);
+  Set([&](State& s) {
+    s.status = Status::Ready;
+    s.installer = path;
+    s.signedRelease = release->signedText;
+    s.installerSha256 = release->sha256;
+  });
+  return {};
+}
+
+void Updater::DownloadInstaller(const Release& release, const std::stop_token& stop,
+                                std::optional<std::string>& installer, std::string& why) {
   // The places in order, the next one if a place fails or gives something else than what was signed.
-  std::optional<std::string> installer;
-  std::string why = "в описании релиза нет установщика";
   bool tried = false;
-  for (const std::string& url : release->urls) {
+  for (const std::string& url : release.urls) {
+    if (stop.stop_requested()) {
+      return;
+    }
     if (tried) {
       Set([](State& s) {
         s.downloaded = 0;
@@ -347,9 +509,9 @@ void Updater::DoInstall() {
     const auto began = std::chrono::steady_clock::now();
     auto lastTold = began;
     std::uint64_t lastPercent = 101;
-    auto got = Download(Widen(url), userAgent_, kMaxInstallerBytes, [&](std::size_t bytes) {
+    const auto progress = [&](std::size_t bytes) {
       const auto now = std::chrono::steady_clock::now();
-      const std::uint64_t percent = release->installerSize > 0 ? bytes * 100 / release->installerSize : 0;
+      const std::uint64_t percent = release.installerSize > 0 ? bytes * 100 / release.installerSize : 0;
       if (percent == lastPercent && now - lastTold < std::chrono::milliseconds(500)) {
         return;
       }
@@ -360,37 +522,30 @@ void Updater::DoInstall() {
         s.downloaded = bytes;
         s.bytesPerSecond = seconds > 0.2 ? static_cast<double>(bytes) / seconds : 0;
       });
-    });
+    };
+    auto got = parts_.download(url, kMaxInstallerBytes, progress, stop);
     if (!got) {
       why = "установщик не скачался: " + got.error();
       continue;
     }
-    bool matches = got->size() == release->installerSize;
-    try {
-      matches = matches && Sha256Hex(*got) == release->sha256;
-    } catch (...) {
-      LOG_CAUGHT_EXCEPTION_MSG("hashing the installer failed");
-      matches = false;
-    }
-    if (matches) {
+    if (IsInstallerOf(release, *got)) {
       installer = std::move(*got);
-      break;
+      return;
     }
     why = "установщик не совпал с подписанной контрольной суммой — не запускаю";
   }
-  if (!installer) {
-    return fail(why);
+}
+
+void RememberTried(const std::wstring& path, const std::string& version) {
+  if (version.empty() || !WriteFileAll(path, version)) {
+    DeleteFileW(path.c_str());
   }
-  const std::wstring path = TempPath(name);
-  if (path.empty() || !WriteFileAll(path, *installer)) {
-    return fail("не удалось сохранить установщик во временную папку");
-  }
-  Set([&](State& s) {
-    s.status = Status::Ready;
-    s.installer = path;
-    s.signedRelease = release->signedText;
-    s.installerSha256 = release->sha256;
-  });
+}
+
+std::optional<Version> TakeTried(const std::wstring& path) {
+  const auto text = ReadFileAll(path, 32);
+  DeleteFileW(path.c_str());
+  return text ? ParseVersion(*text) : std::nullopt;
 }
 
 std::string LaunchInstaller(HWND owner, const std::wstring& path, const std::string& sha256) {

@@ -100,7 +100,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ParseSignedRelease(text);
   (void)ParseReleaseDescription(text);
   (void)IsUpdateUrl(text);
-  (void)ParseChecksum(text, "Sovereign-Setup-1.2.3.exe");
+  (void)InstallerVersion(text);
   (void)sovereign::ParseVersion(text);
   (void)IsHttpsUrl(std::wstring(text.begin(), text.end()));
   (void)UrlHost(std::wstring(text.begin(), text.end()));

@@ -32,9 +32,6 @@ inline constexpr std::array<std::string_view, 2> kUpdateSources{
 inline constexpr std::array<std::string_view, 2> kUpdateKeys{
     "8e2407a56afcc8f33edd87411a0c2d637541163c583a97ae112276ad5ddbda0f38dbcf24a83f24eb944261adccd7c0911a6cb1dfe0934e3147e3b5d3d89fc7a5",
     "c470fd7636c973f205a8701b9a7a2b7097765f8b0741c9928e7d46f2e25529cde8c917507523bf0515eeb997e1f6c1093fcba35a649e25c631452b6d5c938034"};
-// Where GitHub keeps a release's files: the .sha256 the service checks a tray older than update.json
-// against (ChecksumUrl).
-inline constexpr std::string_view kReleaseDownloads = "https://github.com/sovereignbrains-usa/Sovereign/releases/download/";
 
 // What the updater does unasked (tray.json "updates", the settings' row):
 // Check looks a minute after start and every 12 hours and says what it
@@ -45,13 +42,40 @@ enum class UpdateMode : std::uint8_t { Off, Check, Install };
 std::string_view UpdateModeName(UpdateMode mode);  // "off" / "check" / "install"
 UpdateMode ParseUpdateMode(std::string_view name);  // unknown -> Check
 
-// The installer a release carries: Sovereign-Setup-1.2.3.exe, and next to it
-// its checksum, Sovereign-Setup-1.2.3.exe.sha256.
+// The installer a release carries: Sovereign-Setup-1.2.3.exe; and the version such a name is of,
+// nullopt for any other file.
 std::string InstallerName(const Version& version);
+std::optional<Version> InstallerVersion(std::string_view name);
 
-// Where the release v1.2.3 keeps that checksum on GitHub - what the service, asked to install 1.2.3
-// (update_install) by a tray that sends no signed description, trusts rather than the tray's word.
-std::string ChecksumUrl(const Version& version);
+// How long after a check or a download that failed the next one goes, `failures` in a row so far:
+// 5 minutes, 15, an hour, three - then as often as it looks anyway (kCheckEvery). The PC just woke
+// up with no network yet, or a site was down for a moment: neither is worth half a day.
+inline constexpr std::chrono::hours kCheckEvery{12};
+std::chrono::minutes RetryAfter(int failures);
+
+// What the tray does about an update, given what the updater has and what is going on.
+enum class UpdateStep : std::uint8_t {
+  None,      // nothing: there is none, a click is waited for, or the installer runs already
+  Download,  // fetch the installer
+  Wait,      // it is here: look again in a minute
+  Launch,    // it is here: now
+};
+struct UpdateScene {
+  UpdateMode mode = UpdateMode::Check;
+  bool available = false;   // a newer version is known, its installer isn't here
+  bool ready = false;       // its installer is here, checked
+  bool failed = false;      // it didn't download, or didn't start: said by the key, a click tries again
+  bool asked = false;       // the user pressed the key
+  bool tried = false;       // the installer of this version has run already, and this is still the old one
+  bool launched = false;    // the installer is on its way
+  bool installing = false;  // a server of the user's own is being set up: the tray is needed for it
+  bool quiet = false;       // nobody would notice (QuietForUpdate)
+};
+// Asked for, it goes at once. Unasked (UpdateMode::Install), once a version - an installer that
+// failed would take the connection away again and again, all night - and when the computer is quiet.
+// In any other mode a downloaded installer waits for the click: the mode may have been turned from
+// Install while it waited, and that is no word to install it now.
+UpdateStep NextUpdateStep(const UpdateScene& scene);
 
 // Whether nobody would miss the connection for the half a minute an update
 // takes it away (the service stops, the box with it): nobody at the mouse or
@@ -108,9 +132,5 @@ inline constexpr std::string_view kSingBoxReleasesApi = "https://api.github.com/
 // The version of that API's answer; nullopt for a draft, a prerelease or no
 // plain vX.Y.Z tag.
 std::optional<Version> ParseUpstreamRelease(std::string_view json);
-
-// A sha256sum-style checksum file: "<64 hex>  <name>" lines, or a bare hash.
-// The lowercase hash for `fileName`; nullopt if there is none.
-std::optional<std::string> ParseChecksum(std::string_view text, std::string_view fileName);
 
 }  // namespace sovereign::tray

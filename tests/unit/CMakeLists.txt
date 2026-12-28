@@ -144,10 +144,21 @@ target_link_libraries(unit-way-history PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-way-history)
 add_test(NAME unit-way-history COMMAND unit-way-history)
 
-add_executable(unit-update update_test.cpp check.h)
+add_executable(unit-update update_test.cpp check.h signed_samples.h)
 target_link_libraries(unit-update PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-update)
 add_test(NAME unit-update COMMAND unit-update)
+
+# The service's half of an update: what it refuses to run. Windows only.
+add_executable(unit-self-update self_update_test.cpp check.h signed_samples.h "${CMAKE_SOURCE_DIR}/src/service/self_update_win.cpp")
+target_link_libraries(unit-self-update PRIVATE sovereign_service_lib sovereign_tray_lib wtsapi32 userenv)
+sovereign_copy_asan_runtime(unit-self-update)
+add_test(NAME unit-self-update COMMAND unit-self-update)
+
+add_executable(unit-updater updater_test.cpp check.h)
+target_link_libraries(unit-updater PRIVATE sovereign_tray_net)
+sovereign_copy_asan_runtime(unit-updater)
+add_test(NAME unit-updater COMMAND unit-updater)
 
 add_executable(unit-config-sync config_sync_test.cpp check.h)
 target_link_libraries(unit-config-sync PRIVATE sovereign_tray_lib)

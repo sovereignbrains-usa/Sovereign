@@ -80,6 +80,9 @@ Expect ($r -match '"box_started"') 'box_start'
 $r = Send-PipeCommand '{"cmd":"box_logs","since":0}'
 Expect ($r -match 'sing-box started') 'sing-box info lines reach the tray ring (box_logs)'
 $r = Send-PipeCommand '{"cmd":"box_stop"}'; Expect ($r -match '"box_stopped"') 'box_stop'
+# An error longer than the 4 KB of the session's buffers: ETW drops an event that doesn't fit in one (29.12.2026).
+$r = Send-PipeCommand ('{"cmd":"box_start","config":{"outbounds":[{"type":"' + ('x' * 6000) + '","tag":"long"}]}}')
+Expect ($r -match '"error"') 'box_start refuses a type of 6000 letters'
 Stop-Service SovereignCore
 
 Write-Host '== the recorder file'
@@ -90,6 +93,8 @@ $states = ($events | Where-Object { $_.Event -eq 'ProcessState' -and $_.Fields.M
 Expect ($states -eq 'starting,running,stopping,stopped') "service lifecycle recorded ($states)"
 $commands = @($events | Where-Object Event -eq 'Command' | ForEach-Object { $_.Fields.Cmd })
 foreach ($cmd in 'echo', 'box_ping', 'box_start', 'box_logs', 'box_stop') { Expect ($commands -contains $cmd) "Command $cmd recorded" }
+$long = @($events | Where-Object { $_.Event -eq 'CommandFailed' -and $_.Fields.Cmd -eq 'box_start' })
+Expect ($long.Count -eq 1 -and "$($long[0].Fields.Error)".Length -ge 2000) "a command that failed with a long error is recorded ($($long.Count))"
 $verbose = @($events | Where-Object { $_.Event -eq 'CoreLog' -and $_.Fields.Level -in 'info', 'debug', 'trace' })
 Expect ($verbose.Count -eq 0) "no sing-box info/debug lines in the recorder ($($verbose.Count))"
 

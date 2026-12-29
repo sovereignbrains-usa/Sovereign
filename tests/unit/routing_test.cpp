@@ -1682,6 +1682,10 @@ void TestLocalDnsFallback() {
   CHECK(LocalDnsUnreachable("dns: exchange failed for x. IN A: dial tcp 1.1.1.1:443: connectex: No connection could "
                             "be made because the target machine actively refused it.",
                             "1.1.1.1"));
+  CHECK(LocalDnsUnreachable("dial tcp 1.1.1.1:443: connectex: A connection attempt failed because the connected party "
+                            "did not properly respond after a period of time, or established connection failed because "
+                            "connected host has failed to respond.",
+                            "1.1.1.1"));
   // Not that server, or not a dial to it.
   CHECK(!LocalDnsUnreachable("lookup main.spacevpn.com: dial tcp 8.8.8.8:443: i/o timeout", "1.1.1.1"));
   CHECK(!LocalDnsUnreachable("dial tcp 18.8.8.8:443: i/o timeout", "8.8.8.8"));

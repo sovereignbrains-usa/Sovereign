@@ -26,19 +26,23 @@ struct ProblemInput {
   bool warp = false;
   std::vector<std::string> protocols;  // the servers' ("vless · REALITY"), as many as there are
   std::vector<std::string> logLines;   // the core's warnings and errors, newest last, as the log shows them
+  std::vector<std::string> names;      // the servers' and the configurations', only to be cut out; never written
 };
 
 // `text` with everything that tells where or through what the user goes cut:
 // links, IPv4 and IPv6 addresses (with ports), domain names, UUIDs, long
-// tokens and the server tags a log line names ("outbound/vless[🇩🇪 Mine]").
-std::string Anonymize(std::string_view text);
+// tokens, the account's name in a path, the server tags a log line names
+// ("outbound/vless[🇩🇪 Mine]") and `names` wherever else they stand
+// ("auto: 🇩🇪 Mine did not open").
+std::string Anonymize(std::string_view text, const std::vector<std::string>& names = {});
 
 // The report, as the issue's "Отчёт клиента" field takes it.
 std::string BuildProblemReport(const ProblemInput& input);
 
 // The address of a new issue on the repository with the bug form filled: the
-// version and the report (cut to `maxReport` bytes on a line's end, a note
-// that the rest is on the clipboard), percent-encoded.
-std::string IssueUrl(std::string_view version, std::string_view report, std::size_t maxReport);
+// version and the report, percent-encoded - at most `maxUrl` bytes of it all,
+// the oldest log lines left out and a note put that the whole is on the
+// clipboard.
+std::string IssueUrl(const ProblemInput& input, std::size_t maxUrl);
 
 }  // namespace sovereign::tray

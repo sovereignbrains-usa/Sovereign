@@ -149,7 +149,7 @@ type urlTestRequest struct {
 //
 //export box_urltest
 func box_urltest(requestJSON *C.char) (reply *C.char) {
-	defer catchPanic("box_urltest", func(message string) { reply = C.CString(message) })
+	defer catchPanic("box_urltest", func(message string) { reply = hostString(message) })
 	var request urlTestRequest
 	if err := json.Unmarshal([]byte(C.GoString(requestJSON)), &request); err != nil {
 		return C.CString(fmt.Sprintf("parse request: %s", err))
@@ -420,7 +420,7 @@ func millis(d time.Duration) uint16 {
 //export box_delays
 func box_delays() (reply *C.char) {
 	defer catchPanic("box_delays", func(string) { reply = C.CString(`{"results":[]}`) })
-	return C.CString(delaysAnswer(time.Now()))
+	return hostString(delaysAnswer(time.Now()))
 }
 
 func delaysAnswer(now time.Time) string {

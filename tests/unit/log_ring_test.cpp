@@ -12,6 +12,7 @@ namespace {
 
 using sovereign::service::LogLevel;
 using sovereign::service::LogRing;
+using sovereign::service::FirstPart;
 using sovereign::service::TruncateUtf8;
 
 void TestTruncateUtf8() {
@@ -25,6 +26,30 @@ void TestTruncateUtf8() {
   CHECK(TruncateUtf8("x\xE2\x82\xAC", 2) == "x");
   CHECK(TruncateUtf8("x\xE2\x82\xAC", 3) == "x");
   CHECK(TruncateUtf8("", 0).empty());
+}
+
+// A panic's stack goes to ETW in pieces (trace.cpp): by whole lines, every byte once.
+void TestFirstPart() {
+  CHECK(FirstPart("one\ntwo", 10) == "one\ntwo");
+  CHECK(FirstPart("one\ntwo\nthree", 10) == "one\ntwo\n");
+  CHECK(FirstPart("a long line\nnext", 6) == "a long");
+  CHECK(FirstPart("a\xD0\xB6", 2) == "a");
+  CHECK(FirstPart("", 5).empty());
+  // Bytes that are no UTF-8: a piece all the same, or whoever writes them in pieces never ends.
+  CHECK(FirstPart("\x80\x80\x80\x80", 2).size() == 2);
+  CHECK(FirstPart("\xD0\xB6", 0).size() == 1);
+  std::string stack = "core panic\n";
+  for (int i = 0; i < 300; ++i) {
+    stack += "main.frame" + std::to_string(i) + "()\n\tC:/src/file.go:10 +0x1f\n";
+  }
+  std::string joined;
+  for (std::string_view rest = stack; !rest.empty();) {
+    const std::string_view part = FirstPart(rest, 3000);
+    CHECK(!part.empty() && part.size() <= 3000 && part.back() == '\n');
+    joined += part;
+    rest.remove_prefix(part.size());
+  }
+  CHECK(joined == stack);
 }
 
 void TestEffectiveLevel() {
@@ -179,6 +204,7 @@ void TestConcurrentAppend() {
 int main() {  // NOLINT(bugprone-exception-escape) — see the catch below
   try {
     TestTruncateUtf8();
+    TestFirstPart();
     TestEffectiveLevel();
     TestCollapseKey();
     TestAppendCollapsed();

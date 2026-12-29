@@ -20,6 +20,17 @@ std::string_view TruncateUtf8(std::string_view text, std::size_t maxBytes) {
   return text.substr(0, end);
 }
 
+std::string_view FirstPart(std::string_view text, std::size_t maxBytes) {
+  if (text.size() <= maxBytes) {
+    return text;
+  }
+  if (const std::size_t line = text.substr(0, maxBytes).rfind('\n'); line != std::string_view::npos) {
+    return text.substr(0, line + 1);
+  }
+  const std::string_view whole = TruncateUtf8(text, maxBytes);
+  return whole.empty() ? text.substr(0, std::max<std::size_t>(maxBytes, 1)) : whole;  // not UTF-8 at all
+}
+
 namespace {
 
 std::int64_t NowMs() {

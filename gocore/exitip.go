@@ -164,7 +164,7 @@ func marshalExitIP(state exitIPState) *C.char {
 	if err != nil {
 		return C.CString(`{"error":"marshal"}`)
 	}
-	return C.CString(string(out))
+	return hostString(string(out))
 }
 
 func lookupExitIP(ctx context.Context, outbound adapter.Outbound) exitIPState {

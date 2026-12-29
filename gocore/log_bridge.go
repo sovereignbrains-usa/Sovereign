@@ -88,6 +88,7 @@ func harmlessWarpNoise(message string) bool {
 	if !strings.Contains(message, "endpoint/wireguard[") {
 		return false
 	}
+	message = englishErrors(message)
 	return strings.Contains(message, "failed to derive keypair: invalid state for keypair derivation: handshakeZeroed") ||
 		(strings.Contains(message, "unable to update bind: listen udp6") && strings.Contains(message, "An invalid argument was supplied"))
 }
@@ -99,7 +100,7 @@ func sayToHost(level log.Level, message string) {
 	if logFn == nil {
 		return
 	}
-	cMessage := C.CString(ansiEscape.ReplaceAllString(message, ""))
+	cMessage := C.CString(hostText(ansiEscape.ReplaceAllString(message, "")))
 	defer C.free(unsafe.Pointer(cMessage))
 	C.sovereign_call_log(logFn, logCtx, C.int(level), cMessage)
 }

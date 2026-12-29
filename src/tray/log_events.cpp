@@ -216,14 +216,17 @@ Reason ReasonOf(std::wstring_view message) {
     }
     return false;
   };
-  if (any({L"invalid argument", L"network is unreachable", L"no route to host"}) && Has(lower, L"]:") &&
-      Has(lower, L"::")) {
+  // Windows has words of its own for most of these: "A socket operation was attempted to an unreachable network."
+  if (any({L"invalid argument", L"network is unreachable", L"no route to host", L"unreachable network",
+           L"unreachable host"}) &&
+      Has(lower, L"]:") && Has(lower, L"::")) {
     return {L"IPv6 недоступен", LogTone::Warn};
   }
   if (any({L"context canceled", L"operation was canceled"})) {
     return {L"соединение отменено", LogTone::Neutral};
   }
-  if (any({L"i/o timeout", L"timed out", L"timeout", L"deadline exceeded", L"failed to send handshake"})) {
+  if (any({L"i/o timeout", L"timed out", L"timeout", L"deadline exceeded", L"failed to send handshake",
+           L"did not properly respond", L"failed to respond"})) {
     return {L"не ответил вовремя"};
   }
   if (any({L"refused"})) {
@@ -243,11 +246,11 @@ Reason ReasonOf(std::wstring_view message) {
     return {L"доступ запрещён", LogTone::Warn};
   }
   if (any({L"connection reset", L"forcibly closed", L"closed network connection", L"broken pipe",
-           L"connection aborted"}) ||
+           L"connection aborted", L"connection was aborted", L"connection has been broken"}) ||
       Word(lower, L"eof")) {
     return {L"закрыл соединение"};
   }
-  if (any({L"no route", L"unreachable", L"network is down"})) {
+  if (any({L"no route", L"unreachable", L"network is down", L"dead network", L"host was down"})) {
     return {L"сеть недоступна"};
   }
   if (any({L"handshake", L"tls:", L"failed to create session"})) {

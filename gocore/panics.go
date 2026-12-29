@@ -24,9 +24,21 @@ func catchPanic(where string, answer func(message string)) {
 		return
 	}
 	message := fmt.Sprintf("core panic in %s: %v", where, value)
-	stack := strings.TrimSpace(string(debug.Stack()))
-	sayToHost(log.LevelError, message+"\n"+stack)
+	sayToHost(log.LevelError, message+"\n"+whatPanicked(string(debug.Stack())))
 	if answer != nil {
 		answer(message)
 	}
+}
+
+// whatPanicked is a stack taken while a panic is handled without its top: the
+// handling itself, in every one the same four frames, and the log the tray
+// shows keeps the first kilobyte of a line.
+func whatPanicked(stack string) string {
+	if _, below, found := strings.Cut(stack, "\npanic("); found {
+		// The rest of the call and the line of its file.
+		if frames := strings.SplitN(below, "\n", 3); len(frames) == 3 {
+			stack = frames[2]
+		}
+	}
+	return strings.TrimSpace(stack)
 }

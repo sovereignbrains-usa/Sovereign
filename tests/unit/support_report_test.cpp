@@ -32,6 +32,12 @@ void TestCutAddresses() {
   CHECK(CutAddresses("from 203.0.113.142:50000 refused", "203.0.113.142") == "from <...> refused");
   CHECK(CutAddresses("dial [fe80::1]:53 and [2001:db8::5]:443", "") == "dial <...> and [2001:db8::5]:443");
   CHECK(CutAddresses("me 2a00:1:2::7 here", "2a00:1:2::7") == "me <...> here");
+  // The near end of a connection is this PC, whoever's address it looks like.
+  CHECK(CutAddresses("read tcp [2a00:1:2::7]:50412->[2001:db8::5]:443: eof", "") ==
+        "read tcp <...>->[2001:db8::5]:443: eof");
+  CHECK(CutAddresses("write udp 203.0.113.9:1->198.51.100.2:443: a -> b", "") == "write udp <...>->198.51.100.2:443: a -> b");
+  CHECK(CutAddresses("->198.51.100.2:443", "") == "->198.51.100.2:443");
+  CHECK(CutAddresses("dial udp [fe80::1%12]:53: eof", "") == "dial udp <...>: eof");
   CHECK(CutAddresses("10.0.0.1 100.64.1.2 172.20.0.1 8.8.8.8", "") == "<...> <...> <...> 8.8.8.8");
 }
 
@@ -65,6 +71,22 @@ void TestServers() {
     }
   }
   CHECK(ReportServers("not json").empty());
+
+  // What a hand-made config may have in it: the server is still named, and so are those after it.
+  const auto odd = ReportServers(R"({
+    "outbounds": [
+      {"type": "vless", "tag": "A", "server": "a.example.com", "server_port": "443", "tls": {"enabled": "yes"}},
+      {"type": "vless", "tag": "B", "server": "b.example.com", "server_port": 99999, "tls": true},
+      {"type": "vless", "tag": "C", "server": "c.example.com", "server_port": 443.0}],
+    "endpoints": [{"type": "wireguard", "tag": "WG", "peers": [{"address": "wg.example.com", "port": "51820"}]},
+                  {"type": "wireguard", "tag": "WG2", "peers": [{"address": "wg2.example.com", "port": 51820}]}]
+  })");
+  CHECK(odd.size() == 5);
+  if (odd.size() == 5) {
+    CHECK(odd[0].host == "a.example.com" && odd[0].port == 0 && odd[0].protocol == "vless");
+    CHECK(odd[1].port == 0 && odd[2].port == 0);
+    CHECK(odd[3].name == "WG" && odd[3].port == 0 && odd[4].port == 51820);
+  }
 }
 
 ReportServer Failed(const char* error) {
@@ -184,6 +206,18 @@ void TestReport() {
   CHECK(BuildSupportReport(all).full.find("работает 20 из 21 сервера") != std::string::npos);
   all.servers = {good};
   CHECK(BuildSupportReport(all).full.find("ИТОГ: сервер работает") != std::string::npos);
+
+  // Some never tested: nobody says they work.
+  ReportServer untested;
+  untested.name = "C";
+  all.servers = {good, good, untested, untested};
+  text = BuildSupportReport(all).full;
+  CHECK(text.find("ИТОГ: проверено 2 из 4 серверов, проверенные работают") != std::string::npos);
+  CHECK(text.find("все ") == std::string::npos);
+  all.servers = {good, bad, untested};
+  CHECK(BuildSupportReport(all).full.find("ИТОГ: работает 1 из 3 серверов, не проверено 1") != std::string::npos);
+  all.servers = {Failed("i/o timeout")};
+  CHECK(BuildSupportReport(all).full.find("ИТОГ: единственный сервер не работает — ") != std::string::npos);
 
   // Nothing measured: nothing claimed about the servers.
   ReportInput off = in;

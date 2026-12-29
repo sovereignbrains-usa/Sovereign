@@ -6178,6 +6178,15 @@ void ReportProblem(HWND owner) {
       }
     }
   }
+  // To be cut out, not written: every name a line may call a server by - as its configuration has it, as the
+  // running one renamed it ("<tag> · <configuration>") - and the configurations' own.
+  for (const auto& profile : v.profiles) {
+    input.names.push_back(profile.name);
+    for (const auto& server : profile.servers) {
+      input.names.push_back(server.tag);
+    }
+  }
+  input.names.insert(input.names.end(), v.protocols.begin(), v.protocols.end());
   {
     // The core's (and the tray's) warnings and errors, the last twenty: by
     // the level's column FormatLogLine writes ("13:42:02  ERROR  ...").
@@ -6193,8 +6202,10 @@ void ReportProblem(HWND owner) {
   std::reverse(input.logLines.begin(), input.logLines.end());
   const std::string report = sovereign::tray::BuildProblemReport(input);
   CopyText(owner, Widen(report));
-  // A link of a few kilobytes opens anywhere; the clipboard has the rest.
-  const std::string url = sovereign::tray::IssueUrl(input.version, report, 4000);
+  // GitHub answers a link of over 6500 bytes with an error of its own (29.12.2026), and who isn't signed in is sent
+  // to the sign-in page by a link with this one in it, encoded once more: five bytes of every three.
+  constexpr std::size_t kMostUrl = 3600;
+  const std::string url = sovereign::tray::IssueUrl(input, kMostUrl);
   ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   if (g_trayIcon != nullptr) {
     g_trayIcon->Balloon(L"Sovereign: сообщить о проблеме",
@@ -6304,7 +6315,15 @@ void WriteSupportReport(HWND owner, const View::ProfileView& profile, const View
   for (const char c : report.full) {
     text += c == '\n' ? std::string("\r\n") : std::string(1, c);
   }
-  std::ofstream(std::filesystem::path(path), std::ios::binary) << text;
+  std::ofstream file(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+  file << text;
+  file.close();
+  if (file.fail()) {  // a disk that is full says so at the close
+    if (g_trayIcon != nullptr) {
+      g_trayIcon->Balloon(L"Sovereign: отчёт не сохранён", L"Не удалось записать " + path + L".", NIIF_WARNING);
+    }
+    return;
+  }
   CopyText(owner, Widen(report.brief));
   if (!profile.supportUrl.empty()) {
     ShellExecuteW(nullptr, L"open", Widen(profile.supportUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);

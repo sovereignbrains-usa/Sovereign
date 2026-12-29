@@ -194,6 +194,21 @@ void TestReasons() {
         L"NaiveProxy: закрыл соединение");
   CHECK(Of(L"19:22:40  ERROR  outbound/naive[Naive]: open connection to a.com:443: geofeed stale").title ==
         L"NaiveProxy: ошибка");
+  // What Windows says of the same, in its own words.
+  const auto windows = [](std::wstring_view said) {
+    const std::wstring line = L"19:22:40  ERROR  outbound/naive[Naive]: open connection to a.com:443: " + std::wstring(said);
+    return Of(line.c_str()).title;
+  };
+  CHECK(windows(L"wsarecv: A connection attempt failed because the connected party did not properly respond after a "
+                L"period of time, or established connection failed because connected host has failed to respond.") ==
+        L"NaiveProxy: не ответил вовремя");
+  CHECK(windows(L"wsarecv: An established connection was aborted by the software in your host machine.") ==
+        L"NaiveProxy: закрыл соединение");
+  CHECK(windows(L"connectex: A socket operation encountered a dead network.") == L"NaiveProxy: сеть недоступна");
+  CHECK(windows(L"connectex: A socket operation was attempted to an unreachable network.") ==
+        L"NaiveProxy: сеть недоступна");
+  CHECK(windows(L"dial tcp [2a00:1450::8a]:443: connectex: A socket operation was attempted to an unreachable "
+                L"network.") == L"NaiveProxy: IPv6 недоступен");
 }
 
 // A server's tag with brackets of its own; the site gocore named after a bare address.

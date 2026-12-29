@@ -85,4 +85,9 @@ std::string CollapseKey(std::string_view message);
 // the middle of a UTF-8 sequence.
 std::string_view TruncateUtf8(std::string_view text, std::size_t maxBytes);
 
+// The start of `text` to write first when it takes more than one piece of
+// `maxBytes`: up to the end of its last whole line in there, else as
+// TruncateUtf8 cuts. Never empty unless the text is.
+std::string_view FirstPart(std::string_view text, std::size_t maxBytes);
+
 }  // namespace sovereign::service

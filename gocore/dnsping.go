@@ -121,7 +121,7 @@ func marshalDns(state dnsState) *C.char {
 	if err != nil {
 		return C.CString(`{"error":"marshal the DNS times"}`)
 	}
-	return C.CString(string(reply))
+	return hostString(string(reply))
 }
 
 func (s dnsState) copied() dnsState {

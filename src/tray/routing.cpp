@@ -2859,7 +2859,8 @@ bool LocalDnsUnreachable(std::string_view line, std::string_view address, int po
   return std::ranges::any_of(std::initializer_list<std::string_view>{"i/o timeout", "connection refused",
                                                                       "actively refused", "connection reset",
                                                                       "forcibly closed", "no route to host",
-                                                                      "unreachable network", "deadline exceeded"},
+                                                                      "unreachable network", "unreachable host",
+                                                                      "did not properly respond", "deadline exceeded"},
                              [&](std::string_view why) { return line.find(why) != std::string_view::npos; });
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -16,6 +17,24 @@ func TestCatchPanicAnswers(t *testing.T) {
 	got := panicking("box_test")
 	if !strings.HasPrefix(got, "error: core panic in box_test: ") || !strings.Contains(got, "nil map") {
 		t.Fatalf("answer %q", got)
+	}
+}
+
+// The frame that panicked comes first, not the ones that caught it.
+func TestWhatPanicked(t *testing.T) {
+	var stack string
+	func() {
+		defer func() {
+			_ = recover()
+			stack = whatPanicked(string(debug.Stack()))
+		}()
+		panic("boom")
+	}()
+	if first := strings.SplitN(stack, "\n", 2)[0]; !strings.Contains(first, "TestWhatPanicked") {
+		t.Fatalf("the stack starts with %q", first)
+	}
+	if got := whatPanicked("goroutine 1 [running]:\nmain.main()\n"); got != "goroutine 1 [running]:\nmain.main()" {
+		t.Fatalf("a stack with no panic in it: %q", got)
 	}
 }
 

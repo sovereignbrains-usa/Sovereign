@@ -84,11 +84,8 @@ Json LogsResponse(LogRing& log, std::uint64_t since) {
     entries.push_back(std::move(item));
     next = entry.seq;
   }
-  // Nothing new: point `next` at the newest line so a reader that started
-  // behind a ring drop does not keep asking for lines that are gone.
-  if (entries.empty() && !more) {
-    next = std::max(since, log.LastSeq());
-  }
+  // Nothing new leaves `next` where the reader was: the newest line's number,
+  // asked for here, may be of a line written since - skipped, never read.
   Json response;
   response["cmd"] = "box_logs";
   response["entries"] = std::move(entries);

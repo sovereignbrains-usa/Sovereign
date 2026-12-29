@@ -72,7 +72,8 @@ std::string ServerProblem(const ReportServer& server);
 std::string FlagCountry(std::string_view name);
 
 // `text` with the user's address and any private/local one (the PC's own,
-// "192.168.31.57:5555") replaced by "<...>".
+// "192.168.31.57:5555") replaced by "<...>", and so is the near end of a
+// connection named by both ("A->B").
 std::string CutAddresses(std::string_view text, std::string_view userIp);
 
 // The servers of a sing-box config for the report, in its order: each

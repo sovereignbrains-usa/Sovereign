@@ -214,7 +214,7 @@ func marshalSites(reply sitesReply) *C.char {
 	if err != nil {
 		return C.CString(`{"error":"marshal"}`)
 	}
-	return C.CString(string(out))
+	return hostString(string(out))
 }
 
 // checkSite asks one address through the outbound and judges the answer.
@@ -255,7 +255,7 @@ func checkSite(ctx context.Context, outbound adapter.Outbound, url string, judge
 
 // shortSiteError: the part of a Go error that says why ("Get \"https://...\": dial tcp: i/o timeout" -> "i/o timeout").
 func shortSiteError(err error) string {
-	text := err.Error()
+	text := englishErrors(err.Error())
 	if i := strings.LastIndex(text, ": "); i >= 0 && i+2 < len(text) {
 		text = text[i+2:]
 	}

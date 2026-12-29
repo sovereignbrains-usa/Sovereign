@@ -43,6 +43,36 @@ bool Enabled(const nlohmann::json& object, const char* key) {
   return on != it->end() && on->is_boolean() && on->get<bool>();
 }
 
+// A port as a config has it; 0 for anything that is none.
+int Port(const nlohmann::json& object, const char* key) {
+  const auto it = object.find(key);
+  if (it == object.end() || !it->is_number_integer()) {
+    return 0;
+  }
+  const auto port = it->get<std::int64_t>();
+  return port > 0 && port <= 65535 ? static_cast<int>(port) : 0;
+}
+
+// Go names a connection by both its ends, "read tcp 192.168.1.5:50412->
+// 203.0.113.9:443: ...": the first is this PC's, and over IPv6 it is the
+// user's own address on the internet, which nothing else here would know.
+std::string CutLocalEnds(std::string text) {
+  constexpr std::string_view kCut = "<...>";
+  for (std::size_t arrow = 0; (arrow = text.find("->", arrow)) != std::string::npos;) {
+    std::size_t from = arrow;
+    while (from > 0 && static_cast<unsigned char>(text[from - 1]) > ' ') {
+      --from;
+    }
+    if (from == arrow) {  // " -> ": an arrow of somebody's prose
+      arrow += 2;
+      continue;
+    }
+    text.replace(from, arrow - from, kCut);
+    arrow = from + kCut.size() + 2;
+  }
+  return text;
+}
+
 // An IPv4 address that isn't anyone's on the internet: the PC's own, the
 // local network's, the provider's NAT.
 bool PrivateV4(std::string_view ip) {
@@ -138,7 +168,8 @@ std::string FlagCountry(std::string_view name) {
 
 std::string CutAddresses(std::string_view text, std::string_view userIp) {
   static const std::regex kV4(R"((\d{1,3}(?:\.\d{1,3}){3})(:\d+)?)");
-  static const std::regex kV6(R"(\[([0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)\](:\d+)?)");
+  // With the interface a link-local one is on: "[fe80::1%12]:53".
+  static const std::regex kV6(R"(\[([0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)(?:%[^\]\s]*)?\](:\d+)?)");
   const std::string user(userIp);
   const auto cut = [&](const std::string& in, const std::regex& re, bool v6) {
     std::string out;
@@ -153,7 +184,7 @@ std::string CutAddresses(std::string_view text, std::string_view userIp) {
     out.append(from, in.cend());
     return out;
   };
-  std::string out = cut(std::string(text), kV4, false);
+  std::string out = cut(CutLocalEnds(std::string(text)), kV4, false);
   out = cut(out, kV6, true);
   // A bare IPv6 (no brackets) only matters when it's the user's.
   if (!user.empty() && user.find(':') != std::string::npos) {
@@ -190,18 +221,17 @@ std::vector<ReportServer> ReportServers(std::string_view config) {
         const auto peers = o.find("peers");
         if (peers != o.end() && peers->is_array() && !peers->empty() && (*peers)[0].is_object()) {
           s.host = Str((*peers)[0], "address");
-          s.port = (*peers)[0].value("port", 0);
+          s.port = Port((*peers)[0], "port");
         }
       } else {
         s.host = Str(o, "server");
-        const auto port = o.find("server_port");
-        s.port = port != o.end() && port->is_number_integer() ? port->get<int>() : 0;
+        s.port = Port(o, "server_port");
       }
       std::string chain = type;
       if (const auto t = o.find("transport"); t != o.end() && t->is_object() && !Str(*t, "type").empty()) {
         chain += " · " + Str(*t, "type");
       }
-      if (const auto tls = o.find("tls"); tls != o.end() && tls->is_object() && tls->value("enabled", false)) {
+      if (const auto tls = o.find("tls"); Enabled(o, "tls")) {
         chain += Enabled(*tls, "reality") ? " · REALITY" : Enabled(*tls, "ech") ? " · TLS · ECH" : " · TLS";
       }
       if (const auto obfs = o.find("obfs"); obfs != o.end() && obfs->is_object() && !Str(*obfs, "type").empty()) {
@@ -233,7 +263,11 @@ std::string ServerProblem(const ReportServer& server) {
     if (HasAny(e, {"connection refused", "actively refused"})) {
       return "сервер отвечает, но порт закрыт — сервис на сервере не запущен";
     }
-    if (HasAny(e, {"timeout", "timed out", "deadline exceeded", "did not properly respond", "no route"})) {
+    if (HasAny(e, {"unreachable network", "network is unreachable", "dead network"})) {
+      return "из сети пользователя к адресу сервера нет пути — нет интернета, или сервер на IPv6, а сеть его не даёт";
+    }
+    if (HasAny(e, {"timeout", "timed out", "deadline exceeded", "did not properly respond", "no route",
+                   "unreachable host", "host was down"})) {
       return "сервер не отвечает — выключен, или его адрес недоступен из сети пользователя";
     }
     if (HasAny(e, {"eof", "reset", "forcibly closed", "broken pipe", "closed"})) {
@@ -272,14 +306,19 @@ SupportReport BuildSupportReport(const ReportInput& in) {
   if (!in.connected || measured == 0) {
     verdict = std::format("серверы не проверены — клиент не был подключён ({} в подписке)", in.servers.size());
   } else if (working == 0 && measured == in.servers.size()) {
-    verdict = std::format("не работает ни один {} — возможно, у пользователя нет интернета, "
-                          "или подписка отключена целиком",
-                          OfServers(in.servers.size()));
+    verdict = (measured == 1 ? std::string("единственный сервер не работает")
+                             : std::format("не работает ни один {}", OfServers(measured))) +
+              " — возможно, у пользователя нет интернета, или подписка отключена целиком";
+  } else if (problems.empty() && measured == in.servers.size()) {
+    verdict = measured == 1 ? std::string("сервер работает") : std::format("все {} работают", Servers(measured));
   } else if (problems.empty()) {
-    verdict = in.servers.size() == 1 ? std::string("сервер работает")
-                                     : std::format("все {} работают", Servers(in.servers.size()));
+    // Nobody asked the rest: that they work isn't known.
+    verdict = std::format("проверено {} {}, проверенные работают", measured, OfServers(in.servers.size()));
   } else {
     verdict = std::format("работает {} {}", working, OfServers(in.servers.size()));
+    if (measured < in.servers.size()) {
+      verdict += std::format(", не проверено {}", in.servers.size() - measured);
+    }
   }
   if (!in.userNetwork.empty()) {
     verdict += "; " + in.userNetwork + " — серверы, вероятно, ни при чём";

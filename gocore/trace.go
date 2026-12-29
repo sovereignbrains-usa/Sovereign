@@ -200,5 +200,5 @@ func marshalTrace(state traceState) *C.char {
 	if err != nil {
 		return C.CString(`{"error":"marshal"}`)
 	}
-	return C.CString(string(out))
+	return hostString(string(out))
 }

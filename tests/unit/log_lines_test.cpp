@@ -42,6 +42,13 @@ void TestRepeats() {
   }
 }
 
+// A panic comes with its stack; a row of the log is one line.
+void TestOneRow() {
+  const auto page = ParseLogsResponse(
+      R"({"cmd":"box_logs","entries":[{"message":"core panic: boom\nmain.f()\n\tfile.go:1"}],"next":1})");
+  CHECK(page && page->lines.size() == 1 && page->lines[0].message == "core panic: boom main.f()  file.go:1");
+}
+
 void TestRejectsWhatIsNotAPage() {
   CHECK(!ParseLogsResponse("not json"));
   CHECK(!ParseLogsResponse(R"({"cmd":"error","message":"gocore not loaded"})"));
@@ -90,6 +97,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestParsesAPage();
     TestRepeats();
+    TestOneRow();
     TestRejectsWhatIsNotAPage();
     TestStripsOnlyTheLevelPrefix();
     TestHarmlessErrorsAreDebug();

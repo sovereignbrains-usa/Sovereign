@@ -212,7 +212,7 @@ func marshalSpeed(state speedState) *C.char {
 	if err != nil {
 		return C.CString(`{"error":"marshal"}`)
 	}
-	return C.CString(string(out))
+	return hostString(string(out))
 }
 
 // speedOutbound: the outbound `tag` names, or for speedDirectTag the config's

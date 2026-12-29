@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <utility>
@@ -29,6 +30,8 @@ std::optional<LogsPage> ParseLogsResponse(std::string_view response) {
     line.repeats = Field<std::uint64_t>(entry, "repeats", 0);
     const std::string message = Field<std::string>(entry, "message", {});
     line.message = std::string(StripCoreLevelPrefix(message));
+    // A row is a row, in the window and in a saved file: a panic comes with its stack, line under line.
+    std::ranges::replace_if(line.message, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
     if (Harmless(line.message)) {
       line.level = "debug";
     }

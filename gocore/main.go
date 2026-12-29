@@ -71,8 +71,8 @@ func box_ping() (reply *C.char) {
 //
 //export box_start
 func box_start(configJSON *C.char) (reply *C.char) {
-	defer catchPanic("box_start", func(message string) { reply = C.CString(message) })
-	return C.CString(startCore([]byte(C.GoString(configJSON))))
+	defer catchPanic("box_start", func(message string) { reply = hostString(message) })
+	return hostString(startCore([]byte(C.GoString(configJSON))))
 }
 
 func startCore(config []byte) string {
@@ -213,8 +213,8 @@ func forgetLive() {
 //
 //export box_stop
 func box_stop() (reply *C.char) {
-	defer catchPanic("box_stop", func(message string) { reply = C.CString(message) })
-	return C.CString(stopCore())
+	defer catchPanic("box_stop", func(message string) { reply = hostString(message) })
+	return hostString(stopCore())
 }
 
 func stopCore() string {

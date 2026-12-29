@@ -13443,7 +13443,8 @@ struct MainWindow::Impl {
     }
     std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
     out << utf8;
-    if (!out) {
+    out.close();  // a disk that is full says so here
+    if (out.fail()) {
       UiQuestion note;
       note.title = L"Не удалось записать файл";
       note.text = L"Может быть, папка только для чтения или файл открыт в другой программе. Попробуй сохранить в другое место.";

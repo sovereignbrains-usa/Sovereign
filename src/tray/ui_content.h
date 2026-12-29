@@ -340,7 +340,7 @@ struct UiRouting {
 struct UiCheck {
   enum class Status : std::uint8_t { NotRun, Running, Ok, Warn, Fail };
   // A failed one's way out (diagnostics.h CheckFix): the overview's banner offers it.
-  enum class Fix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns, LocalNetwork };
+  enum class Fix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns };
   std::wstring title;
   std::wstring summary;
   std::wstring detail;

@@ -43,6 +43,20 @@ func TestRouteOfTheNewestByNameOrAddress(t *testing.T) {
 	if got := RouteOf([]string{"example.com", ""}, open, closed); got != nil {
 		t.Fatalf("example.com = %+v", got)
 	}
+	// Another site at the same address, newer: not the one asked about - unless the address itself is.
+	shared := []*trafficcontrol.TrackerMetadata{
+		connection(1, "a.example", "104.18.32.47", "direct", "direct"),
+		connection(2, "b.example", "104.18.32.47", "AnyTLS", "AnyTLS", "proxy"),
+	}
+	if got := RouteOf([]string{"a.example", "104.18.32.47"}, shared); got == nil || got.Outbound != "direct" {
+		t.Fatalf("a.example = %+v", got)
+	}
+	if got := RouteOf([]string{"c.example", "104.18.32.47"}, shared); got != nil {
+		t.Fatalf("c.example = %+v", got)
+	}
+	if got := RouteOf([]string{"104.18.32.47"}, shared); got == nil || got.Outbound != "AnyTLS" {
+		t.Fatalf("the address = %+v", got)
+	}
 	if got := RouteOf(nil); got != nil {
 		t.Fatalf("nothing = %+v", got)
 	}

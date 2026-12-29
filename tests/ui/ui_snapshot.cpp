@@ -354,7 +354,7 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
        Check::Status::Fail, L"Что проверяет и как.", Check::Fix::KillSwitch, {}, -1},
       {L"Куда пойдёт сайт или программа?", {}, {}, Check::Status::NotRun, L"Что проверяет и как.", Check::Fix::None, {}, -1},
       {L"Виден в сети", L"работает: общий доступ к файлам", L"Компьютер отвечает соседям по сети.",
-       Check::Status::Warn, L"Что проверяет и как.", Check::Fix::LocalNetwork, {}, -1}};
+       Check::Status::Warn, L"Что проверяет и как.", Check::Fix::None, {}, -1}};
 }
 
 // The settings' stops and their files' names.

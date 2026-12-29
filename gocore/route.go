@@ -13,6 +13,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -43,9 +44,16 @@ func wantedNames(targets []string) map[string]bool {
 }
 
 // RouteOf finds the newest connection to one of `targets` (a name, matched
-// as sniffed or as dialled, or an address) in `connections`.
+// as sniffed or as dialled, or an address) in `connections`. Asked of a name
+// and its addresses, one with a name of its own isn't matched by its address:
+// many sites live on one, each going its own way.
 func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata) *RouteSeen {
 	wanted := wantedNames(targets)
+	named := false
+	for target := range wanted {
+		_, err := netip.ParseAddr(target)
+		named = named || err != nil
+	}
 	var newest *trafficcontrol.TrackerMetadata
 	for _, list := range connections {
 		for _, m := range list {
@@ -53,7 +61,7 @@ func RouteOf(targets []string, connections ...[]*trafficcontrol.TrackerMetadata)
 				continue
 			}
 			names := []string{m.Metadata.Domain, m.Metadata.Destination.Fqdn}
-			if m.Metadata.Destination.Addr.IsValid() {
+			if m.Metadata.Destination.Addr.IsValid() && (!named || (names[0] == "" && names[1] == "")) {
 				names = append(names, m.Metadata.Destination.Addr.Unmap().String())
 			}
 			for _, name := range names {

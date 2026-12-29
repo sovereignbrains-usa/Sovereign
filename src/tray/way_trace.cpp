@@ -30,6 +30,12 @@ bool FailedAs(const WayTrace& t, std::string_view id, std::string_view kind) {
   const TraceStep* step = StepOf(t, id);
   return step != nullptr && !step->ok && step->kind == kind;
 }
+// Its answer began and didn't end.
+bool Midway(const TraceStep& s) { return !s.ok && (s.kind == "stalled" || s.kind == "cut"); }
+bool BrokeOff(const WayTrace& t, std::string_view id) {
+  const TraceStep* step = StepOf(t, id);
+  return step != nullptr && Midway(*step);
+}
 // The handshake broke off on our side: the server's certificate wouldn't do (Go's own words for it).
 bool BadCertificate(const TraceStep& s) { return !s.ok && s.error.contains("x509:"); }
 TraceFinding JudgeAnswered(const WayTrace& t, std::string_view id) {
@@ -61,7 +67,7 @@ int OpenPort(const WayTrace& t) {
 bool Heard(const WayTrace& t) {
   return std::ranges::any_of(t.steps, [](const TraceStep& s) {
     const bool server = s.id == "tcp" || s.id == "tls" || s.id == "sni" || s.id == "version" || s.id == "quic" || s.id == "port";
-    return server && (s.ok || s.kind == "answered" || s.kind == "stalled");
+    return server && (s.ok || s.kind == "answered" || Midway(s));
   });
 }
 
@@ -87,6 +93,7 @@ TraceFinding JudgeTcp(const WayTrace& t) {
     return TraceFinding::Unknown;
   }
   return FailedAs(t, "tls", "answered") ? JudgeAnswered(t, "tls")
+         : BrokeOff(t, "tls")           ? TraceFinding::AnswerCut
          : Passed(t, "sni")             ? TraceFinding::NameCut
          : through                      ? TraceFinding::TlsCut
                                         : TraceFinding::TlsSilent;
@@ -101,6 +108,9 @@ TraceFinding JudgeUdp(const WayTrace& t) {
   }
   if (FailedAs(t, "quic", "error")) {
     return TraceFinding::Unknown;
+  }
+  if (BrokeOff(t, "quic")) {
+    return TraceFinding::AnswerCut;
   }
   if (Passed(t, "version")) {
     return Failed(t, "quic") ? TraceFinding::QuicCut : TraceFinding::Unknown;
@@ -126,15 +136,22 @@ std::wstring KindText(const TraceStep& s) {
          : s.kind == "unreachable" ? L"не достать"
          : s.kind == "answered"    ? L"отвечает отказом"
          : s.kind == "stalled"     ? L"встаёт на полпути"
+         : s.kind == "cut"         ? L"обрывается на полпути"
          : s.kind == "error"       ? L"не проверить"
                                    : L"молчит";
 }
 
 std::wstring KbText(std::int64_t bytes) { return std::format(L"{} КБ", std::max<std::int64_t>(1, bytes / 1024)); }
 
+// How the VPN's data ended, before how much of it came.
+const wchar_t* StopsText(const TraceStep* way) {
+  return way != nullptr && way->kind == "cut" ? L"обрываются после " : L"встают после ";
+}
+
 std::wstring ErrorText(const std::string& error) {
   return error == "no server of its own"           ? L"У этого способа нет своего сервера — проверять нечего"
          : error == "box not running"              ? L"VPN выключен — включи, чтобы проверить"
+         : error == "no such outbound"             ? L"VPN запущен ещё без этого способа — переподключись и попробуй снова"
          : error == "the service did not answer"   ? L"Служба не ответила"
          : error.starts_with("not supported by")   ? L"Служба старше приложения и этого не умеет"
                                                    : L"Проверка не вышла: ошибка ядра";
@@ -181,7 +198,7 @@ TraceFinding JudgeTrace(const WayTrace& t) {
       return way->tries > 1 ? TraceFinding::WorksAgain : TraceFinding::Works;
     }
     if (way->bytes > 0) {
-      return TraceFinding::DataStops;
+      return way->kind == "slow" ? TraceFinding::Slow : TraceFinding::DataStops;
     }
   }
   // The line's own trouble only when the server wasn't heard: an address of the check may be down itself.
@@ -195,6 +212,9 @@ TraceFinding JudgeTrace(const WayTrace& t) {
   }
   if (Failed(t, "dns")) {
     return TraceFinding::NoName;
+  }
+  if (!Heard(t) && Failed(t, "ipv6")) {
+    return TraceFinding::NoIpv6;
   }
   return t.udp ? JudgeUdp(t) : JudgeTcp(t);
 }
@@ -213,13 +233,20 @@ std::wstring TraceVerdict(const WayTrace& t) {
     case TraceFinding::WorksAgain: return L"Подключается со второго раза: связь с сервером рвётся";
     case TraceFinding::DataStops: {
       const TraceStep* way = StepOf(t, "way");
-      return L"Подключается, но данные встают после " + KbText(way == nullptr ? 0 : way->bytes) +
+      return std::wstring(L"Подключается, но данные ") + StopsText(way) + KbText(way == nullptr ? 0 : way->bytes) +
              L": похоже, соединение душат по дороге";
+    }
+    case TraceFinding::Slow: {
+      const TraceStep* way = StepOf(t, "way");
+      return L"Подключается, но данные еле идут: " + KbText(way == nullptr ? 0 : way->bytes) +
+             L" за 15 секунд. Обрыва нет — перегружен сервер или линия до него";
     }
     case TraceFinding::NoInternet: return L"Интернета нет и без VPN — дело не в сервере";
     case TraceFinding::HomeOnly:
       return L"Без VPN отвечают только российские адреса: похоже, включён белый список";
     case TraceFinding::NoName: return L"Имя сервера не находится: такого имени нет или DNS не отвечает";
+    case TraceFinding::NoIpv6:
+      return L"У сервера адрес IPv6, а у твоего интернета IPv6 нет: на этой линии способ не заработает";
     case TraceFinding::PortClosed: return L"Порт закрыт: " + port + L" сразу отклоняет соединение";
     case TraceFinding::PortCut:
       // Asked by a way that ends on the same server, the server's own firewall is not on that road.
@@ -238,6 +265,12 @@ std::wstring TraceVerdict(const WayTrace& t) {
       return L"Режут TLS по дороге: соединение открывается, но ответ на TLS приходит только через другой способ";
     case TraceFinding::TlsSilent:
       return L"TCP проходит, а на TLS ответа нет: похоже, режут по содержимому";
+    case TraceFinding::AnswerCut:
+      return !t.udp && Passed(t, "through")
+                 ? std::wstring(L"Режут TLS по дороге: ответ сервера обрывается на полпути, а через другой способ "
+                                L"доходит целиком")
+                 : std::wstring(L"Сервер начинает отвечать на ") + (t.udp ? L"QUIC" : L"TLS") +
+                       L", но ответ обрывается на полпути: похоже, режут по дороге";
     case TraceFinding::ProtocolSilent:
       return L"TCP проходит, а протокол не отвечает: неверный пароль или режут по содержимому";
     case TraceFinding::Certificate: return CertificateText(t);
@@ -268,6 +301,9 @@ std::wstring TraceReason(const WayTrace& t) {
   if (JudgeTrace(t) == TraceFinding::Certificate) {
     return L"сертификат не подошёл";
   }
+  if (JudgeTrace(t) == TraceFinding::NoIpv6) {
+    return L"у тебя нет IPv6";
+  }
   return Failed(t, "tcp")    ? L"не прошёл TCP"
          : Failed(t, "tls")  ? L"не прошёл TLS"
          : Failed(t, "quic") ? L"не прошёл QUIC"
@@ -293,6 +329,9 @@ std::vector<TraceFact> TraceFacts(const WayTrace& t) {
   if (Failed(t, "dns")) {
     facts.push_back({.text = L"имя сервера не находится", .bad = true});
   }
+  if (Failed(t, "ipv6") && !Heard(t)) {  // that it's there is no news
+    facts.push_back({.text = L"IPv6 без VPN нет", .bad = true});
+  }
   const std::wstring port = std::format(L"{}", t.port);
   add(StepOf(t, "tcp"), L"TCP " + port, L"проходит");
   add(StepOf(t, "tls"), L"TLS", L"проходит");
@@ -315,7 +354,9 @@ std::vector<TraceFact> TraceFacts(const WayTrace& t) {
   // That the VPN itself fails is what was asked about: only its other ends are news.
   if (const TraceStep* way = StepOf(t, "way"); way != nullptr && (way->ok || way->bytes > 0)) {
     facts.push_back(way->ok ? TraceFact{.text = L"VPN подключается", .bad = false}
-                            : TraceFact{.text = L"данные встают после " + KbText(way->bytes), .bad = true});
+                        : way->kind == "slow"
+                            ? TraceFact{.text = L"данные еле идут: " + KbText(way->bytes) + L" за 15 секунд", .bad = true}
+                            : TraceFact{.text = std::wstring(L"данные ") + StopsText(way) + KbText(way->bytes), .bad = true});
   }
   return facts;
 }

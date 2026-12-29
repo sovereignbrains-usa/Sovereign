@@ -6881,7 +6881,6 @@ class Painter {
         return reconnect();
       case UiCheck::Fix::Routing: return stop(L"открыть маршруты", UiStop::Internet);
       case UiCheck::Fix::Dns: return stop(L"сменить DNS", UiStop::Dns);
-      case UiCheck::Fix::LocalNetwork: return stop(L"открыть настройки локальной сети", UiStop::Network);
       case UiCheck::Fix::Reconnect:
       case UiCheck::Fix::None: break;
     }

@@ -166,14 +166,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ParseTrace(text);
   (void)ParseQuotedIp(text);
   (void)ParseStunResponse(text, StunId{});
-  (void)JudgeDnsLeak(ParseDnsLeak(text));
+  (void)JudgeDnsLeak(ParseDnsLeak(text), "RU", false);
   if (const auto way = ParseRouteAnswer(text)) {
-    (void)JudgeRoutes({SiteWay{.host = std::string(text.substr(0, 16)), .where = {}, .russian = false, .resolved = true, .way = way}},
-                      RoutingSettings{});
-    (void)JudgeSite({.host = HostIn(text), .where = {}, .russian = false, .resolved = true, .way = way, .blocked = way->blocked},
+    (void)JudgeSite({.host = HostIn(text), .name = NameAnswer::NoAddress, .addresses = {}, .way = way, .blocked = way->blocked},
                     RoutingSettings{}, true, false);
+    (void)JudgeExit(ParseTrace(text), way, ExitFacts{});
   }
-  (void)ClientRuleFor(text, RoutingSettings{});
   if (const std::string program = ProgramIn(text, RoutingSettings{}, {}); !program.empty()) {
     (void)JudgeProgram({.name = program, .path = std::string(text), .running = false, .open = {}}, RoutingSettings{}, true, false);
   }
@@ -185,6 +183,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   const RoutingSettings fuzzedRouting =
       RoutingFromJson(nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false));
   for (const RoutingSettings& routing : {RoutingSettings{}, fuzzedRouting}) {
+    (void)RuleOfSite(routing, HostIn(text), std::vector<std::string>{"198.51.100.210", std::string(text)});
     const std::string routed = ApplyRouting(text, routing, {{"sov-geoip-ru", "x.srs"}, {"sov-ads", "y.srs"}});
     if (nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false).is_object() &&
         !nlohmann::json::parse(routed, nullptr, /*allow_exceptions=*/false).is_object()) {

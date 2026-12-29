@@ -1,6 +1,7 @@
 #include "diagnostics.h"
 
 #include "tray_model.h"
+#include "web_address.h"
 
 #include <nlohmann/json.hpp>
 
@@ -69,6 +70,25 @@ std::string_view Plural(int n, std::string_view one, std::string_view few, std::
 // The Russian sites' way in force: through WARP while it's off is none (routing.h).
 std::optional<RouteRule::Action> RussiaWay(const RoutingSettings& routing) {
   return routing.russia == RouteRule::Action::Warp && !WarpReady(routing) ? std::nullopt : routing.russia;
+}
+
+// An address with its country, as the checks show it: "203.0.113.7 · DE".
+std::string Seen(const std::string& ip, const std::string& country) {
+  return country.empty() ? ip : std::format("{} · {}", ip, country);
+}
+
+// The way a check's own request went; nullopt: the core doesn't say.
+std::optional<RouteRule::Action> Went(const std::optional<RouteWay>& way) {
+  if (!way || way->outbound.empty()) {
+    return std::nullopt;
+  }
+  return static_cast<RouteRule::Action>(WayAction(*way));
+}
+
+// Whether `ip` is what sites see through one of the user's servers, the one in use first.
+bool OfServer(const std::string& ip, const ExitFacts& facts) {
+  return (!facts.vpnIp.empty() && ip == facts.vpnIp) ||
+         std::find(facts.serverExits.begin(), facts.serverExits.end(), ip) != facts.serverExits.end();
 }
 
 }  // namespace
@@ -228,10 +248,175 @@ std::vector<DnsResolverSeen> ParseDnsLeak(std::string_view json) {
   return seen;
 }
 
-CheckResult JudgeDnsLeak(const std::vector<DnsResolverSeen>& resolvers) {
+bool RoundVpn(const Trace& trace, const ExitFacts& facts) {
+  if (OfServer(trace.ip, facts)) {
+    return false;
+  }
+  if (!facts.ownIp.empty() && trace.ip == facts.ownIp) {
+    return true;  // whatever the country: the VPN's may be the user's own
+  }
+  if (facts.vpnIp.empty() || (!trace.loc.empty() && trace.loc == facts.vpnCountry)) {
+    return false;
+  }
+  return trace.ip.find(':') == std::string::npos || facts.nativeIpv6;
+}
+
+CheckResult JudgeExit(const std::optional<Trace>& trace, const std::optional<RouteWay>& way, const ExitFacts& facts) {
+  using Status = CheckResult::Status;
+  using Action = RouteRule::Action;
+  CheckResult r;
+  const std::optional<Action> went = Went(way);
+  const bool aside = went ? *went != Action::Proxy : facts.selective;
+  if (!trace) {
+    if (aside) {
+      r.status = Status::Warn;
+      r.summary = "сайт проверки не ответил";
+      r.detail = "Он идёт мимо VPN, так что о самом VPN это не говорит: молчит интернет или сайт закрыл провайдер.";
+      return r;
+    }
+    r.status = Status::Fail;
+    r.summary = "нет ответа";
+    r.detail = "Зарубежный сайт недоступен: подключение не работает или сервер не отвечает.";
+    r.fix = CheckFix::Reconnect;
+    return r;
+  }
+  const std::string seen = Seen(trace->ip, trace->loc);
+  if (aside || facts.selective) {
+    // What this site saw isn't what the VPN's programs and sites show: that address is the core's to know.
+    const bool through = went == Action::Proxy;
+    if (facts.vpnIp.empty() && !through) {
+      r.status = Status::Warn;
+      r.summary = "VPN ещё не ответил";
+      r.detail = "Адрес VPN пока не известен — проверь снова через пару секунд после подключения.";
+      return r;
+    }
+    r.status = Status::Ok;
+    r.summary = facts.vpnIp.empty() ? seen : Seen(facts.vpnIp, facts.vpnCountry);
+    if (facts.selective) {
+      r.detail = "Через VPN идёт не всё: то, что идёт, выходит с этого адреса.";
+      if (went == Action::Direct || (!went && !OfServer(trace->ip, facts))) {
+        r.detail += std::format(" Остальные сайты видят твой: {}.", seen);
+      }
+    } else if (went == Action::Direct) {
+      r.detail = std::format("С этого адреса выходит всё, что идёт через VPN. Сам сайт проверки по твоим правилам идёт "
+                             "напрямую и видит твой: {}.",
+                             seen);
+    } else {
+      r.detail = "С этого адреса выходит всё, что идёт через VPN. Сам сайт проверки по твоим правилам идёт через WARP.";
+    }
+    return r;
+  }
+  r.summary = seen;
+  // Everything through the VPN: a site sees its exit - another address is the traffic going round it. Unless
+  // the core let it out through a server and it isn't the user's own: a server with several ways out.
+  const bool servers = went == Action::Proxy && !facts.ownIp.empty() && trace->ip != facts.ownIp &&
+                       trace->ip.find(':') == std::string::npos;
+  if (!servers && RoundVpn(*trace, facts)) {
+    r.status = Status::Fail;
+    r.detail = trace->ip == facts.ownIp
+                   ? std::string("Сайты видят твой настоящий адрес — трафик идёт мимо VPN.")
+                   : std::format("Сайты видят {}, а не адрес VPN ({}) — трафик идёт мимо VPN.", seen,
+                                 Seen(facts.vpnIp, facts.vpnCountry));
+    r.fix = CheckFix::KillSwitch;
+    return r;
+  }
+  if (facts.vpnIp.empty() && !went) {
+    r.status = Status::Warn;
+    r.detail = "Этот адрес видят сайты, а какой он у VPN, пока не известно — сравнить не с чем. Проверь ещё раз.";
+    return r;
+  }
+  r.status = Status::Ok;
+  const bool same = facts.vpnIp.empty() || trace->ip == facts.vpnIp;
+  const bool server6 = trace->ip.find(':') != std::string::npos && (trace->loc.empty() || trace->loc != facts.vpnCountry);
+  r.detail = !same && OfServer(trace->ip, facts) ? "Сайты видят адрес другого твоего сервера — трафик идёт через VPN."
+             : !same && server6 ? "Сайты видят IPv6-адрес сервера: своего IPv6 у компьютера нет, мимо VPN выйти нечем."
+             : !same && servers ? "Трафик идёт через VPN: у сервера несколько адресов, и этот — не твой."
+                                : "Этот адрес видят зарубежные сайты.";
+  return r;
+}
+
+CheckResult JudgeWebRtc(const std::optional<std::string>& mapped, const std::optional<RouteWay>& way,
+                        const ExitFacts& facts) {
+  using Status = CheckResult::Status;
+  using Action = RouteRule::Action;
+  CheckResult r;
+  if (!mapped) {
+    r.status = Status::Warn;
+    r.summary = "UDP не проходит";
+    r.detail = "STUN не ответил: звонки в браузере и игры через UDP могут не работать (утечки при этом нет).";
+    return r;
+  }
+  r.summary = *mapped;
+  r.status = Status::Ok;
+  const std::optional<Action> went = Went(way);
+  const bool own = !facts.ownIp.empty() && *mapped == facts.ownIp;
+  if (OfServer(*mapped, facts)) {
+    r.detail = "WebRTC видит адрес VPN — утечки нет.";
+  } else if ((own || went == Action::Direct) && facts.selective) {
+    r.detail = "Через VPN идёт не всё, и проверка прошла напрямую: она видит твой адрес. Программы, которым ты дал VPN, "
+               "показывают через WebRTC адрес VPN. А сайт, который идёт через VPN по правилу, может узнать твой: "
+               "WebRTC в браузере идёт отдельно от самого сайта.";
+  } else if (went == Action::Direct) {
+    r.status = Status::Fail;
+    r.detail = "Утечка: сервер, через который браузер узнаёт свой адрес для WebRTC, по твоим правилам идёт напрямую — "
+               "сайты увидят твой настоящий адрес.";
+    r.fix = CheckFix::Routing;
+  } else if (own) {
+    r.status = Status::Fail;
+    r.detail = "Утечка: через WebRTC сайты увидят твой настоящий адрес.";
+    r.fix = CheckFix::KillSwitch;
+  } else if (went == Action::Warp) {
+    r.detail = "WebRTC видит адрес WARP, а не твой — утечки нет.";
+  } else if (went == Action::Proxy) {
+    r.detail = facts.vpnIp.empty() ? "WebRTC идёт через VPN — утечки нет."
+                                   : "WebRTC идёт через VPN: у сервера для UDP другой адрес, но он не твой — утечки нет.";
+  } else {
+    r.status = Status::Warn;
+    r.detail = facts.vpnIp.empty()
+                   ? "Этот адрес видит WebRTC, а какой он у VPN, пока не известно — сравнить не с чем. Проверь ещё раз."
+               : facts.ownIp.empty()
+                   ? "WebRTC видит не адрес VPN. Твой ли это адрес, узнать не вышло — проверь ещё раз."
+                   : "WebRTC видит не адрес VPN, но и не твой: скорее всего, у сервера для UDP другой выход.";
+  }
+  return r;
+}
+
+CheckResult JudgeIpv6(const std::optional<Trace>& trace, bool own, const ExitFacts& facts) {
+  using Status = CheckResult::Status;
+  CheckResult r;
+  r.status = Status::Ok;
+  if (!trace) {
+    r.summary = "не используется";
+    r.detail = "Трафик по IPv6 не уходит — мимо VPN тоже.";
+    return r;
+  }
+  r.summary = Seen(trace->ip, trace->loc);
+  if (own) {
+    r.status = facts.selective ? Status::Ok : Status::Fail;
+    r.detail = facts.selective ? "IPv6 идёт напрямую — как всё, чему не выбран путь через VPN."
+                               : "IPv6 уходит мимо VPN — сайты могут увидеть твой адрес.";
+    r.fix = facts.selective ? CheckFix::None : CheckFix::KillSwitch;
+  } else if (OfServer(trace->ip, facts) || (!trace->loc.empty() && trace->loc == facts.vpnCountry)) {
+    r.detail = "IPv6 идёт через VPN.";
+  } else if (!facts.nativeIpv6) {
+    // Nothing can leave but through the tunnel (its own addresses are private).
+    r.detail = "IPv6 идёт через VPN: у компьютера нет своего IPv6, выйти мимо туннеля ему некуда.";
+  } else if (facts.selective) {
+    r.detail = "Этот IPv6-адрес не твой: утечки не видно.";
+  } else {
+    // Neither the computer's nor the VPN's by country: the server's IPv6 where the country databases
+    // disagree - to look at, not an alarm (29.10.2026, false alarms).
+    r.status = Status::Warn;
+    r.detail = "Этот IPv6-адрес не твой, но и страна не как у VPN — скорее всего, адрес сервера. Утечки не видно.";
+  }
+  return r;
+}
+
+CheckResult JudgeDnsLeak(const std::vector<DnsResolverSeen>& resolvers, std::string_view vpnCountry, bool ownDns) {
+  using Status = CheckResult::Status;
   CheckResult result;
   if (resolvers.empty()) {
-    result.status = CheckResult::Status::Warn;
+    result.status = Status::Warn;
     result.summary = "DNS-серверы не увиделись";
     result.detail = "Тестовые имена не дошли до сервиса проверки — попробуй ещё раз позже.";
     return result;
@@ -254,13 +439,21 @@ CheckResult JudgeDnsLeak(const std::vector<DnsResolverSeen>& resolvers) {
     list += std::format(" и ещё {}", names.size() - 3);
   }
   result.summary = list;
-  if (russian) {
-    result.status = CheckResult::Status::Fail;
+  if (!russian) {
+    result.status = Status::Ok;
+    result.detail = "Зарубежные имена спрашиваются через VPN — провайдер их не видит.";
+  } else if (vpnCountry == "RU") {
+    result.status = Status::Warn;
+    result.detail = "Имена спрашивает DNS-сервер в России, но и VPN выходит в России: его это сервер или провайдера, по "
+                    "стране не отличить.";
+  } else if (ownDns) {
+    result.status = Status::Warn;
+    result.detail = "Имена спрашивает DNS-сервер в России. Если его выбрал ты сам, всё как задумано; если нет — "
+                    "провайдер видит, куда ты ходишь.";
+  } else {
+    result.status = Status::Fail;
     result.detail = "Зарубежные имена спрашивает DNS-сервер в России — скорее всего, провайдера: он видит, куда ты ходишь.";
     result.fix = CheckFix::Dns;
-  } else {
-    result.status = CheckResult::Status::Ok;
-    result.detail = "Зарубежные имена спрашиваются через VPN — провайдер их не видит.";
   }
   return result;
 }
@@ -326,151 +519,7 @@ int WayAction(const RouteWay& way) {
   return static_cast<int>(RouteRule::Action::Proxy);
 }
 
-std::string SiteLine(const SiteWay& site, const RoutingSettings& routing) {
-  std::string line = site.host + " — ";
-  if (!site.resolved) {
-    line += "имя не находится: заблокировано DNS-правилом (реклама) или сайта нет";
-  } else if (!site.way) {
-    line += "соединения не видно: заблокировано правилом или сайт не ответил";
-  } else {
-    line += WayText(*site.way);
-    if (site.way->type != "direct" && site.way->type != "block") {
-      line += " (" + site.way->outbound + ")";
-    }
-  }
-  if (const std::string rule = ClientRuleFor(site.host, routing); !rule.empty()) {
-    line += "; " + rule;
-  } else if (site.way) {
-    line += site.way->rule.empty() ? std::string("; ни одно правило не подошло — «остальное»")
-                                   : "; правило ядра: " + site.way->rule;
-  }
-  return line;
-}
-
-CheckResult JudgeRussiaWarp(const std::optional<RouteWay>& way, bool serverIp, bool selective) {
-  CheckResult result;
-  if (way && WayAction(*way) == static_cast<int>(RouteRule::Action::Warp)) {
-    result.status = CheckResult::Status::Ok;
-    result.detail = "Российские сайты идут через WARP: видят адрес Cloudflare — не твой и не адрес сервера.";
-  } else if (selective) {
-    result.status = CheckResult::Status::Warn;
-    result.detail = "Через VPN идут только выбранные программы и сайты, и сама проверка прошла мимо WARP: "
-                    "как идут российские сайты у них, по ней не видно.";
-  } else if (way || serverIp) {
-    result.status = CheckResult::Status::Fail;
-    result.detail = std::format("Российские сайты идут {}, а не через WARP: правило «через WARP» не сработало.",
-                                way ? WayText(*way) : std::string("через VPN"));
-    result.fix = CheckFix::Routing;
-  } else {
-    result.status = CheckResult::Status::Warn;
-    result.detail = "Российский сайт видит этот адрес, а через WARP ли он идёт, узнать не вышло: проверь ещё раз.";
-  }
-  return result;
-}
-
-CheckResult JudgeRoutes(const std::vector<SiteWay>& sites, const RoutingSettings& routing, bool selective) {
-  CheckResult result;
-  result.status = CheckResult::Status::Ok;
-  // The summary by outcome, in the sites' order, by what they stand for:
-  // "Россия → напрямую · Европа, США → через VPN" (16.10.2026: the domains
-  // alone told him nothing).
-  std::vector<std::pair<std::string, std::string>> groups;
-  std::string lines;
-  std::string why;
-  const std::optional<RouteRule::Action> russia = RussiaWay(routing);
-  for (const SiteWay& site : sites) {
-    // Blocked: no address for its name, or no connection seen.
-    const bool blocked = site.russian && russia == RouteRule::Action::Block && (!site.resolved || !site.way);
-    const std::string outcome = blocked          ? std::string("заблокировано")
-                                : !site.resolved ? std::string("не находится")
-                                : !site.way      ? std::string("не видно")
-                                                 : WayText(*site.way);
-    const std::string& name = site.where.empty() ? site.host : site.where;
-    const auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return g.first == outcome; });
-    if (group == groups.end()) {
-      groups.emplace_back(outcome, name);
-    } else {
-      group->second += ", " + name;
-    }
-    lines += std::format("{}{}", lines.empty() ? "" : "\n", SiteLine(site, routing));
-
-    const bool direct = site.way && site.way->type == "direct";
-    if (direct && !site.russian && !selective && ClientRuleFor(site.host, routing).empty()) {
-      result.status = CheckResult::Status::Fail;
-      result.fix = CheckFix::Routing;
-      why = std::format("{} идёт мимо VPN: заблокированные сайты не откроются, а сайт видит твой адрес.", site.host);
-    } else if (result.status == CheckResult::Status::Ok && !blocked) {
-      if (!site.way) {
-        result.status = CheckResult::Status::Warn;
-        why = std::format("{}: не удалось проверить.", site.host);
-      } else if (site.russian && russia == RouteRule::Action::Block) {
-        result.status = CheckResult::Status::Warn;
-        why = std::format("{} идёт {}, хотя российские сайты в блоке.", site.host, outcome);
-      } else if (site.russian && russia && outcome != ActionText(*russia)) {
-        result.status = CheckResult::Status::Warn;
-        why = std::format("{} идёт {}, а российским сайтам задан путь {}.", site.host, outcome, ActionText(*russia));
-      }
-    }
-  }
-  for (const auto& [outcome, names] : groups) {
-    result.summary += std::format("{}{} → {}", result.summary.empty() ? "" : " · ", names, outcome);
-  }
-  if (result.status == CheckResult::Status::Ok) {
-    why = selective                              ? "Через VPN идут только выбранные программы и сайты, остальные — напрямую."
-          : russia == RouteRule::Action::Direct  ? "Российские сайты идут напрямую, зарубежные — через VPN."
-          : russia == RouteRule::Action::Warp    ? "Российские сайты идут через WARP, зарубежные — через VPN."
-          : russia == RouteRule::Action::Block   ? "Российские сайты заблокированы, зарубежные идут через VPN."
-                                                 : "Сайты идут через VPN.";
-  }
-  result.detail = why + "\n" + lines;
-  return result;
-}
-
 namespace {
-
-// The client's rule that names a host: what it's called, and where it sends.
-struct NamedRule {
-  std::string name;  // the rule's text; the zone for the Russian sites'
-  std::string entry;  // the one of its things that took the host, as the scheme names it
-  RouteRule::Action action = RouteRule::Action::Direct;
-  bool russia = false;
-};
-
-std::optional<NamedRule> RuleNaming(std::string_view host, const RoutingSettings& routing) {
-  const std::string name = Lower(Trim(host));
-  for (const RouteRule& rule : routing.rules) {
-    const auto domain = std::find_if(rule.domains.begin(), rule.domains.end(),
-                                     [&](const std::string& d) { return EndsWithLabel(name, d); });
-    const auto keyword = std::find_if(rule.keywords.begin(), rule.keywords.end(),
-                                      [&](const std::string& k) { return name.find(k) != std::string::npos; });
-    const bool ip = std::any_of(rule.ips.begin(), rule.ips.end(), [&](const std::string& cidr) {
-      return cidr == name + "/32" || cidr == name + "/128";
-    });
-    if (domain != rule.domains.end() || keyword != rule.keywords.end() || ip) {
-      std::string text = RuleText(rule);
-      if (text.size() > 40) {
-        text = text.substr(0, 40) + "...";
-      }
-      std::string entry = domain != rule.domains.end()     ? *domain
-                          : keyword != rule.keywords.end() ? "в имени: " + *keyword
-                                                           : name;
-      return NamedRule{.name = std::move(text), .entry = std::move(entry), .action = rule.action, .russia = false};
-    }
-  }
-  // google.ru and the like: in a Russian zone, but going as google.com does (routing.h NotRussian).
-  const std::span<const std::string_view> notRussian = NotRussian();
-  const bool foreign =
-      std::any_of(notRussian.begin(), notRussian.end(), [&](std::string_view n) { return EndsWithLabel(name, n); });
-  if (const auto russia = RussiaWay(routing); russia && !foreign) {
-    for (const std::string_view zone : {"ru", "su", "xn--p1ai", "xn--p1acf", "xn--80adxhks", "moscow", "tatar",
-                                        "xn--d1acj3b", "xn--80asehdb", "xn--80aswg", "xn--c1avg"}) {
-      if (EndsWithLabel(name, zone)) {
-        return NamedRule{.name = std::string(zone), .entry = {}, .action = *russia, .russia = true};
-      }
-    }
-  }
-  return std::nullopt;
-}
 
 // Whose switch closed it, as the "Фильтры" stop names it; empty: a list not known by that.
 std::string FilterName(std::string_view category) {
@@ -507,29 +556,130 @@ const ServiceInfo* ServiceIn(std::string_view rule, std::string_view host) {
   return several ? nullptr : only;
 }
 
-// Why the core sent a host this way, in the user's words.
+// The user's rule as a reason: "По твоему правилу «google.com»".
+std::string ByRule(const SiteRule& rule) {
+  return std::format("По твоему правилу «{}{}»", rule.word ? "в имени: " : "", rule.entry);
+}
+
+// The user's way for a service; null: none chosen.
+const ServiceRoute* ChosenFor(const ServiceInfo& service, const RoutingSettings& routing) {
+  const auto it = std::find_if(routing.services.begin(), routing.services.end(),
+                               [&](const ServiceRoute& route) { return route.id == service.id; });
+  return it == routing.services.end() ? nullptr : &*it;
+}
+
+// Why what a service takes along goes its way: `part` is "Он часть «YouTube»", `chosen` - the user's way for the
+// service, null where "В обход блокировок" sends it through the VPN by itself.
+std::string WhyByService(const std::string& part, const ServiceRoute* chosen, const RoutingSettings& routing) {
+  if (chosen == nullptr) {
+    return part + ": в режиме «В обход блокировок» он идёт через VPN.";
+  }
+  switch (chosen->way) {
+    case ServiceRoute::Way::Warp:
+      if (!WarpReady(routing)) {
+        return part + (routing.warp ? ", а он ждёт, когда включится WARP" : ", а он ждёт выключенный WARP") +
+               (WaitsViaVpn(routing, *chosen) ? ". Пока идёт через VPN." : ". Пока идёт, как всё остальное.");
+      }
+      break;
+    case ServiceRoute::Way::Block: return part + ", а он у тебя закрыт.";
+    case ServiceRoute::Way::Country: return part + ", а ему ты выбрал путь через " + CountryNameVia(chosen->country) + ".";
+    case ServiceRoute::Way::Direct:
+    case ServiceRoute::Way::Proxy: break;
+  }
+  return part + ", а этот путь ему выбрал ты.";
+}
+
+// What would send a site through WARP were it up, and what it does meanwhile; empty: nothing would.
+std::string WaitsForWarp(const SiteWay& site, const RoutingSettings& routing) {
+  if (WarpReady(routing)) {
+    return {};
+  }
+  const std::string state = routing.warp ? "ещё не включился" : "выключен";
+  RoutingSettings up = routing;
+  up.warp = true;
+  up.warpAccount.emplace();
+  if (const auto rule = RuleOfSite(up, site.host, site.addresses)) {
+    return rule->action == RouteRule::Action::Warp
+               ? ByRule(*rule) + " он ждёт WARP, а тот " + state + ". Пока идёт, как всё остальное."
+               : std::string();
+  }
+  if (const ServiceInfo* service = ServiceOfSite(site.host)) {
+    if (const ServiceRoute* chosen = ChosenFor(*service, routing);
+        chosen != nullptr && chosen->way == ServiceRoute::Way::Warp) {
+      return WhyByService(std::format("Он часть «{}»", service->name), chosen, routing);
+    }
+  }
+  if (routing.russia == RouteRule::Action::Warp && !RussianZoneOf(site.host).empty()) {
+    return "«Российские сайты» ждут WARP, а он " + state + ". Пока идут, как всё остальное.";
+  }
+  return {};
+}
+
+// The service a site goes along with, not being a part of it: google.com with Gemini (ServiceCompanions).
+const ServiceInfo* ServiceTaking(std::string_view host, const RoutingSettings& routing) {
+  const auto takes = [&](std::string_view id) {
+    const std::span<const std::string_view> names = ServiceCompanions(id);
+    return std::any_of(names.begin(), names.end(), [&](std::string_view name) { return EndsWithLabel(host, name); });
+  };
+  for (const ServiceRoute& route : routing.services) {
+    if (takes(route.id)) {
+      return FindService(route.id);
+    }
+  }
+  for (const std::string_view id : SmartViaVpnServices(routing)) {
+    if (takes(id)) {
+      return FindService(id);
+    }
+  }
+  return nullptr;
+}
+
+// Why the core sent a host this way, in the user's words: the rule it went by (RouteWay::rule) found among the
+// user's settings, in the order the core asks them (routing.cpp ApplyRouting).
 std::string WhyThisWay(const SiteWay& site, const RoutingSettings& routing) {
   const RouteWay& way = *site.way;
-  if (const auto rule = RuleNaming(site.host, routing); rule && static_cast<int>(rule->action) == WayAction(way)) {
-    return rule->russia ? std::format("Зона .{} — это «Российские сайты».", rule->name)
-                        : std::format("По твоему правилу «{}».", rule->entry);
+  const auto by = [&](std::string_view part) { return way.rule.find(part) != std::string::npos; };
+  if (const auto rule = RuleOfSite(routing, site.host, site.addresses);
+      rule && static_cast<int>(rule->action) == WayAction(way)) {
+    return ByRule(*rule) + ".";
   }
-  if (way.rule.find("sov-svc-") != std::string::npos) {
+  if (by("sov-svc-")) {
     const ServiceInfo* service = ServiceIn(way.rule, site.host);
-    return service != nullptr ? std::format("Он часть «{}», а этот путь ему выбрал ты.", service->name)
-                              : "Он часть сервиса, которому ты выбрал этот путь.";
+    return service == nullptr
+               ? "Он часть сервиса, у которого свой путь."
+               : WhyByService(std::format("Он часть «{}»", service->name), ChosenFor(*service, routing), routing);
   }
-  if (way.rule.find("sov-geosite-ru") != std::string::npos || way.rule.find("sov-geosite-gov-ru") != std::string::npos ||
-      way.rule.find("sov-geoip-ru") != std::string::npos) {
+  if (by("sov-geosite-ru") || by("sov-geosite-gov-ru")) {
     return "Он в списке «Российские сайты».";
   }
-  if (std::find(way.chain.begin(), way.chain.end(), kSmartTag) != way.chain.end()) {
+  if (by("sov-geoip-ru")) {
+    return "Его адрес в России — это «Российские сайты».";
+  }
+  if (by("ip_is_private")) {
+    return "Это адрес домашней сети: он всегда идёт напрямую.";
+  }
+  if (by("domain_suffix")) {
+    if (const ServiceInfo* service = ServiceTaking(site.host, routing)) {
+      return WhyByService(std::format("Через него входят в «{}»", service->name), ChosenFor(*service, routing), routing);
+    }
+    if (const std::string_view zone = RussianZoneOf(site.host); !zone.empty() && RussiaWay(routing)) {
+      return zone.starts_with("xn--") ? std::string("Его зона — это «Российские сайты».")
+                                      : std::format("Зона .{} — это «Российские сайты».", zone);
+    }
+  }
+  const bool smart = std::find(way.chain.begin(), way.chain.end(), kSmartTag) != way.chain.end();
+  if (!way.rule.empty() && !smart) {
+    return "Сработало правило ядра: " + way.rule + ".";
+  }
+  if (std::string waits = WaitsForWarp(site, routing); !waits.empty()) {
+    return waits;
+  }
+  if (smart) {
     return "Так решил режим «В обход блокировок».";
   }
-  if (way.rule.empty()) {
-    return "Своего правила у него нет: идёт, как всё остальное.";
-  }
-  return "Сработало правило ядра: " + way.rule + ".";
+  return routing.appsMode == AppsMode::Include && !routing.apps.empty()
+             ? "Через VPN идут только программы из списка: в них он откроется через VPN, в остальных — так."
+             : "Своего правила у него нет: идёт, как всё остальное.";
 }
 
 // What a program has open now, its own way (`own`) first: "Сейчас у неё 14 соединений: 12 напрямую, 2 через
@@ -566,21 +716,20 @@ std::string OpenNow(const std::vector<std::pair<std::string, int>>& open, RouteR
 
 }  // namespace
 
-std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing) {
-  const auto rule = RuleNaming(host, routing);
-  if (!rule) {
-    return {};
-  }
-  return rule->russia ? std::format("российская зона .{} → {}", rule->name, ActionText(rule->action))
-                      : std::format("твоё правило «{}» → {}", rule->name, ActionText(rule->action));
-}
-
 std::string HostIn(std::string_view typed) {
   typed = Trim(typed);
-  if (const std::size_t scheme = typed.find("://"); scheme != std::string_view::npos) {
+  if (IsIpv6(typed)) {
+    return HostName(WideText(typed));  // its colons are no port's
+  }
+  typed = typed.substr(0, typed.find_first_of(" \t\r\n"));
+  // A scheme stands ahead of everything: "a.com/?to=https://b.com" is a.com.
+  if (const std::size_t scheme = typed.find("://"); scheme != std::string_view::npos && typed.find_first_of("/?#") > scheme) {
     typed.remove_prefix(scheme + 3);
   }
-  return Lower(typed.substr(0, typed.find_first_of("/:?# ")));
+  if (std::string host = UrlHostName(L"https://" + WideText(typed)); !host.empty()) {
+    return host;
+  }
+  return Lower(typed.substr(0, typed.find_first_of("/:?#")));
 }
 
 std::string ProgramIn(std::string_view typed, const RoutingSettings& routing, std::span<const std::string> known) {
@@ -759,33 +908,50 @@ CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routi
 }
 
 CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held) {
+  using Action = RouteRule::Action;
   CheckResult r;
   r.site = site.host;
   r.status = CheckResult::Status::Warn;
-  const auto rule = RuleNaming(site.host, routing);
-  if (site.way && site.way->type != "block") {
+  if (site.way && !site.way->outbound.empty() && site.way->type != "block") {
     r.status = CheckResult::Status::Ok;
     r.siteEnd = SiteEnd::Went;
     r.siteWay = WayAction(*site.way);
     r.summary = site.host + " пойдёт " + WayText(*site.way);
     r.detail = WhyThisWay(site, routing);
-    if (r.siteWay == static_cast<int>(RouteRule::Action::Proxy)) {
+    if (r.siteWay == static_cast<int>(Action::Proxy)) {
       r.detail += " Сервер — " + site.way->outbound + ".";
     }
     return r;
   }
-  const std::string filter = FilterName(site.blocked);
-  // The user's own block: the core says so, or its rule names a site that got no address or no connection.
-  if (site.blocked == "russia" || site.way ||
-      (filter.empty() && rule && rule->action == RouteRule::Action::Block)) {
-    r.siteEnd = SiteEnd::Blocked;
-    r.siteWay = static_cast<int>(RouteRule::Action::Block);
-    r.summary = site.host + " закрыт «Блоком»";
-    r.detail = rule && !rule->russia ? std::format("По твоему правилу «{}».", rule->entry)
-                                     : std::string("«Российские сайты» стоят на «Блок».");
+  if (!up) {
+    if (held) {
+      r.siteEnd = SiteEnd::Held;
+      r.summary = site.host + " не откроется";
+      r.detail = "VPN не отвечает, а Kill switch ничего не пускает мимо него.";
+    } else {
+      r.siteEnd = SiteEnd::Went;
+      r.siteWay = static_cast<int>(Action::Direct);
+      r.summary = site.host + " пока идёт напрямую";
+      r.detail = "VPN ещё не подключился: маршруты пока не действуют.";
+    }
     return r;
   }
-  if (!site.blocked.empty()) {
+
+  // Nothing went out: what closed it, in the order the core asks its rules.
+  const auto closed = [&](std::string why) {
+    r.siteEnd = SiteEnd::Blocked;
+    r.siteWay = static_cast<int>(Action::Block);
+    r.summary = site.host + " закрыт «Блоком»";
+    r.detail = std::move(why);
+    return r;
+  };
+  const bool refused = site.way.has_value() || !site.blocked.empty();
+  const auto rule = RuleOfSite(routing, site.host, site.addresses);
+  if (rule && rule->action == Action::Block) {
+    return closed(ByRule(*rule) + ".");
+  }
+  if (!site.blocked.empty() && site.blocked != "russia") {
+    const std::string filter = FilterName(site.blocked);
     r.siteEnd = SiteEnd::Filter;
     r.siteFilter = site.blocked;
     r.summary = site.host + (filter.empty() ? std::string(" закрыт фильтром") : " закрыт фильтром «" + filter + "»");
@@ -793,35 +959,44 @@ CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool 
                                          : "Он в списке фильтра. Нужен — выбери ему путь, фильтр его пропустит.";
     return r;
   }
-  if (!up) {
-    r.siteEnd = held ? SiteEnd::Held : SiteEnd::Silent;
-    r.summary = site.host + " не откроется";
-    r.detail = held ? "VPN не отвечает, а Kill switch ничего не пускает мимо него." : "VPN ещё не подключился.";
+  if (!rule && ClosedAsDoh(routing, site.host)) {
+    r.siteEnd = SiteEnd::Filter;
+    r.siteFilter = "doh";
+    r.summary = site.host + " закрыт вместе с чужим DNS";
+    r.detail = "Это чужой защищённый DNS: через него программы обходят фильтры, поэтому «Фильтры» его закрывают. Нужен — "
+               "выбери ему путь, и он откроется.";
     return r;
   }
-  if (!site.resolved) {
-    r.siteEnd = SiteEnd::NoName;
-    r.summary = site.host + " не найден";
-    r.detail = "DNS не знает такого адреса. Проверь, нет ли опечатки.";
-    return r;
+  const ServiceInfo* service = rule ? nullptr : ServiceOfSite(site.host);
+  const ServiceRoute* chosen = service != nullptr ? ChosenFor(*service, routing) : nullptr;
+  if (chosen != nullptr && chosen->way == ServiceRoute::Way::Block && (refused || site.name == NameAnswer::NoAddress)) {
+    return closed(WhyByService(std::format("Он часть «{}»", service->name), chosen, routing));
+  }
+  if (site.blocked == "russia" || (!rule && chosen == nullptr && RussiaWay(routing) == Action::Block &&
+                                   (site.way || !RussianZoneOf(site.host).empty()))) {
+    return closed("«Российские сайты» стоят на «Блок».");
+  }
+  if (site.way) {
+    return closed("Его закрыло правило ядра" + (site.way->rule.empty() ? std::string(".") : ": " + site.way->rule + "."));
+  }
+
+  switch (site.name) {
+    case NameAnswer::Failed:
+      r.siteEnd = SiteEnd::Silent;
+      r.summary = site.host + " не ответил";
+      r.detail = "Его адрес узнать не вышло: DNS не ответил. Проверь ещё раз — если так со всеми сайтами, выбери другой DNS.";
+      return r;
+    case NameAnswer::NoAddress:
+      r.siteEnd = SiteEnd::NoName;
+      r.summary = "У " + site.host + " нет адреса";
+      r.detail = "Такого сайта нет — проверь, нет ли опечатки, — или его имя закрыл фильтр либо сервис на «Блоке».";
+      return r;
+    case NameAnswer::Found: break;
   }
   r.siteEnd = SiteEnd::Silent;
   r.summary = site.host + " не ответил";
-  r.detail = "Адрес у него есть, но соединения не видно: сайт лежит или не пускает.";
+  r.detail = "Адрес у него есть, но соединения не видно. Проверь ещё раз: сайт мог просто не ответить вовремя.";
   return r;
-}
-
-double StreamMbps(const std::vector<float>& samples) {
-  constexpr std::size_t kWarmUp = 1000 / kSpeedSampleMs;
-  const auto from = samples.size() > kWarmUp ? samples.begin() + static_cast<std::ptrdiff_t>(kWarmUp) : samples.begin();
-  if (from == samples.end()) {
-    return 0;
-  }
-  double sum = 0;
-  for (auto it = from; it != samples.end(); ++it) {
-    sum += *it;
-  }
-  return sum / static_cast<double>(samples.end() - from);
 }
 
 CheckResult JudgeExposure(const ExposureFacts& facts) {
@@ -835,6 +1010,13 @@ CheckResult JudgeExposure(const ExposureFacts& facts) {
   std::string services;
   for (const auto& name : facts.sharingServices) {
     services += (services.empty() ? "" : ", ") + name;
+  }
+  if (!facts.firewallRuns) {
+    r.status = Status::Fail;
+    r.summary = "брандмауэр не работает";
+    r.detail = "Служба «Брандмауэр Защитника Windows» остановлена: всё, что слушает порт, открыто для локальной сети. "
+               "Запусти её в «Службах».";
+    return r;
   }
   if (off || open) {
     r.status = Status::Fail;
@@ -868,12 +1050,9 @@ CheckResult JudgeExposure(const ExposureFacts& facts) {
   }
   r.status = Status::Ok;
   r.summary = facts.openPorts == 0 ? std::string("закрыт") : std::format("закрыт · портов слушается: {}", facts.openPorts);
-  r.detail = "Брандмауэр включён и блокирует входящие, служб общего доступа нет. Слушающие порты закрыты им от сети.";
+  r.detail = "Брандмауэр включён и блокирует входящие, служб общего доступа нет. Из сети открыто только то, что "
+             "разрешено в его правилах.";
   return r;
-}
-
-double Mbps(std::uint64_t bytes, double seconds) {
-  return seconds <= 0 ? 0 : static_cast<double>(bytes) * 8.0 / seconds / 1e6;
 }
 
 }  // namespace sovereign::tray

@@ -1995,6 +1995,77 @@ void TestSiteOrder() {
   CHECK(DnsLines(Applied(s)) == Lines({"sov-local mail.google.com", "remote google.com", "remote a.test"}));
 }
 
+// What the "a site doesn't open" check says of a site: the rule that takes it is the one the core comes to.
+void TestRuleOfSite() {
+  using enum RouteRule::Action;
+  const auto name = [](RouteRule::Action action) -> std::string {
+    return action == Direct ? "direct" : action == Proxy ? "proxy" : action == Block ? "block" : "warp";
+  };
+  const auto of = [&](const RoutingSettings& s, std::string_view host, std::vector<std::string> at = {}) -> std::string {
+    const auto rule = RuleOfSite(s, host, at);
+    return rule ? name(rule->action) + " " + (rule->word ? "~" : "") + rule->entry : "none";
+  };
+  RoutingSettings s = Bare();
+  CHECK(of(s, "google.com") == "none");
+  // The narrow ahead of the broad, whichever was added first; a name's end isn't a site.
+  s.rules = {Rule("google.com ~tracker", Proxy), Rule("mail.google.com", Direct), Rule("ads.test", Block)};
+  CHECK(of(s, "mail.google.com") == "direct mail.google.com");
+  CHECK(of(s, "a.mail.google.com") == "direct mail.google.com");
+  CHECK(of(s, "MAPS.Google.com") == "proxy google.com");
+  CHECK(of(s, "notgoogle.com") == "none");
+  CHECK(of(s, "x.ads.test") == "block ads.test");
+  CHECK(of(s, "my-tracker.org") == "proxy ~tracker");
+  // Ranges: by the address itself or by those the name came to.
+  s.rules = {Rule("8.0.0.0/8", Proxy), Rule("8.8.8.0/24", Direct), Rule("9.9.9.9", Block), Rule("2001:db8::/32", Block)};
+  CHECK(of(s, "8.8.8.8") == "direct 8.8.8.0/24");
+  CHECK(of(s, "8.1.1.1") == "proxy 8.0.0.0/8");
+  CHECK(of(s, "a.test", {"9.9.9.9"}) == "block 9.9.9.9");
+  CHECK(of(s, "a.test", {"7.7.7.7"}) == "none" && of(s, "a.test") == "none");
+  CHECK(of(s, "2001:db8::5") == "block 2001:db8::/32");
+  s.rules = {Rule("2001:db8::7", Direct)};
+  CHECK(of(s, "a.test", {"2001:db8::7"}) == "direct 2001:db8::7");
+  // The local network goes directly ahead of the names' rules, unless a range of it was sent elsewhere.
+  s.rules = {Rule("0.0.0.0/0", Proxy)};
+  CHECK(of(s, "192.168.7.5") == "none" && of(s, "8.8.8.8") == "proxy 0.0.0.0/0");
+  s.rules = {Rule("192.168.7.0/24", Proxy)};
+  CHECK(of(s, "192.168.7.5") == "proxy 192.168.7.0/24" && of(s, "192.168.8.5") == "none");
+  // One that waits for WARP isn't there yet: the next takes the site.
+  s.rules = {Rule("a.test", Warp), Rule("a.test", Direct), Rule("b.test", Warp)};
+  CHECK(of(s, "a.test") == "direct a.test" && of(s, "b.test") == "none");
+  GiveWarp(s);
+  CHECK(of(s, "a.test") == "warp a.test" && of(s, "b.test") == "warp b.test");
+}
+
+void TestSiteLists() {
+  // Russia's zones, as its rule has them.
+  CHECK(RussianZoneOf("ya.ru") == "ru" && RussianZoneOf("Shop.YA.Ru") == "ru");
+  CHECK(RussianZoneOf("xn--80a1acny.xn--p1ai") == "xn--p1ai");
+  CHECK(RussianZoneOf("google.ru").empty() && RussianZoneOf("www.google.ru").empty());
+  CHECK(RussianZoneOf("notgoogle.ru") == "ru");
+  CHECK(RussianZoneOf("guru").empty() && RussianZoneOf("ru.example.com").empty() && RussianZoneOf("").empty());
+  // Somebody else's secure DNS: closed only while something is blocked, or it had nothing to protect.
+  RoutingSettings s = Bare();
+  s.closeDoh = true;
+  CHECK(!ClosedAsDoh(s, "dns.google"));
+  s.blockAds = true;
+  CHECK(ClosedAsDoh(s, "dns.google") && ClosedAsDoh(s, "Mozilla.Cloudflare-DNS.com") && ClosedAsDoh(s, "1.1.1.1"));
+  CHECK(ClosedAsDoh(s, "use-application-dns.net"));
+  CHECK(!ClosedAsDoh(s, "google.com") && !ClosedAsDoh(s, "notdns.google") && !ClosedAsDoh(s, "1.1.1.9"));
+  s.closeDoh = false;
+  CHECK(!ClosedAsDoh(s, "dns.google"));
+  // "Only what's chosen through the VPN": by the sites, or by the programs once there are some.
+  s = Bare();
+  CHECK(!OnlyChosenThroughVpn(s));
+  s.appsMode = AppsMode::Include;
+  CHECK(!OnlyChosenThroughVpn(s));
+  s.apps = {"chrome.exe"};
+  CHECK(OnlyChosenThroughVpn(s));
+  s.appsMode = AppsMode::Exclude;
+  CHECK(!OnlyChosenThroughVpn(s));
+  s.finalDirect = true;
+  CHECK(OnlyChosenThroughVpn(s));
+}
+
 // A local network's addresses with a rule of the user's: the frame's "private directly" comes after.
 void TestLocalRanges() {
   using enum RouteRule::Action;
@@ -2282,6 +2353,8 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestCountryVia();
     TestHysteriaSpeed();
     TestSiteOrder();
+    TestRuleOfSite();
+    TestSiteLists();
     TestLocalRanges();
     TestServiceDns();
     TestQuicOfSites();

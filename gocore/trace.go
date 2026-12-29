@@ -9,6 +9,7 @@ package main
 //   - "line", "abroad": does the line reach anything at all, at home and
 //     abroad, without the VPN;
 //   - "dns": the server's name resolves;
+//   - "ipv6": the line has IPv6, when the server is at such an address;
 //   - "tcp": its port takes a connection;
 //   - "tls": the way's own hello (its fingerprint, its name, REALITY) gets an
 //     answer; failing that, "sni": the same hello under a name nobody cuts;
@@ -18,7 +19,8 @@ package main
 //   - "port": the server's other ports of this configuration;
 //   - "through": the server asked by way of another one that works: it is
 //     alive and the line cuts it, or it isn't;
-//   - "way": the outbound itself, a page and 64 KB of data through it.
+//   - "way": the outbound itself, a page and 64 KB of data through it; a
+//     quick failure is tried again.
 //
 // The core only says what it saw; what it means is the tray's to judge
 // (src/tray/way_trace.cpp). Like box_speed it only starts the run and reports
@@ -50,7 +52,9 @@ const (
 // traceStep: one thing tried. Kind says how it failed: "silent" (nothing
 // came back in time), "refused", "reset", "closed" (hung up without a word),
 // "unreachable", "answered" (the other end spoke, and it still failed),
-// "stalled" (it spoke, then fell silent), "error" (ours, or unknown).
+// "stalled" (it spoke, then fell silent), "cut" (it spoke, then the
+// connection was reset), "slow" (it was still speaking when the time ran
+// out), "error" (ours, or unknown).
 type traceStep struct {
 	ID    string `json:"id"`
 	OK    bool   `json:"ok,omitempty"`

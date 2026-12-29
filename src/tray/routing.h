@@ -276,6 +276,25 @@ std::string RuleText(const RouteRule& rule);
 // is "в имени: tracker", not the "~tracker" typed (RuleInput keeps that).
 std::string RuleLabel(const RouteRule& rule);
 
+// The user's rule that takes a site, as the core comes to it (ApplyRouting): the narrow ahead of the broad,
+// one that waits for WARP passed over.
+struct SiteRule {
+  std::string entry;  // what in the rule took it: "google.com", "tracker", "10.0.0.0/8"
+  bool word = false;  // `entry` is a word in its name
+  RouteRule::Action action = RouteRule::Action::Direct;
+};
+// Of `host` (web_address.h HostName's) at `addresses`, the ones its name came to: a range may take it by them.
+// Nullopt: none does - or it's the local network's address, which goes directly ahead of the rules for names.
+std::optional<SiteRule> RuleOfSite(const RoutingSettings& settings, std::string_view host,
+                                   std::span<const std::string> addresses = {});
+// Whether only chosen things go through the VPN: what no rule names goes directly, or only the programs
+// listed go through (an empty list chooses nothing: all goes through then).
+bool OnlyChosenThroughVpn(const RoutingSettings& settings);
+// Russia's zone the Russian sites' rule takes a host by ("ru", "xn--p1ai"); empty: none, or it's of NotRussian.
+std::string_view RussianZoneOf(std::string_view host);
+// Whether a host is closed as somebody else's secure DNS (RoutingSettings::closeDoh, in force).
+bool ClosedAsDoh(const RoutingSettings& settings, std::string_view host);
+
 // A config's own simple rules - names, keywords, address ranges, programs
 // sent directly, through its proxy or blocked - as the user's: what
 // "copy from the subscription" takes, and the first start of this keeps.

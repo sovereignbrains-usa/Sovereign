@@ -11,10 +11,10 @@
 
 #include "routing.h"
 
-// The checks the "Проверка" page runs - what the internet sees, DNS and
-// WebRTC leaks, IPv6, the local network, DNS latency, speed, where an
-// address goes - the parts that don't touch the network: building and
-// reading what goes over it, and judging the results. The runs themselves
+// The checks the window runs - what the internet sees, DNS and WebRTC leaks,
+// IPv6, where an address goes, whether the computer is seen on its network -
+// the parts that don't touch the network: building and reading what goes
+// over it, and judging the results. The runs themselves
 // are in diagnose.cpp. Unit-tested in tests/unit/diagnostics_test.cpp, fuzzed
 // in tests/fuzz/tray_input_fuzz.cpp.
 
@@ -22,8 +22,8 @@ namespace sovereign::tray {
 
 // What can be done about a failed check, the page's way out of it: the
 // connection restarted, the kill switch on (anything going round the VPN
-// stops), the routing or its DNS opened, the local network's settings.
-enum class CheckFix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns, LocalNetwork };
+// stops), the routing or its DNS opened.
+enum class CheckFix : std::uint8_t { None, Reconnect, KillSwitch, Routing, Dns };
 
 // How the way of an address asked about ended (the route check of one typed address): out by one of
 // the ways, on the user's own block, on a filter's list, with no address to its name, on the kill
@@ -36,29 +36,15 @@ struct CheckResult {
   std::string summary;  // one line: "198.51.100.210 · DE"
   std::string detail;   // what it means, what to do
   CheckFix fix = CheckFix::None;  // with a Fail: the way out, if there's one
-  // The speed test's throughput, Mbit/s every kSpeedSampleMs - down, then up:
-  // the page draws them as they come (a speed test's graph).
-  std::vector<float> speedDown;
-  std::vector<float> speedUp;
   // The route check of one typed address: the address, and the way it went as a rule's action
   // (RouteRule::Action as int; -1: not seen) - the page offers the other ways under it.
   std::string site;
   int siteWay = -1;
   SiteEnd siteEnd = SiteEnd::None;
-  std::string siteFilter;  // SiteEnd::Filter: whose list ("ads", "trackers", "cookies", "malware")
+  std::string siteFilter;  // SiteEnd::Filter: whose list ("ads", "trackers", "cookies", "malware"), or "doh"
   bool program = false;    // `site` is a program ("Telegram.exe"), judged by the rules (JudgeProgram)
   std::string exe{};       // where it lies, for its icon; empty: not known
 };
-
-// The speed test: a download and an upload, each this long at most, the
-// throughput taken this often.
-inline constexpr int kSpeedDownSeconds = 8;
-inline constexpr int kSpeedUpSeconds = 6;
-inline constexpr int kSpeedSampleMs = 250;
-
-// A stream's speed from its samples: the mean of all but the first second's
-// (the connection still speeding up), or of all when that's all there is.
-double StreamMbps(const std::vector<float>& samples);
 
 // Cloudflare's /cdn-cgi/trace: "ip=...\nloc=DE\n...".
 struct Trace {
@@ -87,9 +73,6 @@ struct DnsResolverSeen {
   std::string org;      // "i3D.net B.V"
 };
 std::vector<DnsResolverSeen> ParseDnsLeak(std::string_view json);
-// Judged: a resolver in Russia means names went out past the proxy - most
-// likely the provider's DNS.
-CheckResult JudgeDnsLeak(const std::vector<DnsResolverSeen>& resolvers);
 
 // Where the newest connection to an address went, as the core's traffic
 // manager keeps it (the service's box_route) - the core's log said it too,
@@ -113,30 +96,51 @@ std::string WayText(const RouteWay& way);
 // The way as the rule that would send an address there: RouteRule::Action as int.
 int WayAction(const RouteWay& way);
 
-// The sites "Проверить всё" sends a request to: a Russian one should go the
-// Russian sites' way (RoutingSettings::russia), the foreign ones through the VPN.
-struct RouteProbe {
-  std::string_view host;
-  std::string_view where;  // what it stands for, as the page names it
-  bool russian = false;
+// What the protection's checks are judged against. Their requests are the
+// tray's, going by the user's rules like any program's: what a site saw is
+// the VPN's address, the user's own or WARP's by the way the request went.
+struct ExitFacts {
+  std::string vpnIp;       // the VPN's exit, as the core finds it through the server in use; empty: not known
+  std::string vpnCountry;  // "DE"; empty: not known
+  std::vector<std::string> serverExits{};  // what sites see through each server of the list, where known
+  std::string ownIp{};     // the user's own IPv4 address, asked for directly; empty: not known
+  // Only chosen things go through the VPN: what no rule names goes directly, and that's as meant.
+  bool selective = false;
+  bool nativeIpv6 = false;  // an adapter of the computer has a global IPv6 address: IPv6 could leave without the VPN
 };
-inline constexpr std::array<RouteProbe, 3> kRouteProbes = {{{.host = "ya.ru", .where = "Россия", .russian = true},
-                                                            {.host = "spiegel.de", .where = "Европа", .russian = false},
-                                                            {.host = "chatgpt.com", .where = "США", .russian = false}}};
+// Whether `trace` is of a request that went round the VPN: an address that is none of the servers' - by
+// the country too, for a server may let out from several - or, for certain, the user's own.
+bool RoundVpn(const Trace& trace, const ExitFacts& facts);
+// "Выход через VPN": `trace` - what the site asked saw (nullopt: it didn't answer), `way` - how the core says
+// the request went (nullopt: it doesn't). A site the rules send past the VPN tells nothing of it.
+CheckResult JudgeExit(const std::optional<Trace>& trace, const std::optional<RouteWay>& way, const ExitFacts& facts);
+// WebRTC: `mapped` - the address a STUN server saw (nullopt: no answer), `way` - how the request went.
+CheckResult JudgeWebRtc(const std::optional<std::string>& mapped, const std::optional<RouteWay>& way,
+                        const ExitFacts& facts);
+// IPv6: `own` - the address the site saw is of one of the computer's adapters.
+CheckResult JudgeIpv6(const std::optional<Trace>& trace, bool own, const ExitFacts& facts);
+// DNS: a resolver in Russia means names went out past the VPN - most likely the provider's DNS. Not told with
+// the VPN's exit in Russia, or with a DNS of the user's own choosing (`ownDns`): those may be there themselves.
+CheckResult JudgeDnsLeak(const std::vector<DnsResolverSeen>& resolvers, std::string_view vpnCountry, bool ownDns);
 
-// One site's request: whether its name resolved, and where it went.
+// What the DNS said to a site's name: nothing (it didn't answer), no address - our DNS rules say so both of
+// what they close and of a name there's none of (routing.cpp SetNoAddress, AnswerTyposAtOnce) - or its addresses.
+enum class NameAnswer : std::uint8_t { Failed, NoAddress, Found };
+
+// One site's request: what its name came to, and where the request went.
 struct SiteWay {
   std::string host;
-  std::string where;  // the summary's name for it ("Европа"); empty: the host itself
-  bool russian = false;
-  bool resolved = false;
-  std::optional<RouteWay> way;  // nullopt: the core kept no connection to it
-  std::string blocked{};        // the block category that refused it (RouteWay::blocked)
+  NameAnswer name = NameAnswer::Failed;
+  std::vector<std::string> addresses{};  // NameAnswer::Found: a rule may take the site by them
+  std::optional<RouteWay> way{};         // nullopt: the core kept no connection to it
+  std::string blocked{};                 // the block category that refused it (RouteWay::blocked)
 };
 // Judged for the one asked about: where it goes and why, in the user's words - the road's answer
 // (his 23.12.2026). `up`: the VPN runs; `held`: without it the kill switch lets nothing out.
 CheckResult JudgeSite(const SiteWay& site, const RoutingSettings& routing, bool up, bool held);
-// The address in what was typed: "https://youtube.com/watch?v=1" is "youtube.com".
+// The address in what was typed, by the one name it has in a rule and in the core (web_address.h HostName):
+// "https://youtube.com/watch?v=1" is "youtube.com", "[2001:db8::1]:443" is "2001:db8::1", "почта.рф" is its
+// xn-- form. What can't be a host comes back as typed: there's no such, and the check says so.
 std::string HostIn(std::string_view typed);
 
 // A program asked about (his 23.12.2026: "на exe проверку будем делать?"): there's no address to try, so
@@ -153,30 +157,6 @@ struct ProgramWay {
 std::string ProgramIn(std::string_view typed, const RoutingSettings& routing, std::span<const std::string> known);
 // Which way it goes and why, in the order the core asks the rules (routing.cpp ApplyRouting).
 CheckResult JudgeProgram(const ProgramWay& program, const RoutingSettings& routing, bool up, bool held);
-// A site's line for the detail: "chatgpt.com — через VPN (AnyTLS), правило
-// ядра: …" - the user's own rule, if one names it, before the core's.
-std::string SiteLine(const SiteWay& site, const RoutingSettings& routing);
-// Judged: a foreign site going directly with none of the user's rules
-// saying so fails (blocked sites won't open, the user's own address shows) -
-// unless only chosen things go through the VPN (`selective`): then that's
-// the mode; a Russian one going other than the Russian sites' way (blocked:
-// its name with no address, or no connection seen, is as meant), or a site
-// not seen, warns.
-CheckResult JudgeRoutes(const std::vector<SiteWay>& sites, const RoutingSettings& routing, bool selective = false);
-
-// Judged: a Russian site that answered, the Russian ones being sent through
-// WARP - by the way the core says the request went (nullopt: it doesn't).
-// `serverIp`: the site saw the VPN server's address. The address alone won't
-// do: the user's own isn't the server's either, and "directly" passed for WARP
-// (till 0.6.115). `selective` - only chosen things through the VPN: the
-// request, the client's own, may go past them.
-CheckResult JudgeRussiaWarp(const std::optional<RouteWay>& way, bool serverIp, bool selective);
-
-// Which of the client's rules - the user's, or Russia's zones - names `host`
-// (lists aren't read: they're the core's), as a line for the user; empty if
-// none does.
-std::string ClientRuleFor(std::string_view host, const RoutingSettings& routing);
-
 // What the computer shows to the local network (the Exposure check), as
 // read off the system.
 struct ExposureFacts {
@@ -187,6 +167,7 @@ struct ExposureFacts {
     bool inboundBlocked = true;
   };
   std::array<Profile, 3> profiles{};
+  bool firewallRuns = true;  // its service: stopped, the profiles say nothing
   std::vector<std::string> sharingServices;  // running: file sharing, remote registry, remote desktop
   std::size_t openPorts = 0;                 // TCP listeners on all addresses (not loopback)
   // The local network closed by our filters (DiagnoseInput lanClosed, in force now; lanClosedAlways:
@@ -197,13 +178,10 @@ struct ExposureFacts {
   std::size_t lanAllowed = 0;
 };
 
-// Fail: a firewall profile is off, or lets unnamed inbound through; Warn: a
+// Fail: the firewall's service is stopped, a profile is off, or lets unnamed inbound through; Warn: a
 // sharing service is running (anyone on the network can try its door) and
 // the local network isn't closed by our filters; otherwise Ok. Open ports alone are only counted - programs listen for
 // reasons, the firewall is what shuts them.
 CheckResult JudgeExposure(const ExposureFacts& facts);
-
-// Megabits per second for `bytes` in `seconds`.
-double Mbps(std::uint64_t bytes, double seconds);
 
 }  // namespace sovereign::tray

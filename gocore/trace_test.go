@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -283,24 +284,7 @@ func TestTraceAnswered(t *testing.T) {
 
 func TestTraceWorks(t *testing.T) {
 	traceWorld(t)
-	socks := traceListener(t, func(conn net.Conn) {
-		buffer := make([]byte, 512)
-		_, _ = conn.Read(buffer)
-		_, _ = conn.Write([]byte{5, 0})
-		n, _ := conn.Read(buffer)
-		if n < 10 || buffer[3] != 1 {
-			return
-		}
-		to, err := net.Dial("tcp", net.JoinHostPort(net.IP(buffer[4:8]).String(), fmt.Sprint(int(buffer[8])<<8|int(buffer[9]))))
-		if err != nil {
-			return
-		}
-		defer to.Close()
-		_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-		go func() { _, _ = io.Copy(to, conn) }()
-		_, _ = io.Copy(conn, to)
-	})
-	state, steps := traceAll(t, fmt.Sprintf(`{"type": "socks", "tag": "way", "server": "127.0.0.1", "server_port": %d}`, socks), "")
+	state, steps := traceAll(t, traceSocks(t, func(to io.Writer, from io.Reader) { _, _ = io.Copy(to, from) }), "")
 	if state.TLS {
 		t.Errorf("%+v", state)
 	}
@@ -401,6 +385,7 @@ func TestTraceKinds(t *testing.T) {
 		{os.ErrDeadlineExceeded, 5, "stalled"},
 		{io.EOF, 0, "closed"},
 		{io.EOF, 7, "answered"},
+		{fmt.Errorf("read: %w", wsaConnReset), 7, "cut"},
 		{fmt.Errorf("dial: %w", wsaConnRefused), 0, "refused"},
 		{wsaConnReset, 0, "reset"},
 		{wsaHostUnreach, 0, "unreachable"},
@@ -410,5 +395,115 @@ func TestTraceKinds(t *testing.T) {
 		if got := traceKind(c.err, c.got); got != c.want {
 			t.Errorf("%v, %d bytes: %q, want %q", c.err, c.got, got, c.want)
 		}
+	}
+}
+
+// traceSocks: a way that works - a SOCKS server that leads a connection where
+// it is asked to, `carry` copying what comes back.
+func traceSocks(t *testing.T, carry func(to io.Writer, from io.Reader)) string {
+	t.Helper()
+	port := traceListener(t, func(conn net.Conn) {
+		buffer := make([]byte, 512)
+		_, _ = conn.Read(buffer)
+		_, _ = conn.Write([]byte{5, 0})
+		n, _ := conn.Read(buffer)
+		if n < 10 || buffer[3] != 1 {
+			return
+		}
+		to, err := net.Dial("tcp", net.JoinHostPort(net.IP(buffer[4:8]).String(), fmt.Sprint(int(buffer[8])<<8|int(buffer[9]))))
+		if err != nil {
+			return
+		}
+		defer to.Close()
+		_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+		go func() { _, _ = io.Copy(to, conn) }()
+		carry(conn, to)
+	})
+	return fmt.Sprintf(`{"type": "socks", "tag": "way", "server": "127.0.0.1", "server_port": %d}`, port)
+}
+
+// The data stops for good after its beginning, or goes on coming, slowly: two things to say.
+func TestTraceStopsOrSlow(t *testing.T) {
+	traceWorld(t)
+	whole := traceWayTime
+	traceWayTime = 3 * time.Second
+	t.Cleanup(func() { traceWayTime = whole })
+	_, steps := traceAll(t, traceSocks(t, func(to io.Writer, from io.Reader) {
+		_, _ = io.CopyN(to, from, 16<<10)
+		time.Sleep(4 * time.Second)
+	}), "")
+	wantStep(t, steps, "way", false, "stalled")
+	if got := steps["way"].Bytes; got <= 0 || got >= traceData {
+		t.Errorf("way: %+v", steps["way"])
+	}
+	_, steps = traceAll(t, traceSocks(t, func(to io.Writer, from io.Reader) {
+		for range 40 {
+			if _, err := io.CopyN(to, from, 1<<10); err != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}), "")
+	wantStep(t, steps, "way", false, "slow")
+}
+
+// Refused once, then let in: the second try is said.
+func TestTraceWorksAgain(t *testing.T) {
+	traceWorld(t)
+	page := strings.TrimPrefix(traceURL, "http://")
+	var asked atomic.Int32
+	port := traceListener(t, func(conn net.Conn) {
+		buffer := make([]byte, 512)
+		if n, _ := conn.Read(buffer); n == 0 || asked.Add(1) == 1 {
+			return
+		}
+		_, _ = conn.Write([]byte{5, 0})
+		_, _ = conn.Read(buffer)
+		to, err := net.Dial("tcp", page)
+		if err != nil {
+			return
+		}
+		defer to.Close()
+		_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+		go func() { _, _ = io.Copy(to, conn) }()
+		_, _ = io.Copy(conn, to)
+	})
+	_, steps := traceAll(t, fmt.Sprintf(`{"type": "socks", "tag": "way", "server": "127.0.0.1", "server_port": %d}`, port), "")
+	wantStep(t, steps, "way", true, "")
+	if steps["way"].Tries != 2 {
+		t.Errorf("way: %+v", steps["way"])
+	}
+}
+
+// The answer to the hello begins and breaks off: another name isn't tried -
+// its beginning would come as well and read as a cut by the name.
+func TestTraceMidway(t *testing.T) {
+	traceWorld(t)
+	port := traceListener(t, func(conn net.Conn) {
+		_, _ = conn.Read(make([]byte, 4096))
+		_, _ = conn.Write([]byte{22, 3, 3, 0, 122, 2, 0, 0, 118, 3, 3}) // a ServerHello's first bytes
+		_, _ = io.Copy(io.Discard, conn)
+	})
+	_, steps := traceAll(t, fmt.Sprintf(traceVLESS, "way", port), "")
+	wantStep(t, steps, "tls", false, "stalled")
+	if _, said := steps["sni"]; said {
+		t.Error("another name tried")
+	}
+	if _, said := steps["ipv6"]; said {
+		t.Error("IPv6 asked about a server on IPv4")
+	}
+}
+
+// A server on IPv6: whether the line has any.
+func TestTraceIPv6(t *testing.T) {
+	traceWorld(t)
+	silent := traceIPv6
+	traceIPv6 = []string{fmt.Sprintf("127.0.0.1:%d", closedPort(t))}
+	t.Cleanup(func() { traceIPv6 = silent })
+	server := strings.Replace(fmt.Sprintf(traceVLESS, "way", closedPort(t)), `"127.0.0.1"`, `"::1"`, 1)
+	_, steps := traceAll(t, server, "")
+	wantStep(t, steps, "ipv6", false, "refused")
+	if steps["tcp"].OK {
+		t.Errorf("tcp: %+v", steps["tcp"])
 	}
 }

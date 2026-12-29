@@ -122,6 +122,8 @@ void TestWords() {
   CHECK(Has(TraceVerdict(t), L"Проверяю"));
   t = {.error = "no server of its own"};
   CHECK(Has(TraceVerdict(t), L"нет своего сервера"));
+  t = {.error = "no such outbound"};
+  CHECK(Has(TraceVerdict(t), L"переподключись"));
   t = {.error = "something of the core's"};
   CHECK(Has(TraceVerdict(t), L"Проверка не вышла"));
   CHECK(Has(TraceVerdict(Tcp({})), L"не видно"));
@@ -150,6 +152,73 @@ void TestCertificate() {
   if (facts.size() == 2) {
     CHECK(facts[1].text == L"TLS не прошёл: сертификат" && facts[1].bad);
   }
+}
+
+// An answer that began and broke off: neither silence nor a cut by the name.
+void TestMidway() {
+  using enum TraceFinding;
+  for (const char* kind : {"stalled", "cut"}) {
+    const WayTrace alone = Tcp({Ok("tcp"), Bad("tls", kind), Bad("way")});
+    CHECK(JudgeTrace(alone) == AnswerCut);
+    CHECK(Has(TraceVerdict(alone), L"на TLS, но ответ обрывается"));
+    CHECK(TraceReason(alone) == L"не прошёл TLS");
+    // Whole by way of another: a fact, not a guess. An older core's "sni" says nothing here.
+    const WayTrace cut = Tcp({Ok("tcp"), Bad("tls", kind), Ok("sni"), Ok("through"), Bad("way")});
+    CHECK(JudgeTrace(cut) == AnswerCut);
+    CHECK(Has(TraceVerdict(cut), L"доходит целиком") && !Has(TraceVerdict(cut), L"похоже"));
+    const WayTrace quic = Udp({Bad("version"), Bad("quic", kind), Bad("way")});
+    CHECK(JudgeTrace(quic) == AnswerCut);
+    CHECK(Has(TraceVerdict(quic), L"на QUIC, но ответ обрывается"));
+    // The server was heard: the line is there.
+    CHECK(JudgeTrace(Tcp({Bad("line"), Bad("abroad"), Ok("tcp"), Bad("tls", kind), Bad("way")})) == AnswerCut);
+    CHECK(JudgeTrace(Udp({Bad("line"), Bad("abroad"), Bad("quic", kind), Bad("way")})) == AnswerCut);
+  }
+  const auto facts = TraceFacts(Tcp({Ok("tcp"), Bad("tls", "cut")}));
+  CHECK(facts.size() == 2 && facts[1].text == L"TLS обрывается на полпути" && facts[1].bad);
+}
+
+// The VPN's own data: strangled, cut off, or only slow.
+void TestData() {
+  using enum TraceFinding;
+  const auto with = [](std::string kind, std::int64_t bytes) {
+    WayTrace t = Tcp({Ok("tcp"), Ok("tls"), Bad("way", std::move(kind))});
+    t.steps[2].bytes = bytes;
+    return t;
+  };
+  const auto last = [](const WayTrace& t) {
+    const auto facts = TraceFacts(t);
+    return facts.empty() ? std::wstring() : facts.back().text;
+  };
+  const WayTrace stalled = with("stalled", 16384);
+  CHECK(JudgeTrace(stalled) == DataStops && Has(TraceVerdict(stalled), L"встают после 16 КБ"));
+  CHECK(last(stalled) == L"данные встают после 16 КБ");
+  const WayTrace cut = with("cut", 20000);
+  CHECK(JudgeTrace(cut) == DataStops && Has(TraceVerdict(cut), L"обрываются после 19 КБ"));
+  CHECK(last(cut) == L"данные обрываются после 19 КБ");
+  const WayTrace slow = with("slow", 40000);
+  CHECK(JudgeTrace(slow) == Slow && Has(TraceVerdict(slow), L"еле идут: 39 КБ") && !Has(TraceVerdict(slow), L"душат"));
+  CHECK(last(slow) == L"данные еле идут: 39 КБ за 15 секунд");
+  // Nothing of it came: the road is judged.
+  CHECK(JudgeTrace(with("cut", 0)) == Beyond);
+}
+
+// A server on IPv6 and a line without it: not silence of the server's.
+void TestIpv6() {
+  using enum TraceFinding;
+  const WayTrace none = Tcp({Ok("line"), Ok("abroad"), Bad("ipv6", "unreachable"), Bad("tcp", "unreachable"), Bad("way")});
+  CHECK(JudgeTrace(none) == NoIpv6);
+  CHECK(Has(TraceVerdict(none), L"IPv6 нет") && TraceReason(none) == L"у тебя нет IPv6");
+  const auto facts = TraceFacts(none);
+  CHECK(facts.size() == 3 && facts[1].text == L"IPv6 без VPN нет" && facts[1].bad);
+  CHECK(JudgeTrace(Udp({Bad("ipv6"), Bad("version"), Bad("quic"), Ok("quicany"), Bad("way")})) == NoIpv6);
+  // By way of another it answers: still not from here.
+  CHECK(JudgeTrace(Tcp({Bad("ipv6"), Bad("tcp"), Ok("through"), Bad("way")})) == NoIpv6);
+  // No internet at all is said first; a server heard has its line, whatever the check's addresses said.
+  CHECK(JudgeTrace(Tcp({Bad("line"), Bad("abroad"), Bad("ipv6"), Bad("tcp"), Bad("way")})) == NoInternet);
+  const WayTrace heard = Tcp({Bad("ipv6"), Ok("tcp"), Bad("tls"), Bad("way")});
+  CHECK(JudgeTrace(heard) == TlsSilent && TraceFacts(heard).size() == 2);
+  const WayTrace there = Tcp({Ok("ipv6"), Bad("tcp"), Bad("way")});
+  CHECK(JudgeTrace(there) == ServerSilent && TraceFacts(there).size() == 1);
 }
 
 // The way's short reason names the step once a walk has seen it.
@@ -223,6 +292,9 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestUdp();
     TestWords();
     TestCertificate();
+    TestMidway();
+    TestData();
+    TestIpv6();
     TestReason();
     TestFacts();
     TestShown();

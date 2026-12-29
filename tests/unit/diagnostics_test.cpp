@@ -71,36 +71,157 @@ void TestStun() {
 }
 
 void TestDnsLeak() {
+  using Status = CheckResult::Status;
   const auto seen = ParseDnsLeak(
       R"([{"ip":"198.51.100.210","country":"de","org":"PFWeb","type":"ip"},)"
       R"({"ip":"188.122.68.217","country":"de","country_name":"Germany","org":"i3D.net B.V","type":"dns"},)"
       R"({"ip":"2a00:1637:409:93:9999::217","country":"de","asn":"AS49544 i3D.net B.V","type":"dns"},)"
       R"({"ip":"x","type":"dns"},{"type":"conclusion"}])");
   CHECK(seen.size() == 2);
-  const auto ok = JudgeDnsLeak(seen);
-  CHECK(ok.status == CheckResult::Status::Ok && ok.summary == "i3D.net B.V (DE), AS49544 i3D.net B.V (DE)");
-  const auto leak = JudgeDnsLeak({{.ip = "1.1.1.1", .country = "de", .org = "Cloudflare"},
-                                  {.ip = "95.167.0.1", .country = "ru", .org = "Rostelecom"}});
-  CHECK(leak.status == CheckResult::Status::Fail);
-  CHECK(JudgeDnsLeak({}).status == CheckResult::Status::Warn);
+  const auto ok = JudgeDnsLeak(seen, "DE", false);
+  CHECK(ok.status == Status::Ok && ok.summary == "i3D.net B.V (DE), AS49544 i3D.net B.V (DE)");
+  const std::vector<DnsResolverSeen> russian = {{.ip = "1.1.1.1", .country = "de", .org = "Cloudflare"},
+                                                {.ip = "95.167.0.1", .country = "ru", .org = "Rostelecom"}};
+  const auto leak = JudgeDnsLeak(russian, "DE", false);
+  CHECK(leak.status == Status::Fail && leak.fix == CheckFix::Dns);
+  // A resolver in Russia may be the VPN's own, or the one the user chose: no alarm of that.
+  for (const auto& r : {JudgeDnsLeak(russian, "RU", false), JudgeDnsLeak(russian, "DE", true)}) {
+    CHECK(r.status == Status::Warn && r.fix == CheckFix::None);
+  }
+  CHECK(JudgeDnsLeak({}, "DE", false).status == Status::Warn);
   CHECK(ParseDnsLeak("not json").empty());
+}
+
+const RouteWay kVpnWay{.outbound = "Финляндия", .type = "anytls", .chain = {"Финляндия", "proxy"}, .rule = {}};
+const RouteWay kDirectWay{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}};
+const RouteWay kWarpWay{.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}};
+
+// The VPN's exit is 203.0.113.7 in Finland, the user's own address 198.51.100.4 in Russia.
+ExitFacts Facts() {
+  return {.vpnIp = "203.0.113.7", .vpnCountry = "FI", .serverExits = {"203.0.113.9"}, .ownIp = "198.51.100.4"};
+}
+
+void TestExit() {
+  using Status = CheckResult::Status;
+  const auto trace = [](const char* ip, const char* loc) { return std::optional(Trace{.ip = ip, .loc = loc}); };
+  ExitFacts facts = Facts();
+
+  CheckResult r = JudgeExit(trace("203.0.113.7", "FI"), kVpnWay, facts);
+  CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI");
+  CHECK(JudgeExit(trace("203.0.113.9", "NL"), kVpnWay, facts).status == Status::Ok);  // another of the user's servers
+  CHECK(JudgeExit(trace("203.0.113.8", "FI"), std::nullopt, facts).status == Status::Ok);  // the exit's country
+  r = JudgeExit(trace("203.0.113.8", "SE"), kVpnWay, facts);  // the core saw it go through, and it isn't the user's
+  CHECK(r.status == Status::Ok && r.detail.starts_with("Трафик идёт через VPN: у сервера несколько адресов"));
+
+  // Round the VPN: the user's own address, for certain - in the VPN's country too - or a stranger's.
+  r = JudgeExit(trace("198.51.100.4", "RU"), std::nullopt, facts);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::KillSwitch);
+  CHECK(r.detail.starts_with("Сайты видят твой настоящий адрес"));
+  CHECK(JudgeExit(trace("198.51.100.4", "FI"), kVpnWay, facts).status == Status::Fail);
+  r = JudgeExit(trace("192.0.2.1", "RU"), std::nullopt, facts);
+  CHECK(r.status == Status::Fail && r.detail.starts_with("Сайты видят 192.0.2.1 · RU, а не адрес VPN (203.0.113.7 · FI)"));
+  facts.ownIp.clear();
+  CHECK(JudgeExit(trace("192.0.2.1", "RU"), kVpnWay, facts).status == Status::Fail);
+  // Over IPv6: the server's where the computer has none of its own.
+  facts = Facts();
+  CHECK(JudgeExit(trace("2001:db8::1", "SE"), std::nullopt, facts).status == Status::Ok);
+  facts.nativeIpv6 = true;
+  CHECK(JudgeExit(trace("2001:db8::1", "SE"), std::nullopt, facts).status == Status::Fail);
+
+  // The VPN's address not known: nothing to compare with, unless the core says how it went.
+  facts = Facts();
+  facts.vpnIp.clear();
+  facts.serverExits.clear();
+  CHECK(JudgeExit(trace("192.0.2.1", "SE"), std::nullopt, facts).status == Status::Warn);
+  CHECK(JudgeExit(trace("192.0.2.1", "SE"), kVpnWay, facts).status == Status::Ok);
+  CHECK(JudgeExit(trace("198.51.100.4", "RU"), std::nullopt, facts).status == Status::Fail);
+
+  // No answer: the VPN's trouble where the site goes through it, not where it goes past.
+  facts = Facts();
+  r = JudgeExit(std::nullopt, kVpnWay, facts);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::Reconnect);
+  CHECK(JudgeExit(std::nullopt, std::nullopt, facts).status == Status::Fail);
+  CHECK(JudgeExit(std::nullopt, kDirectWay, facts).status == Status::Warn);
+  CHECK(JudgeExit(std::nullopt, kWarpWay, facts).status == Status::Warn);
+
+  // The check's own site sent past the VPN by a rule: the VPN's address is said, no leak seen in it.
+  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.find("идёт напрямую") != std::string::npos);
+  r = JudgeExit(trace("192.0.2.200", "RU"), kWarpWay, facts);
+  CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.ends_with("идёт через WARP."));
+
+  // Only chosen things through the VPN: directly is as meant; an address that isn't the user's isn't called so.
+  facts.selective = true;
+  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.ends_with("видят твой: 198.51.100.4 · RU."));
+  r = JudgeExit(trace("203.0.113.7", "FI"), kVpnWay, facts);  // "В обход блокировок": the site didn't open directly
+  CHECK(r.status == Status::Ok && r.detail.find("твой") == std::string::npos);
+  CHECK(JudgeExit(std::nullopt, std::nullopt, facts).status == Status::Warn);
+  facts.vpnIp.clear();
+  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  CHECK(r.status == Status::Warn && r.summary == "VPN ещё не ответил");
+}
+
+void TestWebRtcAndIpv6() {
+  using Status = CheckResult::Status;
+  ExitFacts facts = Facts();
+  const std::optional<std::string> own = "198.51.100.4";
+  const std::optional<std::string> vpn = "203.0.113.7";
+  const std::optional<std::string> other = "192.0.2.200";
+  CHECK(JudgeWebRtc(vpn, std::nullopt, facts).status == Status::Ok);
+  CheckResult r = JudgeWebRtc(own, std::nullopt, facts);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::KillSwitch);
+  // Directly by the user's own rule: a leak all the same, and the rule is what to change.
+  r = JudgeWebRtc(own, kDirectWay, facts);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::Routing);
+  CHECK(JudgeWebRtc(other, kDirectWay, facts).status == Status::Fail);
+  CHECK(JudgeWebRtc(other, kWarpWay, facts).status == Status::Ok);
+  CHECK(JudgeWebRtc(other, kVpnWay, facts).status == Status::Ok);
+  CHECK(JudgeWebRtc(other, std::nullopt, facts).status == Status::Warn);
+  r = JudgeWebRtc(std::nullopt, std::nullopt, facts);
+  CHECK(r.status == Status::Warn && r.summary == "UDP не проходит");
+  facts.selective = true;
+  CHECK(JudgeWebRtc(own, kDirectWay, facts).status == Status::Ok);
+
+  const auto trace = [](const char* ip, const char* loc) { return std::optional(Trace{.ip = ip, .loc = loc}); };
+  facts = Facts();
+  CHECK(JudgeIpv6(std::nullopt, false, facts).summary == "не используется");
+  CHECK(JudgeIpv6(trace("2001:db8::1", "FI"), false, facts).status == Status::Ok);
+  CHECK(JudgeIpv6(trace("2001:db8::1", "SE"), false, facts).status == Status::Ok);  // nothing to leave by
+  facts.nativeIpv6 = true;
+  r = JudgeIpv6(trace("2001:db8::1", "RU"), true, facts);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::KillSwitch);
+  CHECK(JudgeIpv6(trace("2001:db8::1", "SE"), false, facts).status == Status::Warn);
+  facts.selective = true;
+  r = JudgeIpv6(trace("2001:db8::1", "RU"), true, facts);
+  CHECK(r.status == Status::Ok && r.fix == CheckFix::None && r.detail.starts_with("IPv6 идёт напрямую"));
+  r = JudgeIpv6(trace("2001:db8::1", "SE"), false, facts);
+  CHECK(r.status == Status::Ok && r.detail.find("напрямую") == std::string::npos);
+}
+
+void TestHostIn() {
+  CHECK(HostIn(" https://YouTube.com/watch?v=1 ") == "youtube.com");
+  CHECK(HostIn("ya.ru:443") == "ya.ru");
+  CHECK(HostIn("ya.ru") == "ya.ru" && HostIn("  ").empty());
+  CHECK(HostIn("example.com/?to=https://other.com") == "example.com");  // not the address inside its query
+  CHECK(HostIn("https://user:word@example.com/x") == "example.com");
+  CHECK(HostIn("[2001:db8::1]:443") == "2001:db8::1" && HostIn("2001:db8::1") == "2001:db8::1");
+  CHECK(HostIn("почта.рф") == "xn--80a1acny.xn--p1ai");
+  CHECK(HostIn("example.com и ещё") == "example.com");
 }
 
 // "Куда пойдёт сайт или программа?": how the way of the one asked about ended, and why, in the user's words.
 void TestSite() {
-  CHECK(HostIn(" https://YouTube.com/watch?v=1 ") == "youtube.com");
-  CHECK(HostIn("ya.ru:443") == "ya.ru");
-  CHECK(HostIn("ya.ru") == "ya.ru" && HostIn("  ").empty());
-
   const auto refused = ParseRouteAnswer(R"({"cmd":"box_route","blocked":"ads"})");
   CHECK(refused && refused->blocked == "ads" && refused->outbound.empty());
 
-  const RouteWay vpn{.outbound = "Финляндия", .type = "anytls", .chain = {"Финляндия", "proxy"}, .rule = {}, .blocked = {}};
-  const RouteWay direct{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}, .blocked = {}};
-  const auto site = [](const char* host, std::optional<RouteWay> way, const char* blocked = "", bool resolved = true) {
-    return SiteWay{
-        .host = host, .where = {}, .russian = false, .resolved = resolved, .way = std::move(way), .blocked = blocked};
+  const RouteWay& vpn = kVpnWay;
+  const RouteWay& direct = kDirectWay;
+  const auto site = [](const char* host, std::optional<RouteWay> way, const char* blocked = "",
+                       NameAnswer name = NameAnswer::Found) {
+    return SiteWay{.host = host, .name = name, .addresses = {}, .way = std::move(way), .blocked = blocked};
   };
+  constexpr NameAnswer kNoAddress = NameAnswer::NoAddress;
   RoutingSettings routing;  // the Russian sites directly
   routing.rules.push_back(*ParseRule("youtube.com", RouteRule::Action::Proxy));
   routing.rules.push_back(*ParseRule("casino.com", RouteRule::Action::Block));
@@ -110,16 +231,29 @@ void TestSite() {
   CHECK(r.siteWay == static_cast<int>(RouteRule::Action::Proxy) && r.site == "youtube.com");
   CHECK(r.summary == "youtube.com пойдёт через VPN");
   CHECK(r.detail == "По твоему правилу «youtube.com». Сервер — Финляндия.");
-  r = JudgeSite(site("ya.ru", direct), routing, true, true);
+  RouteWay zone = direct;
+  zone.rule = "domain_suffix=[.ru .su .xn--p1ai] => route(direct)";
+  r = JudgeSite(site("ya.ru", zone), routing, true, true);
   CHECK(r.summary == "ya.ru пойдёт напрямую" && r.detail == "Зона .ru — это «Российские сайты».");
   CHECK(r.siteWay == static_cast<int>(RouteRule::Action::Direct));
+  CHECK(JudgeSite(site("xn--80a1acny.xn--p1ai", zone), routing, true, true).detail == "Его зона — это «Российские сайты».");
+  RouteWay list = direct;
+  list.rule = "rule_set=[sov-geosite-ru sov-geosite-gov-ru] => route(direct)";
+  CHECK(JudgeSite(site("vk.com", list), routing, true, true).detail == "Он в списке «Российские сайты».");
+  list.rule = "rule_set=sov-geoip-ru => route(direct)";
+  CHECK(JudgeSite(site("example.com", list), routing, true, true).detail == "Его адрес в России — это «Российские сайты».");
   r = JudgeSite(site("example.com", direct), routing, true, true);
   CHECK(r.detail == "Своего правила у него нет: идёт, как всё остальное.");
   // Of a rule with many things, the one that took it.
   routing.rules.push_back(*ParseRule("qwen.ai, alicdn.com, ~tracker", RouteRule::Action::Direct));
   CHECK(JudgeSite(site("img.alicdn.com", direct), routing, true, true).detail == "По твоему правилу «alicdn.com».");
   CHECK(JudgeSite(site("my-tracker.org", direct), routing, true, true).detail == "По твоему правилу «в имени: tracker».");
+  // One for WARP while that is off is passed over: said, not "no rule of its own".
+  routing.rules.push_back(*ParseRule("waits.example", RouteRule::Action::Warp));
+  CHECK(JudgeSite(site("waits.example", vpn), routing, true, true).detail ==
+        "По твоему правилу «waits.example» он ждёт WARP, а тот выключен. Пока идёт, как всё остальное. Сервер — Финляндия.");
   // By a service's list, not the core's words for it: its own, alone or among others; which one it can't tell.
+  routing.services.push_back({.id = "netflix", .way = ServiceRoute::Way::Direct, .country = {}});
   RouteWay service = direct;
   service.rule = "rule_set=sov-svc-netflix => route(direct)";
   CHECK(JudgeSite(site("nflxvideo.net", service), routing, true, true).detail ==
@@ -128,26 +262,60 @@ void TestSite() {
   CHECK(JudgeSite(site("netflix.com", service), routing, true, true).detail ==
         "Он часть «Netflix», а этот путь ему выбрал ты.");
   CHECK(JudgeSite(site("cdn.example.net", service), routing, true, true).detail ==
-        "Он часть сервиса, которому ты выбрал этот путь.");
+        "Он часть сервиса, у которого свой путь.");
+  // Sent through the VPN by "В обход блокировок", not by the user.
+  {
+    RoutingSettings smart;
+    smart.finalDirect = true;
+    smart.smart = true;
+    RouteWay through = vpn;
+    through.rule = "rule_set=sov-svc-telegram => route(proxy)";
+    CHECK(JudgeSite(site("telegram.org", through), smart, true, true).detail ==
+          "Он часть «Telegram»: в режиме «В обход блокировок» он идёт через VPN. Сервер — Финляндия.");
+    RouteWay raced = direct;
+    raced.chain = {"direct", "sov-smart"};
+    CHECK(JudgeSite(site("example.com", raced), smart, true, true).detail == "Так решил режим «В обход блокировок».");
+  }
+  // Only the listed programs through the VPN: the one who asked isn't among them.
+  {
+    RoutingSettings apps;
+    apps.appsMode = AppsMode::Include;
+    apps.apps = {"chrome.exe"};
+    CHECK(JudgeSite(site("example.com", direct), apps, true, true).detail.starts_with("Через VPN идут только программы из списка"));
+  }
 
   // The user's own block, whatever the core kept of it.
   for (const auto& way : {std::optional<RouteWay>(), std::optional<RouteWay>(RouteWay{
                                                          .outbound = "block", .type = "block", .chain = {}, .rule = {}, .blocked = {}})}) {
-    r = JudgeSite(site("casino.com", way, "", false), routing, true, true);
+    r = JudgeSite(site("casino.com", way, "", kNoAddress), routing, true, true);
     CHECK(r.siteEnd == SiteEnd::Blocked && r.siteWay == static_cast<int>(RouteRule::Action::Block));
-    CHECK(r.summary == "casino.com закрыт «Блоком»");
+    CHECK(r.summary == "casino.com закрыт «Блоком»" && r.detail == "По твоему правилу «casino.com».");
   }
+  // A service on the block: the user's doing too, not a mistyped name.
+  routing.services.front().way = ServiceRoute::Way::Block;
+  r = JudgeSite(site("netflix.com", std::nullopt, "", kNoAddress), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::Blocked && r.detail == "Он часть «Netflix», а он у тебя закрыт.");
   // A filter's list, whichever rule the site has besides; the malware's says where it's turned off.
-  r = JudgeSite(site("doubleclick.net", std::nullopt, "ads", false), routing, true, true);
+  r = JudgeSite(site("doubleclick.net", std::nullopt, "ads", kNoAddress), routing, true, true);
   CHECK(r.siteEnd == SiteEnd::Filter && r.siteFilter == "ads" && r.siteWay == -1);
   CHECK(r.summary == "doubleclick.net закрыт фильтром «Реклама»");
-  r = JudgeSite(site("evil.example.org", std::nullopt, "malware", false), routing, true, true);
+  r = JudgeSite(site("evil.example.org", std::nullopt, "malware", kNoAddress), routing, true, true);
   CHECK(r.siteEnd == SiteEnd::Filter && r.siteFilter == "malware");
-  // The VPN down: held by the kill switch, or only not up yet.
-  CHECK(JudgeSite(site("example.com", std::nullopt, "", false), routing, false, true).siteEnd == SiteEnd::Held);
-  CHECK(JudgeSite(site("example.com", std::nullopt, "", false), routing, false, false).siteEnd == SiteEnd::Silent);
-  // No such name; a name with an address and nothing seen going there.
-  CHECK(JudgeSite(site("exmple.con", std::nullopt, "", false), routing, true, true).siteEnd == SiteEnd::NoName);
+  // Somebody else's secure DNS, closed with the filters on.
+  routing.blockAds = true;
+  routing.closeDoh = true;
+  r = JudgeSite(site("dns.google", std::nullopt, "", kNoAddress), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::Filter && r.siteFilter == "doh" && r.summary == "dns.google закрыт вместе с чужим DNS");
+  // The VPN down: held by the kill switch, or straight out until it's up.
+  CHECK(JudgeSite(site("example.com", std::nullopt, "", NameAnswer::Failed), routing, false, true).siteEnd == SiteEnd::Held);
+  r = JudgeSite(site("example.com", std::nullopt), routing, false, false);
+  CHECK(r.siteEnd == SiteEnd::Went && r.siteWay == static_cast<int>(RouteRule::Action::Direct));
+  CHECK(r.status == CheckResult::Status::Warn && r.summary == "example.com пока идёт напрямую");
+  // No such name; the DNS silent, which says nothing of the name; an address and nothing seen going there.
+  r = JudgeSite(site("exmple.con", std::nullopt, "", kNoAddress), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::NoName && r.summary == "У exmple.con нет адреса");
+  r = JudgeSite(site("example.com", std::nullopt, "", NameAnswer::Failed), routing, true, true);
+  CHECK(r.siteEnd == SiteEnd::Silent && r.detail.find("DNS не ответил") != std::string::npos);
   CHECK(JudgeSite(site("example.com", std::nullopt), routing, true, true).siteEnd == SiteEnd::Silent);
 }
 
@@ -248,7 +416,7 @@ void TestProgram() {
   CHECK(seen && seen->outbound.empty() && seen->program == open);
 }
 
-void TestRoutes() {
+void TestRouteAnswer() {
   // The service's answer: a way, or none (no "outbound"), or not box_route's.
   const auto vpn = ParseRouteAnswer(
       R"({"cmd":"box_route","outbound":"AnyTLS · aeza","type":"anytls","chain":["AnyTLS · aeza",5,"proxy"]})");
@@ -269,116 +437,16 @@ void TestRoutes() {
   CHECK(WayAction(RouteWay{.outbound = "warp 2", .type = "wireguard", .chain = {}, .rule = {}}) == action(RouteRule::Action::Warp));
   CHECK(WayAction(RouteWay{.outbound = "Home WG", .type = "wireguard", .chain = {}, .rule = {}}) == action(RouteRule::Action::Proxy));
   CHECK(WayAction(RouteWay{.outbound = "AnyTLS · aeza", .type = "anytls", .chain = {}, .rule = {}}) == action(RouteRule::Action::Proxy));
-
-  RoutingSettings routing;  // the Russian sites directly
-  const auto site = [](const char* host, bool russian, std::optional<RouteWay> way) {
-    return SiteWay{.host = host, .where = {}, .russian = russian, .resolved = true, .way = std::move(way)};
-  };
-  // As it should be: one line by outcome, in the sites' order.
-  CheckResult r = JudgeRoutes({site("ya.ru", true, direct), site("spiegel.de", false, vpn), site("chatgpt.com", false, vpn)},
-                              routing);
-  CHECK(r.status == CheckResult::Status::Ok);
-  CHECK(r.summary == "ya.ru → напрямую · spiegel.de, chatgpt.com → через VPN");
-  CHECK(r.detail.find("chatgpt.com — через VPN (AnyTLS · aeza)") != std::string::npos);
-  CHECK(r.detail.find("ya.ru — напрямую; российская зона .ru → напрямую") != std::string::npos);
-
-  // A foreign site directly: a failure - unless the user's own rule says so.
-  r = JudgeRoutes({site("ya.ru", true, direct), site("spiegel.de", false, direct)}, routing);
-  CHECK(r.status == CheckResult::Status::Fail);
-  CHECK(r.detail.starts_with("spiegel.de идёт мимо VPN"));
-  routing.rules.push_back(*ParseRule("spiegel.de", RouteRule::Action::Direct));
-  CHECK(JudgeRoutes({site("spiegel.de", false, direct)}, routing).status == CheckResult::Status::Ok);
-  routing.rules.clear();
-
-  // Named by what they stand for, as "Проверить всё" sends them (kRouteProbes).
-  {
-    std::vector<SiteWay> probes;
-    probes.reserve(kRouteProbes.size());
-    for (const RouteProbe& probe : kRouteProbes) {
-      probes.push_back(SiteWay{.host = std::string(probe.host),
-                               .where = std::string(probe.where),
-                               .russian = probe.russian,
-                               .resolved = true,
-                               .way = probe.russian ? std::optional<RouteWay>(direct) : vpn});
-    }
-    CHECK(JudgeRoutes(probes, routing).summary == "Россия → напрямую · Европа, США → через VPN");
-  }
-  // Only chosen things through the VPN: a foreign site directly is the mode, not a failure.
-  r = JudgeRoutes({site("ya.ru", true, direct), site("spiegel.de", false, direct), site("chatgpt.com", false, direct)},
-                  routing, /*selective=*/true);
-  CHECK(r.status == CheckResult::Status::Ok);
-  CHECK(r.summary == "ya.ru, spiegel.de, chatgpt.com → напрямую");
-  CHECK(r.detail.starts_with("Через VPN идут только выбранные"));
-
-  // The Russian one through the VPN: a warning with them directly, as it
-  // should be with them through the VPN or of no way of their own; a site
-  // not seen, a warning either way.
-  r = JudgeRoutes({site("ya.ru", true, vpn)}, routing);
-  CHECK(r.status == CheckResult::Status::Warn);
-  CHECK(r.detail.starts_with("ya.ru идёт через VPN, а российским сайтам задан путь напрямую."));
-  routing.russia = RouteRule::Action::Proxy;
-  CHECK(JudgeRoutes({site("ya.ru", true, vpn)}, routing).status == CheckResult::Status::Ok);
-
-  // Through WARP (23.10.2026): WARP's way is right, the VPN's warns; WARP off,
-  // no way of their own - the VPN's is right.
-  const RouteWay warp{.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}};
-  routing.russia = RouteRule::Action::Warp;
-  routing.warp = true;
-  routing.warpAccount = WarpAccount{};
-  r = JudgeRoutes({site("ya.ru", true, warp), site("chatgpt.com", false, vpn)}, routing);
-  CHECK(r.status == CheckResult::Status::Ok);
-  CHECK(r.detail.starts_with("Российские сайты идут через WARP"));
-  CHECK(ClientRuleFor("ya.ru", routing) == "российская зона .ru → через WARP");
-  CHECK(JudgeRoutes({site("ya.ru", true, vpn)}, routing).status == CheckResult::Status::Warn);
-  routing.warp = false;
-  CHECK(JudgeRoutes({site("ya.ru", true, vpn)}, routing).status == CheckResult::Status::Ok);
-  CHECK(ClientRuleFor("ya.ru", routing).empty());
-
-  // Blocked: no address, or no connection seen, is as meant; one through warns.
-  routing.russia = RouteRule::Action::Block;
-  r = JudgeRoutes({SiteWay{.host = "ya.ru", .where = "Россия", .russian = true, .resolved = false, .way = std::nullopt},
-                   site("chatgpt.com", false, vpn)},
-                  routing);
-  CHECK(r.status == CheckResult::Status::Ok);
-  CHECK(r.summary == "Россия → заблокировано · chatgpt.com → через VPN");
-  CHECK(JudgeRoutes({site("ya.ru", true, std::nullopt)}, routing).status == CheckResult::Status::Ok);
-  r = JudgeRoutes({site("ya.ru", true, direct)}, routing);
-  CHECK(r.status == CheckResult::Status::Warn && r.detail.starts_with("ya.ru идёт напрямую, хотя российские сайты в блоке."));
-
-  routing.russia.reset();
-  CHECK(JudgeRoutes({site("ya.ru", true, vpn)}, routing).status == CheckResult::Status::Ok);
-  r = JudgeRoutes({site("ya.ru", true, vpn), site("chatgpt.com", false, std::nullopt),
-                   SiteWay{.host = "nx.example", .where = {}, .russian = false, .resolved = false, .way = std::nullopt}},
-                  routing);
-  CHECK(r.status == CheckResult::Status::Warn);
-  CHECK(r.summary == "ya.ru → через VPN · chatgpt.com → не видно · nx.example → не находится");
-}
-
-// The Russian sites through WARP, and one answered: by the way the core says, not by the address alone.
-void TestRussiaWarp() {
-  using Status = CheckResult::Status;
-  const RouteWay warp{.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}};
-  const RouteWay direct{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}};
-  const RouteWay vpn{.outbound = "NL", .type = "vless", .chain = {"NL", "proxy"}, .rule = {}};
-  CHECK(JudgeRussiaWarp(warp, false, false).status == Status::Ok && JudgeRussiaWarp(warp, false, true).status == Status::Ok);
-  // Directly: the address isn't the server's, as WARP's isn't.
-  CheckResult r = JudgeRussiaWarp(direct, false, false);
-  CHECK(r.status == Status::Fail && r.fix == CheckFix::Routing && r.detail.starts_with("Российские сайты идут напрямую, "));
-  r = JudgeRussiaWarp(vpn, true, false);
-  CHECK(r.status == Status::Fail && r.detail.starts_with("Российские сайты идут через VPN, "));
-  // The core doesn't say: the server's address is no WARP, another one may be.
-  CHECK(JudgeRussiaWarp(std::nullopt, true, false).status == Status::Fail);
-  r = JudgeRussiaWarp(std::nullopt, false, false);
-  CHECK(r.status == Status::Warn && r.fix == CheckFix::None);
-  // Only chosen things through the VPN, the check not among them.
-  r = JudgeRussiaWarp(direct, false, true);
-  CHECK(r.status == Status::Warn && r.fix == CheckFix::None);
 }
 
 void TestExposure() {
   using Status = CheckResult::Status;
   ExposureFacts facts;
   CHECK(JudgeExposure(facts).status == Status::Ok);
+  facts.firewallRuns = false;  // the profiles say on, and nothing shuts the ports
+  facts.lanClosed = true;
+  CHECK(JudgeExposure(facts).status == Status::Fail && JudgeExposure(facts).summary == "брандмауэр не работает");
+  facts = {};
   facts.openPorts = 23;
   CHECK(JudgeExposure(facts).status == Status::Ok);  // ports alone are counted, not judged
   facts.sharingServices = {"LanmanServer"};
@@ -405,25 +473,6 @@ void TestExposure() {
   CHECK(JudgeExposure(facts).status == Status::Fail);
 }
 
-void TestRules() {
-  RoutingSettings routing;
-  routing.rules.push_back(*ParseRule("qwen.ai, alicdn.com ~tracker 10.0.0.1", RouteRule::Action::Direct));
-  CHECK(ClientRuleFor("chat.qwen.ai", routing).find("напрямую") != std::string::npos);
-  CHECK(ClientRuleFor("my-tracker.example", routing).find("qwen.ai") != std::string::npos);
-  CHECK(ClientRuleFor("10.0.0.1", routing).find("qwen.ai") != std::string::npos);
-  CHECK(ClientRuleFor("notqwen.ai", routing).empty());  // a whole label, not a tail of one
-  CHECK(ClientRuleFor("ya.ru", routing) == "российская зона .ru → напрямую");
-  routing.russia = RouteRule::Action::Block;
-  CHECK(ClientRuleFor("ya.ru", routing) == "российская зона .ru → блокировать");
-  // Google's sign-in on google.ru isn't a Russian site (14.11.2026); a tail of the name is.
-  CHECK(ClientRuleFor("accounts.google.ru", routing).empty());
-  CHECK(ClientRuleFor("notgoogle.ru", routing) == "российская зона .ru → блокировать");
-  routing.russia.reset();
-  CHECK(ClientRuleFor("ya.ru", routing).empty());
-  CHECK(Mbps(25'000'000, 2.0) == 100.0);
-  CHECK(Mbps(1, 0) == 0);
-}
-
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -431,11 +480,12 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestTraceAndIp();
     TestStun();
     TestDnsLeak();
-    TestRoutes();
+    TestRouteAnswer();
+    TestExit();
+    TestWebRtcAndIpv6();
+    TestHostIn();
     TestSite();
     TestProgram();
-    TestRules();
-    TestRussiaWarp();
     TestExposure();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

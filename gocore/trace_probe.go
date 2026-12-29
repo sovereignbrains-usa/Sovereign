@@ -41,15 +41,17 @@ import (
 
 const (
 	traceStepTime = 5 * time.Second
-	traceWayTime  = 15 * time.Second
 	traceData     = 64 << 10 // what "way" downloads: a line that lets 16 KB of a connection through and no more shows
 )
 
-// What "line", "abroad", "sni" and "quicany" ask. By address: a DNS that
+var traceWayTime = 15 * time.Second // the tests' is shorter
+
+// What "line", "abroad", "ipv6", "sni" and "quicany" ask. By address: a DNS that
 // fails must not read as a line that does. Variables for the tests.
 var (
-	traceHome   = []string{"77.88.8.8:443", "77.88.8.1:443"}           // Yandex's DNS over HTTPS
+	traceHome   = []string{"77.88.8.8:443", "77.88.8.1:443"}            // Yandex's DNS over HTTPS
 	traceAbroad = []string{"1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"} // Cloudflare's, Google's, Quad9's
+	traceIPv6   = []string{"[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443", "[2a02:6b8::feed:ff]:443"}
 	traceQUIC   = []traceQUICServer{{"1.1.1.1:443", "cloudflare-dns.com"}, {"8.8.8.8:443", "dns.google"}}
 	traceName   = "ya.ru" // a name no one at home cuts
 	traceURL    = fmt.Sprintf(speedURL, traceData)
@@ -173,12 +175,16 @@ func traceServer(outbound option.Outbound) *traceTarget {
 // traceConn counts what the other end sent.
 type traceConn struct {
 	net.Conn
-	got atomic.Int64
+	got  atomic.Int64
+	last atomic.Int64 // when some of it came, Unix ns
 }
 
 func (c *traceConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.got.Add(int64(n))
+	if n > 0 {
+		c.got.Add(int64(n))
+		c.last.Store(time.Now().UnixNano())
+	}
 	return n, err
 }
 
@@ -200,6 +206,8 @@ func traceKind(err error, got int64) string {
 	switch {
 	case got > 0 && silent:
 		return "stalled"
+	case got > 0 && (errors.Is(err, wsaConnReset) || errors.Is(err, wsaConnAborted)):
+		return "cut"
 	case got > 0:
 		return "answered"
 	case silent:
@@ -248,10 +256,23 @@ func (w *traceWalk) run() {
 	}
 	along("line", func() { w.found(w.anyOf("line", traceHome)) })
 	along("abroad", func() { w.found(w.anyOf("abroad", traceAbroad)) })
-	along("way", func() { w.found(w.way()) })
+	along("way", func() {
+		started := time.Now()
+		first := w.way()
+		if first.OK || first.Bytes > 0 || first.Kind == "error" || first.Kind == "answered" || time.Since(started) > traceStepTime {
+			w.found(first) // what stayed silent this long was sent again by TCP itself
+			return
+		}
+		second := w.way()
+		second.Tries = 2
+		w.found(second)
+	})
 	along("tcp", func() {
 		if !w.resolve() {
 			return
+		}
+		if w.address.Addr.Is6() && !w.address.Addr.Is4In6() {
+			along("ipv6", func() { w.found(w.anyOf("ipv6", traceIPv6)) })
 		}
 		for _, port := range w.target.ports {
 			along("port", func() {
@@ -355,7 +376,7 @@ func (w *traceWalk) tcpSteps() {
 	tcp := again(func() traceStep { return w.connect("tcp", w.address) })
 	w.found(tcp)
 	if !tcp.OK {
-		w.through()
+		w.through(false)
 		return
 	}
 	if w.target.tls == nil {
@@ -370,9 +391,16 @@ func (w *traceWalk) tcpSteps() {
 	if hello.OK || hello.Kind == "answered" || hello.Kind == "error" {
 		return
 	}
+	if hello.midway() { // its beginning came under this name too: another one's shows nothing
+		w.through(true)
+		return
+	}
 	w.found(w.otherName())
-	w.through()
+	w.through(false)
 }
+
+// midway: an answer that began and didn't end.
+func (s traceStep) midway() bool { return s.Kind == "stalled" || s.Kind == "cut" }
 
 // hello: a TLS handshake as the way makes it.
 func (w *traceWalk) hello(id string, options option.OutboundTLSOptions, dial func(ctx context.Context) (net.Conn, error)) traceStep {
@@ -428,8 +456,9 @@ func (w *traceWalk) otherName() traceStep {
 
 // through: the server asked by way of another one. Only an answer says
 // anything: a way's dial succeeds before its far end has connected, and what
-// fails there may be that way's own.
-func (w *traceWalk) through() {
+// fails there may be that way's own. `whole`: the answer broke off midway
+// without it, so its beginning alone says nothing.
+func (w *traceWalk) through(whole bool) {
 	if w.via == nil {
 		return
 	}
@@ -446,7 +475,7 @@ func (w *traceWalk) through() {
 		step = w.hello("through", *w.target.tls, func(ctx context.Context) (net.Conn, error) {
 			return w.via.DialContext(ctx, N.NetworkTCP, w.address)
 		})
-		if step.Kind == "answered" || step.Kind == "stalled" {
+		if step.Kind == "answered" || (!whole && step.midway()) {
 			step = traceStep{ID: "through", OK: true}
 		}
 	default:
@@ -465,7 +494,7 @@ func (w *traceWalk) quicSteps() {
 		w.found(w.versions("version", direct))
 		hello := again(func() traceStep { return w.quicHello(direct) })
 		w.found(hello)
-		alive = hello.OK || hello.Kind == "answered" || hello.Kind == "error"
+		alive = hello.OK || hello.Kind == "answered" || hello.Kind == "error" || hello.midway()
 	}
 	if alive {
 		return
@@ -475,7 +504,7 @@ func (w *traceWalk) quicSteps() {
 	if !other.OK {
 		w.found(w.anyUDP())
 	}
-	w.through()
+	w.through(false)
 }
 
 // quicHello: a QUIC handshake with the way's TLS.
@@ -626,13 +655,16 @@ func versionAnswer(packet, ours []byte) bool {
 func (w *traceWalk) way() traceStep {
 	ctx, cancel := context.WithTimeout(w.ctx, traceWayTime)
 	defer cancel()
+	var counted atomic.Pointer[traceConn]
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			conn, err := w.outbound.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(addr))
 			if err != nil {
 				return nil, err
 			}
-			return eofConn{conn}, nil
+			seen := &traceConn{Conn: conn}
+			counted.Store(seen)
+			return eofConn{seen}, nil
 		},
 		TLSClientConfig: &tls.Config{Time: ntp.TimeFuncFromContext(ctx), RootCAs: adapter.RootPoolFromContext(ctx)},
 	}
@@ -650,6 +682,10 @@ func (w *traceWalk) way() traceStep {
 	defer response.Body.Close()
 	got, err := io.Copy(io.Discard, io.LimitReader(response.Body, traceData))
 	step := traceResult("way", started, err, max(1, got))
+	if conn := counted.Load(); step.Kind == "stalled" && conn != nil &&
+		time.Since(time.Unix(0, conn.last.Load())) < traceWayTime/3 {
+		step.Kind = "slow" // data was still coming
+	}
 	step.Bytes = got
 	return step
 }

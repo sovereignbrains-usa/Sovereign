@@ -2005,7 +2005,104 @@ std::vector<std::string> DohAddresses() {
   return {kDohAddresses.begin(), kDohAddresses.end()};
 }
 
+// Whether `host` is `name` or under it, as a domain_suffix takes it.
+bool IsUnder(std::string_view host, std::string_view name) {
+  return host == name ||
+         (host.size() > name.size() && host.ends_with(name) && host[host.size() - name.size() - 1] == '.');
+}
+
+// Whether a range, as rules keep them, has the address in it.
+bool HasAddress(std::string_view range, std::string_view address) {
+  const std::optional<IpRange> all = RangeOf(range);
+  const std::optional<IpRange> one = RangeOf(address);
+  return all && one && all->bytes.size() == one->bytes.size() && Network(one->bytes, all->bits) == all->bytes;
+}
+
 }  // namespace
+
+std::optional<SiteRule> RuleOfSite(const RoutingSettings& settings, std::string_view host,
+                                   std::span<const std::string> addresses) {
+  std::vector<RouteRule> acting;
+  std::copy_if(settings.rules.begin(), settings.rules.end(), std::back_inserter(acting), [&](const RouteRule& r) {
+    return r.action != RouteRule::Action::Warp || WarpReady(settings);
+  });
+  const std::vector<RouteRule> ordered = SitesInOrder(acting);
+  const std::string name = Lower(host);
+  std::vector<std::string> at(addresses.begin(), addresses.end());
+  const bool literal = IsIpv4(name) || IsIpv6(name);
+  if (literal) {
+    at.push_back(name);
+  }
+  // The first range of a rule's that has one of the addresses, of the local network's only or of any.
+  const auto byRange = [&](const RouteRule& r, bool local) -> std::optional<SiteRule> {
+    const auto range = std::find_if(r.ips.begin(), r.ips.end(), [&](const std::string& ip) {
+      return (!local || IsLocalRange(ip)) &&
+             std::any_of(at.begin(), at.end(), [&](const std::string& a) { return HasAddress(ip, a); });
+    });
+    if (range == r.ips.end()) {
+      return std::nullopt;
+    }
+    std::string entry = *range;
+    if (entry.ends_with(entry.contains(':') ? "/128" : "/32")) {  // one address: as it was typed
+      entry.erase(entry.find('/'));
+    }
+    return SiteRule{.entry = std::move(entry), .word = false, .action = r.action};
+  };
+  // The local network's addresses: the ranges of them the user sent anywhere but directly, then directly.
+  if (std::any_of(at.begin(), at.end(), IsLocalRange)) {
+    const bool sent = std::any_of(ordered.begin(), ordered.end(), [](const RouteRule& r) {
+      return r.action != RouteRule::Action::Direct && std::any_of(r.ips.begin(), r.ips.end(), IsLocalRange);
+    });
+    for (std::size_t i = 0; sent && i < ordered.size(); ++i) {
+      if (auto rule = byRange(ordered[i], true)) {
+        return rule;
+      }
+    }
+    if (std::all_of(at.begin(), at.end(), IsLocalRange)) {
+      return std::nullopt;
+    }
+  }
+  for (const RouteRule& r : ordered) {
+    if (!literal) {
+      if (const auto d = std::find_if(r.domains.begin(), r.domains.end(),
+                                      [&](const std::string& domain) { return IsUnder(name, domain); });
+          d != r.domains.end()) {
+        return SiteRule{.entry = *d, .word = false, .action = r.action};
+      }
+      if (const auto k = std::find_if(r.keywords.begin(), r.keywords.end(),
+                                      [&](const std::string& word) { return name.find(word) != std::string::npos; });
+          k != r.keywords.end()) {
+        return SiteRule{.entry = *k, .word = true, .action = r.action};
+      }
+    }
+    if (auto rule = byRange(r, false)) {
+      return rule;
+    }
+  }
+  return std::nullopt;
+}
+
+bool OnlyChosenThroughVpn(const RoutingSettings& settings) { return settings.finalDirect || OnlyApps(settings); }
+
+std::string_view RussianZoneOf(std::string_view host) {
+  const std::string name = Lower(host);
+  if (std::any_of(kNotRussian.begin(), kNotRussian.end(), [&](std::string_view n) { return IsUnder(name, n); })) {
+    return {};
+  }
+  const auto zone = std::find_if(kRussianZones.begin(), kRussianZones.end(),
+                                 [&](std::string_view z) { return IsUnder(name, z); });
+  return zone == kRussianZones.end() ? std::string_view() : *zone;
+}
+
+bool ClosedAsDoh(const RoutingSettings& settings, std::string_view host) {
+  if (!ClosesDoh(settings)) {
+    return false;
+  }
+  const std::string name = Lower(host);
+  return IsUnder(name, kFirefoxCanary) ||
+         std::any_of(kDohNames.begin(), kDohNames.end(), [&](std::string_view n) { return IsUnder(name, n); }) ||
+         std::any_of(kDohAddresses.begin(), kDohAddresses.end(), [&](std::string_view a) { return HasAddress(a, name); });
+}
 
 std::vector<RuleSetSource> NeededRuleSets(const RoutingSettings& settingsIn) {
   const RoutingSettings settings = Effective(settingsIn);

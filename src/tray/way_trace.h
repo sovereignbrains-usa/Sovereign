@@ -14,9 +14,12 @@ namespace sovereign::tray {
 
 // One thing tried, as the service's box_trace reports it.
 struct TraceStep {
-  std::string id;          // "line", "abroad", "dns", "tcp", "tls", "sni", "version", "quic", "quicany", "udp", "port", "through", "way"
+  // "line", "abroad", "dns", "ipv6", "tcp", "tls", "sni", "version", "quic", "quicany", "udp", "port", "through", "way"
+  std::string id;
   bool ok = false;
-  std::string kind;        // how it failed: "silent", "refused", "reset", "closed", "unreachable", "answered", "stalled", "error"
+  // how it failed: "silent", "refused", "reset", "closed", "unreachable", "answered", "error"; midway through
+  // the answer: "stalled", "cut"; "way" alone, its data still coming when the time was up: "slow"
+  std::string kind;
   int ms = 0;
   int port = 0;            // "port": which of the server's others
   std::int64_t bytes = 0;  // "way": the data that came
@@ -48,9 +51,11 @@ enum class TraceFinding : std::uint8_t {
   Works,          // it connects now
   WorksAgain,     // ...by the second try
   DataStops,      // it opens, the data stops midway
+  Slow,           // it opens, the data comes, but hardly
   NoInternet,     // nothing answers without the VPN either
   HomeOnly,       // without the VPN only the addresses at home answer: a white list
   NoName,         // the server's name doesn't resolve
+  NoIpv6,         // the server's address is IPv6, the line has none
   PortClosed,     // the port refuses at once
   PortCut,        // silent directly, answers by way of another
   PortElsewhere,  // this port isn't reached, another of the same server is
@@ -58,6 +63,7 @@ enum class TraceFinding : std::uint8_t {
   NameCut,        // TLS is answered under another site's name only
   TlsCut,         // TLS is answered by way of another only
   TlsSilent,      // TCP passes, TLS gets no answer
+  AnswerCut,      // the answer to the hello begins and breaks off midway
   ProtocolSilent, // TCP passes, a protocol without TLS gets no answer
   Certificate,    // the server answered with a certificate that doesn't pass
   Refused,        // the server answered the hello and wouldn't have it: a key, a site's name

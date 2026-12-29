@@ -386,7 +386,6 @@ struct View {
   // The checks' page (diagnose.h): written by the checks' thread, not the worker.
   std::array<sovereign::tray::CheckResult, sovereign::tray::kCheckCount> checks{};
   bool checksRunning = false;
-  bool speedRunning = false;  // the speed test: a run of its own, not held by the other checks
   std::uint64_t routeRun = 0;  // which site or program is the last asked about: an older one's answer is dropped
   bool routeOn = false;        // the connection wanted when it was: the answer is of that alone
   std::int64_t protectionChecked = 0;  // unix seconds the protection's run (Exit among it) ended; 0: none yet
@@ -474,6 +473,7 @@ struct View {
   std::vector<sovereign::tray::LanDevice> lanDevices;  // around now (while the window may show them)
   bool killSwitchActive = false;
   std::string killSwitchError;
+  std::string directTag;  // the config's way around the proxy; empty: none
   std::string relayUrl;  // the subscription relay's address; never its key
 
   bool relayKeySet = false;
@@ -662,6 +662,9 @@ struct Shared {
   // worker's balloon (StartChecks quiet).
   std::optional<std::wstring> pendingProtectionAlert;
   std::wstring protectionTrouble;  // what the last quiet check found failed (said once, not every round)
+  // A quiet check due while another ran (another connect, another server): asked again when that one ends,
+  // for what it saw may be of the connection before. kAutoCheckMessage's wParam.
+  std::optional<WPARAM> checksAgain;
   std::optional<bool> pendingLanClosed;
   std::optional<bool> pendingLanAlways;  // lanClosedAlways to be
   std::vector<sovereign::tray::LanChange> pendingLan;  // addresses let in, shut out again, named - in order
@@ -5390,6 +5393,7 @@ class Worker {
       v.relayKeySet = !settings_.relayKey.empty() || sovereign::tray::IsLocked(settings_, sovereign::tray::kLockedRelayKey);
       v.killSwitchActive = killSwitchActive_;
       v.killSwitchError = killSwitchError_;
+      v.directTag = directTag_;
       ShowAsked(shared);
       window = shared.window;
     }
@@ -6153,6 +6157,14 @@ std::string WindowsVersion() {
 
 View CurrentView();  // below: the UI thread's copy of the worker's view
 
+// The routing with the programs' list in it: the view keeps them apart.
+sovereign::tray::RoutingSettings WithApps(const View& v) {
+  sovereign::tray::RoutingSettings routing = v.routing;
+  routing.appsMode = v.appsMode;
+  routing.apps = v.apps;
+  return routing;
+}
+
 // "Сообщить о проблеме" (the tools' menu): the client's report
 // (problem_report.h - nothing of where the user goes or through what) put on
 // the clipboard whole, and a new issue opened on GitHub with it filled in -
@@ -6163,7 +6175,7 @@ void ReportProblem(HWND owner) {
   input.version = Narrow(SOVEREIGN_VERSION_W);
   input.windows = WindowsVersion();
   input.state = Narrow(StatusLine(v));
-  input.selective = v.routing.finalDirect || v.appsMode == AppsMode::Include;
+  input.selective = sovereign::tray::OnlyChosenThroughVpn(WithApps(v));
   input.killSwitch = v.killSwitch;
   input.lanClosed = v.lanClosed;
   input.lanClosedAlways = v.lanClosedAlways;
@@ -6268,11 +6280,11 @@ void WriteSupportReport(HWND owner, const View::ProfileView& profile, const View
     }
   }
   in.userNetwork = view.localNetworkSupport;
-  // The user's own address (what Russian sites see) - only to cut it out.
+  // The user's own address, as the checks found it - only to cut it out.
   {
     static const std::regex kIp(R"(\d{1,3}(?:\.\d{1,3}){3})");
     std::smatch found;
-    const std::string& seen = view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::RussiaDirect)].summary;
+    const std::string& seen = view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::OwnAddress)].summary;
     if (std::regex_search(seen, found, kIp)) {
       in.userIp = found.str();
     }
@@ -6398,10 +6410,8 @@ std::wstring Capitalized(std::wstring text) {
   return text;
 }
 
-// A run of the checks (diagnose.h), on a thread of its own: they take
-// seconds, the speed test half a minute. One at a time.
+// A run of the checks (diagnose.h), on a thread of its own: they take seconds. One at a time.
 std::optional<std::jthread> g_checks;
-std::optional<std::jthread> g_speed;  // the speed test's run (StartChecks with Speed alone)
 // "Куда пойдёт сайт или программа?" runs, each beside all others: a new question never waits for the last one's.
 struct RouteAsked {
   std::shared_ptr<std::atomic<bool>> done;
@@ -6426,6 +6436,11 @@ std::optional<sovereign::tray::RouteWay> RouteOf(const std::vector<std::string>&
   return response ? sovereign::tray::ParseRouteAnswer(*response) : std::nullopt;
 }
 
+// What is asked of the VPN itself; the exposure is the computer's, with the VPN or without.
+constexpr std::array kProtectionChecks = {sovereign::tray::CheckId::OwnAddress, sovereign::tray::CheckId::Exit,
+                                          sovereign::tray::CheckId::DnsLeak, sovereign::tray::CheckId::WebRtc,
+                                          sovereign::tray::CheckId::Ipv6};
+
 // The way out a failed check offered was taken (reconnect, kill switch): its
 // results are dropped at once - the banner goes, the click shows - and the
 // checks that run by themselves after it (ScheduleProtectionCheck) fill them
@@ -6435,7 +6450,7 @@ void ForgetProtectionResults(Shared& shared) {
   if (shared.view.checksRunning) {
     return;
   }
-  for (const CheckId id : {CheckId::Exit, CheckId::RussiaDirect, CheckId::DnsLeak, CheckId::WebRtc, CheckId::Ipv6}) {
+  for (const CheckId id : kProtectionChecks) {
     shared.view.checks[static_cast<std::size_t>(id)] = {};
   }
 }
@@ -6475,9 +6490,7 @@ void AskWhereSiteGoes(const std::string& typed) {
   {
     const std::scoped_lock lock(shared.mutex);
     View& v = shared.view;
-    input.routing = v.routing;
-    input.routing.appsMode = v.appsMode;
-    input.routing.apps = v.apps;
+    input.routing = WithApps(v);
     sovereign::tray::CheckResult asked;
     if (std::string program = sovereign::tray::ProgramIn(typed, input.routing, names); !program.empty()) {
       const auto process = std::find_if(running.begin(), running.end(),
@@ -6506,7 +6519,7 @@ void AskWhereSiteGoes(const std::string& typed) {
     v.checks[static_cast<std::size_t>(CheckId::Route)] = std::move(asked);
     input.on = v.wantOn;
     input.up = v.display == Display::On;
-    input.held = v.killSwitch;
+    input.held = v.killSwitchActive;  // in place, not just asked for: what couldn't be put up holds nothing
   }
   input.userAgent = kUserAgent;
   input.routeOf = RouteOf;
@@ -6537,96 +6550,116 @@ void ForgetSite(Shared& shared) {
   shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)] = {};
 }
 
+// The user's own address past all the rules: what the core's direct way out is seen as (box_exitip).
+// Asked anew - it's another in another network - and waited for; empty: not known.
+std::string OwnAddressNow(const std::stop_token& stop) {
+  std::string tag;
+  {
+    auto& s = State();
+    const std::scoped_lock lock(s.mutex);
+    tag = s.view.directTag;
+  }
+  if (tag.empty()) {
+    return {};
+  }
+  for (int waited = 0; waited < 16 && !stop.stop_requested(); ++waited) {
+    const auto response = sovereign::tray::RequestService(
+        nlohmann::json{{"cmd", "box_exitip"}, {"tag", tag}, {"refresh", waited == 0}}.dump());
+    const auto seen = response ? sovereign::tray::ParseExitIpResponse(*response) : std::nullopt;
+    if (!seen) {
+      return {};
+    }
+    if (!seen->pending) {
+      // An IPv4: what the checks compare is one (diagnostics.h).
+      return seen->ip.find(':') == std::string::npos ? seen->ip : std::string();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  return {};
+}
+
+// The VPN's exit as the core knows it now. Its lookup may still be running (a connect or a change of
+// server a moment ago): waited for.
+std::pair<std::string, std::string> VpnExitNow(const std::stop_token& stop) {
+  for (int waited = 0;; ++waited) {
+    sovereign::tray::ExitIp now;
+    bool wanted = false;
+    {
+      auto& s = State();
+      const std::scoped_lock lock(s.mutex);
+      now = s.view.exitIp;
+      wanted = s.view.wantOn;
+    }
+    if (!wanted) {
+      return {};
+    }
+    if ((!now.pending && !now.ip.empty()) || waited >= 16 || stop.stop_requested()) {
+      return {now.ip, now.country};
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+}
+
+bool IsProtectionCheck(sovereign::tray::CheckId id) {
+  return std::ranges::find(kProtectionChecks, id) != kProtectionChecks.end();
+}
+
 // `quiet`: the check after a connect - nobody asked, so a failure is said in
 // a balloon (pendingProtectionAlert), nothing else.
-void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, bool quiet = false) {
+void StartChecks(std::vector<sovereign::tray::CheckId> which, bool quiet = false) {
   auto& shared = State();
-  sovereign::tray::RoutingSettings routing;
-  bool lanClosed = false;
-  bool lanClosedAlways = false;
-  std::vector<std::string> lanAllowed;
-  sovereign::tray::ExitIp vpn;
-  std::vector<std::string> serverExits;
-  bool selective = false;
-  bool on = false;
-  // The speed test runs beside the others, not after them: the checks a connect
-  // starts by itself held its button grey for a minute (05.11.2026).
-  const bool speed = which.size() == 1 && which.front() == sovereign::tray::CheckId::Speed;
+  sovereign::tray::DiagnoseInput input;
+  input.userAgent = kUserAgent;
+  input.routeOf = RouteOf;
   {
     const std::scoped_lock lock(shared.mutex);
-    if (speed ? shared.view.speedRunning : shared.view.checksRunning) {
+    View& v = shared.view;
+    if (v.checksRunning) {
+      if (quiet) {
+        const WPARAM due = std::ranges::any_of(which, IsProtectionCheck) ? 0 : kAutoCheckExposure;
+        shared.checksAgain = std::min(shared.checksAgain.value_or(due), due);  // all of them, if either was all
+      }
       return;
     }
-    on = shared.view.wantOn;
-    if (on) {
-      vpn = shared.view.exitIp;  // the core's, through the server in use (UpdateExitIp)
-      for (const sovereign::tray::ExitIp& location : shared.view.locations) {
+    shared.checksAgain.reset();
+    input.on = v.wantOn;
+    if (!input.on) {  // there's no VPN to check: what is seen in the network is asked without it too
+      std::erase_if(which, IsProtectionCheck);
+    }
+    if (which.empty()) {
+      return;
+    }
+    if (input.on) {
+      input.vpnIp = v.exitIp.ip;  // the core's, through the server in use (UpdateExitIp)
+      input.vpnCountry = v.exitIp.country;
+      for (const sovereign::tray::ExitIp& location : v.locations) {
         if (!location.ip.empty()) {
-          serverExits.push_back(location.ip);
+          input.serverExits.push_back(location.ip);
         }
       }
     }
-    // Only chosen things through the VPN: the checks' own requests go directly.
-    selective = shared.view.routing.finalDirect || shared.view.appsMode == AppsMode::Include;
-    (speed ? shared.view.speedRunning : shared.view.checksRunning) = true;
-    for (const auto id : which) {
-      shared.view.checks[static_cast<std::size_t>(id)] = {};
-    }
-    routing = shared.view.routing;
+    v.checksRunning = true;
+    input.routing = WithApps(v);
+    // The checks' own requests go directly then, as anything not chosen.
+    input.selective = sovereign::tray::OnlyChosenThroughVpn(input.routing);
     // In force while on, and with the VPN off if it's held then too (UpdateKillSwitch).
-    lanClosed = shared.view.lanClosed && (shared.view.wantOn || shared.view.lanGuard);
-    lanClosedAlways = shared.view.lanClosedAlways;
-    for (const sovereign::tray::LanHost& h : shared.view.lanAllowed) {
-      lanAllowed.push_back(h.address);
-    }
+    input.lanClosed = v.lanClosed && (v.wantOn || v.lanGuard);
+    input.lanClosedAlways = v.lanClosedAlways;
+    input.lanAllowed = v.lanAllowed.size();
   }
-  std::optional<std::jthread>& run = speed ? g_speed : g_checks;
-  run.reset();  // the last run's thread, finished
-  run.emplace([which = std::move(which), host = std::move(host), quiet, speed, routing, lanClosed, lanClosedAlways,
-                    lanAllowed = std::move(lanAllowed), vpn = std::move(vpn), serverExits = std::move(serverExits),
-                    selective, on](const std::stop_token& stop) {
-    const auto post = [] {
+  g_checks.reset();  // the last run's thread, finished
+  g_checks.emplace([which = std::move(which), quiet, input = std::move(input)](const std::stop_token& stop) mutable {
+    const auto post = [](UINT message, WPARAM what) {
       auto& s = State();
       HWND window = nullptr;
       {
         const std::scoped_lock lock(s.mutex);
         window = s.window;
       }
-      PostMessageW(window, kViewChangedMessage, 0, 0);
+      PostMessageW(window, message, what, 0);
     };
-    const sovereign::tray::DiagnoseInput input{.routing = routing,
-                                               .host = host,
-                                               .userAgent = kUserAgent,
-                                               .routeOf = RouteOf,
-                                               .lanClosed = lanClosed,
-                                               .lanClosedAlways = lanClosedAlways,
-                                               .lanAllowed = lanAllowed,
-                                               .vpnIp = vpn.ip,
-                                               .vpnCountry = vpn.country,
-                                               .vpnNow = [&stop]() -> std::pair<std::string, std::string> {
-                                                 // The core's lookup of the exit may still be running (a
-                                                 // connect or a change of server a moment ago): waited for.
-                                                 for (int waited = 0;; ++waited) {
-                                                   sovereign::tray::ExitIp now;
-                                                   bool wanted = false;
-                                                   {
-                                                     auto& s = State();
-                                                     const std::scoped_lock lock(s.mutex);
-                                                     now = s.view.exitIp;
-                                                     wanted = s.view.wantOn;
-                                                   }
-                                                   if (!wanted) {
-                                                     return {};
-                                                   }
-                                                   if ((!now.pending && !now.ip.empty()) || waited >= 16 || stop.stop_requested()) {
-                                                     return {now.ip, now.country};
-                                                   }
-                                                   std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                                                 }
-                                               },
-                                               .serverExits = serverExits,
-                                               .selective = selective,
-                                               .on = on};
+    input.vpnNow = [&stop] { return VpnExitNow(stop); };
+    input.ownNow = [&stop] { return OwnAddressNow(stop); };
     sovereign::tray::RunChecks(stop, which, input,
                                [&](sovereign::tray::CheckId id, const sovereign::tray::CheckResult& result) {
                                  {
@@ -6634,17 +6667,28 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
                                    const std::scoped_lock lock(s.mutex);
                                    s.view.checks[static_cast<std::size_t>(id)] = result;
                                  }
-                                 post();
+                                 post(kViewChangedMessage, 0);
                                });
     bool alert = false;
+    std::optional<WPARAM> again;
     {
       auto& s = State();
       const std::scoped_lock lock(s.mutex);
-      (speed ? s.view.speedRunning : s.view.checksRunning) = false;
-      if (std::find(which.begin(), which.end(), sovereign::tray::CheckId::Exit) != which.end()) {
+      s.view.checksRunning = false;
+      again = std::exchange(s.checksAgain, std::nullopt);
+      // Switched off while they ran: what they saw then is the direct connection, as was asked for, and
+      // no leak. The next connection has a check of its own; one that came up meanwhile is asked now.
+      const bool dropped = input.on && (!s.view.wantOn || again == WPARAM{0});
+      if (dropped) {
+        for (const sovereign::tray::CheckId id : which) {
+          if (IsProtectionCheck(id)) {
+            s.view.checks[static_cast<std::size_t>(id)] = {};
+          }
+        }
+      } else if (std::ranges::find(which, sovereign::tray::CheckId::Exit) != which.end()) {
         s.view.protectionChecked = static_cast<std::int64_t>(std::time(nullptr));
       }
-      if (quiet) {
+      if (quiet && !dropped) {
         using sovereign::tray::CheckId;
         static constexpr std::array<std::pair<CheckId, const wchar_t*>, 3> kGuarded = {
             {{CheckId::Exit, L"выход через VPN"}, {CheckId::WebRtc, L"WebRTC"}, {CheckId::Ipv6, L"IPv6"}}};
@@ -6667,7 +6711,10 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, std::string host, 
     if (alert) {
       Wake();
     }
-    post();
+    post(kViewChangedMessage, 0);
+    if (again) {
+      post(kAutoCheckMessage, *again);
+    }
   });
 }
 
@@ -7585,7 +7632,7 @@ sovereign::tray::UiCheck LeaksLine(const View& v) {
     line.summary = L"есть: " + Widen(failed);
   } else if (!warned.empty()) {
     line.status = UiCheck::Status::Warn;
-    line.summary = L"не вышло проверить: " + Widen(warned);
+    line.summary = L"неясно: " + Widen(warned);
   } else {
     line.status = UiCheck::Status::Ok;
     line.summary = L"нет";
@@ -7829,8 +7876,7 @@ UiContent ContentFrom(const View& v) {
   }
   // The checks' four lines (ui_content.h kCheck*): what the internet sees of the VPN and the leaks as one -
   // the overview's, where an address goes - the routing page's, seen in the network - the settings'. The
-  // Russian sites' check runs unseen - WebRTC tells a leak by the address they see. The speed is each
-  // way's on the servers' page (11.11.2026).
+  // user's own address is found unseen: the others are judged against it.
   using sovereign::tray::CheckId;
   using sovereign::tray::UiCheck;
   const auto line = [&](CheckId id, const wchar_t* title, const wchar_t* hint) {
@@ -10694,9 +10740,9 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::RunChecks: {  // a line's "again": the settings' exposure, or the protection (the server card's menu)
       using sovereign::tray::CheckId;
       if (std::cmp_equal(args.index, sovereign::tray::kCheckExposure)) {
-        StartChecks({CheckId::Exposure}, {});
+        StartChecks({CheckId::Exposure});
       } else {
-        StartChecks({CheckId::Exit, CheckId::RussiaDirect, CheckId::DnsLeak, CheckId::WebRtc, CheckId::Ipv6}, {});
+        StartChecks({kProtectionChecks.begin(), kProtectionChecks.end()});
       }
       break;
     }
@@ -11363,10 +11409,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case kAutoCheckMessage: {  // the worker: a connection came up - the protection, quietly
       using sovereign::tray::CheckId;
       if (wParam == kAutoCheckExposure) {  // the local network closed or opened: only what it changes
-        StartChecks({CheckId::Exposure}, {}, true);
+        StartChecks({CheckId::Exposure}, true);
       } else {
-        StartChecks({CheckId::Exit, CheckId::RussiaDirect, CheckId::DnsLeak, CheckId::WebRtc, CheckId::Ipv6, CheckId::Exposure},
-                    {}, true);
+        std::vector<CheckId> all(kProtectionChecks.begin(), kProtectionChecks.end());
+        all.push_back(CheckId::Exposure);
+        StartChecks(std::move(all), true);
       }
       return 0;
     }
@@ -11658,7 +11705,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
     exitCode = static_cast<int>(msg.wParam);
     thread.request_stop();
     g_checks.reset();  // stops and joins a check run, while its state is still here
-    g_speed.reset();
     g_routeAsked.clear();
     g_updateLaunch = {};  // and an update_install call
   }  // joins the worker before its state goes away

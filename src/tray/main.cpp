@@ -6617,7 +6617,7 @@ void StartChecks(std::vector<sovereign::tray::CheckId> which, bool quiet = false
     if (v.checksRunning) {
       if (quiet) {
         const WPARAM due = std::ranges::any_of(which, IsProtectionCheck) ? 0 : kAutoCheckExposure;
-        shared.checksAgain = std::min(shared.checksAgain.value_or(due), due);  // all of them, if either was all
+        shared.checksAgain = (std::min)(shared.checksAgain.value_or(due), due);  // all of them, if either was all
       }
       return;
     }

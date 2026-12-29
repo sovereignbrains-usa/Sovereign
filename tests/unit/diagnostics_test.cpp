@@ -92,9 +92,9 @@ void TestDnsLeak() {
   CHECK(ParseDnsLeak("not json").empty());
 }
 
-const RouteWay kVpnWay{.outbound = "Финляндия", .type = "anytls", .chain = {"Финляндия", "proxy"}, .rule = {}};
-const RouteWay kDirectWay{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}};
-const RouteWay kWarpWay{.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}};
+RouteWay VpnWay() { return {.outbound = "Финляндия", .type = "anytls", .chain = {"Финляндия", "proxy"}, .rule = {}}; }
+RouteWay DirectWay() { return {.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}}; }
+RouteWay WarpWay() { return {.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}}; }
 
 // The VPN's exit is 203.0.113.7 in Finland, the user's own address 198.51.100.4 in Russia.
 ExitFacts Facts() {
@@ -106,22 +106,22 @@ void TestExit() {
   const auto trace = [](const char* ip, const char* loc) { return std::optional(Trace{.ip = ip, .loc = loc}); };
   ExitFacts facts = Facts();
 
-  CheckResult r = JudgeExit(trace("203.0.113.7", "FI"), kVpnWay, facts);
+  CheckResult r = JudgeExit(trace("203.0.113.7", "FI"), VpnWay(), facts);
   CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI");
-  CHECK(JudgeExit(trace("203.0.113.9", "NL"), kVpnWay, facts).status == Status::Ok);  // another of the user's servers
+  CHECK(JudgeExit(trace("203.0.113.9", "NL"), VpnWay(), facts).status == Status::Ok);  // another of the user's servers
   CHECK(JudgeExit(trace("203.0.113.8", "FI"), std::nullopt, facts).status == Status::Ok);  // the exit's country
-  r = JudgeExit(trace("203.0.113.8", "SE"), kVpnWay, facts);  // the core saw it go through, and it isn't the user's
+  r = JudgeExit(trace("203.0.113.8", "SE"), VpnWay(), facts);  // the core saw it go through, and it isn't the user's
   CHECK(r.status == Status::Ok && r.detail.starts_with("Трафик идёт через VPN: у сервера несколько адресов"));
 
   // Round the VPN: the user's own address, for certain - in the VPN's country too - or a stranger's.
   r = JudgeExit(trace("198.51.100.4", "RU"), std::nullopt, facts);
   CHECK(r.status == Status::Fail && r.fix == CheckFix::KillSwitch);
   CHECK(r.detail.starts_with("Сайты видят твой настоящий адрес"));
-  CHECK(JudgeExit(trace("198.51.100.4", "FI"), kVpnWay, facts).status == Status::Fail);
+  CHECK(JudgeExit(trace("198.51.100.4", "FI"), VpnWay(), facts).status == Status::Fail);
   r = JudgeExit(trace("192.0.2.1", "RU"), std::nullopt, facts);
   CHECK(r.status == Status::Fail && r.detail.starts_with("Сайты видят 192.0.2.1 · RU, а не адрес VPN (203.0.113.7 · FI)"));
   facts.ownIp.clear();
-  CHECK(JudgeExit(trace("192.0.2.1", "RU"), kVpnWay, facts).status == Status::Fail);
+  CHECK(JudgeExit(trace("192.0.2.1", "RU"), VpnWay(), facts).status == Status::Fail);
   // Over IPv6: the server's where the computer has none of its own.
   facts = Facts();
   CHECK(JudgeExit(trace("2001:db8::1", "SE"), std::nullopt, facts).status == Status::Ok);
@@ -133,32 +133,32 @@ void TestExit() {
   facts.vpnIp.clear();
   facts.serverExits.clear();
   CHECK(JudgeExit(trace("192.0.2.1", "SE"), std::nullopt, facts).status == Status::Warn);
-  CHECK(JudgeExit(trace("192.0.2.1", "SE"), kVpnWay, facts).status == Status::Ok);
+  CHECK(JudgeExit(trace("192.0.2.1", "SE"), VpnWay(), facts).status == Status::Ok);
   CHECK(JudgeExit(trace("198.51.100.4", "RU"), std::nullopt, facts).status == Status::Fail);
 
   // No answer: the VPN's trouble where the site goes through it, not where it goes past.
   facts = Facts();
-  r = JudgeExit(std::nullopt, kVpnWay, facts);
+  r = JudgeExit(std::nullopt, VpnWay(), facts);
   CHECK(r.status == Status::Fail && r.fix == CheckFix::Reconnect);
   CHECK(JudgeExit(std::nullopt, std::nullopt, facts).status == Status::Fail);
-  CHECK(JudgeExit(std::nullopt, kDirectWay, facts).status == Status::Warn);
-  CHECK(JudgeExit(std::nullopt, kWarpWay, facts).status == Status::Warn);
+  CHECK(JudgeExit(std::nullopt, DirectWay(), facts).status == Status::Warn);
+  CHECK(JudgeExit(std::nullopt, WarpWay(), facts).status == Status::Warn);
 
   // The check's own site sent past the VPN by a rule: the VPN's address is said, no leak seen in it.
-  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  r = JudgeExit(trace("198.51.100.4", "RU"), DirectWay(), facts);
   CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.find("идёт напрямую") != std::string::npos);
-  r = JudgeExit(trace("192.0.2.200", "RU"), kWarpWay, facts);
+  r = JudgeExit(trace("192.0.2.200", "RU"), WarpWay(), facts);
   CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.ends_with("идёт через WARP."));
 
   // Only chosen things through the VPN: directly is as meant; an address that isn't the user's isn't called so.
   facts.selective = true;
-  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  r = JudgeExit(trace("198.51.100.4", "RU"), DirectWay(), facts);
   CHECK(r.status == Status::Ok && r.summary == "203.0.113.7 · FI" && r.detail.ends_with("видят твой: 198.51.100.4 · RU."));
-  r = JudgeExit(trace("203.0.113.7", "FI"), kVpnWay, facts);  // "В обход блокировок": the site didn't open directly
+  r = JudgeExit(trace("203.0.113.7", "FI"), VpnWay(), facts);  // "В обход блокировок": the site didn't open directly
   CHECK(r.status == Status::Ok && r.detail.find("твой") == std::string::npos);
   CHECK(JudgeExit(std::nullopt, std::nullopt, facts).status == Status::Warn);
   facts.vpnIp.clear();
-  r = JudgeExit(trace("198.51.100.4", "RU"), kDirectWay, facts);
+  r = JudgeExit(trace("198.51.100.4", "RU"), DirectWay(), facts);
   CHECK(r.status == Status::Warn && r.summary == "VPN ещё не ответил");
 }
 
@@ -172,16 +172,16 @@ void TestWebRtcAndIpv6() {
   CheckResult r = JudgeWebRtc(own, std::nullopt, facts);
   CHECK(r.status == Status::Fail && r.fix == CheckFix::KillSwitch);
   // Directly by the user's own rule: a leak all the same, and the rule is what to change.
-  r = JudgeWebRtc(own, kDirectWay, facts);
+  r = JudgeWebRtc(own, DirectWay(), facts);
   CHECK(r.status == Status::Fail && r.fix == CheckFix::Routing);
-  CHECK(JudgeWebRtc(other, kDirectWay, facts).status == Status::Fail);
-  CHECK(JudgeWebRtc(other, kWarpWay, facts).status == Status::Ok);
-  CHECK(JudgeWebRtc(other, kVpnWay, facts).status == Status::Ok);
+  CHECK(JudgeWebRtc(other, DirectWay(), facts).status == Status::Fail);
+  CHECK(JudgeWebRtc(other, WarpWay(), facts).status == Status::Ok);
+  CHECK(JudgeWebRtc(other, VpnWay(), facts).status == Status::Ok);
   CHECK(JudgeWebRtc(other, std::nullopt, facts).status == Status::Warn);
   r = JudgeWebRtc(std::nullopt, std::nullopt, facts);
   CHECK(r.status == Status::Warn && r.summary == "UDP не проходит");
   facts.selective = true;
-  CHECK(JudgeWebRtc(own, kDirectWay, facts).status == Status::Ok);
+  CHECK(JudgeWebRtc(own, DirectWay(), facts).status == Status::Ok);
 
   const auto trace = [](const char* ip, const char* loc) { return std::optional(Trace{.ip = ip, .loc = loc}); };
   facts = Facts();
@@ -215,8 +215,8 @@ void TestSite() {
   const auto refused = ParseRouteAnswer(R"({"cmd":"box_route","blocked":"ads"})");
   CHECK(refused && refused->blocked == "ads" && refused->outbound.empty());
 
-  const RouteWay& vpn = kVpnWay;
-  const RouteWay& direct = kDirectWay;
+  const RouteWay vpn = VpnWay();
+  const RouteWay direct = DirectWay();
   const auto site = [](const char* host, std::optional<RouteWay> way, const char* blocked = "",
                        NameAnswer name = NameAnswer::Found) {
     return SiteWay{.host = host, .name = name, .addresses = {}, .way = std::move(way), .blocked = blocked};

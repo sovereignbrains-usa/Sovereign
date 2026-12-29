@@ -28,6 +28,7 @@ bool Hardware(NET_IFINDEX index, std::map<NET_IFINDEX, bool>& known) {
   if (const auto it = known.find(index); it != known.end()) {
     return it->second;
   }
+  // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeros are how Windows wants it before it fills it
   MIB_IF_ROW2 row{};
   row.InterfaceIndex = index;
   const bool hardware = GetIfEntry2(&row) == NO_ERROR && row.InterfaceAndOperStatusFlags.HardwareInterface != FALSE;

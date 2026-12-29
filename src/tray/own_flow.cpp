@@ -1955,7 +1955,7 @@ std::string PickHostKey(std::string_view keyscan) {
   int bestRank = 0;
   EachLine(keyscan, [&best, &bestRank](std::string_view line) {
     line = Trim(line);
-    if (line.empty() || line.front() == '#') {
+    if (line.empty() || line.front() == '#' || line.front() == '@') {
       return;
     }
     std::string_view rest = line;

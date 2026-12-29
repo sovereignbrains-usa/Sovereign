@@ -544,6 +544,8 @@ void TestHostKey() {
   CHECK(PickHostKey("203.0.113.7 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7\n") ==
         "203.0.113.7 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7");
   CHECK(PickHostKey("# nothing\n\n").empty());
+  // '@' opens a marker in known_hosts, not a name: such a line written down would never be known.
+  CHECK(PickHostKey("@203.0.113.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n").empty());
   CHECK(PickHostKey("203.0.113.7 ssh-dss AAAAB3NzaC1kc3M=\n").empty());
 
   CHECK(HostKeyAlgorithms(ed) == "ssh-ed25519");

@@ -13,7 +13,7 @@
 
 namespace {
 
-const bool kFailuresAreSignals = [] {
+const bool kFailuresAreSignals = []() noexcept {
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
   _set_invalid_parameter_handler(
       [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) { std::abort(); });

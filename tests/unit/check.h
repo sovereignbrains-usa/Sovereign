@@ -18,7 +18,7 @@ namespace sovereign::test {
 #ifdef _WIN32
 // A test that dies says so on stderr: the debug runtime's message box is a window over whatever
 // the user has open, and the test waits for an answer behind it.
-inline const bool kNoBoxes = [] {
+inline const bool kNoBoxes = []() noexcept {
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
   for (const int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
     _CrtSetReportMode(kind, _CRTDBG_MODE_FILE);

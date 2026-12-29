@@ -39,6 +39,16 @@ function Run-Setup([string]$file, [string]$arguments) {
   return $process.ExitCode
 }
 
+# Setup ends once the service is told to start, not once it has.
+function Wait-Service {
+  $service = Get-Service SovereignCore -ErrorAction SilentlyContinue
+  if ($service) {
+    try { $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15)) } catch { Write-Host "  service: $_" }
+    $service.Refresh()
+  }
+  return $service
+}
+
 function Check-Installed([string]$when) {
   Write-Host "== installed ($when)"
   foreach ($file in 'sovereign-core.exe', 'sovereign-gocore.dll', 'wintun.dll', 'libcronet.dll', 'sovereign-tray.exe', 'unins000.exe') {
@@ -46,7 +56,7 @@ function Check-Installed([string]$when) {
   }
   # 0.6.66 shipped XTLS's RealiTLScanner beside the tray; the tray scans by itself since 0.6.67.
   Expect (-not (Test-Path (Join-Path $app 'realitlscanner.exe'))) 'no realitlscanner.exe in Program Files'
-  $service = Get-Service SovereignCore -ErrorAction SilentlyContinue
+  $service = Wait-Service
   Expect ($null -ne $service) 'the service is registered'
   if ($service) {
     Expect ($service.StartType -eq 'Automatic') 'it starts with Windows'
@@ -141,8 +151,6 @@ foreach ($attempt in 1..40) {
 Expect ($trayAfter.Count -gt 0) 'the tray is back'
 $after = Get-CimInstance Win32_Service -Filter "Name='SovereignCore'"
 Expect ($after.ProcessId -ne $service.ProcessId) 'the service was stopped'
-# Setup ends once the service is told to start, not once it has.
-try { (Get-Service SovereignCore).WaitForStatus('Running', [TimeSpan]::FromSeconds(15)) } catch { Write-Host "  service: $_" }
 Check-Installed 'after the update that failed'
 
 # Other users' autostart (sovereign.iss, DeleteAutostarts): LocalService's and
@@ -198,7 +206,8 @@ Expect (-not (Test-Path (Join-Path $picked 'sovereign-core.exe'))) "not among th
 Expect ((Get-Acl $picked).Sddl -eq $pickedAcl) "the user's folder keeps its rights"
 Check-Rights $custom 'the folder'
 Check-Rights (Join-Path $custom 'sovereign-core.exe') 'the core'
-Expect ((Get-Service SovereignCore).Status -eq 'Running') 'the service runs from there'
+$service = Wait-Service
+Expect ($service.Status -eq 'Running') "the service runs from there ($($service.Status))"
 
 # What an older version left open to everybody is closed by an update.
 icacls $custom /grant '*S-1-1-0:(OI)(CI)F' /Q | Out-Null

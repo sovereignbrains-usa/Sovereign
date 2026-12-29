@@ -5,7 +5,9 @@
 // cost more than it gives. Each test binary returns non-zero if any CHECK
 // failed, which is all CTest needs.
 
+#ifdef _WIN32
 #include <crtdbg.h>
+#endif
 
 #include <cstdlib>
 #include <iostream>
@@ -13,6 +15,7 @@
 
 namespace sovereign::test {
 
+#ifdef _WIN32
 // A test that dies says so on stderr: the debug runtime's message box is a window over whatever
 // the user has open, and the test waits for an answer behind it.
 inline const bool kNoBoxes = [] {
@@ -23,6 +26,7 @@ inline const bool kNoBoxes = [] {
   }
   return true;
 }();
+#endif
 
 inline int& Failures() {
   static int failures = 0;

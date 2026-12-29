@@ -67,10 +67,16 @@ bool SplitHostPort(std::string_view text, std::string& host, int& port) {
   return true;
 }
 
-// The answer is the device - in some API versions under "result".
-const Json& DeviceIn(const Json& answer) {
-  const Json& result = Object(answer, "result");
-  return result.empty() ? answer : result;
+// The answer is the device - in some API versions under "result". Not an
+// object: there's none in it.
+Json DeviceIn(std::string_view response) {
+  Json answer = Json::parse(response, nullptr, /*allow_exceptions=*/false);
+  if (answer.is_object()) {
+    if (const Json& result = Object(answer, "result"); !result.empty()) {
+      return result;
+    }
+  }
+  return answer;
 }
 
 }  // namespace
@@ -82,13 +88,12 @@ std::string WarpRegisterBody(std::string_view publicKey, std::string_view tos) {
 }
 
 std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std::string privateKey) {
-  const Json json = Json::parse(response, nullptr, /*allow_exceptions=*/false);
-  if (!json.is_object() || !IsKey(privateKey)) {
-    return std::nullopt;
-  }
   // The device, its config inside: {"config": {"peers": [...], "interface":
   // {"addresses": {...}}, "client_id": "..."}}.
-  const Json& root = DeviceIn(json);
+  const Json root = DeviceIn(response);
+  if (!root.is_object() || !IsKey(privateKey)) {
+    return std::nullopt;
+  }
   const Json& config = Object(root, "config");
   WarpAccount account;
   account.privateKey = std::move(privateKey);
@@ -122,11 +127,10 @@ std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std:
 }
 
 std::optional<WarpAccount> WarpDeviceIn(std::string_view response) {
-  const Json json = Json::parse(response, nullptr, /*allow_exceptions=*/false);
-  if (!json.is_object()) {
+  const Json root = DeviceIn(response);
+  if (!root.is_object()) {
     return std::nullopt;
   }
-  const Json& root = DeviceIn(json);
   WarpAccount account;
   account.id = Text(root, "id");
   account.token = Text(root, "token");

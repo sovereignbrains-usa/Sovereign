@@ -710,6 +710,8 @@ bool ShownOn(const View& view) { return view.wantOn || view.display == Display::
 // The settings the window's switches show, as they're kept.
 void ShowSettings(View& view, const TraySettings& settings) {
   view.routing = settings.routing;
+  view.routing.appsMode = settings.appsMode;  // what goes by itself depends on it (SmartViaVpnServices)
+  view.routing.apps = settings.apps;
   view.hideExitIp = settings.hideExitIp;
   view.delaysDetailed = settings.delaysDetailed;
   view.routeDetailed = settings.routeDetailed;
@@ -2123,7 +2125,7 @@ class Worker {
           break;
         }
         for (RouteRule& rule : r.rules) {
-          if (rule.action != RouteRule::Action::Block) {
+          if (rule.pass) {  // not one of the user's own that has the name by now
             std::erase_if(rule.domains, [&](const std::string& d) {
               return std::find(passed_.begin(), passed_.end(), d) != passed_.end();
             });

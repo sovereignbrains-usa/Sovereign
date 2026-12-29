@@ -1,12 +1,15 @@
 #include "routing.h"
 
 #include "config_sync.h"
+#include "web_address.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <set>
 #include <utility>
@@ -528,12 +531,37 @@ bool BlockQuic(const RoutingSettings& s, const Json& config) {
          !ServersCarryQuic(config["outbounds"], MainSelector(config));
 }
 
-// Rules for the same things - names, keywords, addresses, programs - whatever
-// their way; programs' names case-blind, as Windows has them.
-bool SameThings(const RouteRule& a, const RouteRule& b) {
-  return a.domains == b.domains && a.keywords == b.keywords && a.ips == b.ips &&
-         std::equal(a.processes.begin(), a.processes.end(), b.processes.begin(), b.processes.end(),
-                    [](const std::string& x, const std::string& y) { return Lower(x) == Lower(y); });
+// Only the window's programs go through the VPN, the rest directly.
+bool OnlyApps(const RoutingSettings& s) { return s.appsMode == AppsMode::Include && !s.apps.empty(); }
+
+bool IsEmpty(const RouteRule& r) {
+  return r.domains.empty() && r.keywords.empty() && r.ips.empty() && r.processes.empty();
+}
+
+// Each thing of `taken` out of every rule but the one at `keep`; a rule left with nothing goes.
+// Where the rule at `keep` is now.
+std::size_t TakeOut(std::vector<RouteRule>& rules, const RouteRule& taken, std::size_t keep) {
+  const auto without = [](std::vector<std::string>& from, const std::vector<std::string>& these) {
+    std::erase_if(from, [&](const std::string& s) { return std::find(these.begin(), these.end(), s) != these.end(); });
+  };
+  for (std::size_t i = rules.size(); i-- > 0;) {
+    if (i == keep) {
+      continue;
+    }
+    RouteRule& r = rules[i];
+    without(r.domains, taken.domains);
+    without(r.keywords, taken.keywords);
+    without(r.ips, taken.ips);
+    std::erase_if(r.processes, [&](const std::string& p) {
+      return std::any_of(taken.processes.begin(), taken.processes.end(),
+                         [&](const std::string& t) { return Lower(p) == Lower(t); });
+    });
+    if (IsEmpty(r)) {
+      rules.erase(rules.begin() + static_cast<std::ptrdiff_t>(i));
+      keep -= i < keep ? 1 : 0;
+    }
+  }
+  return keep;
 }
 
 std::set<std::string> Tags(const Json& list) {
@@ -709,7 +737,283 @@ void AnswerTyposAtOnce(Json& dns) {
   rules = std::move(out);
 }
 
+// Before each run of the rules that send elsewhere than directly, a refusal of the QUIC they'd
+// take: the general one stands after them, and a site or a service sent through the servers had
+// its QUIC packed in their TCP all the same (before 0.6.114).
+void RefuseQuic(std::vector<Json>& rules, const std::string& direct) {
+  const Json quic{{"protocol", "quic"}};
+  std::vector<Json> out;
+  bool in = false;  // in a run: it has its refusal
+  for (std::size_t i = 0; i < rules.size(); ++i) {
+    const auto away = [&](const Json& r) { return r.contains("outbound") && Str(r, "outbound") != direct; };
+    if (!away(rules[i])) {
+      in = false;
+    } else if (!in) {
+      in = true;
+      Json taken = Json::array();
+      for (std::size_t k = i; k < rules.size() && away(rules[k]); ++k) {
+        Json match = rules[k];
+        match.erase("outbound");
+        taken.push_back(std::move(match));
+      }
+      Json either = taken.size() == 1 ? taken[0] : Json{{"type", "logical"}, {"mode", "or"}, {"rules", taken}};
+      out.push_back(Json{{"type", "logical"},
+                         {"mode", "and"},
+                         {"rules", Json::array({quic, std::move(either)})},
+                         {"action", "reject"}});
+    }
+    out.push_back(std::move(rules[i]));
+  }
+  rules = std::move(out);
+}
+
+// The bytes of an address IsIpv4 takes: four.
+std::string Ipv4Bytes(std::string_view s) {
+  std::string out;
+  for (;;) {
+    const std::size_t dot = s.find('.');
+    const std::string_view part = s.substr(0, dot);
+    unsigned n = 0;
+    std::from_chars(part.data(), part.data() + part.size(), n);
+    out += static_cast<char>(n);
+    if (dot == std::string_view::npos) {
+      return out;
+    }
+    s.remove_prefix(dot + 1);
+  }
+}
+
+// The bytes of one side of an IPv6 address' "::", or of a whole one.
+std::string Ipv6Bytes(std::string_view s) {
+  std::string out;
+  while (!s.empty()) {
+    const std::size_t colon = s.find(':');
+    const std::string_view group = s.substr(0, colon);
+    if (group.find('.') != std::string_view::npos) {
+      out += Ipv4Bytes(group);
+    } else {
+      unsigned n = 0;
+      std::from_chars(group.data(), group.data() + group.size(), n, 16);
+      out += static_cast<char>(n >> 8U);
+      out += static_cast<char>(n & 0xFFU);
+    }
+    s.remove_prefix(colon == std::string_view::npos ? s.size() : colon + 1);
+  }
+  return out;
+}
+
+// `bytes` with what's past the first `bits` bits cleared.
+std::string Network(std::string bytes, unsigned bits) {
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    const auto before = static_cast<unsigned>(i * 8);
+    const unsigned kept = bits > before ? (std::min)(bits - before, 8U) : 0U;
+    bytes[i] = static_cast<char>(static_cast<unsigned char>(bytes[i]) & (0xFF00U >> kept));
+  }
+  return bytes;
+}
+
+// A range of addresses by its bytes: four of them in an IPv4 one, sixteen in an IPv6 one.
+struct IpRange {
+  std::string bytes;
+  unsigned bits = 0;
+};
+
+// Of an address or a range as rules keep them (IpCidr); nullopt: neither.
+std::optional<IpRange> RangeOf(std::string_view text) {
+  const std::size_t slash = text.find('/');
+  const std::string_view address = text.substr(0, slash);
+  IpRange range;
+  if (IsIpv4(address)) {
+    range.bytes = Ipv4Bytes(address);
+  } else if (IsIpv6(address)) {
+    const std::size_t gap = address.find("::");
+    range.bytes = Ipv6Bytes(address.substr(0, gap));
+    if (gap != std::string_view::npos) {
+      const std::string tail = Ipv6Bytes(address.substr(gap + 2));
+      range.bytes.resize(16 - tail.size());
+      range.bytes += tail;
+    }
+  } else {
+    return std::nullopt;
+  }
+  range.bits = static_cast<unsigned>(range.bytes.size() * 8);
+  if (slash != std::string_view::npos) {
+    const std::string_view length = text.substr(slash + 1);
+    unsigned bits = 0;
+    const auto read = std::from_chars(length.data(), length.data() + length.size(), bits);
+    if (read.ec != std::errc() || read.ptr != length.data() + length.size() || bits > range.bits) {
+      return std::nullopt;
+    }
+    range.bits = bits;
+  }
+  range.bytes = Network(std::move(range.bytes), range.bits);
+  return range;
+}
+
+// Whether all of a range is what sing-box's ip_is_private takes: the frame sends that directly,
+// ahead of the user's rules.
+bool IsLocalRange(const std::string& text) {
+  static const std::vector<IpRange> kLocal = [] {
+    std::vector<IpRange> out;
+    for (const char* range : {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+                              "224.0.0.0/4", "0.0.0.0/32", "fc00::/7", "fe80::/10", "ff00::/8", "::1/128", "::/128"}) {
+      if (auto parsed = RangeOf(range)) {
+        out.push_back(std::move(*parsed));
+      }
+    }
+    return out;
+  }();
+  const std::optional<IpRange> range = RangeOf(text);
+  return range && std::any_of(kLocal.begin(), kLocal.end(), [&](const IpRange& local) {
+    return local.bytes.size() == range->bytes.size() && local.bits <= range->bits &&
+           Network(range->bytes, local.bits) == local.bytes;
+  });
+}
+
+// The sites of the user's rules (their programs left out) in the order they act. As they were
+// added, but for one thing: what is narrower goes ahead of the broader that goes another way -
+// "mail.google.com directly" added after "google.com through the VPN" never acted, and nothing
+// said so (29.12.2026, review). Narrower: a name under a name, a name or a word that holds a word,
+// a range within a range. Nothing of the kind: the rules as they are.
+std::vector<RouteRule> SitesInOrder(const std::vector<RouteRule>& rules) {
+  enum class Kind : std::uint8_t { Name, Word, Range };
+  struct Thing {
+    Kind kind = Kind::Name;
+    std::string text;
+    std::size_t rule = 0;                // the first one that has it: the others never act on it
+    std::vector<std::size_t> broader;    // the things that take all this one does
+    std::vector<std::size_t> narrower;   // the other way round
+    std::size_t moved = 0;               // the round it was put ahead in, from 1
+    bool placed = false;
+  };
+  std::vector<Thing> things;
+  std::vector<std::vector<std::size_t>> own(rules.size());
+  std::vector<std::size_t> words;
+  std::map<std::string, std::size_t> known;  // by the kind's letter and the thing
+  const auto rangeKey = [](const std::string& bytes, unsigned bits) { return "r" + bytes + static_cast<char>(bits); };
+  const auto take = [&](Kind kind, const std::string& text, std::string key, std::size_t rule) {
+    if (!known.emplace(std::move(key), things.size()).second) {
+      return;
+    }
+    if (kind == Kind::Word) {
+      words.push_back(things.size());
+    }
+    own[rule].push_back(things.size());
+    Thing thing{};
+    thing.kind = kind;
+    thing.text = text;
+    thing.rule = rule;
+    things.push_back(std::move(thing));
+  };
+  for (std::size_t i = 0; i < rules.size(); ++i) {
+    for (const std::string& name : rules[i].domains) {
+      take(Kind::Name, name, "n" + name, i);
+    }
+    for (const std::string& word : rules[i].keywords) {
+      take(Kind::Word, word, "w" + word, i);
+    }
+    for (const std::string& ip : rules[i].ips) {
+      const std::optional<IpRange> range = RangeOf(ip);
+      take(Kind::Range, ip, range ? rangeKey(range->bytes, range->bits) : "r" + ip, i);
+    }
+  }
+  for (std::size_t i = 0; i < things.size(); ++i) {
+    const auto under = [&](std::size_t broader) {
+      things[i].broader.push_back(broader);
+      things[broader].narrower.push_back(i);
+    };
+    const std::string& text = things[i].text;
+    if (things[i].kind == Kind::Range) {
+      if (const std::optional<IpRange> range = RangeOf(text)) {
+        for (unsigned bits = range->bits; bits-- > 0;) {
+          if (const auto it = known.find(rangeKey(Network(range->bytes, bits), bits)); it != known.end()) {
+            under(it->second);
+          }
+        }
+      }
+      continue;
+    }
+    if (things[i].kind == Kind::Name) {
+      for (std::size_t dot = text.find('.'); dot != std::string::npos; dot = text.find('.', dot + 1)) {
+        if (const auto it = known.find("n" + text.substr(dot + 1)); it != known.end()) {
+          under(it->second);
+        }
+      }
+    }
+    for (const std::size_t word : words) {
+      if (word != i && text.find(things[word].text) != std::string::npos) {
+        under(word);
+      }
+    }
+  }
+
+  std::vector<RouteRule> out;
+  const auto put = [](RouteRule& into, const Thing& thing) {
+    (thing.kind == Kind::Name ? into.domains : thing.kind == Kind::Word ? into.keywords : into.ips).push_back(thing.text);
+  };
+  for (std::size_t i = 0; i < rules.size(); ++i) {
+    // What goes ahead of this rule: all under its things that goes another way, and all under that.
+    std::vector<std::size_t> ahead;
+    const auto pull = [&](std::size_t broader, bool all) {
+      for (const std::size_t n : things[broader].narrower) {
+        if (!things[n].placed && (all || rules[things[n].rule].action != rules[i].action)) {
+          things[n].placed = true;
+          things[n].moved = i + 1;
+          ahead.push_back(n);
+        }
+      }
+    };
+    for (const std::size_t t : own[i]) {
+      pull(t, false);
+    }
+    for (std::size_t k = 0, first = ahead.size(); k < first; ++k) {
+      pull(ahead[k], true);
+    }
+    // The narrowest first; those of one way together.
+    std::vector<std::pair<std::size_t, std::size_t>> order;  // how many of `ahead` it is under, itself
+    order.reserve(ahead.size());
+    for (const std::size_t n : ahead) {
+      order.emplace_back(static_cast<std::size_t>(std::count_if(things[n].broader.begin(), things[n].broader.end(),
+                                                                [&](std::size_t b) { return things[b].moved == i + 1; })),
+                         n);
+    }
+    std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+      const auto way = [&](std::size_t n) { return rules[things[n].rule].action; };
+      return a.first != b.first             ? a.first > b.first
+             : way(a.second) != way(b.second) ? way(a.second) < way(b.second)
+                                              : a.second < b.second;
+    });
+    std::size_t from = out.size();
+    for (const auto& [deep, n] : order) {
+      const RouteRule::Action action = rules[things[n].rule].action;
+      if (out.size() == from || out.back().action != action) {
+        out.emplace_back();
+        out.back().action = action;
+      }
+      put(out.back(), things[n]);
+    }
+    RouteRule rest;
+    rest.action = rules[i].action;
+    for (const std::size_t t : own[i]) {
+      if (!things[t].placed) {
+        things[t].placed = true;
+        put(rest, things[t]);
+      }
+    }
+    if (!IsEmpty(rest)) {
+      out.push_back(std::move(rest));
+    }
+  }
+  return out;
+}
+
 }  // namespace
+
+bool SameThings(const RouteRule& a, const RouteRule& b) {
+  return a.domains == b.domains && a.keywords == b.keywords && a.ips == b.ips &&
+         std::equal(a.processes.begin(), a.processes.end(), b.processes.begin(), b.processes.end(),
+                    [](const std::string& x, const std::string& y) { return Lower(x) == Lower(y); });
+}
 
 nlohmann::json RoutingToJson(const RoutingSettings& s) {
   nlohmann::json rules = nlohmann::json::array();
@@ -982,6 +1286,10 @@ std::optional<RouteRule> ParseRule(std::string_view text, RouteRule::Action acti
     while (name.ends_with(".")) {
       name.pop_back();
     }
+    // In letters of its own ("почта.рф"): as it goes over the wire. Dropped before 0.6.114.
+    if (std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) {
+      name = HostName(WideText(name));
+    }
     if (!name.empty() && name.size() <= 253 && std::all_of(name.begin(), name.end(), IsDomainChar)) {
       add(rule.domains, std::move(name));
     }
@@ -998,7 +1306,7 @@ std::optional<RouteRule> ParseRule(std::string_view text, RouteRule::Action acti
     }
   }
   take();
-  if (rule.domains.empty() && rule.keywords.empty() && rule.ips.empty() && rule.processes.empty()) {
+  if (IsEmpty(rule)) {
     return std::nullopt;
   }
   return rule;
@@ -1163,7 +1471,11 @@ void MergeRules(std::vector<RouteRule>& into, const std::vector<RouteRule>& more
 }
 
 void AddRule(std::vector<RouteRule>& rules, const RouteRule& rule) {
-  std::erase_if(rules, [&](const RouteRule& r) { return SameThings(r, rule); });
+  if (rule.pass) {
+    std::erase_if(rules, [&](const RouteRule& r) { return SameThings(r, rule); });
+  } else {
+    TakeOut(rules, rule, rules.size());
+  }
   rules.push_back(rule);
 }
 
@@ -1204,7 +1516,20 @@ bool EditRule(std::vector<RouteRule>& rules, std::size_t index, std::string_view
   }
   parsed->name = rules[index].name;
   parsed->id = rules[index].id;
+  parsed->pass = rules[index].pass;
+  // What was typed now moves here from the other rules; what the rule had already stays as it was.
+  RouteRule typed = *parsed;
+  const auto had = [](const std::vector<std::string>& old) {
+    return [&old](const std::string& s) { return std::find(old.begin(), old.end(), s) != old.end(); };
+  };
+  std::erase_if(typed.domains, had(rules[index].domains));
+  std::erase_if(typed.keywords, had(rules[index].keywords));
+  std::erase_if(typed.ips, had(rules[index].ips));
+  std::erase_if(typed.processes, had(rules[index].processes));
   rules[index] = *parsed;
+  if (!parsed->pass) {
+    index = TakeOut(rules, typed, index);
+  }
   const RouteRule& edited = *parsed;  // not rules[index]: the ones before it may go
   for (std::size_t i = rules.size(); i-- > 0;) {
     if (i != index && SameThings(rules[i], edited)) {
@@ -1224,12 +1549,7 @@ bool AddProgramToRule(std::vector<RouteRule>& rules, std::size_t index, std::str
   if (std::none_of(processes.begin(), processes.end(), [&](const std::string& p) { return Lower(p) == Lower(exe); })) {
     processes.emplace_back(exe);
   }
-  for (std::size_t i = rules.size(); i-- > 0;) {
-    if (i != index && SameThings(rules[i], *alone)) {
-      rules.erase(rules.begin() + static_cast<std::ptrdiff_t>(i));
-      index -= i < index ? 1 : 0;
-    }
-  }
+  TakeOut(rules, *alone, index);
   return true;
 }
 
@@ -1565,7 +1885,7 @@ RoutingSettings Effective(const RoutingSettings& settings) {
 
 std::vector<std::string_view> SmartViaVpnServices(const RoutingSettings& settings) {
   std::vector<std::string_view> out;
-  if (!settings.finalDirect || !settings.smart) {
+  if (!settings.finalDirect || !settings.smart || OnlyApps(settings)) {
     return out;
   }
   for (const std::string_view id : kSmartViaVpn) {
@@ -1579,7 +1899,8 @@ std::vector<std::string_view> SmartViaVpnServices(const RoutingSettings& setting
 }
 
 bool WaitsViaVpn(const RoutingSettings& settings, const ServiceRoute& service) {
-  return settings.finalDirect && settings.smart && service.way == ServiceRoute::Way::Warp && !WarpReady(settings) &&
+  return settings.finalDirect && settings.smart && !OnlyApps(settings) && service.way == ServiceRoute::Way::Warp &&
+         !WarpReady(settings) &&
          std::find(kSmartViaVpn.begin(), kSmartViaVpn.end(), service.id) != kSmartViaVpn.end();
 }
 
@@ -1832,7 +2153,10 @@ std::string OwnFrame(const RoutingSettings& settings) {
   Json remote = RemoteDnsServer(settings.remoteDns, settings.remoteDnsCustom, "proxy");
   Json dns = {{"servers", Json::array({std::move(remote), LocalDnsServer(settings.localDns, settings.localDnsCustom,
                                                                           settings.lanClosed)})},
-              {"final", "remote"}};
+              {"final", "remote"},
+              // What names nothing on the wire (SSH, a game, mail) is known by the name its address
+              // was just asked for: a site's rule takes it too, before 0.6.114 only its TLS and HTTP.
+              {"reverse_mapping", true}};
   AddBootstrapDns(dns["servers"], settings.lanClosed);
   if (const char* strategy = DnsStrategy(settings)) {
     dns["strategy"] = strategy;
@@ -2071,46 +2395,62 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     }
     return m;
   };
+  // The user's rules that have somewhere to go: with WARP off its ones wait.
+  std::vector<RouteRule> acting;
+  std::copy_if(settings.rules.begin(), settings.rules.end(), std::back_inserter(acting), [&](const RouteRule& r) {
+    return !(r.action == RouteRule::Action::Proxy && proxy.empty()) && !(r.action == RouteRule::Action::Warp && warp.empty());
+  });
+  // `match` of a rule `r`, sent where the rule sends it.
+  const auto sent = [&](Json match, const RouteRule& r) {
+    switch (r.action) {
+      case RouteRule::Action::Block: match["action"] = "reject"; break;
+      case RouteRule::Action::Proxy: match["outbound"] = proxy; break;
+      case RouteRule::Action::Warp: match["outbound"] = warp; break;
+      case RouteRule::Action::Direct: match["outbound"] = direct; break;
+    }
+    return match;
+  };
   // The part `match` makes of the user's rules `pick` takes, in their order.
   const auto add = [&](const auto& pick, const auto& match) {
-    for (const RouteRule& r : settings.rules) {
+    for (const RouteRule& r : acting) {
       if (!pick(r)) {
         continue;
       }
-      Json rule = match(r);
-      if (rule.empty()) {
-        continue;  // nothing of that kind in it
+      if (Json rule = match(r); !rule.empty()) {  // empty: nothing of that kind in it
+        rules.push_back(sent(std::move(rule), r));
       }
-      if (r.action == RouteRule::Action::Block) {
-        rule["action"] = "reject";
-      } else if (r.action == RouteRule::Action::Proxy) {
-        if (proxy.empty()) {
-          continue;
-        }
-        rule["outbound"] = proxy;
-      } else if (r.action == RouteRule::Action::Warp) {
-        if (warp.empty()) {
-          continue;  // WARP is off: the rule waits
-        }
-        rule["outbound"] = warp;
-      } else {
-        rule["outbound"] = direct;
-      }
-      rules.push_back(std::move(rule));
     }
   };
-  const auto any = [](const RouteRule&) { return true; };
   // A blocked program first of all, before even the frame's private addresses
   // directly (put in apart, below): no network, whatever it asks for - the LAN
   // too, as far as it comes through the TUN (before 10.11.2026 a blocked one
   // reached 10/8, 192.168/16 and the like past its rule).
   add([](const RouteRule& r) { return r.action == RouteRule::Action::Block; }, programs);
-  std::vector<Json> blockedPrograms = std::exchange(rules, {});
+  std::vector<Json> beforeLocal = std::exchange(rules, {});
   // Then the sites, and the lists - ads, services, Russia, QUIC - before the
   // other programs: a site goes where it was sent from every program (the
   // bank directly even from a browser sent through WARP), and a browser sent
   // through the proxy has its ads cut too (before 0.4.58 it went past them).
-  add(any, sites);
+  std::vector<RouteRule> ordered = SitesInOrder(acting);
+  // A local network's addresses the user sent through the VPN or blocked: before the frame's
+  // "private addresses directly" as well, or the rule never acted (before 0.6.114).
+  const bool localSent = std::any_of(ordered.begin(), ordered.end(), [](const RouteRule& r) {
+    return r.action != RouteRule::Action::Direct && std::any_of(r.ips.begin(), r.ips.end(), IsLocalRange);
+  });
+  for (const RouteRule& r : ordered) {
+    RouteRule rest = r;
+    if (localSent) {
+      RouteRule local;
+      std::copy_if(r.ips.begin(), r.ips.end(), std::back_inserter(local.ips), IsLocalRange);
+      std::erase_if(rest.ips, IsLocalRange);
+      if (Json rule = sites(local); !rule.empty()) {
+        beforeLocal.push_back(sent(std::move(rule), r));
+      }
+    }
+    if (Json rule = sites(rest); !rule.empty()) {
+      rules.push_back(sent(std::move(rule), r));
+    }
+  }
   // The ads (and the cookie windows) before the services: blocked is blocked
   // through any of them - YouTube's or Google's ad names, in their lists too,
   // went where the service went before 0.4.86. A site of the user's still wins.
@@ -2142,7 +2482,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
   // The window's "Приложения" (RoutingSettings::apps): past the blocks above, ahead of the
   // services and the programs - excluded ones directly, included ones through the proxy
   // itself (not sov-smart: in the smart mode route.final raced them past the VPN).
-  const bool onlyApps = settings.appsMode == AppsMode::Include && !settings.apps.empty();
+  const bool onlyApps = OnlyApps(settings);
   if (!settings.apps.empty() && (!onlyApps || !proxy.empty())) {
     rules.push_back(Json{{"process_name", settings.apps}, {"outbound", onlyApps ? proxy : direct}});
   }
@@ -2172,6 +2512,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     }
   }
   std::vector<Json> games;  // the services' games: after the user's programs (below)
+  std::vector<std::pair<ServiceRoute::Way, Json>> serviceNames;  // for the DNS (below), in this order
   for (const ServiceRoute& s : settings.services) {
     const ServiceInfo* info = FindService(s.id);
     if (info == nullptr) {
@@ -2222,6 +2563,9 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
       rule["rule_set"] = sets.size() == 1 ? sets[0] : sets;
       rule.update(to);
       rules.push_back(std::move(rule));
+      if (const std::string tag = std::string(kServicePrefix) + s.id; lists.contains(tag)) {
+        serviceNames.emplace_back(s.way, Json{{"rule_set", tag}});
+      }
     }
     // What it signs in through goes with it: Gemini through WARP and google.com through the VPN
     // were one session from two addresses, and Google shut it ("подозрительный трафик",
@@ -2233,6 +2577,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     if (!with.empty() && s.way != ServiceRoute::Way::Block && !googleApart) {
       Json rule = Json::object();
       rule["domain_suffix"] = std::vector<std::string>(with.begin(), with.end());
+      serviceNames.emplace_back(s.way, rule);
       rule.update(to);
       rules.push_back(std::move(rule));
     }
@@ -2282,15 +2627,15 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     // it, as a site sent directly does above (before 10.11.2026 it fell back to
     // TCP). Unless a rule of the user's before sent the program elsewhere; and
     // refused by the user's choice, refused for every one.
-    if (settings.quic == RoutingSettings::Quic::Auto) {
+    if (settings.quic == RoutingSettings::Quic::Block) {
+      rules.insert(rules.begin(), Json{{"protocol", "quic"}, {"action", "reject"}});
+    } else {
+      RefuseQuic(rules, direct);  // what the rules above send through the servers
       std::vector<std::string> directly;
       std::set<std::string> taken;  // programs a rule below sends, lower case
-      for (const RouteRule& r : settings.rules) {
-        const bool goes = r.action == RouteRule::Action::Direct ||
-                          (r.action == RouteRule::Action::Proxy && !proxy.empty()) ||
-                          (r.action == RouteRule::Action::Warp && !warp.empty());
-        if (!goes || appApart(r)) {
-          continue;  // blocked, waiting, or put before this
+      for (const RouteRule& r : acting) {
+        if (r.action == RouteRule::Action::Block || appApart(r)) {
+          continue;  // put before this
         }
         for (const std::string& p : r.processes) {
           if (taken.insert(Lower(p)).second && r.action == RouteRule::Action::Direct) {
@@ -2301,8 +2646,8 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
       if (!directly.empty()) {
         rules.push_back(Json{{"process_name", directly}, {"protocol", "quic"}, {"outbound", direct}});
       }
+      rules.push_back(Json{{"protocol", "quic"}, {"action", "reject"}});
     }
-    rules.push_back(Json{{"protocol", "quic"}, {"action", "reject"}});
   }
   add([&](const RouteRule& r) { return r.action != RouteRule::Action::Block && !appApart(r); }, programs);
   // The services' games after the user's programs: one sent its own way
@@ -2322,7 +2667,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     ++at;
   }
   Prepend(route["rules"], std::move(rules), at);
-  Prepend(route["rules"], std::move(blockedPrograms), privateAt.value_or(at));  // at or before `at`: ahead of the others
+  Prepend(route["rules"], std::move(beforeLocal), privateAt.value_or(at));  // at or before `at`: ahead of the others
   route["final"] = settings.finalDirect || proxy.empty() || onlyApps ? direct : proxy;
   // "В обход блокировок": directly, and through the proxy what's cut there -
   // sov-smart races a site's TLS hello both ways (gocore/smart.go). It reads
@@ -2341,6 +2686,9 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     if (!sniffed) {
       route["rules"].insert(route["rules"].begin(), Json{{"action", "sniff"}});
     }
+    // A ping has no two ways to race: directly, as everything here first is. Left to sov-smart the
+    // TUN answered it itself - "0 ms" from any address, a dead one too (before 0.6.114).
+    route["rules"].push_back(Json{{"network", "icmp"}, {"outbound", direct}});
   }
 
   // DNS: Russian and direct names resolved locally, blocked ones not at all.
@@ -2360,7 +2708,8 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
   if (!servers.empty()) {
     dnsRules.push_back(Json{{"domain", servers}, {"server", kLocalDns}});
   }
-  for (const RouteRule& r : settings.rules) {
+  const std::string remote = Str(dns, "final");
+  for (const RouteRule& r : ordered) {
     if (r.domains.empty() && r.keywords.empty()) {
       continue;
     }
@@ -2375,7 +2724,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
       SetNoAddress(rule);
     } else if (r.action == RouteRule::Action::Direct) {
       ToLocalDns(rule, settings);
-    } else if (const std::string remote = Str(dns, "final"); !remote.empty()) {
+    } else if (!remote.empty()) {
       // Through the proxy or WARP: the config's own DNS - said here, ahead of
       // the ads lists' "no addresses", so an ad name sent there gets through.
       rule["server"] = remote;
@@ -2399,26 +2748,48 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     SetNoAddress(doh);
     dnsRules.push_back(std::move(doh));
   }
-  // A service sent directly: its names here too (through the proxy's DNS
-  // they'd get the proxy country's addresses); blocked: no addresses.
-  for (const ServiceRoute& s : settings.services) {
-    const std::string tag = std::string(kServicePrefix) + s.id;
-    if (!lists.contains(tag)) {
-      continue;
+  // The services in the routing's order. One sent directly: its names here
+  // too (through the proxy's DNS they'd get the proxy country's addresses);
+  // blocked: no addresses; through the VPN or WARP: the config's own DNS, said
+  // here - or its Russian names (google.ru), and those a service after it has
+  // too, were asked for directly, or not at all, for a connection that goes
+  // through the VPN (before 0.6.114).
+  const bool russiaApart = settings.russia == RouteRule::Action::Direct || settings.russia == RouteRule::Action::Block;
+  const auto viaVpn = [](ServiceRoute::Way way) {
+    return way != ServiceRoute::Way::Direct && way != ServiceRoute::Way::Block;
+  };
+  if (!russiaApart && dns["rules"].empty()) {
+    while (!serviceNames.empty() && viaVpn(serviceNames.back().first)) {
+      serviceNames.pop_back();  // nothing after it: the config's own DNS as it is
     }
-    if (s.way == ServiceRoute::Way::Direct) {
-      Json viaLocal{{"rule_set", tag}};
-      ToLocalDns(viaLocal, settings);
-      dnsRules.push_back(std::move(viaLocal));
-    } else if (s.way == ServiceRoute::Way::Block) {
-      Json blocked{{"rule_set", tag}};
-      SetNoAddress(blocked);
-      dnsRules.push_back(std::move(blocked));
+  }
+  bool together = false;  // the last rule is lists asked for through the VPN: the next joins it
+  for (auto& [way, names] : serviceNames) {
+    const bool list = names.contains("rule_set");
+    if (viaVpn(way)) {
+      if (remote.empty()) {
+        continue;
+      }
+      if (together && list) {
+        Json& tags = dnsRules.back()["rule_set"];
+        if (!tags.is_array()) {
+          tags = Json::array({tags});
+        }
+        tags.push_back(names["rule_set"]);
+        continue;
+      }
+      names["server"] = remote;
+    } else if (way == ServiceRoute::Way::Direct) {
+      ToLocalDns(names, settings);
+    } else {
+      SetNoAddress(names);
     }
+    together = list && viaVpn(way);
+    dnsRules.push_back(std::move(names));
   }
   // The Russian names: directly resolved here, blocked given no addresses;
   // through the proxy or WARP the config's own DNS, as everything else's.
-  if (settings.russia == RouteRule::Action::Direct || settings.russia == RouteRule::Action::Block) {
+  if (russiaApart) {
     const auto to = [&](Json match) {
       Json rule = ButNotRussian(std::move(match));
       if (settings.russia == RouteRule::Action::Block) {

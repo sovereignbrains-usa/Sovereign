@@ -131,6 +131,9 @@ func TestBlockedRussia(t *testing.T) {
 	hit("5", "ads.example.com", "rule_set=[sov-ads sov-ads-adguard]", "predefined(rcode=NOERROR)")
 	hit("6", "mail.ru", "domain_suffix=[ru su xn--p1ai...]"+but, "route(sov-local)") // let through: no block
 	hit("7", "x.ru", "domain_suffix=yandex.ru", "predefined(rcode=NOERROR)")         // the user's own
+	// Russia's way through the VPN: only the QUIC is refused, the sites open (routing.cpp, RefuseQuic).
+	w.notice("DEBUG [8 0ms] router: sniffed packet protocol: quic, domain: ok.ru, client: chromium", at)
+	w.notice("DEBUG [8 1ms] router: match[6] protocol=quic && domain_suffix=[ru su xn--p1ai...] || rule_set=sov-geoip-ru => reject", at)
 	got := w.blockedCounts()
 	if got["russia"] != 3 || got["ads"] != 1 || len(got) != 2 {
 		t.Fatalf("counts %v", got)

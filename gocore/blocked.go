@@ -379,9 +379,10 @@ func (w *blockedWatch) withSiteName(message string) string {
 // russiaRule: a match line of the rule that blocks the Russian sites - routing.cpp makes them one
 // way: their zones (sing-box shows only the first three of a list), the geosite lists and the
 // geoip list, each but for the names Russia's way leaves out (google.ru). The ads' lines don't
-// come here: they say "sov-ads".
+// come here: they say "sov-ads". Nor the refusal of the QUIC those sites have through the VPN
+// (RefuseQuic): the browser takes TCP, the site opens.
 func russiaRule(text string) bool {
-	if strings.Contains(text, adsListPrefix) {
+	if strings.Contains(text, adsListPrefix) || strings.Contains(text, "protocol=quic") {
 		return false
 	}
 	return strings.Contains(text, russiaGeosite) || strings.Contains(text, russiaGeoip) ||

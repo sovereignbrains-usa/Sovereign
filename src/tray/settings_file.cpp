@@ -196,10 +196,8 @@ const Profile* Known(const Profile& theirs, const ProfileFiles* files, const Tra
 // that has its way here stay as they are here.
 void AddRouting(RoutingSettings& ours, const RoutingSettings& theirs) {
   for (const RouteRule& rule : theirs.rules) {
-    std::vector<RouteRule> with = ours.rules;
-    AddRule(with, rule);  // takes the place of one for the same things
-    if (with.size() > ours.rules.size()) {
-      ours.rules = std::move(with);
+    if (std::none_of(ours.rules.begin(), ours.rules.end(), [&](const RouteRule& r) { return SameThings(r, rule); })) {
+      ours.rules.push_back(rule);
     }
   }
   for (const ServiceRoute& service : theirs.services) {

@@ -170,7 +170,9 @@ struct RoutingSettings {
   bool closeDoh = true;
   // QUIC (HTTP/3 over UDP) refused, so browsers take TCP. Auto: refused
   // unless every server carries UDP as UDP (Hysteria, TUIC) - through a TCP
-  // one (VLESS, Trojan, AnyTLS...) it's UDP packed in TCP, worse than TCP.
+  // one (VLESS, Trojan, AnyTLS...) it's UDP packed in TCP, worse than TCP - for
+  // whatever goes through the servers, WARP over them too; what goes directly
+  // keeps it. Block: refused for everything, the user's sites too.
   enum class Quic : std::uint8_t { Auto, Block, Allow };
   Quic quic = Quic::Auto;
   // The line's speed for Hysteria 2, Mbit/s each way: told to the server
@@ -210,7 +212,10 @@ struct RoutingSettings {
   // past the lists (review). Include: those through the proxy, the rest directly.
   AppsMode appsMode = AppsMode::Exclude;
   std::vector<std::string> apps;
-  std::vector<RouteRule> rules;  // the user's, first of all
+  // The user's, first of all, in the order they were added - but what is
+  // narrower goes ahead of the broader that goes another way
+  // ("mail.google.com" of "google.com").
+  std::vector<RouteRule> rules;
   std::vector<ServiceRoute> services;  // after the user's rules
 
   // Cloudflare WARP (warp.h): an endpoint the box has while warp is on and
@@ -259,7 +264,8 @@ std::optional<RouteRule> ParseRule(std::string_view text, RouteRule::Action acti
 std::optional<RouteRule> HostsRule(std::vector<std::string>& hosts, RouteRule::Action action);
 // Whether such a rule, made of `hosts`, takes `host`: a name with everything
 // under it, an address itself.
-bool HostsCover(const std::vector<std::string>& hosts, std::string_view host);// A rule for one program by its exe's name as it is - "SSH Client.exe" with
+bool HostsCover(const std::vector<std::string>& hosts, std::string_view host);
+// A rule for one program by its exe's name as it is - "SSH Client.exe" with
 // its space, which typed text would split (there it takes quotes). Nullopt
 // if it isn't an exe's name.
 std::optional<RouteRule> ProgramRule(std::string_view exe, RouteRule::Action action);
@@ -275,8 +281,13 @@ std::string RuleLabel(const RouteRule& rule);
 std::vector<RouteRule> ImportRules(std::string_view config);
 // `into` with `more` added, the ones it has already left out.
 void MergeRules(std::vector<RouteRule>& into, const std::vector<RouteRule>& more);
-// `rule` put on the board: a rule for the same things in another bucket
-// gives way - one thing, one bucket (only the first of them ever worked).
+// Rules for the same things - names, keywords, addresses, programs - whatever
+// their way; programs' names case-blind, as Windows has them.
+bool SameThings(const RouteRule& a, const RouteRule& b);
+// `rule` put on the board: each thing it holds leaves the rules that had it,
+// one left with nothing goes - one thing, one bucket (only the first of them
+// ever worked). One that only lets a name past the lists (pass) takes nothing
+// from the user's: just the same rule gives way to it.
 void AddRule(std::vector<RouteRule>& rules, const RouteRule& rule);
 
 // Ids for the rules that have none yet, counting on from `last`: never one
@@ -289,12 +300,13 @@ std::optional<std::size_t> FindRule(const std::vector<RouteRule>& rules, unsigne
 // in quotes - what editing it starts from.
 std::string RuleInput(const RouteRule& rule);
 // The rule at `index` holding what `text` says instead (ParseRule's), its
-// way, name and id kept; another rule for the same things gives way. False:
-// nothing understood (or no such rule), nothing changed.
+// way, name, id and pass kept; what it didn't hold before leaves the other
+// rules, as in AddRule. False: nothing understood (or no such rule), nothing
+// changed.
 [[nodiscard]] bool EditRule(std::vector<RouteRule>& rules, std::size_t index, std::string_view text);
 // `exe` added to the rule at `index` (not twice, case-blind): the app with
-// its sites, either matching. A rule that was that program alone goes - it's
-// part of this one now. False: not an exe's name, or no such rule.
+// its sites, either matching. It leaves the other rules, one that was that
+// program alone goes. False: not an exe's name, or no such rule.
 [[nodiscard]] bool AddProgramToRule(std::vector<RouteRule>& rules, std::size_t index, std::string_view exe);
 // A rule's name as kept: one line, spaces trimmed, at most 40 characters.
 std::string CleanRuleName(std::string_view name);
@@ -322,7 +334,8 @@ struct SmartSeen {
 // «В обход блокировок»: the services sent through the VPN by themselves, the
 // ones a race can't see shut (Telegram's addresses, TikTok and the AIs shut to
 // Russia by the service, YouTube slowed) and the user gave no way of their
-// own - their ids, in the board's order. Empty in the other mode.
+// own - their ids, in the board's order. Empty in the other mode, and with
+// "Только эти программы": the rest goes directly then, whatever the service.
 std::vector<std::string_view> SmartViaVpnServices(const RoutingSettings& settings);
 // One of them the user sent through WARP, while WARP is off or has no key yet:
 // through the VPN till it's up, not directly with the rest.

@@ -610,10 +610,13 @@ void TestOwn() {
   CHECK(members == std::vector<std::string>({"auto", "NL", "NL · Подписка"}));
   CHECK(c["inbounds"].size() == 1 && c["inbounds"][0]["stack"] == "mixed");
   const json& rules = c["route"]["rules"];
-  CHECK(rules[0]["action"] == "sniff" && rules[1]["action"] == "hijack-dns" && rules[2].contains("ip_is_private"));
-  CHECK(rules[3]["domain_suffix"] == json::array({"qwen.ai"}) && rules[3]["outbound"] == "direct");  // the user's first
-  CHECK(rules[4]["action"] == "reject");
-  CHECK(rules[5]["outbound"] == "proxy");
+  CHECK(rules[0]["action"] == "sniff" && rules[1]["action"] == "hijack-dns");
+  // A local network the user sent through the VPN: before the private addresses directly.
+  CHECK(rules[2].value("ip_cidr", json()) == json::array({"10.9.0.0/16"}) && rules[2].value("outbound", "") == "proxy");
+  CHECK(rules[3].contains("ip_is_private"));
+  CHECK(rules[4].value("domain_suffix", json()) == json::array({"qwen.ai"}) &&
+        rules[4].value("outbound", "") == "direct");  // the user's first
+  CHECK(rules[5].value("action", "") == "reject");
   const std::string dump = rules.dump();
   CHECK(dump.find("xn--p1ai") != std::string::npos);  // .рф directly
   CHECK(rules.back()["protocol"] == "quic");
@@ -942,6 +945,8 @@ bool MakeLists(const std::filesystem::path& singBox, const std::filesystem::path
       {"sov-geoip-ru", R"({"version":3,"rules":[{"ip_cidr":["5.0.0.0/16"]}]})"},
       {"sov-ads", R"({"version":3,"rules":[{"domain_suffix":["doubleclick.net"]}]})"},
       {"sov-svc-netflix", R"({"version":3,"rules":[{"domain_suffix":["netflix.com","nflxvideo.net"]}]})"},
+      {"sov-svc-youtube", R"({"version":3,"rules":[{"domain_suffix":["youtube.com","googlevideo.com"]}]})"},
+      {"sov-svc-gemini", R"({"version":3,"rules":[{"domain_suffix":["gemini.google.com"]}]})"},
   };
   for (const auto& [tag, source] : sources) {
     const auto in = dir / (tag + ".json");
@@ -1839,6 +1844,306 @@ void TestWarpWatch() {
   CHECK(alone && alone->via.empty() && alone->servers.empty() && alone->direct.empty());
 }
 
+// Nothing in the routing but what the test puts there.
+RoutingSettings Bare() {
+  RoutingSettings s;
+  s.russia.reset();
+  s.blockAds = false;
+  s.cookieWindows = false;
+  s.trackers = false;
+  s.malware = false;
+  s.closeDoh = false;
+  s.quic = RoutingSettings::Quic::Allow;
+  return s;
+}
+
+void GiveWarp(RoutingSettings& s) {
+  WarpAccount account;
+  account.privateKey = "YJ9Lx3UFbVd6R+1QpYx0K5nV5+OYn5cB4m3Hk4qH0lI=";
+  account.peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+  account.address4 = "172.16.0.2";
+  s.warpAccount = account;
+  s.warp = true;
+}
+
+// The config `s` makes over two TCP servers; with a name, one for `--check` too.
+json Applied(const RoutingSettings& s, const std::string& name = {}) {
+  static const std::map<std::string, std::string> kLists = {{"sov-svc-netflix", "C:/lists/n.srs"},
+                                                            {"sov-svc-youtube", "C:/lists/y.srs"},
+                                                            {"sov-svc-gemini", "C:/lists/g.srs"}};
+  const std::string text = ApplyRouting(CombineConfigs({{"Ключи", Keys(), {}}}, OwnFrame(s)).config.value_or("{}"), s,
+                                        Files().empty() ? kLists : Files());
+  if (!name.empty()) {
+    Checked().emplace_back(name, text);
+  }
+  return json::parse(text);
+}
+
+// What a rule matches, in a word: its lists, names, "~words" and ranges; "russia", "private".
+std::string Matched(const json& rule) {
+  if (rule.dump().find("xn--p1ai") != std::string::npos) {
+    return "russia";
+  }
+  if (rule.contains("ip_is_private")) {
+    return "private";
+  }
+  std::string out;
+  const auto put = [&](const char* key, const char* before) {
+    if (!rule.contains(key)) {
+      return;
+    }
+    const json values = rule[key].is_array() ? rule[key] : json::array({rule[key]});
+    for (const json& value : values) {
+      out += (out.empty() ? "" : ",") + std::string(before) + value.get<std::string>();
+    }
+  };
+  put("rule_set", "");
+  put("domain_suffix", "");
+  put("domain_keyword", "~");
+  put("ip_cidr", "");
+  return out;
+}
+
+using Lines = std::vector<std::string>;
+
+// The routing's rules for sites, "proxy google.com" each, in order.
+Lines RouteLines(const json& config) {
+  Lines out;
+  for (const json& rule : config["route"]["rules"]) {
+    if (const std::string what = Matched(rule); !what.empty()) {
+      out.push_back(rule.value("outbound", rule.value("action", "")) + " " + what);
+    }
+  }
+  return out;
+}
+
+// The DNS rules for sites: the server asked, or "none" where no address is given.
+Lines DnsLines(const json& config) {
+  Lines out;
+  for (const json& rule : config["dns"]["rules"]) {
+    const std::string action = rule.value("action", "");
+    if (rule.contains("match_response") || action == "respond" || rule.contains("domain")) {
+      continue;  // the answers' own (AnswerTyposAtOnce), the servers' names
+    }
+    if (const std::string what = Matched(rule); !what.empty()) {
+      out.push_back((action == "predefined" ? "none" : rule.value("server", "")) + " " + what);
+    }
+  }
+  return out;
+}
+
+RouteRule Rule(std::string_view text, RouteRule::Action action) { return ParseRule(text, action).value_or(RouteRule{}); }
+
+// The user's sites: what is narrower first where it goes another way, whatever it was added after.
+void TestSiteOrder() {
+  using enum RouteRule::Action;
+  const auto sent = [](std::vector<RouteRule> rules) {
+    RoutingSettings s = Bare();
+    s.rules = std::move(rules);
+    Lines out = RouteLines(Applied(s));
+    std::erase(out, "direct private");
+    return out;
+  };
+  CHECK(sent({Rule("google.com", Proxy), Rule("mail.google.com", Direct)}) ==
+        Lines({"direct mail.google.com", "proxy google.com"}));
+  // The same way, or not one under the other: as they were added.
+  CHECK(sent({Rule("google.com", Proxy), Rule("mail.google.com", Proxy)}) ==
+        Lines({"proxy google.com", "proxy mail.google.com"}));
+  CHECK(sent({Rule("google.com", Proxy), Rule("notgoogle.com", Direct)}) ==
+        Lines({"proxy google.com", "direct notgoogle.com"}));
+  // One within another, three deep; and with one of the broad one's own way between.
+  CHECK(sent({Rule("a.test", Proxy), Rule("b.a.test", Direct), Rule("c.b.a.test", Proxy)}) ==
+        Lines({"proxy c.b.a.test", "direct b.a.test", "proxy a.test"}));
+  CHECK(sent({Rule("a.test", Proxy), Rule("c.b.a.test", Block), Rule("b.a.test", Direct)}) ==
+        Lines({"reject c.b.a.test", "direct b.a.test", "proxy a.test"}));
+  // Only what is narrower of a rule moves; the rest of it stays in its place.
+  CHECK(sent({Rule("a.test", Proxy), Rule("x.test, b.a.test", Direct)}) ==
+        Lines({"direct b.a.test", "proxy a.test", "direct x.test"}));
+  // Words and ranges.
+  CHECK(sent({Rule("~google", Block), Rule("google.com ~googlemail", Direct)}) ==
+        Lines({"direct google.com,~googlemail", "reject ~google"}));
+  CHECK(sent({Rule("8.0.0.0/8", Proxy), Rule("8.8.8.0/24", Direct), Rule("9.0.0.0/8", Block)}) ==
+        Lines({"direct 8.8.8.0/24", "proxy 8.0.0.0/8", "reject 9.0.0.0/8"}));
+  CHECK(sent({Rule("2001:db8::/32", Proxy), Rule("2001:db8:1::/48", Direct), Rule("2001:db9::/48", Direct)}) ==
+        Lines({"direct 2001:db8:1::/48", "proxy 2001:db8::/32", "direct 2001:db9::/48"}));
+  // Said twice (a tray.json by hand): the first.
+  CHECK(sent({Rule("a.test", Proxy), Rule("a.test, b.test", Direct)}) == Lines({"proxy a.test", "direct b.test"}));
+  // One that waits for WARP is not there, in the DNS either: it goes with the rest.
+  CHECK(sent({Rule("a.test", Warp), Rule("a.test", Direct)}) == Lines({"direct a.test"}));
+  RoutingSettings s = Bare();
+  s.rules = {Rule("google.com", Proxy), Rule("mail.google.com", Direct), Rule("a.test", Warp)};
+  CHECK(DnsLines(Applied(s, "site-order")) == Lines({"sov-local mail.google.com", "remote google.com"}));
+  GiveWarp(s);
+  CHECK(DnsLines(Applied(s)) == Lines({"sov-local mail.google.com", "remote google.com", "remote a.test"}));
+}
+
+// A local network's addresses with a rule of the user's: the frame's "private directly" comes after.
+void TestLocalRanges() {
+  using enum RouteRule::Action;
+  RoutingSettings s = Bare();
+  s.rules = {Rule("192.168.7.0/24, 8.8.8.8", Proxy), Rule("192.168.7.1 10.0.0.0/8", Direct), Rule("fd00::/8", Block)};
+  CHECK(RouteLines(Applied(s, "local-ranges")) ==
+        Lines({"direct 192.168.7.1/32", "proxy 192.168.7.0/24", "direct 10.0.0.0/8", "reject fd00::/8", "direct private",
+               "proxy 8.8.8.8/32"}));
+  // All directly, as the frame has it; and a range that is more than local is no local one.
+  s.rules = {Rule("192.168.7.0/24", Direct), Rule("0.0.0.0/0", Proxy), Rule("172.0.0.0/8", Block)};
+  CHECK(RouteLines(Applied(s)) ==
+        Lines({"direct private", "direct 192.168.7.0/24", "reject 172.0.0.0/8", "proxy 0.0.0.0/0"}));
+}
+
+// The services' names in the DNS go as their connections do: before Russia, in the routing's order.
+void TestServiceDns() {
+  using enum ServiceRoute::Way;
+  const auto service = [](const char* id, ServiceRoute::Way way) { return ServiceRoute{.id = id, .way = way, .country = {}}; };
+  const auto asked = [](const RoutingSettings& s, const std::string& name = {}) { return DnsLines(Applied(s, name)); };
+  std::string with;  // what Gemini signs in through
+  for (const std::string_view name : ServiceCompanions("gemini")) {
+    with += (with.empty() ? "" : ",") + std::string(name);
+  }
+  CHECK(!with.empty());
+
+  RoutingSettings s = Bare();
+  s.russia = RouteRule::Action::Direct;
+  s.services = {service("youtube", Proxy), service("netflix", Proxy), service("gemini", Proxy)};
+  CHECK(asked(s, "service-dns") ==
+        Lines({"remote sov-svc-youtube,sov-svc-netflix,sov-svc-gemini", "remote " + with, "sov-local russia"}));
+  s.russia = RouteRule::Action::Block;
+  s.services = {service("gemini", Proxy), service("youtube", Direct), service("netflix", Block)};
+  CHECK(asked(s, "service-dns-mixed") == Lines({"remote sov-svc-gemini", "remote " + with, "sov-local sov-svc-youtube",
+                                                "none sov-svc-netflix", "none russia"}));
+  // Nothing after it goes otherwise: the config's own DNS, no rule of its own.
+  s.russia.reset();
+  s.services = {service("youtube", Direct), service("netflix", Proxy)};
+  CHECK(asked(s) == Lines({"sov-local sov-svc-youtube"}));
+  s.services = {service("netflix", Proxy), service("youtube", Direct)};
+  CHECK(asked(s) == Lines({"remote sov-svc-netflix", "sov-local sov-svc-youtube"}));
+  s.russia = RouteRule::Action::Proxy;
+  s.services = {service("netflix", Proxy)};
+  CHECK(asked(s).empty());
+  // WARP: off, the service waits - its names go with everything else's; on, as through the VPN.
+  s.russia = RouteRule::Action::Direct;
+  s.services = {service("youtube", Warp)};
+  CHECK(asked(s) == Lines({"sov-local russia"}));
+  GiveWarp(s);
+  CHECK(asked(s, "service-dns-warp") == Lines({"remote sov-svc-youtube", "sov-local russia"}));
+  // Through a country: its own selector, the names asked for through the VPN.
+  s = Bare();
+  s.russia = RouteRule::Action::Direct;
+  s.services = {{.id = "youtube", .way = Country, .country = "DE"}};
+  CHECK(asked(s) == Lines({"remote sov-svc-youtube", "sov-local russia"}));
+}
+
+// QUIC over servers of TCP: refused for whatever goes through them, a site's own rule or a service's;
+// what goes directly keeps it. Refused by the user: for every site.
+void TestQuicOfSites() {
+  const json quic{{"protocol", "quic"}};
+  RoutingSettings s = Bare();
+  s.quic = RoutingSettings::Quic::Auto;
+  s.rules = {Rule("bank.test", RouteRule::Action::Direct), Rule("qwen.ai", RouteRule::Action::Proxy)};
+  s.services = {{.id = "youtube", .way = ServiceRoute::Way::Proxy, .country = {}},
+                {.id = "netflix", .way = ServiceRoute::Way::Direct, .country = {}}};
+  const auto lines = [&](const json& config) {
+    Lines out;
+    for (const json& rule : config["route"]["rules"]) {
+      if (rule.value("type", "") == "logical" && rule["rules"][0] == quic) {
+        CHECK(rule.value("mode", "") == "and" && rule["rules"].size() == 2 && rule.value("action", "") == "reject");
+        const json& what = rule["rules"][1];
+        std::string of = "quic of";
+        for (const json& one : what.value("type", "") == "logical" ? what["rules"] : json::array({what})) {
+          CHECK(!one.contains("outbound"));
+          of += " " + (one.contains("process_name") ? one["process_name"].dump() : Matched(one));
+        }
+        out.push_back(of);
+      } else if (rule.value("protocol", "") == "quic") {
+        out.push_back("quic " + rule.value("action", ""));
+      } else if (const std::string what = Matched(rule); !what.empty() && what != "private") {
+        out.push_back(rule.value("outbound", rule.value("action", "")) + " " + what);
+      }
+    }
+    return out;
+  };
+  CHECK(lines(Applied(s, "quic-sites")) == Lines({"direct bank.test", "quic of qwen.ai sov-svc-youtube", "proxy qwen.ai",
+                                                  "proxy sov-svc-youtube", "direct sov-svc-netflix", "quic reject"}));
+  s.services.clear();
+  CHECK(lines(Applied(s, "quic-site")) ==
+        Lines({"direct bank.test", "quic of qwen.ai", "proxy qwen.ai", "quic reject"}));
+  s.apps = {"chrome.exe"};
+  s.appsMode = AppsMode::Include;
+  CHECK(lines(Applied(s, "quic-apps")) ==
+        Lines({"direct bank.test", "quic of qwen.ai [\"chrome.exe\"]", "proxy qwen.ai", "quic reject"}));
+  s.apps.clear();
+  s.quic = RoutingSettings::Quic::Block;
+  CHECK(lines(Applied(s, "quic-block")) == Lines({"quic reject", "direct bank.test", "proxy qwen.ai"}));
+  s.quic = RoutingSettings::Quic::Allow;
+  CHECK(lines(Applied(s)) == Lines({"direct bank.test", "proxy qwen.ai"}));
+}
+
+// "В обход блокировок": a ping directly, last of the rules; the frame knows a name by its address.
+void TestPingAndNames() {
+  RoutingSettings s = Bare();
+  const json all = Applied(s);
+  CHECK(all["dns"].value("reverse_mapping", false));
+  CHECK(all["route"]["rules"].dump().find("icmp") == std::string::npos);  // through the VPN with the rest
+  s.finalDirect = true;
+  s.smart = true;
+  json c = Applied(s);
+  CHECK(c["route"]["rules"].back() == json({{"network", "icmp"}, {"outbound", "direct"}}));
+  // The reference has no sov-smart: a selector in its place.
+  for (json& out : c["outbounds"]) {
+    if (out.value("type", "") == "sov-smart") {
+      out["type"] = "selector";
+    }
+  }
+  Checked().emplace_back("smart-as-selector", c.dump());
+}
+
+// One thing, one rule: what is added, typed or dragged leaves the rules that had it.
+void TestMoves() {
+  using enum RouteRule::Action;
+  std::vector<RouteRule> rules = {Rule("a.test, b.test, Foo.exe", Proxy), Rule("c.test", Block)};
+  AddRule(rules, Rule("b.test, foo.exe", Direct));
+  CHECK(rules.size() == 3 && RuleText(rules[0]) == "a.test" && RuleText(rules[2]) == "b.test, foo.exe");
+  AddRule(rules, Rule("c.test", Direct));  // left with nothing: gone
+  CHECK(rules.size() == 3 && RuleText(rules[1]) == "b.test, foo.exe" && RuleText(rules[2]) == "c.test");
+
+  // Typed into a rule: from the others; what it had already takes nothing.
+  CHECK(EditRule(rules, 2, "c.test, a.test, b.test") && rules.size() == 2);
+  CHECK(RuleText(rules[0]) == "foo.exe" && RuleText(rules[1]) == "c.test, a.test, b.test" && rules[1].action == Direct);
+  rules = {Rule("a.test", Proxy), Rule("a.test, b.test", Direct)};
+  CHECK(EditRule(rules, 1, "a.test, b.test, d.test") && rules.size() == 2);
+
+  // A program put with a rule's sites leaves the other's.
+  rules = {Rule("a.test", Proxy), Rule("Foo.exe, Bar.exe", Direct)};
+  CHECK(AddProgramToRule(rules, 0, "foo.exe") && rules.size() == 2 && RuleText(rules[1]) == "Bar.exe");
+
+  // One that only passes the lists takes nothing from the user's, and stays what it is.
+  RouteRule pass = Rule("a.test", Proxy);
+  pass.pass = true;
+  rules = {Rule("a.test, b.test", Direct)};
+  AddRule(rules, pass);
+  CHECK(rules.size() == 2 && RuleText(rules[0]) == "a.test, b.test" && rules[1].pass);
+  CHECK(EditRule(rules, 1, "a.test, b.test, e.test") && rules.size() == 2 && rules[1].pass &&
+        RuleText(rules[0]) == "a.test, b.test");
+
+  // A name in letters of its own, as it goes over the wire.
+  CHECK(RuleText(Rule("почта.рф", Direct)) == "xn--80a1acny.xn--p1ai");
+  CHECK(RuleText(Rule("https://Почта.РФ/tracking, a.test", Direct)) == "xn--80a1acny.xn--p1ai, a.test");
+}
+
+// Only the window's programs through the VPN: no service goes there by itself, smart or not.
+void TestOnlyApps() {
+  RoutingSettings s = Bare();
+  s.finalDirect = true;
+  s.smart = true;
+  const ServiceRoute waits{.id = "telegram", .way = ServiceRoute::Way::Warp, .country = {}};
+  CHECK(!SmartViaVpnServices(s).empty() && WaitsViaVpn(s, waits));
+  s.apps = {"chrome.exe"};
+  s.appsMode = AppsMode::Exclude;
+  CHECK(!SmartViaVpnServices(s).empty() && WaitsViaVpn(s, waits));
+  s.appsMode = AppsMode::Include;
+  CHECK(SmartViaVpnServices(s).empty() && !WaitsViaVpn(s, waits));
+}
+
 // What the core says it learned: read in order, a wrong-shaped entry skipped.
 void TestSmartAnswer() {
   CHECK(ParseSmartAnswer("not json").empty());
@@ -1964,6 +2269,13 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
   TestCloseDoh();
     TestCountryVia();
     TestHysteriaSpeed();
+    TestSiteOrder();
+    TestLocalRanges();
+    TestServiceDns();
+    TestQuicOfSites();
+    TestPingAndNames();
+    TestMoves();
+    TestOnlyApps();
     if (check) {
       int failed = 0;
       for (const auto& [name, config] : Checked()) {

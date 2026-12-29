@@ -5,10 +5,24 @@
 // cost more than it gives. Each test binary returns non-zero if any CHECK
 // failed, which is all CTest needs.
 
+#include <crtdbg.h>
+
+#include <cstdlib>
 #include <iostream>
 #include <source_location>
 
 namespace sovereign::test {
+
+// A test that dies says so on stderr: the debug runtime's message box is a window over whatever
+// the user has open, and the test waits for an answer behind it.
+inline const bool kNoBoxes = [] {
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+  for (const int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+    _CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+  }
+  return true;
+}();
 
 inline int& Failures() {
   static int failures = 0;

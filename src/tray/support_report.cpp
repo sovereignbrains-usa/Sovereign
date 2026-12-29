@@ -95,7 +95,7 @@ bool PrivateV6(std::string_view ip) {
   return lower == "::1" || lower.starts_with("fe80") || lower.starts_with("fc") || lower.starts_with("fd");
 }
 
-// 1.5 ГБ, 300 МБ: bytes the way people count them (by 1024).
+// 1,5 ГБ, 300 МБ: bytes the way people count them (by 1024).
 std::string Bytes(std::uint64_t n) {
   constexpr double kGb = 1024.0 * 1024 * 1024;
   constexpr double kMb = 1024.0 * 1024;

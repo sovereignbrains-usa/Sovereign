@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -38,6 +39,7 @@
 
 #include "capture.h"
 #include "check.h"
+#include "clipboard.h"
 
 namespace {
 
@@ -220,6 +222,32 @@ void TestClipboard(HWND owner) {
   }
   CHECK(ClipboardFiles(owner) == std::vector<std::wstring>({path}));
   CHECK(ClipboardQrCodes(owner).empty());  // files, no picture
+
+  // The client's own copies: the text comes back whole; a link with a key says so to the clipboard's history.
+  const UINT keptOut = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+  CHECK(PutOnClipboard(owner, L"имя & путь"));
+  CHECK(ClipboardText(owner, 100, 1) == std::optional<std::wstring>(L"имя & путь"));
+  CHECK(ClipboardText(owner, 3, 1) == std::optional<std::wstring>(L"имя"));
+  CHECK(IsClipboardFormatAvailable(keptOut) == FALSE);
+  CHECK(PutOnClipboard(owner, L"vless://key", /*secret=*/true));
+  CHECK(ClipboardText(owner, 100, 1) == std::optional<std::wstring>(L"vless://key"));
+  CHECK(IsClipboardFormatAvailable(keptOut) != FALSE);
+  // Held by another for a moment, as a clipboard manager does: waited for.
+  std::atomic<bool> held = false;
+  std::thread other([&held] {
+    if (OpenClipboardPatiently(nullptr)) {
+      held = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      CloseClipboard();
+    }
+    held = true;
+  });
+  while (!held) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(PutOnClipboard(owner, L"после"));
+  other.join();
+  CHECK(ClipboardText(owner, 100, kClipboardTries) == std::optional<std::wstring>(L"после"));
 
   if (saved) {
     auto text = Global(saved->c_str(), (saved->size() + 1) * sizeof(wchar_t));

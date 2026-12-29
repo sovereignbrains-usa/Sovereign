@@ -196,6 +196,7 @@ wil::unique_hbitmap ServiceMenuIcon(std::string_view id, int size) {
   std::copy(pixels.begin(), pixels.end(), static_cast<std::uint32_t*>(bits));
   return bitmap;
 }
+
 wil::unique_hicon LoadAppIcon(int size) {
   return wil::unique_hicon(static_cast<HICON>(
       LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_SOVEREIGN), IMAGE_ICON, size, size, 0)));

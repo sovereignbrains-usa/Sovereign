@@ -1750,7 +1750,10 @@ std::string PassName(std::string_view domain) {
   if (label.empty()) {
     return std::string(domain);
   }
-  if (label.front() >= 'a' && label.front() <= 'z' && !label.starts_with("xn--")) {
+  if (label.starts_with("xn--")) {
+    return ReadableHosts(domain);  // whole: the zone tells a name in letters from one that only looks like another
+  }
+  if (label.front() >= 'a' && label.front() <= 'z') {
     label.front() = static_cast<char>(label.front() - 'a' + 'A');
   }
   return label;

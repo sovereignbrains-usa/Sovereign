@@ -16,6 +16,7 @@
 #include <optional>
 #include <string_view>
 
+#include "clipboard.h"
 #include "qr_codes.h"
 
 namespace sovereign::tray {
@@ -148,7 +149,7 @@ std::wstring Lower(std::wstring text) {
 std::vector<std::string> ClipboardQrCodes(HWND owner) {
   std::optional<Pixels> pixels;
   {
-    if (!OpenClipboard(owner)) {
+    if (!OpenClipboardPatiently(owner)) {
       return {};
     }
     const auto close = wil::scope_exit([] { CloseClipboard(); });
@@ -164,7 +165,7 @@ std::vector<std::string> ClipboardQrCodes(HWND owner) {
 
 std::vector<std::wstring> ClipboardFiles(HWND owner) {
   std::vector<std::wstring> paths;
-  if (!OpenClipboard(owner)) {
+  if (!OpenClipboardPatiently(owner)) {
     return paths;
   }
   const auto close = wil::scope_exit([] { CloseClipboard(); });

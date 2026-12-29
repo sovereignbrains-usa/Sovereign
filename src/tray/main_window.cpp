@@ -41,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include "clipboard.h"
 #include "config_text.h"
 #include "diagnostics.h"
 #include "flags.h"
@@ -130,12 +131,12 @@ constexpr UINT kPanFrameMs = 16;
 constexpr float kPanStill = 10;
 constexpr ULONGLONG kPanHoldMs = 300;
 
-// The log's right-click menu.
 // The edit box typed in lost the focus: keep what's in it (posted - the box
 // can't be destroyed inside its own message).
 constexpr UINT kEndEditMessage = WM_APP + 41;
 constexpr UINT kCodeKeyMessage = WM_APP + 42;  // wParam: a key the Config page's text left to the page (Esc)
 
+// The log's right-click menu.
 constexpr UINT kLogMenuCopy = 1;
 constexpr UINT kLogMenuCopyAll = 2;
 constexpr UINT kLogMenuSelectAll = 3;
@@ -178,6 +179,7 @@ constexpr UINT kTipDelayMs = 500;
 constexpr UINT_PTR kVitrineTimer = 2;
 constexpr UINT kVitrineFrameMs = 15;
 constexpr UINT kVitrineIdleFrameMs = 33;  // the gloss and the motes are slow: 30 frames a second are plenty
+constexpr UINT kUnseenCheckMs = 250;  // no frames while nobody can see them (MainWindow's Unseen): only a look whether that's over
 constexpr ULONGLONG kVitrineHitMs = 2000; // a click's spot on the glass, kept for the state it asked for
 constexpr UINT kQuestionInMs = 170;  // MainWindow::Ask's card coming in
 constexpr UINT kFoldMs = 240;        // a fold opening or closing (law.md --d-fold)
@@ -226,7 +228,7 @@ constexpr const wchar_t* kGlyphDiagnostic = L"\xE9D9";  // the measurements in f
 constexpr const wchar_t* kGlyphScheme = L"\xE1D3";  // the routing in full: the scheme in small, ours (DrawLineIcon)
 constexpr const wchar_t* kGlyphCalendar = L"\xE787";
 constexpr const wchar_t* kGlyphReport = L"\xEBE8";
-constexpr const wchar_t* kGlyphServer = L"\xE839";  // Network: a server of one's own  // Bug: "something's wrong", plainer than the feedback bubble
+constexpr const wchar_t* kGlyphServer = L"\xE839";  // Network: a server of one's own
 
 // The four ways to add a configuration, each a key of its own with its tip
 // where there was one "+" with a list dropping from it (his, 30.10.2026:
@@ -246,7 +248,7 @@ const std::array<AddWay, 4> kAddWays = {{
      L"QR-код"},
     {L"Из файла…", kGlyphFile, UiCommand::ImportFile, L"Из файла: конфиг, ключи или картинка с QR-кодом", L"Файл"},
     {L"Свой сервер…", kGlyphServer, UiCommand::AddOwnServer,
-     L"Свой сервер: адрес VPS (root@1.2.3.4), клиент зайдёт по ssh-ключу и поставит на него VPN", L"Сервер"},
+     L"Свой сервер: адрес VPS (root@1.2.3.4), клиент зайдёт на него по ssh и поставит VPN", L"Сервер"},
 }};
 
 enum class Kind : std::uint8_t {
@@ -546,6 +548,9 @@ constexpr float kGroupText = 16;
 constexpr float kGroupFold = 40;
 // A banner of the law (wf-spec 52): its words 20 in from the plate's sides - the cards' line.
 constexpr float kBannerPad = 20;
+// One with a glyph: its words after the glyph, up to its chevron (Painter::PushBanner).
+constexpr float kBannerWords = 44;
+constexpr float kBannerChevron = 36;
 
 // A Settings card as an instrument (docs/design/settings-instruments.html, 11.11.2026): its head a lamp,
 // the name and what it does now, its rows in under the name. From the head's left (4 in from the card):
@@ -1501,10 +1506,11 @@ int WeekdayOf(int year, int month, int day) {
   return static_cast<int>(((DaysFromCivil(year, month, day) + 3) % 7 + 7) % 7);
 }
 
+// Days on, no further than the calendar's first and last: the year alone held, 31.12 went on to 01.01 of the same one.
 void CalendarShiftDays(UiCalendar& c, int days) {
-  CivilFromDays(DaysFromCivil(c.year, c.month, c.day) + days, c.year, c.month, c.day);
-  c.year = std::clamp(c.year, kCalendarFirstYear, kCalendarLastYear);
-  c.day = std::min(c.day, DaysInMonth(c.year, c.month));
+  const std::int64_t to = std::clamp(DaysFromCivil(c.year, c.month, c.day) + days, DaysFromCivil(kCalendarFirstYear, 1, 1),
+                                     DaysFromCivil(kCalendarLastYear, 12, 31));
+  CivilFromDays(to, c.year, c.month, c.day);
 }
 
 // A month or a year on: the day stays, or the month's last if it has fewer.
@@ -1568,11 +1574,15 @@ std::wstring StateDetailBase(const UiContent& c);
 // kill switch holds the internet closed, that. Empty while all is well.
 std::wstring StateDetail(const UiContent& c) {
   std::wstring detail = StateDetailBase(c);
+  const auto add = [&detail](std::wstring_view line) {
+    detail += detail.empty() ? L"" : L"\n";
+    detail += line;
+  };
   if (c.killSwitchActive && c.display != Display::On && c.display != Display::Off) {
-    detail += L"\nИнтернет закрыт Kill switch'ем, пока подключение не восстановится.";
+    add(L"Интернет закрыт Kill switch'ем, пока подключение не восстановится.");
   } else if (c.display == Display::ServiceDown && c.killSwitch) {
-    detail += L"\nЕсли включён kill switch, интернета нет, пока служба не запустится; снять вручную: "
-              L"sovereign-core.exe --unblock от администратора.";
+    add(L"Если включён kill switch, интернета нет, пока служба не запустится; снять вручную: "
+        L"sovereign-core.exe --unblock от администратора.");
   }
   return detail;
 }
@@ -1830,9 +1840,6 @@ wil::com_ptr<IDWriteTextLayout> MakeNumbersLayout(IDWriteFactory* dwrite, std::w
   return layout;
 }
 
-// Device-independent resources and everything between content and pixels:
-// the layout of a page and its drawing onto any Direct2D target - a window's
-// or, for snapshots, a WIC bitmap's.
 // Geist's file, from the exe's resources: the painter's collection is made of it, and the edit boxes' font. Null if
 // the exe has none (a test's).
 struct FontFile {
@@ -1847,6 +1854,9 @@ FontFile GeistFile() {
   return data != nullptr ? FontFile{data, SizeofResource(nullptr, found)} : FontFile{};
 }
 
+// Device-independent resources and everything between content and pixels:
+// the layout of a page and its drawing onto any Direct2D target - a window's
+// or, for snapshots, a WIC bitmap's.
 class Painter {
  public:
   // MainWindow::Ask's card coming in (0..1): the dimming deepens, the card
@@ -2097,13 +2107,14 @@ class Painter {
     constexpr float kBand = 68;
     constexpr float kAskButton = 34;
     const float w = std::min(392.0f, width - 2 * kPad);
-    const float textLeft = kAskPad + kCircle + 14;
-    const float textWidth = w - textLeft - kAskPad;
-    const float titleHeight = TextHeight(q.title, ask_.get(), textWidth);
-    const float textHeight = q.text.empty() ? 0.0f : TextHeight(q.text, wrap_.get(), textWidth);
+    const float besideCircle = kAskPad + kCircle + 14;
+    const float titleWidth = w - besideCircle - kAskPad;
+    const float titleHeight = TextHeight(q.title, ask_.get(), titleWidth);
     // The title's first line centred on the circle.
     const float titleTop = kAskPad + (kCircle - 24) / 2;
-    const float body = std::max(kAskPad + kCircle, titleTop + titleHeight + (q.text.empty() ? 0.0f : 6 + textHeight));
+    float textLeft = besideCircle;
+    float textTop = titleTop + titleHeight + 6;
+    float textHeight = q.text.empty() ? 0.0f : TextHeight(q.text, wrap_.get(), w - textLeft - kAskPad);
     // With a second way on, the buttons go in two rows: yes across the card,
     // then the other and no side by side.
     // A calendar goes under it all, and with it the three buttons stand in one
@@ -2112,14 +2123,28 @@ class Painter {
     const float calendar = q.calendar ? 14 + 30 + 22 + kCalCell * kCalRows : 0.0f;
     constexpr float kSecretStep = kAskButton + 8;
     const float secret = q.secret ? 14 + kSecretStep * (q.secret->repeat ? 2.0f : 1.0f) + 18 : 0.0f;
-    const float h = body + calendar + secret + kAskPad + kBand + (rows ? kAskButton + 8 : 0.0f);
+    const float under = calendar + secret + kAskPad + kBand + (rows ? kAskButton + 8 : 0.0f);
+    // The buttons have to be in the window, however small it is made: a text too long for a place beside the circle
+    // goes under it, the whole of the card wide; one longer still is cut at a line.
+    const float most = height - (kCaption + 8) - 8 - under;
+    if (!q.text.empty() && textTop + textHeight > most) {
+      textLeft = kAskPad;
+      textTop = std::max(kAskPad + kCircle, titleTop + titleHeight) + 10;
+      textHeight = TextHeight(q.text, wrap_.get(), w - 2 * kAskPad);
+      if (textTop + textHeight > most) {
+        const float line = TextHeight(L"Х", wrap_.get(), w);
+        textHeight = line * std::max(1.0f, std::floor((most - textTop) / line));
+      }
+    }
+    const float body = std::max(kAskPad + kCircle, q.text.empty() ? titleTop + titleHeight : textTop + textHeight);
+    const float h = body + under;
     const float left = std::round((width - w) / 2);
     const float top = std::round(std::max(kCaption + 8, (height - h) * 0.42f));
     AskBoxes b;
     b.card = {left, top, left + w, top + h};
     b.circle = {left + kAskPad, top + kAskPad, left + kAskPad + kCircle, top + kAskPad + kCircle};
-    b.title = {left + textLeft, top + titleTop, left + textLeft + textWidth, top + titleTop + titleHeight};
-    b.text = {b.title.left, b.title.bottom + 6, b.title.right, b.title.bottom + 6 + textHeight};
+    b.title = {left + besideCircle, top + titleTop, left + besideCircle + titleWidth, top + titleTop + titleHeight};
+    b.text = {left + textLeft, top + textTop, left + w - kAskPad, top + textTop + textHeight};
     if (q.calendar) {
       const float inner = left + kAskPad;
       const float headTop = top + body + 14;
@@ -2133,8 +2158,8 @@ class Painter {
       if (q.secret->repeat) {
         b.fields[1] = {left + kAskPad, first + kSecretStep, left + w - kAskPad, first + kSecretStep + kAskButton};
       }
-      const float under = top + body + secret - 18;
-      b.note = {left + kAskPad + 2, under, left + w - kAskPad, under + 18};
+      const float note = top + body + secret - 18;
+      b.note = {left + kAskPad + 2, note, left + w - kAskPad, note + 18};
     }
     b.band = top + body + calendar + secret + kAskPad;
     const float buttonTop = b.band + (kBand - kAskButton) / 2;
@@ -2408,7 +2433,7 @@ class Painter {
     std::replace(line.begin(), line.end(), L'\n', L' ');
     return line;
   }
-  std::wstring Describe(const Layout& l, const UiContent& content, float width) const {
+  std::wstring Describe(const Layout& l, const UiContent& content, float width, float height) const {
     static constexpr std::array<const wchar_t*, 59> kNames = {
         L"Card",     L"Divider",  L"Title",    L"Heading",  L"Text",     L"Muted",  L"Wrap",   L"Caption",
         L"Error",    L"Field",    L"Power",    L"Server",   L"Banner",
@@ -2463,6 +2488,9 @@ class Painter {
           if (it.glyph.empty()) {  // a banner of the law: its title in the padding, left of its verb
             room = w - 2 * kBannerPad - BannerVerbWidth(it);
             need = TextWidth(it.text, body_.get());
+          } else if (r.bottom - r.top <= 40.5f) {  // a higher one wraps (PushBanner)
+            room = w - kBannerWords - kBannerChevron;
+            need = TextWidth(it.text, body_.get());
           }
           break;
         case Kind::Way: {  // where PlaceWay puts the words: only what's wider than the whole row is cut
@@ -2506,6 +2534,13 @@ class Painter {
             need = TextWidth(it.text, caption_.get()) + (it.lamp > 0 ? kMutedLamp : 0.0f);
           }
           break;
+        case Kind::Question:  // by its lines: AskBox cuts what the window has no height for
+          if (content.question) {
+            const D2D1_RECT_F said = AskBox(*content.question, width, height).text;
+            room = said.bottom - said.top;
+            need = content.question->text.empty() ? 0.0f : TextHeight(content.question->text, wrap_.get(), said.right - said.left);
+          }
+          break;
         default: break;
       }
       bool overlaps = false;
@@ -2527,7 +2562,8 @@ class Painter {
           overlaps = overlaps || (over && !allowed);
         }
       }
-      const bool outside = r.left < 0 || r.right > width + 0.5f;
+      const bool asked = it.kind == Kind::Question || it.action == ItemAction::Answer;  // over the page, which scrolls under it
+      const bool outside = r.left < 0 || r.right > width + 0.5f || (asked && r.bottom > height + 0.5f);
       // The card that holds it: the nearest one before it that has it inside. A question's buttons and the
       // calendar's days lie over the page, not on a card.
       bool off = false;
@@ -3561,7 +3597,7 @@ class Painter {
       // Not the block's (05.12.2026): what it shut just now was the filters' mostly - its line says them.
       const auto& now = c.routeNow.at(static_cast<std::size_t>(id));
       if (live && !now.empty() && id != kBucketBlock) {
-        const std::wstring prefix = id == kBucketBlock ? L"сейчас закрыто: " : L"сейчас: ";
+        const std::wstring prefix = L"сейчас: ";
         const std::size_t total = now.size() + c.routeNowMore.at(static_cast<std::size_t>(id));
         std::size_t shown = now.size();
         std::wstring text;
@@ -3582,11 +3618,12 @@ class Painter {
           }
         }
         const float ly = foot + 6;
-        const float textWidth = std::ceil(TextWidth(text, caption_.get())) + 4;
-        l.items.push_back(Make(Kind::Muted, {left, ly, std::min(x1, left + textWidth), ly + 22}, text));
+        const float linkWidth = more.empty() ? 0.0f : std::ceil(TextWidthNumbers(more, trailing_.get())) + 2;
+        // One site longer than the row: cut there, its "ещё N" still inside.
+        const float textWidth = std::min(std::ceil(TextWidth(text, caption_.get())) + 4, x1 - left - linkWidth);
+        l.items.push_back(Make(Kind::Muted, {left, ly, left + textWidth, ly + 22}, text));
         l.items.back().who = whose(Part::Now, id);
         if (!more.empty()) {
-          const float linkWidth = std::ceil(TextWidthNumbers(more, trailing_.get())) + 2;
           Item link = Make(Kind::Link, {left + textWidth, ly, left + textWidth + linkWidth, ly + 22}, more);
           link.action = ItemAction::RouteLog;
           link.index = id;
@@ -3957,8 +3994,7 @@ class Painter {
       line.action = ItemAction::Page;
       line.index = static_cast<int>(UiPage::Logs);
       line.tip = L"Подробности — в журнале";
-      l.items.push_back(std::move(line));
-      y += 40 + 8;
+      y = PushBanner(l, std::move(line)) + 8;
     } else if (const std::wstring detail = StateDetail(c); !detail.empty()) {
       const float h = TextHeight(detail, captionWrap_.get(), x1 - x0);
       l.items.push_back(Make(Kind::Caption, {x0, y, x1, y + h}, detail));
@@ -3970,16 +4006,14 @@ class Painter {
       Item waiting = Make(Kind::Banner, {x0, y, x1, y + 40}, L"Новая версия подписки — выбрать", kGlyphSync);
       waiting.action = ItemAction::Page;
       waiting.index = static_cast<int>(UiPage::Subscription);
-      l.items.push_back(std::move(waiting));
-      y += 40 + 8;
+      y = PushBanner(l, std::move(waiting)) + 8;
     }
 
     // Locked out: on, the kill switch holding the internet shut, nothing
     // getting through (main.cpp UpdateLockout) - why, and the way out.
     if (c.lockedOut) {
-      l.items.push_back(CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Открыть интернет без VPN", kGlyphWarning,
-                                    UiCommand::OpenWithoutVpn));
-      y += 40 + 8;
+      y = PushBanner(l, CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Открыть интернет без VPN", kGlyphWarning,
+                                    UiCommand::OpenWithoutVpn)) + 8;
     }
     // The VPN off, the local network shut all the same: what doesn't open is why, and its way out is the plate.
     if (c.lanGuard && !c.on) {
@@ -4482,6 +4516,18 @@ class Painter {
   }
   float BannerHeight(const Item& banner, float width) const {
     return std::max(kLatencyRow, std::ceil(8 + 20 + BannerFactsHeight(banner, width) + 8));
+  }
+
+  // A banner of a line with a glyph: 40 high, higher where its words need more than one - the way out is said
+  // last, and in a narrow window it was what "…" ate. Returns its bottom.
+  float PushBanner(Layout& l, Item banner) const {
+    const float room = banner.rect.right - banner.rect.left - kBannerWords - kBannerChevron;
+    if (TextWidth(banner.text, body_.get()) > room) {
+      banner.rect.bottom = banner.rect.top + std::ceil(TextHeight(banner.text, wrap_.get(), room)) + 20;
+    }
+    const float bottom = banner.rect.bottom;
+    l.items.push_back(std::move(banner));
+    return bottom;
   }
 
   // Words over the list and a link after them: on their line where it fits, else under them.
@@ -6009,7 +6055,7 @@ class Painter {
       own.action = ItemAction::ProfileTab;
       own.index = 1;
       own.checked = mine;
-      own.tip = L"Свои VPS: клиент заходит на них по ssh, проверяет и ставит VPN";
+      own.tip = L"Твои VPS: клиент заходит на них по ssh, проверяет и ставит VPN";
       l.items.push_back(std::move(own));
       y += 36 + kGap;
     }
@@ -6062,16 +6108,17 @@ class Painter {
       // нету кнопок и профиль я удалил').
       Item own = CommandItem(Kind::Button, {x0, y, x1, y + kButton}, L"Добавить свой VPS", kGlyphServer,
                              UiCommand::AddOwnServer);
-      own.tip = L"Адрес VPS (root@1.2.3.4): клиент зайдёт по ssh-ключу и поставит на него VPN";
+      own.tip = L"Адрес VPS (root@1.2.3.4): клиент зайдёт на него по ssh — ключом или паролем root — и поставит VPN";
       l.items.push_back(std::move(own));
       y += kButton + 8;
       return Paragraph(l, Kind::Caption,
-                       L"Нужен VPS с чистым Debian и вход root по ssh-ключу — клиент сам поставит на него VPN. "
+                       L"Нужен VPS с чистым Debian (12 или новее) и вход root по ssh — ключом или паролем. VPN на него "
+                       L"клиент поставит сам. "
                        L"Подписка уже с твоего сервера? Открой её: «Ещё» → «Это мой сервер» — она переедет сюда.",
                        x0 + 4, x1, y);
     }
-    // The ways to add a subscription, each with its word (12.11.2026: three bare icons in the
-    // title said nothing): the clipboard, a QR code on the screen, a file.
+    // The ways to add a subscription, each with its word (12.11.2026: bare icons said nothing):
+    // the clipboard, a QR code on the screen, a file.
     {
       constexpr std::array<std::pair<const wchar_t*, UiCommand>, 3> kWays = {{
           {L"Из буфера", UiCommand::PasteSubscription},
@@ -6505,9 +6552,6 @@ class Painter {
     return std::max(foot, y + TextHeight(L"А\nА", captionWrap_.get(), x1 - x0)) + 12;
   }
 
-  // What a row grows by (0 or kStackLine) when its value doesn't fit beside its title in the room the
-  // row's rectangle gives: the value then stands under the title (Item::stacked), whole. The same
-  // measure as Describe's, so what the layout test calls cut is what grows.
   // A board chip wider than the page: the room for its text (as DrawItem gives it: 32 in past its
   // icon, 12 off the right) and the height it then takes - the text wrapped, the detail on a line
   // under it, 6 above and below. kTag at least.
@@ -6777,6 +6821,9 @@ class Painter {
     return y;
   }
 
+  // What a row grows by (0 or kStackLine) when its value doesn't fit beside its title in the room the
+  // row's rectangle gives: the value then stands under the title (Item::stacked), whole. The same
+  // measure as Describe's, so what the layout test calls cut is what grows.
   float StackExtra(const Item& it) const {
     if (it.detail.empty()) {
       return 0;
@@ -6932,16 +6979,14 @@ class Painter {
       banner.command = way.command;
       banner.index = way.index;
       banner.tip = tips[k];
-      l.items.push_back(std::move(banner));
-      y += 40 + 8;
+      y = PushBanner(l, std::move(banner)) + 8;
     }
     if (c.on && !c.killSwitch && !offered) {
       Item off = CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Защита от утечек выключена — включить", kGlyphShield,
                              UiCommand::ToggleKillSwitch, kFromChecks);
       off.tip = L"Kill switch выключен: если VPN оборвётся, программы пойдут напрямую, с твоим адресом. Включить — "
                 L"интернет закроется до восстановления подключения. Он же в «Настройках».";
-      l.items.push_back(std::move(off));
-      y += 40 + 8;
+      y = PushBanner(l, std::move(off)) + 8;
     }
     return y;
   }
@@ -8188,9 +8233,8 @@ class Painter {
       last = l.items.size();
     }
     if (picked == UiStop::Network && fold >= 1 && seen != nullptr && seen->status == UiCheck::Status::Fail) {
-      l.items.push_back(CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Открыть брандмауэр Windows",
-                                    kGlyphWarning, UiCommand::OpenFirewall));
-      y += 40 + kSettingsGap;
+      y = PushBanner(l, CommandItem(Kind::Banner, {x0, y, x1, y + 40}, L"Открыть брандмауэр Windows", kGlyphWarning,
+                                    UiCommand::OpenFirewall)) + kSettingsGap;
     }
 
     // What's cut on the way: ads, trackers, cookie windows, the dangerous - dots in things, a click turns
@@ -8808,7 +8852,11 @@ class Painter {
         } else {
           k.Text(it.glyph, glyph_.get(), {r.left + 10, r.top, r.left + 38, r.bottom}, ink);
         }
-        k.Text(it.text, body_.get(), {r.left + 44, r.top, r.right - 36, r.bottom}, ink);
+        if (r.bottom - r.top <= 40.5f) {
+          k.Text(it.text, body_.get(), {r.left + kBannerWords, r.top, r.right - kBannerChevron, r.bottom}, ink);
+        } else {  // more than a line (PushBanner)
+          k.Text(it.text, wrap_.get(), {r.left + kBannerWords, r.top + 10, r.right - kBannerChevron, r.bottom - 10}, ink);
+        }
         if (it.enabled) {
           k.Text(kGlyphChevron, glyph_.get(), {r.right - 34, r.top, r.right - 8, r.bottom}, ink);
         }
@@ -10599,7 +10647,8 @@ class Painter {
           k.t->DrawGeometry(scheme.get(), k.Color(ink), kIconStroke, roundCaps_.get());
         }
       }
-    } else if (glyph == kGlyphBack) {  // back: an arrow to the left, the title bar's first key      line(-6, 0, 6, 0);
+    } else if (glyph == kGlyphBack) {  // back: an arrow to the left, the title bar's first key
+      line(-6, 0, 6, 0);
       line(-6, 0, -1, -5);
       line(-6, 0, -1, 5);
     } else if (glyph == kGlyphChevron) {  // goes on to a choice
@@ -10759,8 +10808,8 @@ class Painter {
       const float x = -3 + (run.to + 3) * at;
       k.t->FillEllipse(D2D1::Ellipse({cx + x, cy + run.y}, 1.35f, 1.35f), k.Color(FromColorRef(run.tone, shown)));
     }
-  }  // The switch is the relic under glass (vitrine.h): in the frame the window
-  // animates it through, or - a still picture, a snapshot - the state's own
+  }
+
   // The Share page's code (Kind::QrCode). Shown: black on a white plate, each module whole device pixels
   // (aliased, its corner on a pixel's) - a camera reads crisp squares, not ones smudged by antialiasing -
   // a run of dark modules one rectangle (no hairline seams between them), and at least the quiet zone of 4
@@ -10846,6 +10895,8 @@ class Painter {
     k.t->SetAntialiasMode(was);
   }
 
+  // The switch is the relic under glass (vitrine.h): in the frame the window
+  // animates it through, or - a still picture, a snapshot - the state's own
   // at rest. Its button is the hood; the scene round it is placed from it.
   void DrawPower(const Canvas& k, const Item& it, const UiContent& c, const Hand& hand) const {
     if (!vitrine_) {
@@ -10902,28 +10953,9 @@ class Painter {
 
 int Scale(float dip, UINT dpi) { return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96.0f)); }
 
-// `text` onto the clipboard; false if the clipboard wouldn't take it.
-bool CopyToClipboard(HWND owner, const std::wstring& text) {
-  if (!OpenClipboard(owner)) {
-    return false;
-  }
-  bool copied = false;
-  if (EmptyClipboard()) {
-    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    wil::unique_hglobal memory(GlobalAlloc(GMEM_MOVEABLE, bytes));
-    if (memory) {
-      if (void* locked = GlobalLock(memory.get()); locked != nullptr) {
-        std::memcpy(locked, text.c_str(), bytes);
-        GlobalUnlock(memory.get());
-        if (SetClipboardData(CF_UNICODETEXT, memory.get()) != nullptr) {
-          memory.release();  // the clipboard owns it now
-          copied = true;
-        }
-      }
-    }
-  }
-  CloseClipboard();
-  return copied;
+// A repeat of a key held down (WM_KEYDOWN's), of those that answer, press or go back: done once, on its press.
+bool HeldDown(WPARAM key, LPARAM state) {
+  return (state & (1 << 30)) != 0 && (key == VK_RETURN || key == VK_SPACE || key == VK_ESCAPE);
 }
 
 // How badly the link stumbles, for the case's spiral (vitrine::LinkTrouble): the server in use's
@@ -11119,6 +11151,36 @@ struct MainWindow::Impl {
            hwnd != nullptr && IsWindowVisible(hwnd) != FALSE && IsIconic(hwnd) == FALSE && !Blocked();
   }
 
+  // Shown, and yet nobody can see it: the window in front covers all of it (a game, a film over the whole screen),
+  // or the screen is locked. Windows tells no window so, and the case's 60 frames a second went on under a game.
+  bool Unseen() const {
+    const HWND front = GetForegroundWindow();
+    if (front == nullptr) {
+      // Nothing is in front for a moment between two windows; and all the while the screen is locked - the
+      // desktop with the input is then Windows' own, closed to programs.
+      const wil::unique_hdesk input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
+      return !input;
+    }
+    // A window that may be seen through covers nothing.
+    if (front == hwnd || (GetWindowLongPtrW(front, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP)) != 0) {
+      return false;
+    }
+    RECT over{};
+    RECT own{};
+    RECT both{};
+    if (FAILED(DwmGetWindowAttribute(front, DWMWA_EXTENDED_FRAME_BOUNDS, &over, sizeof over)) ||
+        FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &own, sizeof own)) ||
+        IntersectRect(&both, &over, &own) == FALSE || EqualRect(&both, &own) == FALSE) {
+      return false;
+    }
+    // In front isn't above: a window kept on top stays over the one being typed in.
+    for (HWND above = GetWindow(hwnd, GW_HWNDPREV); above != nullptr; above = GetWindow(above, GW_HWNDPREV)) {
+      if (above == front) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // The window's edge in the colour of the main way (ui::WindowBorder). One
   // call when it changes. Windows 10 has no such attribute (22000+): the call
@@ -11891,16 +11953,23 @@ struct MainWindow::Impl {
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
     // The frame again, now with the title bar ours (WM_NCCALCSIZE).
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    const UINT dpi = GetDpiForWindow(hwnd);
-    bigIcon = LoadAppIcon(GetSystemMetricsForDpi(SM_CXICON, dpi));
-    smallIcon = LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
-    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon.get()));
-    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon.get()));
+    IconsForDpi();
     dropTarget = MakeProgramDrop(
         hwnd, {.over = [this](POINT at, const std::vector<BroughtProgram>& programs) { return Bring(at, programs); },
                .leave = [this] { SendAway(); },
                .drop = [this](POINT, const std::vector<BroughtProgram>& programs) { DropBrought(programs); }});
     LOG_IF_FAILED(RegisterDragDrop(hwnd, dropTarget.get()));  // without it the window only takes no files
+  }
+
+  // The window's own icons (Alt+Tab, the taskbar), at its monitor's sizes.
+  void IconsForDpi() {
+    const UINT dpi = GetDpiForWindow(hwnd);
+    wil::unique_hicon large = LoadAppIcon(GetSystemMetricsForDpi(SM_CXICON, dpi));
+    wil::unique_hicon little = LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large.get()));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(little.get()));
+    bigIcon = std::move(large);  // the ones before go only now: the window had them till here
+    smallIcon = std::move(little);
   }
 
   ~Impl() {
@@ -12336,6 +12405,7 @@ struct MainWindow::Impl {
     }
     KickFlow();  // the routing scheme's traffic, or stopped
     PlaceCode();
+    PlaceEdit();
     PlaceSecrets();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
@@ -12583,6 +12653,9 @@ struct MainWindow::Impl {
     auto* self = reinterpret_cast<Impl*>(data);  // NOLINT(performance-no-int-to-ptr) - the subclass's reference data
     switch (message) {
       case WM_KEYDOWN:
+        if (HeldDown(wParam, lParam)) {
+          return 0;
+        }
         if (wParam == VK_RETURN) {
           if (self->SecretOf(box) == 0 && self->SecretCount() == 2 && GetWindowTextLengthW(self->secrets.box[1].get()) == 0 &&
               GetWindowTextLengthW(box) > 0) {
@@ -12724,13 +12797,83 @@ struct MainWindow::Impl {
         } else {
           BeginEdit(rect, onEnter, index, initial, digitsOnly);
         }
+        AnchorEdit(it);
         return;
       }
     }
   }
 
+  // The box just opened lies over `it`; on a configuration's page it's that one's.
+  void AnchorEdit(const Item& it) {
+    if (!edit.box) {
+      return;
+    }
+    RECT box{};
+    GetWindowRect(edit.box.get(), &box);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&box), 2);
+    edit.over = EditAnchor{.kind = it.kind,
+                           .action = it.action,
+                           .command = it.command,
+                           .index = it.index,
+                           .top = it.rect.top,
+                           .boxTop = static_cast<int>(box.top)};
+    if (page == UiPage::Profile && edit.index >= 0 && edit.index == ProfileNow(openProfile)) {
+      edit.profile = openProfile;
+    }
+  }
+
+  // The page laid anew - a banner came or went, a line grew: the box goes along with what it lies over. It stayed
+  // where it was, over another line.
+  void PlaceEdit() {
+    if (!edit.box || !edit.over) {
+      return;
+    }
+    const EditAnchor& over = *edit.over;
+    const int index = edit.profile.empty() || over.index != edit.index ? over.index : ProfileNow(edit.profile);
+    const auto it = std::find_if(layout.items.begin(), layout.items.end(), [&](const Item& item) {
+      return item.kind == over.kind && item.action == over.action && item.command == over.command && item.index == index;
+    });
+    if (it == layout.items.end()) {
+      return;
+    }
+    const int top = over.boxTop + static_cast<int>(std::lround((it->rect.top - over.top) * static_cast<float>(Dpi()) / 96.0f));
+    RECT box{};
+    GetWindowRect(edit.box.get(), &box);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&box), 2);
+    if (box.top == top) {
+      return;
+    }
+    if (in.edit) {
+      const float by = static_cast<float>(top - box.top) * 96.0f / static_cast<float>(Dpi());
+      in.edit->top += by;
+      in.edit->bottom += by;
+    }
+    SetWindowPos(edit.box.get(), nullptr, box.left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+  // Where the configuration `id` is in the list now: a menu pumps messages, and the list may have changed
+  // while it was open. -1: gone.
+  int ProfileNow(const std::string& id) const {
+    const auto found = std::find_if(content.profiles.begin(), content.profiles.end(),
+                                    [&](const UiProfile& p) { return p.id == id; });
+    return found == content.profiles.end() ? -1 : static_cast<int>(found - content.profiles.begin());
+  }
+
+  // The Menu key, Shift+F10: the menu of what's in focus, as a right click on it.
+  void FocusedMenu() {
+    if (in.focus < 0 || static_cast<std::size_t>(in.focus) >= layout.items.size()) {
+      return;
+    }
+    const D2D1_RECT_F& rect = layout.items[static_cast<std::size_t>(in.focus)].rect;
+    const float scale = static_cast<float>(Dpi()) / 96.0f;
+    POINT at{static_cast<LONG>((rect.left + std::min(24.0f, (rect.right - rect.left) / 2)) * scale),
+             static_cast<LONG>((rect.top + rect.bottom) / 2 * scale)};
+    ClientToScreen(hwnd, &at);
+    ItemMenu(at);
+  }
+
   // Right-click on an item: what can be done with it - a server, a
-  // configuration, a check, a rule, a program, the exit, a field. The row
+  // configuration, a check, a program, the exit, a field. The row
   // under a "?" or a button counts; nothing for the rest.
   void ItemMenu(POINT screen) {
     POINT client = screen;
@@ -12758,17 +12901,12 @@ struct MainWindow::Impl {
     args.sub = item.sub;
     args.owner = hwnd;
     args.anchor = screen;
-    if (item.kind == Kind::ProfileRow && item.action == ItemAction::Command && item.command == UiCommand::RuleMenu) {
-      onCommand(UiCommand::RuleMenu, args);  // a rule's menu is its click's
-      return;
-    }
-
     wil::unique_hmenu menu(CreatePopupMenu());
     if (!menu) {
       return;
     }
     const auto add = [&](UINT id, const std::wstring& text, bool enabled = true) {
-      AppendMenuW(menu.get(), enabled ? MF_STRING : MF_STRING | MF_GRAYED, id, text.c_str());
+      AppendMenuW(menu.get(), enabled ? MF_STRING : MF_STRING | MF_GRAYED, id, MenuText(text).c_str());
     };
     const auto separator = [&] { AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr); };
     const auto at = [](const auto& list, int i) { return i >= 0 && static_cast<std::size_t>(i) < list.size(); };
@@ -12892,12 +13030,20 @@ struct MainWindow::Impl {
         break;
       default: return;
     }
+    const std::string profileId = profile != nullptr ? profile->id : std::string();
     const auto command = static_cast<UINT>(TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                                           screen.x, screen.y, 0, hwnd, nullptr));
     if (command >= kMenuHysteriaSpeed && command < kMenuHysteriaSpeed + kHysteriaSpeeds.size()) {
       args.index = kHysteriaSpeeds.at(command - kMenuHysteriaSpeed);
       onCommand(UiCommand::SetHysteriaMbps, args);
       return;
+    }
+    if (profile != nullptr) {
+      args.index = ProfileNow(profileId);
+      if (args.index < 0) {
+        return;
+      }
+      profile = &content.profiles[static_cast<std::size_t>(args.index)];
     }
     switch (command) {
       case kMenuTestDelays:
@@ -12910,9 +13056,9 @@ struct MainWindow::Impl {
         args.index = static_cast<int>(kCheckExit);
         onCommand(UiCommand::RunChecks, args);
         break;
-      case kMenuCopyName: CopyToClipboard(hwnd, name); break;
-      case kMenuCopyIp: CopyToClipboard(hwnd, ip); break;
-      case kMenuCopyValue: CopyToClipboard(hwnd, item.detail); break;
+      case kMenuCopyName: PutOnClipboard(hwnd, name); break;
+      case kMenuCopyIp: PutOnClipboard(hwnd, ip); break;
+      case kMenuCopyValue: PutOnClipboard(hwnd, item.detail); break;
       case kMenuOpen:
         if (item.kind == Kind::ServerCard) {
           Go(UiPage::Servers);
@@ -12944,7 +13090,7 @@ struct MainWindow::Impl {
         break;
       case kMenuCopyResult:
         if (at(content.checks, item.sub)) {
-          CopyToClipboard(hwnd, CheckText(content.checks[static_cast<std::size_t>(item.sub)]));
+          PutOnClipboard(hwnd, CheckText(content.checks[static_cast<std::size_t>(item.sub)]));
         }
         break;
       case kMenuCopyAll: {
@@ -12952,7 +13098,7 @@ struct MainWindow::Impl {
         for (const UiCheck& check : content.checks) {
           all += CheckText(check) + L"\r\n";
         }
-        CopyToClipboard(hwnd, all);
+        PutOnClipboard(hwnd, all);
         break;
       }
       case kMenuToggleExitIp: onCommand(UiCommand::ToggleExitIp, args); break;
@@ -13076,12 +13222,13 @@ struct MainWindow::Impl {
         Relayout();
         return;
       case ItemAction::CopyLogs:
-        CopyToClipboard(hwnd, LogText(item.index != 1 && log.HasSelection()));
+        PutOnClipboard(hwnd, LogText(item.index != 1 && log.HasSelection()));
         return;
       case ItemAction::LogMore: LogMoreMenu(item.rect); return;
       case ItemAction::FindLog:
         EditInWell(item, UiCommand::RenameProfile, -1, log.search);
         edit.search = true;
+        AnchorEdit(item);
         return;
       case ItemAction::RouteLog:  // the routing board's "ещё N": the log, the sites of that way only
         log.route = item.index == kBucketDirect  ? LogRoute::Direct
@@ -13377,16 +13524,19 @@ struct MainWindow::Impl {
     const auto command = static_cast<UINT>(
         TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, nullptr));
     UiArgs args;
-    args.index = key.index;
+    args.index = ProfileNow(profile.id);
     args.owner = hwnd;
     args.anchor = at;
+    if (args.index < 0) {
+      return;
+    }
     switch (command) {
       case kMenuCopyLink: onCommand(UiCommand::CopyProfileLink, args); break;
       case kMenuSupport: onCommand(UiCommand::SupportReport, args); break;
       case kMenuRefreshDirect: onCommand(UiCommand::RefreshDirect, args); break;
       case kMenuRevert: onCommand(UiCommand::RevertConfig, args); break;
       case kMenuRename:
-        EditOver(UiCommand::RenameProfile, key.index, UiCommand::RenameProfile, profile.name, false);
+        EditOver(UiCommand::RenameProfile, args.index, UiCommand::RenameProfile, profile.name, false);
         break;
       case kMenuOwnServer: onCommand(UiCommand::ToggleOwnServer, args); break;
       case kMenuRemove: onCommand(UiCommand::RemoveProfile, args); break;
@@ -13395,7 +13545,7 @@ struct MainWindow::Impl {
   }
 
   // Ctrl+C: the selected lines, or all shown if none are.
-  void CopyLogs() { CopyToClipboard(hwnd, LogText(log.HasSelection())); }
+  void CopyLogs() { PutOnClipboard(hwnd, LogText(log.HasSelection())); }
 
   void SelectAllLogs() {
     if (log.Count() > 0) {
@@ -13550,8 +13700,8 @@ struct MainWindow::Impl {
       return;
     }
     switch (command) {
-      case kLogMenuCopy: CopyToClipboard(hwnd, LogText(true)); break;
-      case kLogMenuCopyAll: CopyToClipboard(hwnd, LogText(false)); break;
+      case kLogMenuCopy: PutOnClipboard(hwnd, LogText(true)); break;
+      case kLogMenuCopyAll: PutOnClipboard(hwnd, LogText(false)); break;
       case kLogMenuSelectAll: SelectAllLogs(); break;
       case kLogMenuSave: SaveLogs(); break;
       case kLogMenuSaveAll: SaveLogs(true); break;
@@ -13668,6 +13818,16 @@ struct MainWindow::Impl {
 
   /* ---- typing in place ---- */
 
+  // What a box lies over, and where both were as it opened: the page may be laid anew under it (PlaceEdit).
+  struct EditAnchor {
+    Kind kind{};
+    ItemAction action{};
+    UiCommand command{};
+    int index = 0;
+    float top = 0;   // the item's, DIPs
+    int boxTop = 0;  // the box's, pixels
+  };
+
   struct InlineEdit {
     wil::unique_hwnd box;
     UiCommand onEnter = UiCommand::RenameProfile;
@@ -13675,6 +13835,8 @@ struct MainWindow::Impl {
     bool search = false;  // the log's: what's typed filters the rows as it's typed, nothing goes to the tray
     bool secret = false;  // a password (OwnPasswordText): dots, as typed, not kept past Enter
     std::wstring initial;  // what it opened with
+    std::string profile;  // on a configuration's page: whose, `index` being its place in the list as it opened
+    std::optional<EditAnchor> over;
   };
   InlineEdit edit;
   wil::unique_hfont editFont;
@@ -13772,6 +13934,8 @@ struct MainWindow::Impl {
     edit.search = false;
     edit.secret = secret;
     edit.initial = initial;
+    edit.profile.clear();
+    edit.over.reset();
     SendMessageW(edit.box.get(), WM_SETFONT, reinterpret_cast<WPARAM>(editFont.get()), TRUE);
     SendMessageW(edit.box.get(), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(kTypedIn, dpi), Scale(kTypedIn, dpi)));
     // A name is short; a rule's sites, a DNS server's URL may be long (64 cut
@@ -13817,7 +13981,10 @@ struct MainWindow::Impl {
     std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(edit.box.get())) + 1, L'\0');
     text.resize(static_cast<std::size_t>(GetWindowTextW(edit.box.get(), text.data(), static_cast<int>(text.size()))));
     const UiCommand command = edit.onEnter;
-    const int index = edit.index;
+    // The list may have changed while it was typed: a configuration's name, period or password is still that one's.
+    const std::string profile = std::exchange(edit.profile, {});
+    const int index = profile.empty() ? edit.index : ProfileNow(profile);
+    keep = keep && (profile.empty() || index >= 0);
     const bool search = std::exchange(edit.search, false);
     const bool secret = std::exchange(edit.secret, false);
     if (secret) {
@@ -13887,6 +14054,9 @@ struct MainWindow::Impl {
     auto* self = reinterpret_cast<Impl*>(data);  // NOLINT(performance-no-int-to-ptr) - the subclass's reference data
     switch (message) {
       case WM_KEYDOWN:
+        if (HeldDown(wParam, lParam)) {
+          return 0;  // the Enter that opened the box, still down
+        }
         if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
           if (wParam == VK_ESCAPE && self->edit.search) {
             SetWindowTextW(box, L"");  // the log's search: Esc takes it away
@@ -13933,11 +14103,7 @@ struct MainWindow::Impl {
   };
   Code code;
 
-  int CodeIndex() const {
-    const auto found = std::find_if(content.profiles.begin(), content.profiles.end(),
-                                    [&](const UiProfile& p) { return p.id == code.profile; });
-    return found == content.profiles.end() ? -1 : static_cast<int>(found - content.profiles.begin());
-  }
+  int CodeIndex() const { return ProfileNow(code.profile); }
 
   void MakeCode() {
     if (code.box) {
@@ -14334,7 +14500,9 @@ struct MainWindow::Impl {
     switch (message) {
       case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
-          PostMessageW(self->hwnd, kCodeKeyMessage, VK_ESCAPE, 0);  // the page goes: not from inside its window
+          if (!HeldDown(wParam, lParam)) {
+            PostMessageW(self->hwnd, kCodeKeyMessage, VK_ESCAPE, 0);  // the page goes: not from inside its window
+          }
           return 0;
         }
         if (ctrl && !alt && wParam == 'S') {
@@ -14498,7 +14666,8 @@ struct MainWindow::Impl {
         // The system's suggestion keeps the window the same physical size.
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);  // NOLINT(performance-no-int-to-ptr)
         target.reset();
-      painter.ForgetIcons();
+        painter.ForgetIcons();
+        IconsForDpi();
         SetWindowPos(w, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                      suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
         FontCode();
@@ -14569,6 +14738,9 @@ struct MainWindow::Impl {
           const ULONGLONG now = GetTickCount64();
           if (IsWindowVisible(w) == FALSE || (!VitrineMoving(now) && !VitrineIdling())) {
             KillTimer(w, kVitrineTimer);
+          } else if (Unseen()) {
+            SetTimer(w, kVitrineTimer, kUnseenCheckMs, nullptr);
+            return 0;
           } else {
             SetTimer(w, kVitrineTimer, VitrineFrameMs(now), nullptr);
           }
@@ -14578,6 +14750,11 @@ struct MainWindow::Impl {
         if (wParam == kFlowTimer) {
           if (!Flowing()) {
             KillTimer(w, kFlowTimer);
+          } else if (Unseen()) {
+            SetTimer(w, kFlowTimer, kUnseenCheckMs, nullptr);
+            return 0;
+          } else {
+            SetTimer(w, kFlowTimer, kFlowFrameMs, nullptr);
           }
           InvalidateRect(w, nullptr, FALSE);
           return 0;
@@ -14690,12 +14867,13 @@ struct MainWindow::Impl {
           InvalidateRect(w, nullptr, FALSE);
           return 0;
         }
+        const bool selected = std::exchange(selecting, false);
+        const int pressed = std::exchange(in.pressed, -1);  // before the release: WM_CAPTURECHANGED forgets it
         ReleaseCapture();
-        if (std::exchange(selecting, false)) {
+        if (selected) {
           return 0;
         }
         const int h = HitAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-        const int pressed = std::exchange(in.pressed, -1);
         InvalidateRect(w, nullptr, FALSE);
         if (h >= 0 && h == pressed) {
           in.focus = h;
@@ -14715,6 +14893,9 @@ struct MainWindow::Impl {
         barGrab.reset();
         StopPan();
         chipGrab.reset();
+        if (std::exchange(in.pressed, -1) >= 0) {  // no release will come: the button isn't held any more
+          InvalidateRect(w, nullptr, FALSE);
+        }
         if (carry && !carry->dropped) {  // taken away: another window came over this one
           PutBack();
         }
@@ -14756,7 +14937,10 @@ struct MainWindow::Impl {
         }
         return 0;
       }
-      case WM_KEYDOWN: return Key(wParam) ? 0 : DefWindowProcW(w, message, wParam, lParam);
+      case WM_KEYDOWN:
+        // Held down, a key that answers or goes back counts once: an Enter that opened a question said "yes" to
+        // it as well, a held one switched the VPN on and off for as long as it was down.
+        return HeldDown(wParam, lParam) || Key(wParam) ? 0 : DefWindowProcW(w, message, wParam, lParam);
       case WM_CONTEXTMENU:
         if (std::exchange(panEndedByRight, false) || question) {
           return 0;
@@ -14774,9 +14958,10 @@ struct MainWindow::Impl {
         }
         if (POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}; at.x != -1 || at.y != -1) {
           ItemMenu(at);
-          return 0;
+        } else {
+          FocusedMenu();
         }
-        return DefWindowProcW(w, message, wParam, lParam);
+        return 0;
       case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
           StopPan();
@@ -15035,6 +15220,7 @@ struct MainWindow::Impl {
     if (target->EndDraw() == D2DERR_RECREATE_TARGET) {
       target.reset();
       painter.ForgetIcons();
+      InvalidateRect(hwnd, nullptr, FALSE);  // this frame is lost: another, on the new one
     }
   }
 
@@ -15055,8 +15241,12 @@ struct MainWindow::Impl {
     const int w = std::min(Scale(kDefaultWidth, dpiX), static_cast<int>(work.right - work.left));
     const int h = std::min(Scale(kDefaultHeight, dpiX), static_cast<int>(work.bottom - work.top));
     const int margin = Scale(kScreenGap, dpiX);
-    SetWindowPos(hwnd, nullptr, std::max(work.left, work.right - w - margin), std::max(work.top, work.bottom - h - margin),
-                 w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    // Twice: onto a monitor of another scale the first brings WM_DPICHANGED with it, and the size it suggests
+    // is the one asked for scaled once more; by the second the window is at that scale already.
+    for (int time = 0; time < 2; ++time) {
+      SetWindowPos(hwnd, nullptr, std::max(work.left, work.right - w - margin),
+                   std::max(work.top, work.bottom - h - margin), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
   }
 
   // The window by page (11.12.2026, he: "страницу настройки, маршруты, журнал или сервера - нужен
@@ -15397,7 +15587,7 @@ std::wstring DescribeMainWindowLayout(const UiContent& content, UiPage page, flo
   float scroll = 0;
   const std::string profile = content.profiles.empty() ? std::string() : content.profiles.front().id;
   const Layout layout = painter.Build(content, page, profile, width, height, scroll, LogState{});
-  return painter.Describe(layout, content, width);
+  return painter.Describe(layout, content, width, height);
 }
 
 int MainWindowClickOption(const UiContent& content, UiPage page, float width, float height, std::wstring_view tipFor) {

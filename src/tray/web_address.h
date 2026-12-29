@@ -17,6 +17,11 @@ namespace sovereign::tray {
 // host a rule could name.
 std::string HostName(std::wstring_view host);
 
+// `text` with its hosts in letters, as people type them: "xn--80a1acny.xn--p1ai" - "почта.рф". For the eye only:
+// a rule and the wire keep the xn-- form. A name under a zone in Latin letters stays as it is - "xn--pple-43d.com"
+// in letters looks like apple.com, which is what it was registered for.
+std::string ReadableHosts(std::string_view text);
+
 // HostName of a URL's host: no port, no user info, no path. Empty if there's none.
 std::string UrlHostName(std::wstring_view url);
 

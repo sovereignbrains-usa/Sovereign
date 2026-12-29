@@ -194,6 +194,40 @@ std::string HostName(std::wstring_view host) {
   return name;
 }
 
+std::string ReadableHosts(std::string_view text) {
+  std::string out;
+  while (!text.empty()) {
+    const auto end = std::find_if_not(text.begin(), text.end(), IsNameChar);
+    std::string_view host = text.substr(0, static_cast<std::size_t>(end - text.begin()));
+    while (host.ends_with('.')) {  // a sentence's, not the name's
+      host.remove_suffix(1);
+    }
+    if (host.empty()) {
+      out += text.front();
+      text.remove_prefix(1);
+      continue;
+    }
+    text.remove_prefix(host.size());
+    const std::size_t dot = host.rfind('.');
+    std::string readable;
+    if (host.substr(dot == std::string_view::npos ? 0 : dot + 1).starts_with("xn--") && host.size() <= 253) {
+      const std::wstring ascii = WideText(host);
+      std::array<wchar_t, 256> letters{};
+      const int size = IdnToUnicode(0, ascii.data(), static_cast<int>(ascii.size()), letters.data(), static_cast<int>(letters.size()));
+      const std::wstring_view name(letters.data(), static_cast<std::size_t>(std::clamp(size, 0, 256)));
+      if (!name.empty() && HostName(name) == host) {  // what it says is that very host
+        readable.resize(name.size() * 3);
+        readable.resize(static_cast<std::size_t>(std::max(
+            WideCharToMultiByte(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), readable.data(),
+                                static_cast<int>(readable.size()), nullptr, nullptr),
+            0)));
+      }
+    }
+    out += readable.empty() ? host : std::string_view(readable);
+  }
+  return out;
+}
+
 std::string UrlHostName(std::wstring_view url) {
   const std::wstring_view authority = Authority(url);
   if (authority.starts_with(L'[')) {  // an IPv6 literal: [::1]:443

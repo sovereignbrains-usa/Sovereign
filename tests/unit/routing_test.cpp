@@ -845,6 +845,8 @@ void TestPassSites() {
   CHECK(ServiceOfSite("usage-ping.brave.com") == nullptr);
   // An address stays as it is.
   CHECK(PassName("1.2.3.4") == "1.2.3.4");
+  CHECK(PassName("www.xn--80a1acny.xn--p1ai") == "www.почта.рф");
+  CHECK(PassName("xn--pple-43d.com") == "xn--pple-43d.com");
 }
 void TestSubscriptionRulesDropped() {
   RoutingSettings s;

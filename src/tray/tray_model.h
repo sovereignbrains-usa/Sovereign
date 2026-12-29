@@ -22,7 +22,6 @@ enum class Display : std::uint8_t {
   Error,        // turned on, but the last box_start failed (retried after a backoff)
 };
 
-// One box_stats answer (see ControlHandler in src/service/control.cpp).
 // A name the box's connections went to lately: the outbound it left by, and the program whose rule
 // sent it there (its file name; empty: a site's rule did, a list, or no rule).
 struct RecentSite {
@@ -31,6 +30,7 @@ struct RecentSite {
   std::string program;
 };
 
+// One box_stats answer (see ControlHandler in src/service/control.cpp).
 // NOLINTNEXTLINE(bugprone-exception-escape): moving a std::map allocates in MSVC's library
 struct Stats {
   bool running = false;

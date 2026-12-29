@@ -649,7 +649,6 @@ enum class UiCommand : std::uint8_t {
   SaveAllSettings,     // all of Sovereign's settings into one file, under a password (settings_file.h)
   RestoreAllSettings,  // ...and back from one
   ScanScreen,        // QR codes on the screen
-  AddMenu,           // anchor: the three ways to add one - the clipboard, a QR code on the screen, a file
   AddOwnServer,      // a server of the user's own: its address typed over the key
   AddOwnServerText,  // text: [user@]host[:port] (profiles.h ParseOwnAddress)
   // A configuration's, by index into profiles:
@@ -678,20 +677,12 @@ enum class UiCommand : std::uint8_t {
   PassedMenu,  // anchor: what's let through the filters ("Не закрывать") - a click closes one again, and what
                // PassJustNow let through last goes back in one go (the "Вернуть" key's, till 05.12.2026)
   ToggleWarp,         // on: registers a WARP device first if there's none
-  AddWarpSite,        // starts typing over WARP's button
-  AddWarpSiteText,    // text: sites (or subnets, programs) to send through WARP
   ChooseRemoteDns,    // anchor: where to open the menu
   ChooseLocalDns,     // anchor
   RemoteDnsText,      // text: a DNS server of the user's own, typed over the row (routing.h ParseCustomDns)
   LocalDnsText,       // text: the same, for direct names
   TakeRemoteDns,      // index: RoutingSettings::RemoteDns' number - the one offered for the one in use
   TakeLocalDns,       // index: RoutingSettings::LocalDns' number
-  AddRule,            // starts typing over the button
-  AddRuleText,        // text: what was typed
-  RuleMenu,           // index into the rules; anchor
-  AddService,         // anchor: the menu of services not sent their own way yet
-  ServiceMenu,        // index into the services; anchor
-  ImportRules,        // anchor: the menu of configurations to take rules from
   BoardAdd,           // index: a bucket (UiChip::bucket); anchor: what can go there - a site typed across it
   BoardSiteText,      // index: the bucket; text: sites (or subnets) typed
   ChipMenu,           // index: into the board; anchor: where it goes instead, or away
@@ -759,7 +750,6 @@ enum class UiCommand : std::uint8_t {
   AddRunning,    // anchor: where to open the list of running programs
   AddExe,
   SetProtocol,   // index into protocols
-  ToggleAutostart,
   ChooseStartup,       // anchor: where to open the menu
   OpenWithoutVpn,      // off: the kill switch's filters go with it
   TestDelays,
@@ -769,7 +759,6 @@ enum class UiCommand : std::uint8_t {
   InstallUpdate,
   ChooseUpdateQuiet,   // anchor: where to open the menu - the minutes without input before installing unasked
   ChooseUpdates,       // anchor: where to open the menu - looked for unasked or not, installed or not
-  OpenWindow,    // index: the UiPage to show
   OpenFolder,
   OpenFirewall,  // Windows Defender Firewall's panel (the exposure line: it's off, or lets everything in)
   OpenLocationSettings,  // Windows' settings of the location, where it's switched off
@@ -1212,11 +1201,6 @@ inline std::wstring WayFacts(const UiContent& c, std::size_t i, const std::wstri
   return text;
 }
 
-// A port that doesn't pass to a server that answers on others (wf-spec 14): two ways or more on it
-// failed alike - ShortDelayError's words, not the core's - while a way on another port of the same
-// host answers. The line's doing, likely, not the server's. A port is its number for TCP and UDP
-// alike ("Порт 443": the mockup lists Hysteria 2 · UDP under it); when one of them answers on it,
-// the other one's ways are "TCP 443" of their own.
 // A way's title (ServerTitles'), or its tag where there's none.
 inline std::wstring WayTitle(const UiContent& c, std::size_t i) {
   if (i < c.protocolTitles.size() && !c.protocolTitles[i].empty()) {
@@ -1235,6 +1219,11 @@ struct UiPortDiagnosis {
   std::vector<std::wstring> errors;  // the core's words: one when all say the same, else "title: error" per way
 };
 
+// A port that doesn't pass to a server that answers on others (wf-spec 14): two ways or more on it
+// failed alike - ShortDelayError's words, not the core's - while a way on another port of the same
+// host answers. The line's doing, likely, not the server's. A port is its number for TCP and UDP
+// alike ("Порт 443": the mockup lists Hysteria 2 · UDP under it); when one of them answers on it,
+// the other one's ways are "TCP 443" of their own.
 inline std::vector<UiPortDiagnosis> PortDiagnoses(const UiContent& c, const std::vector<std::size_t>& ways, bool own) {
   const auto addressOf = [&c](std::size_t i) {
     return i < c.protocolAddresses.size() ? c.protocolAddresses[i] : UiWayAddress{};
@@ -1492,7 +1481,9 @@ inline std::wstring FailedSinceText(bool many, std::int64_t since, std::int64_t 
 // else "работают 3 из 6", then the ports that don't pass, red - "· 443 не проходит"; none answering:
 // "не отвечает с 09:47 · проверка около 11:09"; "проверяю…" while a way waits for its first answer.
 // A way with trouble answers: its figure's colour and its row say the trouble. One way that works -
-// nothing (the head's figures say it), one with trouble - what ("теряет 12% запросов").
+// nothing (the head's figures say it), one with trouble - what ("теряет 12% запросов"). A way not
+// tried yet (UiDelay::State::None) isn't one that fails: it is out of the count, and none tried at
+// all or only ones that answer so far - nothing.
 inline UiRuns CardSummary(const UiContent& c, const std::vector<std::size_t>& ways) {
   std::size_t ok = 0;
   std::size_t failed = 0;
@@ -1536,7 +1527,11 @@ inline UiRuns CardSummary(const UiContent& c, const std::vector<std::size_t>& wa
     runs.push_back({.text = std::format(L"{} {}, {}", n, WaysWord(n), n == 2 ? L"оба работают" : L"все работают")});
     return runs;
   }
-  runs.push_back({.text = std::format(L"{} {} из {}", ok % 10 == 1 && ok % 100 != 11 ? L"работает" : L"работают", ok, n)});
+  if (failed == 0) {
+    return {};
+  }
+  runs.push_back({.text = std::format(L"{} {} из {}", ok % 10 == 1 && ok % 100 != 11 ? L"работает" : L"работают", ok,
+                                      ok + failed)});
   std::vector<std::wstring> ports;
   for (const UiPortDiagnosis& d : PortDiagnoses(c, ways, false)) {
     ports.push_back(d.port);
@@ -1683,14 +1678,29 @@ inline int FastestWay(const UiContent& c, const std::vector<std::size_t>& ways) 
   return best;
 }
 
+// "1,5 МБ/с": a Russian fraction, as everywhere on the window.
 inline std::wstring FormatRate(double bytesPerSecond) {
   if (bytesPerSecond < 1024) {
     return std::format(L"{:.0f} Б/с", bytesPerSecond);
   }
-  if (bytesPerSecond < 1024 * 1024) {
-    return std::format(L"{:.1f} КБ/с", bytesPerSecond / 1024);
+  const bool kilo = bytesPerSecond < 1024 * 1024;
+  std::wstring text = std::format(L"{:.1f}", bytesPerSecond / (kilo ? 1024 : 1024 * 1024));
+  std::replace(text.begin(), text.end(), L'.', L',');
+  return text + (kilo ? L" КБ/с" : L" МБ/с");
+}
+
+// A name as a menu's item: Windows takes a lone "&" for the next letter's underline and a tab for
+// where the shortcut's column begins - a server called "A&B" would stand there as "AB".
+inline std::wstring MenuText(const std::wstring& text) {
+  std::wstring shown;
+  shown.reserve(text.size());
+  for (const wchar_t c : text) {
+    shown += c == L'\t' ? L' ' : c;
+    if (c == L'&') {
+      shown += c;
+    }
   }
-  return std::format(L"{:.1f} МБ/с", bytesPerSecond / (1024 * 1024));
+  return shown;
 }
 
 }  // namespace sovereign::tray

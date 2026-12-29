@@ -20,7 +20,7 @@ namespace sovereign::tray {
 
 // The tray icon for a state, at the system's small-icon size (so it follows
 // DPI): the app icon with a state dot in the corner - ServiceDown grey, Off
-// dark grey, Starting amber, On green, Error red. Just the dot, full size, if
+// dark grey, Starting amber, On the VPN's blue, Error red. Just the dot, full size, if
 // the app icon resource can't be read.
 wil::unique_hicon MakeStateIcon(Display display);
 
@@ -36,6 +36,7 @@ std::vector<std::uint32_t> ServiceLogo(std::string_view id, int size);
 
 // ServiceLogo as a menu item's bitmap (32-bit with alpha); null if none.
 wil::unique_hbitmap ServiceMenuIcon(std::string_view id, int size);
+
 // The state's color (the icon's).
 COLORREF StateColor(Display display);
 

@@ -63,6 +63,7 @@
 #include "autostart.h"
 #include "base64.h"
 #include "capture.h"
+#include "clipboard.h"
 #include "combine.h"
 #include "diagnose.h"
 #include "config_sync.h"
@@ -109,6 +110,7 @@
 #include "warp_register.h"
 #include "warp_watch.h"
 #include "way_history.h"
+#include "web_address.h"
 
 namespace {
 
@@ -282,6 +284,21 @@ std::string Narrow(const std::wstring& wide) {
   std::string out(static_cast<std::size_t>(n), '\0');
   WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr);
   return out;
+}
+
+// Hosts as the user reads them: "почта.рф", not its xn-- form, which the rules keep (web_address.h).
+std::wstring ShownHosts(std::string_view text) { return Widen(sovereign::tray::ReadableHosts(text)); }
+
+// The full path of a process's exe, a long one too; empty if it can't be read (a protected or
+// an elevated process, one that is gone).
+std::wstring ProcessExePath(DWORD pid) {
+  const wil::unique_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+  if (!process) {
+    return {};
+  }
+  std::wstring path(32768, L'\0');  // the longest a path can be; MAX_PATH refused a program deep in its folders
+  auto size = static_cast<DWORD>(path.size());
+  return QueryFullProcessImageNameW(process.get(), 0, path.data(), &size) != FALSE ? path.substr(0, size) : std::wstring();
 }
 
 // "сегодня в 23:41", "вчера в 08:10", "05.11 в 14:02" - when a configuration was last updated.
@@ -5099,11 +5116,8 @@ class Worker {
       if (match == missing.end()) {
         continue;
       }
-      const wil::unique_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
-      wchar_t path[MAX_PATH]{};
-      DWORD size = MAX_PATH;
-      if (process && QueryFullProcessImageNameW(process.get(), 0, path, &size)) {
-        sovereign::tray::SetAppPath(settings_, Narrow(*match), Narrow(std::wstring(path, size)));
+      if (const std::wstring path = ProcessExePath(entry.th32ProcessID); !path.empty()) {
+        sovereign::tray::SetAppPath(settings_, Narrow(*match), Narrow(path));
         missing.erase(match);
         found = true;
       }
@@ -5624,7 +5638,6 @@ class TrayIcon {
     data_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data_.uCallbackMessage = kTrayCallbackMessage;
     Update(View{});
-    Add();
   }
   ~TrayIcon() { Shell_NotifyIconW(NIM_DELETE, &data_); }
   TrayIcon(const TrayIcon&) = delete;
@@ -5632,11 +5645,20 @@ class TrayIcon {
   TrayIcon(TrayIcon&&) = delete;
   TrayIcon& operator=(TrayIcon&&) = delete;
 
-  // Explorer restarted: the notification area is new and empty.
-  void Add() { Shell_NotifyIconW(NIM_ADD, &data_); }
+  // Explorer restarted (or the DPI changed: it says the same): the notification area is new and
+  // empty, and the icons are drawn anew - its size may be another.
+  void Renew(const View& view) {
+    for (auto& icon : icons_) {
+      icon.reset();
+    }
+    Update(view);
+  }
 
   // Gone from the notification area now, not when the process ends.
-  void Remove() { Shell_NotifyIconW(NIM_DELETE, &data_); }
+  void Remove() {
+    removed_ = true;
+    Shell_NotifyIconW(NIM_DELETE, &data_);
+  }
 
   void Update(const View& view) {
     auto& icon = icons_[static_cast<std::size_t>(view.display)];
@@ -5645,7 +5667,11 @@ class TrayIcon {
     }
     data_.hIcon = icon.get();
     wcsncpy_s(data_.szTip, (L"Sovereign — " + StatusLine(view)).c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &data_);
+    // Not there to change: at the logon the notification area may come up after this process, or be
+    // too busy to answer - the icon is put there with the next word from the worker then.
+    if (!removed_ && !Shell_NotifyIconW(NIM_MODIFY, &data_)) {
+      Shell_NotifyIconW(NIM_ADD, &data_);
+    }
   }
 
   // `page`: what a click on it opens; without one, nothing - not the page of the balloon before it.
@@ -5666,6 +5692,7 @@ class TrayIcon {
   NOTIFYICONDATAW data_{};
   std::array<wil::unique_hicon, 5> icons_;
   std::optional<UiPlace> balloonPage_;
+  bool removed_ = false;
 };
 
 TrayIcon* g_trayIcon = nullptr;
@@ -5710,28 +5737,6 @@ void RequestSwitch(std::optional<bool> Shared::*asked, bool View::*shown, std::o
   }
   Wake();
   PostMessageW(window, kViewChangedMessage, 0, 0);
-}
-
-// The text on the clipboard, no more than `most` of it. nullopt while another
-// program holds the clipboard, `tries` times over - a clipboard manager does,
-// for a moment after every copy.
-std::optional<std::wstring> ClipboardText(HWND window, std::size_t most, int tries) {
-  while (!OpenClipboard(window)) {
-    if (--tries <= 0) {
-      return std::nullopt;
-    }
-    Sleep(20);
-  }
-  const auto close = wil::scope_exit([] { CloseClipboard(); });
-  std::wstring text;
-  if (HANDLE data = GetClipboardData(CF_UNICODETEXT); data != nullptr) {
-    if (const auto* locked = static_cast<const wchar_t*>(GlobalLock(data)); locked != nullptr) {
-      // Another program's: its zero at the end may not be there.
-      text.assign(locked, wcsnlen(locked, (std::min)(GlobalSize(data) / sizeof(wchar_t), most)));
-      GlobalUnlock(data);
-    }
-  }
-  return text;
 }
 
 void RequestLocalConfig(std::string text, std::string name) {
@@ -5970,7 +5975,8 @@ bool ImportPath(const std::wstring& path, bool quiet) {
 // (a screenshot, an image copied from a browser or a messenger), files
 // copied in Explorer.
 void RequestImport(HWND window) {
-  const auto copied = ClipboardText(window, sovereign::tray::kMaxSubscriptionBytes + 1, /*tries=*/10);
+  const auto copied = sovereign::tray::ClipboardText(window, sovereign::tray::kMaxSubscriptionBytes + 1,
+                                                     sovereign::tray::kClipboardTries);
   if (!copied) {
     ImportBalloon(L"Буфер обмена занят другой программой. Попробуй ещё раз.");
     return;
@@ -6053,27 +6059,20 @@ void ImportFile(HWND window) {
   ImportPath(path, /*quiet=*/false);
 }
 
-bool CopyText(HWND owner, const std::wstring& text) {
-  if (!OpenClipboard(owner)) {
-    return false;
+// A link with a key in it onto the clipboard - not into its history - and what came of it, said by the icon:
+// `title` and `text`, or that another program holds the clipboard.
+void CopySecret(HWND owner, std::wstring link, const wchar_t* title, const wchar_t* text) {
+  const bool copied = sovereign::tray::PutOnClipboard(owner, link, /*secret=*/true);
+  SecureZeroMemory(link.data(), link.size() * sizeof(wchar_t));
+  if (g_trayIcon == nullptr) {
+    return;
   }
-  bool copied = false;
-  if (EmptyClipboard()) {
-    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    wil::unique_hglobal memory(GlobalAlloc(GMEM_MOVEABLE, bytes));
-    if (memory) {
-      if (void* locked = GlobalLock(memory.get()); locked != nullptr) {
-        std::memcpy(locked, text.c_str(), bytes);
-        GlobalUnlock(memory.get());
-        if (SetClipboardData(CF_UNICODETEXT, memory.get()) != nullptr) {
-          memory.release();  // the clipboard owns it now
-          copied = true;
-        }
-      }
-    }
+  if (copied) {
+    g_trayIcon->Balloon(title, text, NIIF_INFO);
+  } else {
+    g_trayIcon->Balloon(L"Sovereign: не скопировалось",
+                        L"Буфер обмена занят другой программой. Попробуй ещё раз.", NIIF_WARNING);
   }
-  CloseClipboard();
-  return copied;
 }
 
 // What the clipboard holds that could become a configuration, described
@@ -6089,7 +6088,7 @@ std::wstring ClipboardOffer() {
   offer.clear();
   std::optional<std::wstring> text(std::in_place);
   if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-    text = ClipboardText(nullptr, std::size_t{1} << 20U, /*tries=*/1);  // a megabyte is enough to look at
+    text = sovereign::tray::ClipboardText(nullptr, std::size_t{1} << 20U, /*tries=*/1);  // a megabyte is enough to look at
   }
   if (!text) {
     return offer;  // held by another program: looked at again the next time
@@ -6213,7 +6212,7 @@ void ReportProblem(HWND owner) {
   }
   std::reverse(input.logLines.begin(), input.logLines.end());
   const std::string report = sovereign::tray::BuildProblemReport(input);
-  CopyText(owner, Widen(report));
+  const bool copied = sovereign::tray::PutOnClipboard(owner, Widen(report));
   // GitHub answers a link of over 6500 bytes with an error of its own (29.12.2026), and who isn't signed in is sent
   // to the sign-in page by a link with this one in it, encoded once more: five bytes of every three.
   constexpr std::size_t kMostUrl = 3600;
@@ -6221,8 +6220,9 @@ void ReportProblem(HWND owner) {
   ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   if (g_trayIcon != nullptr) {
     g_trayIcon->Balloon(L"Sovereign: сообщить о проблеме",
-                        L"Открыта форма на GitHub с отчётом клиента — в нём нет ваших адресов, ссылок и ключей. "
-                        L"Опишите, что случилось. Отчёт ещё и в буфере обмена.",
+                        std::wstring(L"Открыта форма на GitHub с отчётом клиента — в нём нет твоих адресов, ссылок и "
+                                     L"ключей. Опиши, что случилось.") +
+                            (copied ? L" Отчёт ещё и в буфере обмена." : L""),
                         NIIF_INFO);
   }
 }
@@ -6336,15 +6336,17 @@ void WriteSupportReport(HWND owner, const View::ProfileView& profile, const View
     }
     return;
   }
-  CopyText(owner, Widen(report.brief));
-  if (!profile.supportUrl.empty()) {
+  const bool copied = sovereign::tray::PutOnClipboard(owner, Widen(report.brief));
+  const bool chat = !profile.supportUrl.empty();
+  if (chat) {
     ShellExecuteW(nullptr, L"open", Widen(profile.supportUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   }
   if (g_trayIcon != nullptr) {
     g_trayIcon->Balloon(L"Sovereign: отчёт сохранён",
-                        profile.supportUrl.empty()
-                            ? L"Краткая версия скопирована — вставь её в чат поддержки и приложи файл."
-                            : L"Краткая версия скопирована, чат поддержки открыт — вставь её и приложи файл.",
+                        !copied ? (chat ? L"Чат поддержки открыт — приложи файл. Краткая версия — в начале файла."
+                                        : L"Приложи файл в чате поддержки. Краткая версия — в начале файла.")
+                        : chat  ? L"Краткая версия скопирована, чат поддержки открыт — вставь её и приложи файл."
+                                : L"Краткая версия скопирована — вставь её в чат поддержки и приложи файл.",
                         NIIF_INFO);
   }
 }
@@ -6456,7 +6458,6 @@ void ForgetProtectionResults(Shared& shared) {
 }
 
 bool SameName(const std::string& a, const std::string& b);
-std::wstring ProcessExePath(DWORD pid);
 
 // Every process running: its exe's name and its id.
 std::vector<std::pair<std::string, DWORD>> RunningProcesses() {
@@ -6853,16 +6854,17 @@ void CALLBACK RefreshLiveMenu(HWND /*window*/, UINT /*message*/, UINT_PTR /*time
   if (g_liveMenu.menu == nullptr || !g_liveMenu.words) {
     return;
   }
-  std::vector<std::wstring> words = g_liveMenu.words();
+  const std::vector<std::wstring> words = g_liveMenu.words();
   bool changed = false;
   for (std::size_t i = 0; i < words.size() && i < g_liveMenu.shown.size(); ++i) {
     if (words[i] == g_liveMenu.shown[i]) {
       continue;
     }
+    std::wstring text = sovereign::tray::MenuText(words[i]);
     MENUITEMINFOW item{};
     item.cbSize = sizeof item;
     item.fMask = MIIM_STRING;
-    item.dwTypeData = words[i].data();
+    item.dwTypeData = text.data();
     changed = SetMenuItemInfoW(g_liveMenu.menu, static_cast<UINT>(i + 1), FALSE, &item) != FALSE || changed;
     g_liveMenu.shown[i] = words[i];
   }
@@ -6900,7 +6902,7 @@ std::optional<std::size_t> PickFromMenu(HWND window, POINT at, const std::vector
     const bool label = std::find(labels.begin(), labels.end(), i) != labels.end();
     AppendMenuW(menu.get(),
                 MF_STRING | (static_cast<int>(i) == checked ? MF_CHECKED : MF_UNCHECKED) | (label ? MF_GRAYED : 0),
-                static_cast<UINT>(i + 1), items[i].c_str());
+                static_cast<UINT>(i + 1), sovereign::tray::MenuText(items[i]).c_str());
     if (i < icons.size() && icons[i]) {
       MENUITEMINFOW item{};
       item.cbSize = sizeof item;
@@ -7038,7 +7040,7 @@ std::vector<sovereign::tray::UiChip> BoardOf(const View& v) {
       continue;
     }
     UiChip chip{.kind = UiChip::Kind::Rule, .index = static_cast<int>(n), .bucket = static_cast<int>(rule.action),
-                .text = Widen(rule.name.empty() ? sovereign::tray::RuleLabel(rule) : rule.name), .detail = {},
+                .text = rule.name.empty() ? ShownHosts(sovereign::tray::RuleLabel(rule)) : Widen(rule.name), .detail = {},
                 .icon = {}, .logo = {}};
     if (rule.processes.size() == 1 && rule.domains.empty() && rule.keywords.empty() && rule.ips.empty()) {
       for (const auto& [name, path] : v.programPaths) {
@@ -7142,18 +7144,6 @@ struct RunningApp {
   std::string name;  // the exe's, what the rule matches
   std::string path;  // the exe's full path, for its icon
 };
-
-// The full path of a process's exe; empty if it can't be read (a protected or
-// an elevated process, one that is gone).
-std::wstring ProcessExePath(DWORD pid) {
-  const wil::unique_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-  if (!process) {
-    return {};
-  }
-  wchar_t path[MAX_PATH]{};
-  DWORD size = MAX_PATH;
-  return QueryFullProcessImageNameW(process.get(), 0, path, &size) ? std::wstring(path, size) : std::wstring();
-}
 
 // A Microsoft Store (UWP) app has no top-level window of its own: the one on
 // the screen belongs to ApplicationFrameHost, and the app - the process whose
@@ -7269,7 +7259,8 @@ void AddFromRunning(HWND window, POINT at) {
     return;
   }
   for (std::size_t i = 0; i < running.size(); ++i) {
-    AppendMenuW(menu.get(), MF_STRING, kMenuAddRunning + static_cast<UINT>(i), Widen(running[i].name).c_str());
+    AppendMenuW(menu.get(), MF_STRING, kMenuAddRunning + static_cast<UINT>(i),
+                sovereign::tray::MenuText(Widen(running[i].name)).c_str());
   }
   if (running.empty()) {
     AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, L"нет подходящих окон");
@@ -7457,6 +7448,7 @@ std::optional<int> ChooseRefreshPeriod(HWND window, POINT at, const View::Profil
   }
   return std::nullopt;
 }
+
 // A country's name in Russian, as everything else on the window: from the
 // client's own table first ("Германия" even on an English Windows, beside a
 // Russian city), else as the system says it; the code itself if neither knows it.
@@ -7717,14 +7709,14 @@ UiContent ContentFrom(const View& v) {
   c.blockedKnown = v.blockedKnown;
   c.blockedFrom = v.blockedFrom;
   for (const std::string& name : v.passed) {
-    c.passedNames.push_back(Widen(name));
+    c.passedNames.push_back(ShownHosts(name));
   }
   c.passedAt = v.passedAt;
   for (const std::string& name : v.blockedAds) {
     if (c.blockedLately.size() == 3) {
       break;
     }
-    c.blockedLately.push_back(Widen(name));
+    c.blockedLately.push_back(ShownHosts(name));
   }
   c.error = v.display == Display::Error ? Widen(v.error) : std::wstring();
   c.hasConfig = v.hasConfig;
@@ -7882,14 +7874,14 @@ UiContent ContentFrom(const View& v) {
   const auto line = [&](CheckId id, const wchar_t* title, const wchar_t* hint) {
     const auto& result = v.checks[static_cast<std::size_t>(id)];
     return UiCheck{.title = title,
-                   .summary = Widen(result.summary),
-                   .detail = Widen(result.detail),
+                   .summary = ShownHosts(result.summary),
+                   .detail = ShownHosts(result.detail),
                    .status = static_cast<UiCheck::Status>(result.status),
                    .hint = hint,
                    .fix = result.status == sovereign::tray::CheckResult::Status::Fail
                               ? static_cast<UiCheck::Fix>(result.fix)
                               : UiCheck::Fix::None,
-                   .site = Widen(result.site),
+                   .site = ShownHosts(result.site),
                    .siteWay = result.siteWay,
                    .end = static_cast<UiCheck::End>(result.siteEnd),
                    .canPass = result.siteFilter != "malware",
@@ -7951,7 +7943,7 @@ UiContent ContentFrom(const View& v) {
                        : way == FlowWay::Warp ? sovereign::tray::kBucketWarp
                                               : -1;
     if (bucket >= 0) {
-      c.routeSeen.push_back({.host = Widen(host), .bucket = bucket, .program = Widen(program)});
+      c.routeSeen.push_back({.host = ShownHosts(host), .bucket = bucket, .program = Widen(program)});
     }
   }
   // What the client decided itself: the site, the way, and what its first way did - up to
@@ -7970,7 +7962,7 @@ UiContent ContentFrom(const View& v) {
       };
       const std::wstring name = seen.name.starts_with("ip:")       ? L"адрес " + Widen(seen.name.substr(3))
                                 : seen.name.starts_with("hoster:") ? L"все сайты " + hoster(std::string_view(seen.name).substr(7))
-                                                                   : Widen(seen.name);
+                                                                   : ShownHosts(seen.name);
       const std::wstring way = seen.way == "direct" ? L"напрямую" : L"через VPN";
       const std::wstring why = seen.why == "reset"    ? L"сброс соединения"
                                : seen.why == "silent" ? L"молчание"
@@ -8073,7 +8065,7 @@ UiContent ContentFrom(const View& v) {
   }
   for (const auto& rule : r.rules) {
     c.routing.rules.push_back(
-        {.text = Widen(sovereign::tray::RuleText(rule)),
+        {.text = ShownHosts(sovereign::tray::RuleText(rule)),
          .action = RuleActions()[static_cast<std::size_t>(rule.action)],
          .warp = rule.action == sovereign::tray::RouteRule::Action::Warp});
   }
@@ -9387,11 +9379,11 @@ void OnOwnCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& 
           }
         }
       }
-      if (!text.empty() && CopyText(owner, Widen(text)) && g_trayIcon != nullptr) {
-        g_trayIcon->Balloon(args.sub == -1 ? L"Sovereign: ссылки скопированы" : L"Sovereign: ссылка скопирована",
-                            telegram ? L"В ней секрет прокси — отдавай только своим."
-                                     : L"В ней ключ от твоего сервера — отдавай только своим.",
-                            NIIF_INFO);
+      if (!text.empty()) {
+        CopySecret(owner, Widen(text), args.sub == -1 ? L"Sovereign: ссылки скопированы" : L"Sovereign: ссылка скопирована",
+                   telegram         ? L"В ней секрет прокси — отдавай только своим."
+                   : args.sub == -1 ? L"В них ключи от твоего сервера — отдавай только своим."
+                                    : L"В ней ключ от твоего сервера — отдавай только своим.");
       }
       SecureZeroMemory(text.data(), text.size());
       break;
@@ -9401,8 +9393,14 @@ void OnOwnCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& 
   }
 }
 
-// A command from the window. `trayWindow` is the hidden
-// window that owns the icon; menus and dialogs belong to args.owner if set.
+// Where the configuration a command was about stands in the list now: while a menu or a dialog is up the
+// worker goes on, and the list may change under it - the page would be told another's index.
+std::optional<int> ProfileIndexNow(const std::string& id) {
+  const View now = CurrentView();
+  const auto it = std::ranges::find(now.profiles, id, &View::ProfileView::id);
+  return it == now.profiles.end() ? std::nullopt : std::optional(static_cast<int>(it - now.profiles.begin()));
+}
+
 // A command about one configuration, from its row or its page.
 void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiArgs& args,
                       const View::ProfileView& profile, const View& view) {
@@ -9527,9 +9525,9 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::ChooseRefreshPeriod:
       if (const auto hours = ChooseRefreshPeriod(owner, args.anchor, profile); hours == kCustomPeriod) {
         // Any number of hours, typed over the row.
-        if (g_mainWindow != nullptr) {
+        if (const auto index = ProfileIndexNow(profile.id); index && g_mainWindow != nullptr) {
           const int shown = profile.userHours > 0 ? profile.userHours : profile.serverHours;
-          g_mainWindow->EditInPlace(UiCommand::ChooseRefreshPeriod, args.index, UiCommand::SetRefreshHours,
+          g_mainWindow->EditInPlace(UiCommand::ChooseRefreshPeriod, *index, UiCommand::SetRefreshHours,
                                     std::to_wstring(shown), /*digitsOnly=*/true);
         }
       } else if (hours == kNoPeriod) {
@@ -9580,9 +9578,9 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
                             .text = {}, .hours = 0});
       break;
     case UiCommand::CopyProfileLink:
-      if (!profile.url.empty() && CopyText(owner, Widen(profile.url)) && g_trayIcon != nullptr) {
-        g_trayIcon->Balloon(L"Sovereign: ссылка скопирована",
-                            L"В ней твой ключ доступа — отдавай только своим устройствам.", NIIF_INFO);
+      if (!profile.url.empty()) {
+        CopySecret(owner, Widen(profile.url), L"Sovereign: ссылка скопирована",
+                   L"В ней твой ключ доступа — отдавай только своим устройствам.");
       }
       break;
     case UiCommand::RemoveProfile: {
@@ -9716,9 +9714,12 @@ void OnProfileCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         }
         break;
       }
-      g_mainWindow->EditConfig(args.index, Widen(sovereign::tray::ReadableConfig(*past)),
-                               L"Открыта версия: " + FreshTime(*sovereign::tray::HistoryTime(paths[*picked].filename().wstring())),
-                               /*asChange=*/true);
+      if (const auto index = ProfileIndexNow(profile.id)) {
+        g_mainWindow->EditConfig(
+            *index, Widen(sovereign::tray::ReadableConfig(*past)),
+            L"Открыта версия: " + FreshTime(*sovereign::tray::HistoryTime(paths[*picked].filename().wstring())),
+            /*asChange=*/true);
+      }
       break;
     }
     case UiCommand::ExportConfig:
@@ -9870,20 +9871,6 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::SetHysteriaMbps: send(What::HysteriaMbps, false, args.index); break;
     case UiCommand::ToggleIpv4Only: send(What::Ipv4Only, !r.ipv4Only); break;
     case UiCommand::ToggleWarp: send(What::Warp, !r.warp); break;
-    case UiCommand::AddWarpSite:  // typed over WARP's button, no menu: it goes through WARP
-      if (g_mainWindow != nullptr) {
-        g_mainWindow->EditInPlace(UiCommand::AddWarpSite, 0, UiCommand::AddWarpSiteText, L"", false);
-      }
-      break;
-    case UiCommand::AddWarpSiteText:
-      if (!sovereign::tray::ParseRule(Narrow(args.text), sovereign::tray::RouteRule::Action::Warp)) {
-        if (g_trayIcon != nullptr) {
-          g_trayIcon->Balloon(L"Sovereign", L"Не понял: нужны сайты (example.com), IP-подсети или программы (.exe).");
-        }
-      } else {
-        send(What::AddRule, false, static_cast<int>(sovereign::tray::RouteRule::Action::Warp), 0, Narrow(args.text));
-      }
-      break;
     case UiCommand::ToggleBlockAds: send(What::BlockAds, !r.blockAds); break;
     case UiCommand::ToggleCookieWindows: send(What::CookieWindows, !r.cookieWindows); break;
     case UiCommand::ToggleTrackers: send(What::Trackers, !r.trackers); break;
@@ -9906,7 +9893,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         items.insert(items.end(), {L"Заблокировано недавно — нажми, чтобы пропускать:", L""});
       }
       for (const std::string& name : view.blockedAds) {
-        items.push_back(Widen(name));
+        items.push_back(ShownHosts(name));
       }
       const auto picked = PickFromMenu(owner, args.anchor, items, -1, {}, captions);
       const int way = r.finalDirect ? sovereign::tray::kBucketDirect : sovereign::tray::kBucketProxy;
@@ -9940,7 +9927,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       std::vector<std::size_t> captions = {0};
       const auto add = [&](const std::string& name, bool fromRussia) {
         entries.push_back({.at = items.size(), .name = &name, .russian = fromRussia});
-        items.push_back(Widen(name));
+        items.push_back(ShownHosts(name));
       };
       for (const std::string& name : recent) {
         add(name, false);
@@ -10022,7 +10009,10 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       for (const UiChip& pass : passes) {
         // Its sites when they say more than its name; a long list cut, the menu as wide as it needs.
-        std::wstring sites = pass.sites == pass.text ? std::wstring() : pass.sites;
+        std::wstring sites = ShownHosts(Narrow(pass.sites));
+        if (sites == pass.text) {
+          sites.clear();
+        }
         if (sites.size() > 48) {
           sites = sites.substr(0, 47) + L"…";
         }
@@ -10093,7 +10083,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         asked.push_back(L"Что спрашивал " + Widen(program.app) + L" — нажми, чтобы пропускать:");
         asked.emplace_back(L"");
         for (const std::string& name : program.names) {
-          asked.push_back(Widen(name));
+          asked.push_back(ShownHosts(name));
         }
       }
       const std::size_t names = captions.empty() ? 0 : 2;
@@ -10210,51 +10200,6 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
            remote ? static_cast<int>(sovereign::tray::RoutingSettings::RemoteDns::Custom)
                   : static_cast<int>(sovereign::tray::RoutingSettings::LocalDns::Custom),
            0, Narrow(args.text));
-      break;
-    }
-    case UiCommand::AddRule:  // what to match, typed over the button; then where it goes
-      if (g_mainWindow != nullptr) {
-        g_mainWindow->EditInPlace(UiCommand::AddRule, 0, UiCommand::AddRuleText, L"", false);
-      }
-      break;
-    case UiCommand::AddRuleText:
-      if (!sovereign::tray::ParseRule(Narrow(args.text), sovereign::tray::RouteRule::Action::Direct)) {
-        if (g_trayIcon != nullptr) {
-          g_trayIcon->Balloon(L"Sovereign", L"Не понял правило: нужны сайты (example.com), IP-подсети или программы (.exe).");
-        }
-      } else if (const auto picked = PickFromMenu(owner, cursor, RuleActions(), -1)) {
-        send(What::AddRule, false, static_cast<int>(*picked), 0, Narrow(args.text));
-      }
-      break;
-    case UiCommand::RuleMenu: {
-      if (args.index < 0 || static_cast<std::size_t>(args.index) >= r.rules.size()) {
-        break;
-      }
-      std::vector<std::wstring> items = RuleActions();
-      items.emplace_back(L"Удалить");
-      const auto picked =
-          PickFromMenu(owner, cursor, items, static_cast<int>(r.rules[static_cast<std::size_t>(args.index)].action));
-      if (picked && *picked < RuleActions().size()) {
-        send(What::SetRuleAction, false, static_cast<int>(*picked), args.index);
-      } else if (picked) {
-        send(What::RemoveRule, false, 0, args.index);
-      }
-      break;
-    }
-    case UiCommand::AddService: {
-      std::vector<std::wstring> names;
-      std::vector<std::string> ids;
-      for (const auto& s : sovereign::tray::ServiceCatalog()) {
-        if (std::none_of(r.services.begin(), r.services.end(),
-                         [&](const sovereign::tray::ServiceRoute& x) { return x.id == s.id; })) {
-          names.push_back(Widen(std::string(s.name)) + L" — через WARP");
-          ids.emplace_back(s.id);
-        }
-      }
-      if (const auto picked =
-              names.empty() ? std::nullopt : PickFromMenu(owner, args.anchor, names, -1, ServiceMenuIcons(ids))) {
-        send(What::AddService, true, sovereign::tray::kBucketWarp, 0, ids[*picked]);
-      }
       break;
     }
     case UiCommand::BoardAdd: {
@@ -10500,7 +10445,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
         std::vector<std::size_t> labels;
         int current = -1;
         if (!rule.name.empty()) {
-          std::wstring inside = Widen(sovereign::tray::RuleLabel(rule));
+          std::wstring inside = ShownHosts(sovereign::tray::RuleLabel(rule));
           if (inside.size() > 60) {
             inside = inside.substr(0, 59) + L"…";
           }
@@ -10534,7 +10479,7 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
           case Do::Edit:
             if (g_mainWindow != nullptr) {
               g_mainWindow->EditInPlace(UiCommand::ChipMenu, args.index, UiCommand::ChipRuleText,
-                                        Widen(sovereign::tray::RuleInput(rule)), false);
+                                        ShownHosts(sovereign::tray::RuleInput(rule)), false);
             }
             break;
           case Do::AddApp:
@@ -10631,53 +10576,37 @@ void OnRoutingCommand(HWND owner, UiCommand command, const sovereign::tray::UiAr
       }
       break;
     }
-    case UiCommand::ServiceMenu: {
-      if (args.index < 0 || static_cast<std::size_t>(args.index) >= r.services.size()) {
-        break;
-      }
-      // Through WARP, through each country a server really comes out in, or away.
-      const sovereign::tray::ServiceRoute& s = r.services[static_cast<std::size_t>(args.index)];
-      const std::vector<std::string> countries = KnownExitCountries(view);
-      std::vector<std::wstring> items = {L"Через WARP"};
-      int current = s.way == sovereign::tray::ServiceRoute::Way::Warp ? 0 : -1;
-      for (const std::string& code : countries) {
-        current = s.way == sovereign::tray::ServiceRoute::Way::Country && s.country == code ? static_cast<int>(items.size())
-                                                                                            : current;
-        items.push_back(L"Через " + Widen(sovereign::tray::CountryNameVia(code)));
-      }
-      items.emplace_back(L"Убрать");
-      const auto picked = PickFromMenu(owner, cursor, items, current);
-      if (!picked) {
-        break;
-      }
-      if (*picked == items.size() - 1) {
-        send(What::RemoveService, false, 0, args.index);
-      } else {
-        send(What::SetServiceWay, true, 0, args.index, *picked == 0 ? std::string("warp") : countries[*picked - 1]);
-      }
-      break;
-    }
-    case UiCommand::ImportRules: {
-      std::vector<std::wstring> names;
-      names.reserve(view.profiles.size());
-      for (const auto& p : view.profiles) {
-        names.push_back(Widen(p.name));
-      }
-      if (names.empty()) {
-        break;
-      }
-      if (const auto picked = PickFromMenu(owner, args.anchor, names, -1)) {
-        send(What::ImportFrom, false, 0, 0, view.profiles[*picked].id);
-      }
-      break;
-    }
     default:
       break;
   }
 }
 
+// Closing the client: what stays and what goes with it.
+void AskExit(HWND trayWindow, HWND owner, const View& view) {
+  const bool installing = AnyInstalling();
+  // What matters more goes first and leaves no room for the rest in the least window (ui_snapshot's question-exit).
+  std::wstring text = installing
+                          ? L"Идёт установка на твой сервер, а следит за ней этот клиент. Закроешь сейчас — VPN на сервере "
+                            L"может остаться недоделанным, и сюда его настройки не придут.\n\nПодключение останется: им "
+                            L"управляет служба."
+                          : L"Подключение останется: им управляет служба. Значок в трее исчезнет, окно вернётся, когда "
+                            L"запустишь клиент снова. Спрятать окно в трей можно чёрточкой рядом с крестиком.";
+  if (view.lanGuard) {
+    text += L"\n\nЛокальная сеть снова откроется: без VPN её держит закрытой сам Sovereign.";
+  }
+  Ask(owner,
+      {.title = installing ? L"Закрыть посреди установки?" : L"Закрыть Sovereign?",
+       .text = std::move(text),
+       .yes = L"Закрыть",
+       .tone = sovereign::tray::UiQuestion::Tone::Danger,
+       .glyph = L"\xE7E8"},  // Power
+      [trayWindow] { DestroyWindow(trayWindow); });
+}
+
 void OnUpdateChanged(HWND trayWindow);
 
+// A command from the window. `trayWindow` is the hidden
+// window that owns the icon; menus and dialogs belong to args.owner if set.
 void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiArgs& args) {
   const View view = CurrentView();
   HWND owner = args.owner != nullptr ? args.owner : trayWindow;
@@ -10700,21 +10629,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::ScanScreen:
       ScanScreen();
       break;
-    case UiCommand::AddMenu: {  // the title bar's "+": a configuration from the clipboard, a QR code, a file
-      std::vector<wil::unique_hbitmap> icons;
-      for (const wchar_t* glyph : {L"\xE77F", L"\xED14", L"\xE8E5"}) {  // paste, a QR code, a file
-        icons.push_back(GlyphMenuIcon(glyph));
-      }
-      if (const auto picked =
-              PickFromMenu(owner, args.anchor, {L"Вставить из буфера", L"QR-код с экрана", L"Из файла…"}, -1, icons)) {
-        switch (*picked) {
-          case 0: RequestImport(owner); break;
-          case 1: ScanScreen(); break;
-          default: ImportFile(owner); break;
-        }
-      }
-      break;
-    }
     case UiCommand::AddOwnServer:  // the address typed over its key; the profile made, the install a press away
       if (g_mainWindow != nullptr) {
         g_mainWindow->EditInPlace(UiCommand::AddOwnServer, 0, UiCommand::AddOwnServerText, L"root@", false);
@@ -10752,7 +10666,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
         {
           auto& shared = State();
           const std::scoped_lock lock(shared.mutex);
-          last = Widen(shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)].site);
+          last = ShownHosts(shared.view.checks[static_cast<std::size_t>(sovereign::tray::CheckId::Route)].site);
         }
         g_mainWindow->EditInPlace(UiCommand::CheckRoute, 0, UiCommand::CheckRouteText, last, false);
       }
@@ -10776,20 +10690,12 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
     case UiCommand::BlockedApps:
     case UiCommand::PassJustNow:
     case UiCommand::PassedMenu:
-    case UiCommand::AddWarpSite:
-    case UiCommand::AddWarpSiteText:
     case UiCommand::ChooseRemoteDns:
     case UiCommand::ChooseLocalDns:
     case UiCommand::RemoteDnsText:
     case UiCommand::LocalDnsText:
     case UiCommand::TakeRemoteDns:
     case UiCommand::TakeLocalDns:
-    case UiCommand::AddRule:
-    case UiCommand::AddRuleText:
-    case UiCommand::RuleMenu:
-    case UiCommand::AddService:
-    case UiCommand::ServiceMenu:
-    case UiCommand::ImportRules:
     case UiCommand::BoardAdd:
     case UiCommand::BoardSiteText:
     case UiCommand::ChipMenu:
@@ -10861,12 +10767,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       if (args.index >= 0 && static_cast<std::size_t>(args.index) < view.protocols.size()) {
         RequestProtocol(view.protocols[static_cast<std::size_t>(args.index)]);
       }
-      break;
-    case UiCommand::ToggleAutostart:
-      if (!sovereign::tray::SetAutostart(!sovereign::tray::AutostartEnabled()) && g_trayIcon != nullptr) {
-        g_trayIcon->Balloon(L"Sovereign", L"Не удалось изменить автозапуск (реестр отказал).");
-      }
-      UpdateWindows();
       break;
     case UiCommand::ChooseStartup: {
       // Off / started, not connected / started and connected (if it was on).
@@ -11145,10 +11045,6 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       UpdateWindows();
       break;
     }
-    case UiCommand::OpenWindow:
-      ShowMainWindow(args.index >= 0 && args.index < sovereign::tray::kUiPageCount ? static_cast<UiPage>(args.index)
-                                                                                   : UiPage::Overview);
-      break;
     case UiCommand::ReportProblem:
       ReportProblem(owner);
       break;
@@ -11166,15 +11062,7 @@ void OnUiCommand(HWND trayWindow, UiCommand command, const sovereign::tray::UiAr
       ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-location", nullptr, nullptr, SW_SHOWNORMAL);
       break;
     case UiCommand::Exit:  // the window's cross; the tray menu's «Выход» doesn't come this way
-      Ask(owner,
-          {.title = L"Закрыть Sovereign?",
-           .text = std::wstring(L"Подключение останется: им управляет служба. Значок в трее исчезнет, окно вернётся, когда "
-                                L"запустишь клиент снова. Спрятать окно в трей можно чёрточкой рядом с крестиком.") +
-                   (view.lanGuard ? L"\n\nЛокальная сеть снова откроется: без VPN её держит закрытой сам Sovereign." : L""),
-           .yes = L"Закрыть",
-           .tone = sovereign::tray::UiQuestion::Tone::Danger,
-           .glyph = L"\xE7E8"},  // Power
-          [trayWindow] { DestroyWindow(trayWindow); });
+      AskExit(trayWindow, owner, view);
       break;
   }
 }
@@ -11186,7 +11074,8 @@ void ShowTrayMenu(HWND window) {
   if (!menu) {
     return;
   }
-  AppendMenuW(menu.get(), MF_STRING, kMenuToggle, ShownOn(view) ? L"Выключить" : L"Включить");
+  const bool on = ShownOn(view);
+  AppendMenuW(menu.get(), MF_STRING, kMenuToggle, on ? L"Выключить" : L"Включить");
   AppendMenuW(menu.get(), MF_STRING, kMenuOpen, L"Открыть");
   AppendMenuW(menu.get(), MF_STRING, kMenuLogs, L"Журнал");
   if (view.lanGuard) {  // the VPN off, the local network shut all the same: the way out without the window
@@ -11220,11 +11109,19 @@ void ShowTrayMenu(HWND window) {
       window, nullptr));
   PostMessageW(window, WM_NULL, 0, 0);
   switch (command) {
-    case kMenuToggle: RequestToggle(); break;
+    // What the item said, whatever has changed while the menu was up.
+    case kMenuToggle: RequestWant([on](bool) { return !on; }); break;
     case kMenuOpen: ShowMainWindow(UiPage::Overview); break;
     case kMenuLogs: ShowMainWindow(UiPage::Logs); break;
     case kMenuOpenLan: RequestSwitch(&Shared::pendingLanAlways, &View::lanClosedAlways, false); break;
-    case kMenuExit: DestroyWindow(window); break;
+    case kMenuExit:
+      if (AnyInstalling()) {  // the one time it asks: the install on the user's server is this process'
+        ShowMainWindow(UiPage::Overview);
+        AskExit(window, window, CurrentView());
+      } else {
+        DestroyWindow(window);
+      }
+      break;
     default: break;
   }
 }
@@ -11393,7 +11290,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
   static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
   if (message == taskbarCreated && g_trayIcon != nullptr) {
-    g_trayIcon->Add();
+    g_trayIcon->Renew(CurrentView());
     return 0;
   }
   if (message == ShowWindowMessage() && message != 0) {

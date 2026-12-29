@@ -37,6 +37,21 @@ void TestHostName() {
   CHECK(HostName(std::wstring(300, L'a')).empty());
 }
 
+void TestReadableHosts() {
+  CHECK(ReadableHosts("xn--80a1acny.xn--p1ai") == "почта.рф");
+  CHECK(ReadableHosts("www.xn--80a1acny.xn--p1ai, a.test, ~ads, xn--p1ai") == "www.почта.рф, a.test, ~ads, рф");
+  CHECK(ReadableHosts("Его взяло правило «xn--80a1acny.xn--p1ai».") == "Его взяло правило «почта.рф».");
+  CHECK(ReadableHosts("xn--80a1acny.xn--p1ai.") == "почта.рф.");
+  // Letters that only look like a Latin name's stay said as what they are, and so does what isn't a name.
+  for (const char* same : {"", ".", "xn--pple-43d.com", "example.com", "xn--", "a.xn--", "xn--p1ai-.xn--99999999", "SSH Client.exe",
+                           "10.0.0.0/8, 2001:db8::1", "почта.рф"}) {
+    CHECK(ReadableHosts(same) == same);
+  }
+  CHECK(ReadableHosts(std::string(300, 'a') + ".xn--p1ai") == std::string(300, 'a') + ".xn--p1ai");
+  // Typed back, it is the same host.
+  CHECK(HostName(WideText(ReadableHosts("xn--e1afmkfd.xn--p1ai"))) == "xn--e1afmkfd.xn--p1ai");
+}
+
 void TestUrlHostName() {
   CHECK(UrlHostName(L"https://Sub.Example.com:8443/s/token?x=1") == "sub.example.com");
   CHECK(UrlHostName(L"https://user:pass@panel.example.ru/sub#frag") == "panel.example.ru");
@@ -107,6 +122,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestAddresses();
     TestHostName();
+    TestReadableHosts();
     TestUrlHostName();
     TestWithoutFragment();
     TestRedirectTarget();

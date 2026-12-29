@@ -357,6 +357,31 @@ std::vector<sovereign::tray::UiCheck> SampleChecks() {
        Check::Status::Warn, L"Что проверяет и как.", Check::Fix::None, {}, -1}};
 }
 
+// Both failing at once, the most the overview's banner has to say, its way out at the end.
+void LeaksBothWays(UiContent& content, bool killSwitch) {
+  using Check = sovereign::tray::UiCheck;
+  Check& exit = content.checks.at(sovereign::tray::kCheckExit);
+  exit.status = Check::Status::Fail;
+  exit.fix = Check::Fix::KillSwitch;
+  Check& leaks = content.checks.at(sovereign::tray::kCheckLeaks);
+  leaks.status = Check::Status::Fail;
+  leaks.summary = L"есть: DNS, WebRTC, IPv6";
+  leaks.fix = Check::Fix::KillSwitch;
+  content.killSwitch = killSwitch;
+}
+
+// The longest question there is (main.cpp AskExit): the client closed while it puts the VPN on one's own server,
+// the local network held shut.
+UiQuestion ClosingMidInstall() {
+  return {.title = L"Закрыть посреди установки?",
+          .text = L"Идёт установка на твой сервер, а следит за ней этот клиент. Закроешь сейчас — VPN на сервере может "
+                  L"остаться недоделанным, и сюда его настройки не придут.\n\nПодключение останется: им управляет служба."
+                  L"\n\nЛокальная сеть снова откроется: без VPN её держит закрытой сам Sovereign.",
+          .yes = L"Закрыть",
+          .tone = UiQuestion::Tone::Danger,
+          .glyph = L"\xE7E8"};
+}
+
 // The settings' stops and their files' names.
 constexpr std::array<std::pair<UiStop, const wchar_t*>, sovereign::tray::kUiStops> kStopNames = {
     {{UiStop::Computer, L"stop-computer"},
@@ -1150,6 +1175,11 @@ int Snapshots(const std::wstring& dir) {
     checked.settingsStop = UiStop::None;
     sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Logs, logs, 400, 620, 96,
                                               dir + L"\\logs-find-typing.png", L"find:");
+    LeaksBothWays(checked, true);
+    sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Overview, logs, 360, 760, 96,
+                                              dir + L"\\overview-leaks-360.png");
+    checked.checks = SampleChecks();
+    checked.killSwitch = false;
     checked.checksRunning = true;
     // The narrowest window: values that do not fit beside their title go under it.
     sovereign::tray::RenderMainWindowSnapshot(checked, UiPage::Servers, logs, 360, 700, 96,
@@ -1835,6 +1865,10 @@ int Snapshots(const std::wstring& dir) {
                                 .glyph = L"\xE977"};
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Settings, logs, 400, 620, 96,
                                               dir + L"\\question-which-pc.png");
+    // The longest one in the least window: its words under the circle, its buttons in the window.
+    asked.question = ClosingMidInstall();
+    sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Overview, logs, 360, 440, 96,
+                                              dir + L"\\question-exit-narrow.png");
     asked.question.reset();
     asked.sharedRelay = true;
     sovereign::tray::RenderMainWindowSnapshot(asked, UiPage::Subscription, logs, 400, 620, 96,
@@ -2380,6 +2414,92 @@ int EditTest(HINSTANCE instance, const wchar_t* shots) {
   shownWhole(L"SPACE VPN", L"edit-live-name.bmp");
   shownWhole(L"Моя подписка на год", L"edit-live-long.bmp");
 
+  // The list changes while a name is typed: it goes to the configuration it was typed for, wherever that one stands
+  // now, and nowhere once that one is gone.
+  window.Update(SampleContent());
+  box = startEdit();
+  check(box != nullptr, "no edit box before the list changes");
+  if (box != nullptr) {
+    UiContent moved = SampleContent();
+    std::rotate(moved.profiles.begin(), moved.profiles.begin() + 1, moved.profiles.end());  // p1 is the last now
+    SetWindowTextW(box, L"Тот самый");
+    window.Update(moved);
+    Pump();
+    const int before = commands;
+    box = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    check(box != nullptr, "the list changed, and the box is gone");
+    if (box != nullptr) {
+      SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+      Pump();
+      check(commands == before + 1 && got.index == 2 && got.text == L"Тот самый",
+            "a name typed while the list changed went to another configuration");
+    }
+  }
+  window.Update(SampleContent());
+  box = startEdit();
+  if (box != nullptr) {
+    UiContent without = SampleContent();
+    without.profiles.erase(without.profiles.begin());
+    SetWindowTextW(box, L"Ничей");
+    const int before = commands;
+    window.Update(without);
+    Pump();
+    box = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    if (box != nullptr) {
+      SendMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+      Pump();
+    }
+    check(commands == before, "the name of a configuration that is gone went to another one");
+  }
+
+  // The page changes under the box - a line comes over its row: the box goes down with the row, as far as one opened
+  // there anew stands, and back.
+  const auto drop = [&] {  // the box, not the page: Esc over the window goes back to the list
+    if (const HWND typed = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr); typed != nullptr) {
+      SendMessageW(typed, WM_KEYDOWN, VK_ESCAPE, 0);
+      Pump();
+    }
+  };
+  window.Update(SampleContent());
+  startEdit();  // the configuration's page
+  drop();
+  const auto top = [&]() -> std::optional<LONG> {
+    const HWND typed = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    if (typed == nullptr) {
+      return std::nullopt;
+    }
+    RECT at{};
+    GetWindowRect(typed, &at);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&at), 2);
+    return at.top;
+  };
+  const auto hours = [&] {
+    window.EditInPlace(sovereign::tray::UiCommand::ChooseRefreshPeriod, 0,
+                       sovereign::tray::UiCommand::SetRefreshHours, L"12", true);
+    Pump();
+    return top();
+  };
+  UiContent failing = SampleContent();
+  failing.profiles.front().error = L"Сервер подписки не ответил: истекло время ожидания.";
+  const std::optional<LONG> rest = hours();
+  window.Update(failing);
+  Pump();
+  const std::optional<LONG> lower = top();
+  window.Update(SampleContent());
+  Pump();
+  const std::optional<LONG> back = top();
+  drop();
+  window.Update(failing);
+  Pump();
+  const std::optional<LONG> anew = hours();
+  drop();
+  check(rest && lower && back && anew, "no edit box over a configuration's hours");
+  if (rest && lower && back && anew) {
+    check(*anew > *rest, "the page's new line moved nothing: this checks nothing");
+    check(*lower == *anew, "the page moved, and the box stayed over another row");
+    check(*back == *rest, "the page moved back, and the box didn't");
+  }
+
   // The settings' well with a site asked about (23.12.2026): its letters stay the page's when it's typed in, and a
   // press on the empty space, which drags the window, takes the caret out of it - asking nothing over again. Wiped
   // out, its answer goes.
@@ -2595,6 +2715,75 @@ std::optional<RECT> BoxOf(HWND hwnd, const UiContent& c, UiPage page, std::wstri
     }
   }
   return found;
+}
+
+// The frames a window draws, counted on the way to its own procedure.
+WNDPROC countedWindow = nullptr;
+int countedFrames = 0;
+LRESULT CALLBACK CountFrames(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  if (message == WM_PAINT) {
+    ++countedFrames;
+  }
+  return CallWindowProcW(countedWindow, hwnd, message, wParam, lParam);
+}
+
+// --cover-test: the overview with the VPN on draws frame after frame; a window over all of it - none; that window
+// gone - again. With Windows' animations off there are no frames to stop. Needs a desktop.
+int CoverTest(HINSTANCE instance) {
+  if (!OnDesktop("cover")) {
+    return 0;
+  }
+  BOOL animations = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+  if (animations == FALSE) {
+    std::puts("cover: skipped (Windows' animations are off)");
+    return 0;
+  }
+  sovereign::tray::MainWindow window(instance, [](sovereign::tray::UiCommand, const sovereign::tray::UiArgs&) {});
+  window.Update(SampleContent());
+  window.Show(UiPage::Overview);
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("cover: no window of this test's own\n", stderr);
+    return 1;
+  }
+  Pump();
+  countedWindow = reinterpret_cast<WNDPROC>(  // NOLINT(performance-no-int-to-ptr) - the API's shape
+      SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&CountFrames)));
+  // The frames of two fifths of a second.
+  const auto frames = [] {
+    countedFrames = 0;
+    Pump();
+    Pump();
+    return countedFrames;
+  };
+  const int open = frames();
+  RECT over{};
+  GetWindowRect(hwnd, &over);
+  HWND cover = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE, over.left, over.top,
+                               over.right - over.left, over.bottom - over.top, nullptr, nullptr, instance, nullptr);
+  // A test started by a window that isn't in front may not take the front either, but beside the thread that has it.
+  const DWORD front = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+  const bool beside = front != 0 && AttachThreadInput(GetCurrentThreadId(), front, TRUE) != FALSE;
+  SetForegroundWindow(cover);
+  if (beside) {
+    AttachThreadInput(GetCurrentThreadId(), front, FALSE);
+  }
+  const bool inFront = cover != nullptr && GetForegroundWindow() == cover;
+  frames();  // the timer's last quick tick, and the frame asked for before it
+  const int covered = frames();
+  if (cover != nullptr) {
+    DestroyWindow(cover);
+  }
+  frames();  // seen again at the next look
+  const int again = frames();
+  SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(countedWindow));
+  std::printf("cover: frames open %d, covered %d, open again %d\n", open, covered, again);
+  if (!inFront) {
+    std::puts("cover: Windows let no window of the test's come in front; the covered window not checked");
+    return open >= 4 ? 0 : 1;
+  }
+  return open >= 4 && covered <= 1 && again >= 4 ? 0 : 1;
 }
 
 // --fold-test: a stop of the settings' road clicked in a window that shows it:
@@ -3469,6 +3658,11 @@ int AskTest(HINSTANCE instance) {
   check(yes == 0, "Esc answered yes");
   gone("the question stayed after Esc");
   ask();
+  SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 1 << 30);  // held since before it came: the key that opened it
+  Pump();
+  check(yes == 0, "Enter still down from before answered yes");
+  key(VK_ESCAPE);
+  ask();
   key(VK_TAB);  // its yes, then
   key(VK_TAB);  // "Отмена" - its buttons only, left to right
   key(VK_TAB);  // and round to its yes...
@@ -3787,12 +3981,53 @@ int LayoutTest(const std::wstring& dir) {
   for (const auto& [name, view] : askedSites) {
     shown.push_back({UiPage::Settings, name.c_str(), &view});
   }
+  // The longest questions (main.cpp): the whole of the words and every button are in the least window too.
+  std::vector<UiContent> questions(4, content);
+  questions[0].question = ClosingMidInstall();
+  shown.push_back({UiPage::Overview, L"question-exit", &questions[0]});
+  questions[1].question = UiQuestion{
+      .title = L"Восстановить настройки?",
+      .text = L"Файл от 28.12.2026. Внутри: 12 конфигураций, 124 правила, 18 приложений, 14 сервисов. Замена сделает всё "
+              L"как в файле, а твои нынешние конфиги уйдут в папку history. Добавление ничего твоего не тронет, только "
+              L"принесёт чего нет.",
+      .yes = L"Заменить всё",
+      .other = L"Добавить к моим",
+      .glyph = L"\xE777"};
+  shown.push_back({UiPage::Settings, L"question-restore", &questions[1]});
+  questions[2].question = UiQuestion{
+      .title = L"Переезд или второй ПК?",
+      .text = L"По номеру устройства подписки считают лимит, а WARP узнаёт свой аккаунт. При переезде они остаются "
+              L"прежними, и лишнее место в лимите не займётся. Если тот ПК продолжит работать, этому нужны новые: с "
+              L"одинаковыми они мешали бы друг другу.",
+      .yes = L"Переезд",
+      .other = L"Второй ПК",
+      .glyph = L"\xE977"};
+  shown.push_back({UiPage::Settings, L"question-pc", &questions[2]});
+  questions[3].question = UiQuestion{
+      .title = L"Обновлять подписки через этот сервер?",
+      .text = L"Когда VPN выключен, подписки будут скачиваться через sovereign-relay.some-long-account.workers.dev. Тот, "
+              L"кто его держит, увидит ссылки на них: соглашайся, только если сервер твой.",
+      .yes = L"Сервер мой, обновлять",
+      .tone = UiQuestion::Tone::Warning,
+      .glyph = L"\xE896"};
+  shown.push_back({UiPage::Subscription, L"question-relay", &questions[3]});
+  // The protection's banners with the most to say, their ways out at the end: both failing at once, the kill switch
+  // on and off; and off with nothing failing, in one line.
+  std::vector<UiContent> banners(3, content);
+  LeaksBothWays(banners[0], true);
+  LeaksBothWays(banners[1], false);
+  banners[2].checks.at(sovereign::tray::kCheckLeaks).status = sovereign::tray::UiCheck::Status::Ok;
+  banners[2].killSwitch = false;
+  shown.push_back({UiPage::Overview, L"overview-leaks", &banners[0]});
+  shown.push_back({UiPage::Overview, L"overview-leaks-open", &banners[1]});
+  shown.push_back({UiPage::Overview, L"overview-switch-off", &banners[2]});
   CreateDirectoryW(dir.c_str(), nullptr);
   int failures = 0;
   int cut = 0;
-  for (const float width : {420.0f, 360.0f}) {
+  // As it opens, and the least it's made (WM_GETMINMAXINFO).
+  for (const auto& [width, height] : {std::pair(420.0f, 660.0f), std::pair(360.0f, 440.0f)}) {
     for (const auto& [page, name, sample] : shown) {
-      const std::wstring text = sovereign::tray::DescribeMainWindowLayout(*sample, page, width, 660);
+      const std::wstring text = sovereign::tray::DescribeMainWindowLayout(*sample, page, width, height);
       std::string utf8(static_cast<std::size_t>(WideCharToMultiByte(CP_UTF8, 0, text.data(),
                                                                     static_cast<int>(text.size()), nullptr, 0,
                                                                     nullptr, nullptr)),
@@ -3813,7 +4048,9 @@ int LayoutTest(const std::wstring& dir) {
       for (std::size_t at = 0; at < text.size();) {
         const std::size_t end = std::min(text.find(L'\n', at), text.size());
         const std::wstring_view line(text.data() + at, end - at);
-        if (line.size() > 4 && (line[1] == L'x' || line[2] == L'>' || line[3] == L'e')) {
+        // A banner says its way out last, a question what it does: neither is cut.
+        const bool whole = line.size() > 5 && (line.substr(5).starts_with(L"Banner") || line.substr(5).starts_with(L"Question"));
+        if (line.size() > 4 && (line[1] == L'x' || line[2] == L'>' || line[3] == L'e' || (whole && line[0] == L'!'))) {
           std::fwprintf(stderr, L"%ls @%d: %.*ls\n", name, static_cast<int>(width), static_cast<int>(line.size()),
                         line.data());
           ++failures;
@@ -3843,6 +4080,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--password-test" ? PasswordTest(GetModuleHandleW(nullptr))
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
+             : arg == L"--cover-test" ? CoverTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
              : arg == L"--trip-test" ? TripTest(GetModuleHandleW(nullptr))
              : arg == L"--drag-test" ? DragTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)

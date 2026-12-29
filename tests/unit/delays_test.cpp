@@ -387,6 +387,12 @@ void TestCardSummary() {
   runs = CardSummary(c, {1, 2});
   CHECK(RunsText(runs) == FailedSinceText(false, 1'797'000'000, 1'797'004'000));
   CHECK(runs.size() == 2 && runs[0].text == L"не отвечает" && runs[0].ink == UiInk::Bad && runs[1].ink == UiInk::Plain);
+  // Ways not tried yet (just added, the VPN off since): not ones that fail - out of the count.
+  c.delays[0].state = UiDelay::State::None;
+  CHECK(CardSummary(c, {0, 3, 4}).empty());
+  CHECK(RunsText(CardSummary(c, {0, 1, 3})) == L"работает 1 из 2");
+  c.delays[3].state = UiDelay::State::None;
+  CHECK(CardSummary(c, {0, 3}).empty());
   c.delays[4].state = UiDelay::State::Pending;
   CHECK(RunsText(CardSummary(c, {3, 4})) == L"проверяю…");
   CHECK(CardSummary(c, {}).empty());
@@ -401,6 +407,15 @@ void TestClockAndSince() {
   CHECK(FailedSinceText(true, 1'797'000'000, 0) == L"не отвечают с " + at);
   CHECK(FailedSinceText(false, 0, 0) == L"не отвечает");
   CHECK(JoinAnd({}).empty() && JoinAnd({L"a"}) == L"a" && JoinAnd({L"a", L"b", L"c"}) == L"a, b и c");
+}
+
+// A speed with the Russian comma, a name with "&" in a menu.
+void TestFigureAndMenuText() {
+  CHECK(FormatRate(0) == L"0 Б/с" && FormatRate(1023) == L"1023 Б/с");
+  CHECK(FormatRate(1536) == L"1,5 КБ/с");
+  CHECK(FormatRate(2.5 * 1024 * 1024) == L"2,5 МБ/с");
+  CHECK(MenuText(L"A&B\tC") == L"A&&B C");
+  CHECK(MenuText(L"Германия 1") == L"Германия 1" && MenuText({}).empty());
 }
 
 void TestAddFact() {
@@ -551,7 +566,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestCardSummary();
     TestClockAndSince();
     TestAddFact();
-  TestSitesText();
+    TestFigureAndMenuText();
+    TestSitesText();
     TestGroupFacts();
     TestGamesNews();
     TestProvenMs();

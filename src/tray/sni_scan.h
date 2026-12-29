@@ -37,7 +37,7 @@ inline constexpr std::uint16_t kX25519 = 0x001d;
 
 // The server's first message, from the bytes it sent first (TLS records, as they come).
 struct ServerHello {
-  enum class State {
+  enum class State : std::uint8_t {
     Incomplete,  // not all of it yet
     Ok,
     NotHello,    // an alert, or not TLS at all
@@ -95,7 +95,7 @@ bool CertCovers(std::string_view cert, std::string_view name);
 bool LooksOdd(std::string_view name);
 
 // How far a site got.
-enum class Reached {
+enum class Reached : std::uint8_t {
   Nothing,   // no TCP on 443 (or, by name: the name didn't lead there)
   Tcp,       // TCP, but no TLS 1.3 with X25519 (an alert, TLS 1.2, a broken hello)
   Tls13,     // TLS 1.3 with X25519, no h2

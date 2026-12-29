@@ -2,6 +2,7 @@
 // against real captures of the pinned reference sing-box: argv[1] is the
 // fixtures directory (conformance-harness --record ... --save wrote it).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -402,6 +403,65 @@ void TestGrease() {
   CHECK(ExtensionName(51) == "key_share");
 }
 
+// What the masks hide is asked to be new in every connection: the reference's
+// is, and one value carried over from another run is named.
+void TestDrawnFieldsAreNew() {
+  using Runs = std::vector<std::vector<DrawnField>>;
+  const auto drawn = [](const std::vector<Bytes>& captures, const CanonicalOptions& options) {
+    Runs runs;
+    for (const Bytes& record : captures) {
+      const auto parsed = ParseClientHello(record);
+      CHECK(parsed.has_value());
+      runs.push_back(DrawnFields(parsed.value_or(ClientHello{}), options));
+    }
+    return runs;
+  };
+  const auto has = [](const Runs& runs, std::string_view name) {
+    return std::ranges::contains(runs.front(), name, &DrawnField::name);
+  };
+  for (const FixtureSet& set : AllSets()) {
+    const Runs runs = drawn(*set.captures, set.options);
+    for (const std::string& line : Repeated(runs)) {
+      std::cerr << line << "\n";
+    }
+    CHECK(Repeated(runs).empty());
+    CHECK(has(runs, "random"));
+    CHECK(std::ranges::any_of(runs.front(), [](const DrawnField& f) { return f.name.starts_with("key_share of"); }));
+    // Each field, taken by every run from the first, is what gets named; by
+    // one run alone only where nothing repeats by chance.
+    for (std::size_t f = 0; f < runs.front().size(); ++f) {
+      const DrawnField& field = runs.front()[f];
+      const auto take = [&](DrawnField& into) {
+        if (into.name == field.name) {
+          into.value = field.value;
+        }
+      };
+      Runs one = runs;
+      std::ranges::for_each(one.back(), take);
+      CHECK(Repeated(one).size() == (field.mayRepeat ? 0U : 1U));
+      Runs all = runs;
+      for (auto& run : all) {
+        std::ranges::for_each(run, take);
+      }
+      const auto lines = Repeated(all);
+      CHECK(lines.size() == 1 && lines.front() == field.name + ": 1 different in 5 connections");
+    }
+  }
+  const Runs chrome = drawn(Reality(), kChrome);
+  CHECK(has(chrome, "legacy_session_id") && has(chrome, "key_share of group 0x11ec") && has(chrome, "GREASE") &&
+        has(chrome, "encrypted_client_hello payload") && has(chrome, "extension order"));
+  const Runs firefox = drawn(Firefox(), kFirefox);
+  CHECK(has(firefox, "encrypted_client_hello enc") && !has(firefox, "GREASE") && !has(firefox, "extension order"));
+  const Runs quic = drawn(Hysteria2(), kChromeQuic);
+  CHECK(has(quic, "quic_transport_parameters' GREASE") && has(quic, "quic_transport_parameters' order") &&
+        !has(quic, "legacy_session_id"));
+  // A fixed order isn't asked to change.
+  CHECK(!has(drawn(Tuic(), kQuicGo), "quic_transport_parameters' order"));
+  // A client that sends the same hello twice.
+  CHECK(!Repeated(drawn({Tls()[0], Tls()[0]}, kChrome)).empty());
+  CHECK(Repeated({}).empty());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -426,6 +486,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestEchPayloadRule();
     TestFirefoxEch();
     TestGrease();
+    TestDrawnFieldsAreNew();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

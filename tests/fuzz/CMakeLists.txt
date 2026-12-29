@@ -3,7 +3,10 @@
 # compiles the code under test into itself, so that code is coverage-
 # instrumented as well - a prebuilt library linked in would be invisible to
 # libFuzzer's guidance. Seed corpora: corpus/<target>/, run with
-# tools/fuzz/run.ps1.
+# tools/fuzz/run.ps1. The preset builds them optimized, on the release runtime,
+# with the STL's own bounds checks and assert() on: the debug runtime's checked
+# iterators made the tray's target seven times slower (9 inputs a second in CI),
+# and those stay in ci-asan.
 set(fuzzIncludes
   "${CMAKE_SOURCE_DIR}/src/conformance"
   "${CMAKE_SOURCE_DIR}/src/tray"
@@ -14,7 +17,8 @@ if (NOT SOVEREIGN_ENABLE_FUZZ)
   # provides main) - so a change that breaks them fails every build, and
   # clang-tidy and /analyze see them in compile_commands.json.
   add_library(fuzz-targets-compile-check OBJECT
-    client_hello_fuzz.cpp config_fuzz.cpp tray_input_fuzz.cpp control_fuzz.cpp)
+    client_hello_fuzz.cpp config_fuzz.cpp tray_input_fuzz.cpp server_input_fuzz.cpp control_fuzz.cpp
+    runtime_failures.cpp)
   target_include_directories(fuzz-targets-compile-check PRIVATE ${fuzzIncludes})
   target_link_libraries(fuzz-targets-compile-check PRIVATE sovereign_common yaml-cpp::yaml-cpp)
   return()
@@ -23,8 +27,12 @@ if (NOT MSVC)
   message(FATAL_ERROR "SOVEREIGN_ENABLE_FUZZ needs MSVC's /fsanitize=fuzzer")
 endif()
 
+# All of them, for the build preset: a new target is in it by being declared.
+add_custom_target(fuzz-targets)
+
 function(sovereign_fuzz_target name)
-  add_executable(${name} ${ARGN})
+  add_executable(${name} ${ARGN} runtime_failures.cpp)
+  add_dependencies(fuzz-targets ${name})
   target_compile_options(${name} PRIVATE /fsanitize=fuzzer)
   target_link_libraries(${name} PRIVATE sovereign_common)
   sovereign_copy_asan_runtime(${name})
@@ -66,6 +74,29 @@ sovereign_fuzz_target(fuzz-tray-input tray_input_fuzz.cpp
   "${CMAKE_SOURCE_DIR}/src/tray/diagnostics.cpp")
 target_include_directories(fuzz-tray-input PRIVATE "${CMAKE_SOURCE_DIR}/src/tray")
 target_link_libraries(fuzz-tray-input PRIVATE yaml-cpp::yaml-cpp normaliz)
+
+# What the tray reads off servers that aren't Sovereign's: "Свой сервер", its ssh
+# and the sites next to it, a relay, a panel's title, Cloudflare about WARP.
+sovereign_fuzz_target(fuzz-server-input server_input_fuzz.cpp
+  "${CMAKE_SOURCE_DIR}/src/tray/own_flow.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/ssh_probe.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/ssh_wire.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/sni_scan.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/relay.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/profiles.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/warp.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/subscription.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/config_sync.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/config_text.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/share_links.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/import_formats.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/server_check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/tray/web_address.cpp")
+target_include_directories(fuzz-server-input PRIVATE "${CMAKE_SOURCE_DIR}/src/tray")
+target_link_libraries(fuzz-server-input PRIVATE yaml-cpp::yaml-cpp normaliz)
+file(STRINGS "${CMAKE_SOURCE_DIR}/tools/codegen/sing-box.version" fuzzSingboxTag LIMIT_COUNT 1)
+string(REGEX REPLACE "^v" "" fuzzSingboxVersion "${fuzzSingboxTag}")
+target_compile_definitions(fuzz-server-input PRIVATE "SOVEREIGN_SINGBOX_VERSION=\"${fuzzSingboxVersion}\"")
 
 # The service's control protocol: what any local user can send a SYSTEM service.
 sovereign_fuzz_target(fuzz-control control_fuzz.cpp

@@ -1,0 +1,17 @@
+@@look 1
+os=debian
+ver=13
+pretty=Debian GNU/Linux 13 (trixie)
+arch=x86_64
+uid=0
+kernel=6.12.57+deb13-amd64
+cpus=1
+mem=1967
+disk=24310
+listen=t 22 sshd
+listen=u 68 dhclient
+sshports=22
+ufw=none
+cc=cubic
+upgrades=14
+@@look end

@@ -1,0 +1,1 @@
+{"id":"d-1","token":"t-1","config":{"client_id":"AQID","peers":[{"public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=","endpoint":{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:0"}}],"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a1f::1"}}}}

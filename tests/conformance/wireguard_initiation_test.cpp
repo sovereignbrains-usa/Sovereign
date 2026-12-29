@@ -5,6 +5,7 @@
 //
 //   conformance-wireguard-initiation
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -144,6 +145,30 @@ void TestRefused() {
   CHECK(!ReadWireGuardInitiation(padded, peer).has_value());
 }
 
+// Two handshakes have nothing of what is drawn in common.
+void TestDrawnFields() {
+  const auto fields = DrawnFields(Initiation());
+  CHECK(fields.size() == 4);
+  std::size_t covered = 0;
+  for (const DrawnField& field : fields) {
+    covered += field.value.size();
+    CHECK(!field.mayRepeat);
+  }
+  CHECK(covered == 116 - 4);  // all between the reserved bytes and mac1
+  if (fields.size() == 4) {
+    CHECK(fields[1].name == "ephemeral key" && fields[1].value.size() == 32 && fields[1].value.front() == 8);
+  }
+  Bytes next = Initiation();
+  for (std::size_t i = 4; i < 116; ++i) {
+    next[i] ^= 0xFFU;
+  }
+  CHECK(Repeated(std::vector{fields, DrawnFields(next)}).empty());
+  std::ranges::copy(fields.at(1).value, next.begin() + 8);
+  const auto lines = Repeated(std::vector{fields, DrawnFields(next)});
+  CHECK(lines.size() == 1 && lines.front() == "ephemeral key: 1 different in 2 connections");
+  CHECK(DrawnFields(Counting(147)).empty());
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -151,6 +176,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestBlake2s();
     TestInitiation();
     TestRefused();
+    TestDrawnFields();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

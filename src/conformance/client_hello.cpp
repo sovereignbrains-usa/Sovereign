@@ -381,6 +381,70 @@ void SortExtensions(std::vector<Extension>& extensions) {
   }
 }
 
+std::vector<std::uint8_t> Copy(std::span<const std::uint8_t> bytes) { return {bytes.begin(), bytes.end()}; }
+
+// key_share: a fresh key in every share but GREASE's, whose byte is a filler.
+void DrawnKeyShares(std::span<const std::uint8_t> data, Writer& grease, std::vector<DrawnField>& out) {
+  Reader r(data);
+  Reader shares(r.Vec16().value_or(std::span<const std::uint8_t>{}));
+  while (!shares.Empty()) {
+    const auto group = shares.U16();
+    const auto key = shares.Vec16();
+    if (!group || !key) {
+      return;
+    }
+    if (IsGrease(*group)) {
+      grease.U16(*group);
+    } else {
+      out.push_back({.name = std::format("key_share of group {:#06x}", *group), .value = Copy(*key)});
+    }
+  }
+}
+
+// encrypted_client_hello: a fresh HPKE key, a ciphertext, a config id of one byte.
+void DrawnEch(std::span<const std::uint8_t> data, std::vector<DrawnField>& out) {
+  Reader r(data);
+  const auto head = r.Bytes(1 + 2 + 2);  // type, KDF, AEAD
+  const auto configId = r.U8();
+  const auto enc = r.Vec16();
+  const auto payload = r.Vec16();
+  if (!head || !configId || !enc || !payload) {
+    return;
+  }
+  out.push_back({.name = "encrypted_client_hello config_id", .value = {*configId}, .mayRepeat = true});
+  out.push_back({.name = "encrypted_client_hello enc", .value = Copy(*enc)});
+  out.push_back({.name = "encrypted_client_hello payload", .value = Copy(*payload)});
+}
+
+// quic_transport_parameters: the client's connection ID, the GREASE parameter
+// (its id and its value as one) and, where it is drawn, the order.
+void DrawnQuicParameters(std::span<const std::uint8_t> data, const CanonicalOptions& options,
+                         std::vector<DrawnField>& out) {
+  Reader r(data);
+  Writer order;
+  while (!r.Empty()) {
+    std::size_t width = 0;
+    const auto id = r.Varint(width);
+    const auto length = id ? r.Varint(width) : std::nullopt;
+    const auto value = length ? r.Bytes(*length) : std::nullopt;
+    if (!value) {
+      return;
+    }
+    const bool grease = *id >= kGreaseParameter && (*id - kGreaseParameter) % kGreaseParameterStep == 0;
+    order.Varint(grease ? kGreaseParameter : *id, sizeof(std::uint64_t));
+    if (grease) {
+      Writer drawn;
+      drawn.Varint(*id, sizeof(std::uint64_t));
+      drawn.Bytes(*value);
+      out.push_back({.name = "quic_transport_parameters' GREASE", .value = drawn.Take(), .mayRepeat = true});
+    } else if (*id == kInitialSourceConnectionId && !value->empty()) {
+      out.push_back({.name = "initial_source_connection_id", .value = Copy(*value)});
+    }
+  }
+  if (options.quicParameterOrderRandomized) {
+    out.push_back({.name = "quic_transport_parameters' order", .value = order.Take(), .mayRepeat = true});
+  }
+}
 std::string Hex(std::span<const std::uint8_t> bytes) {
   std::string out;
   out.reserve(bytes.size() * 2);
@@ -613,8 +677,54 @@ Canonical Canonicalize(const ClientHello& hello, const CanonicalOptions& options
   return canonical;
 }
 
-std::vector<std::string> Diff(const ClientHello& reference, const ClientHello& ours) {
-  std::vector<std::string> out;
+std::vector<DrawnField> DrawnFields(const ClientHello& hello, const CanonicalOptions& options) {
+  std::vector<DrawnField> out;
+  out.push_back({.name = "random", .value = Copy(hello.random)});
+  if (!hello.sessionId.empty()) {
+    out.push_back({.name = "legacy_session_id", .value = hello.sessionId});
+  }
+  // One GREASE value of sixteen repeats often enough by chance, all of a
+  // hello's do not: they are one field together.
+  Writer grease;
+  Writer order;
+  for (const std::uint16_t suite : hello.cipherSuites) {
+    if (IsGrease(suite)) {
+      grease.U16(suite);
+    }
+  }
+  for (const Extension& e : hello.extensions) {
+    order.U16(Degrease(e.type));
+    if (IsGrease(e.type)) {
+      grease.U16(e.type);
+    }
+    switch (e.type) {
+      case kSupportedGroups:
+      case kSupportedVersions: {
+        Reader r(e.data);
+        Reader list((e.type == kSupportedGroups ? r.Vec16() : r.Vec8()).value_or(std::span<const std::uint8_t>{}));
+        while (const auto value = list.U16()) {
+          if (IsGrease(*value)) {
+            grease.U16(*value);
+          }
+        }
+        break;
+      }
+      case kKeyShare: DrawnKeyShares(e.data, grease, out); break;
+      case kEncryptedClientHello: DrawnEch(e.data, out); break;
+      case kQuicTransportParameters: DrawnQuicParameters(e.data, options, out); break;
+      default: break;
+    }
+  }
+  if (std::vector<std::uint8_t> values = grease.Take(); !values.empty()) {
+    out.push_back({.name = "GREASE", .value = std::move(values), .mayRepeat = true});
+  }
+  if (options.extensionOrderRandomized) {
+    out.push_back({.name = "extension order", .value = order.Take(), .mayRepeat = true});
+  }
+  return out;
+}
+
+std::vector<std::string> Diff(const ClientHello& reference, const ClientHello& ours) {  std::vector<std::string> out;
   if (reference.recordVersion != ours.recordVersion) {
     out.push_back(std::format("record version: reference {:04x}, ours {:04x}", reference.recordVersion, ours.recordVersion));
   }

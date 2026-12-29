@@ -1,0 +1,2 @@
+debug1: Authentications that can continue: publickey,keyboard-interactive
+root@203.0.113.7: Permission denied (publickey,keyboard-interactive).

@@ -197,7 +197,7 @@ inline std::chrono::nanoseconds ParseDuration(const std::string& text) {
     } else if (unitName == "h") {
       unit = 3600 * std::uint64_t{1'000'000'000};
     } else if (unitName == "d") {
-      unit = 24 * 3600 * std::uint64_t{1'000'000'000};
+      unit = std::uint64_t{24} * 3600 * 1'000'000'000;
     } else {
       throw std::invalid_argument("time: unknown unit \"" + std::string(unitName) + "\" in duration \"" + text + "\"");
     }

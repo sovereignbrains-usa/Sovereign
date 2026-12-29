@@ -1,0 +1,32 @@
+@@key added
+@@look 1
+os=ubuntu
+ver=24.04
+pretty=Ubuntu 24.04.3 LTS
+arch=x86_64
+uid=0
+kernel=6.8.0-88-generic
+cpus=2
+mem=3915
+disk=51200
+listen=t 22 sshd
+listen=t 443 sing-box
+listen=u 443 sing-box
+listen=t 80 nginx
+sshports=22 2222
+singbox=1.14.8
+sbcustom=yes
+foreign=vless-in trojan-in
+ufw=active
+ufwrules=5
+cc=bbr
+reboot=1
+packetlab=1
+plref=0123456789abcdef0123456789abcdef01234567
+pldomain=vpn.example.com
+pl=reality	up	1	443/tcp	VLESS REALITY
+pl=hy2	blocked	1	443/udp	Hysteria2
+pl=anytls-reality	off	0	8443/tcp	AnyTLS
+upgrades=0
+kernelup=1
+@@look end

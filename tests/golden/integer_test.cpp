@@ -1,7 +1,6 @@
 // Golden test: integer fields (adapters/integer.h) against what sing's JSON
 // unmarshaler does with the same literals - tests/golden/fixtures/
-// integers.golden.json, regenerate with `go run ./tools/goldengen -fixture
-// integers`. Then the same rules end to end, through the generated AnyTLS
+// integers.golden.json, written by tools/goldengen (main.go says how). Then the same rules end to end, through the generated AnyTLS
 // outbound: a port of 70000 is rejected, not wrapped to 4464.
 #include <cstdint>
 #include <fstream>

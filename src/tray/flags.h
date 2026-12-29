@@ -64,7 +64,7 @@ inline std::vector<FlagEmoji> FindFlagEmoji(std::wstring_view text) {
   std::vector<FlagEmoji> found;
   for (std::size_t i = 0; i + 3 < text.size();) {
     const char first = letter(i);
-    const char second = first != 0 ? letter(i + 2) : 0;
+    const char second = first != 0 ? letter(i + 2) : '\0';
     const std::array<char, 2> code{first, second};
     const std::optional<std::size_t> index =
         second != 0 ? FlagIndex(std::string_view(code.data(), code.size())) : std::nullopt;

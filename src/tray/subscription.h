@@ -14,7 +14,7 @@ namespace sovereign::tray {
 
 // Anything larger isn't a config - and couldn't cross the control pipe anyway
 // (sovereign::ipc::kMaxMessageBytes).
-inline constexpr std::size_t kMaxSubscriptionBytes = 4 * 1024 * 1024;
+inline constexpr std::size_t kMaxSubscriptionBytes = std::size_t{4} * 1024 * 1024;
 
 // How often to refresh when the server doesn't say (the header below).
 inline constexpr std::chrono::hours kDefaultUpdateInterval{12};

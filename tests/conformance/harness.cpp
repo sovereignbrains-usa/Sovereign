@@ -102,6 +102,7 @@
 #include "client_hello.h"
 #include "control.h"
 #include "core.h"
+#include "drawn.h"
 #include "effective_config.h"
 #include "go_core.h"
 #include "log_ring.h"
@@ -120,10 +121,15 @@ using sovereign::conformance::CanonicalOptions;
 using sovereign::conformance::Canonicalize;
 using sovereign::conformance::ClientHello;
 using sovereign::conformance::Diff;
+using sovereign::conformance::DrawnField;
+using sovereign::conformance::DrawnFields;
 using sovereign::conformance::FlightOptions;
 using sovereign::conformance::ParseClientHello;
 using sovereign::conformance::ReadFirstFlight;
+using sovereign::conformance::OpenClientInitials;
 using sovereign::conformance::ReadWireGuardInitiation;
+using sovereign::conformance::RemoveSalamander;
+using sovereign::conformance::Repeated;
 using AnyTLSOutbound = sovereign::adapters::Outbound<sovereign::codegen::option::AnyTLSOutboundOptions>;
 using Bytes = std::vector<std::uint8_t>;
 using Json = nlohmann::json;
@@ -356,17 +362,6 @@ std::optional<wil::unique_socket> Connect(std::uint16_t port) {
     return std::nullopt;
   }
   return s;
-}
-
-// The core started: its inbound accepts connections.
-void WaitForPort(std::uint16_t port) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWaitMs);
-  while (!Connect(port)) {
-    if (std::chrono::steady_clock::now() > deadline) {
-      throw std::runtime_error(std::format("nothing listens on the inbound port {}", port));
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
 }
 
 // The first TLS record the peer sends; nullopt if it isn't a handshake record.
@@ -818,8 +813,22 @@ class Driver {
 
   virtual void Start(const std::string& config) = 0;
   virtual void Stop() = 0;
+  // Throws when the core has ended by itself.
+  virtual void CheckRunning() const {}
   virtual std::string_view Name() const = 0;
 };
+
+// The core started: its inbound accepts connections.
+void WaitForPort(const Driver& driver, std::uint16_t port) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWaitMs);
+  while (!Connect(port)) {
+    driver.CheckRunning();
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw std::runtime_error(std::format("nothing listens on the inbound port {}", port));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
 
 // The service's side of box_start/box_stop: its ControlHandler over GoCore,
 // fed the requests the tray would send down the pipe.
@@ -893,6 +902,14 @@ class BinaryDriver final : public Driver {
     }
     std::error_code ignored;
     fs::remove(configPath_, ignored);
+  }
+
+  // A config it doesn't take, most likely: a new sing-box may refuse what the old one took.
+  void CheckRunning() const override {
+    DWORD code = 0;
+    if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0 && GetExitCodeProcess(process_.get(), &code)) {
+      throw std::runtime_error(std::format("{} ended by itself with code {}", binary_.string(), code));
+    }
   }
 
   std::string_view Name() const override { return "binary"; }
@@ -1015,7 +1032,7 @@ std::vector<Flight> Capture(Driver& driver, const ConfigFor& configFor, const Ca
     const wil::unique_socket listener = Listen(capturePort);
     const std::uint16_t inboundPort = FreePort();
     driver.Start(configFor(capturePort, inboundPort));
-    WaitForPort(inboundPort);
+    WaitForPort(driver, inboundPort);
     auto flights = CaptureTls(listener.get(), inboundPort, runs);
     driver.Stop();
     return flights;
@@ -1027,7 +1044,7 @@ std::vector<Flight> Capture(Driver& driver, const ConfigFor& configFor, const Ca
     Drain(listeners);
     const std::uint16_t inboundPort = FreePort();
     driver.Start(configFor(capturePort, inboundPort));
-    WaitForPort(inboundPort);
+    WaitForPort(driver, inboundPort);
     const wil::unique_socket client = ConnectThrough(inboundPort);
     flights.push_back(QuicFlight(listeners, c, n + 1));
     driver.Stop();
@@ -1076,6 +1093,49 @@ std::string SamePortEveryRun(const Case& c, const std::vector<Flight>& flights) 
   return std::format("every run dialed port {} of the {} in the range", flights.front().port, kHopPorts);
 }
 
+// Everything a flight has that its client must have drawn for it alone: the
+// masked bytes of the hello, a QUIC packet's connection ID and salamander's
+// salt around it, WireGuard's keys.
+std::vector<DrawnField> DrawnIn(const Flight& flight, const Case& c) {
+  const Bytes& first = flight.wire.front();
+  if (c.protocol == Protocol::Warp) {
+    return DrawnFields(first);
+  }
+  const auto hello = ParseClientHello(flight.record);
+  if (!hello) {
+    throw std::runtime_error("unparsable ClientHello: " + hello.error());
+  }
+  std::vector<DrawnField> fields = DrawnFields(*hello, c.canonical);
+  if (OverQuic(c)) {
+    Bytes packet = first;
+    if (!c.obfs.empty()) {
+      auto plain = RemoveSalamander(first, c.obfs);
+      if (!plain) {
+        throw std::runtime_error(plain.error());
+      }
+      packet = std::move(*plain);
+      fields.push_back({.name = "salamander's salt",
+                        .value = Bytes(first.begin(), first.end() - static_cast<std::ptrdiff_t>(packet.size()))});
+    }
+    const auto initials = OpenClientInitials(packet);
+    if (!initials) {
+      throw std::runtime_error(initials.error());
+    }
+    fields.push_back({.name = "destination connection ID", .value = initials->front().dcid});
+  }
+  return fields;
+}
+
+// What the canonical form masks and the runs yet have in common.
+std::vector<std::string> RepeatedIn(const std::vector<Flight>& flights, const Case& c) {
+  std::vector<std::vector<DrawnField>> runs;
+  runs.reserve(flights.size());
+  for (const Flight& flight : flights) {
+    runs.push_back(DrawnIn(flight, c));
+  }
+  return Repeated(runs);
+}
+
 struct Options {
   const Case* testCase = nullptr;
   std::optional<fs::path> gocore;
@@ -1099,7 +1159,10 @@ Options Parse(const std::vector<std::string>& args) {
   if (o.testCase == nullptr) {
     throw std::invalid_argument("unknown case " + args[0]);
   }
-  for (std::size_t i = 1; i + 1 < args.size(); i += 2) {
+  if (args.size() % 2 == 0) {
+    throw std::invalid_argument("an option without its value: " + args.back());
+  }
+  for (std::size_t i = 1; i < args.size(); i += 2) {
     const std::string& key = args[i];
     const fs::path value = args[i + 1];
     if (key == "--gocore") {
@@ -1162,7 +1225,14 @@ int Run(const Options& o) {
     std::cout << "FAIL: no port hopping: " << stuck << "\n";
     return 1;
   }
-
+  // And differ where the masks say they do.
+  if (const std::vector<std::string> repeated = RepeatedIn(flights, c); !repeated.empty()) {
+    for (const std::string& line : repeated) {
+      std::cout << "    " << line << "\n";
+    }
+    std::cout << "FAIL: what is to be new in every connection repeats\n";
+    return 1;
+  }
   if (o.record) {
     std::ofstream golden(*o.record);
     for (const Bytes& datagram : flights.front().wire) {

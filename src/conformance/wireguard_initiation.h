@@ -13,8 +13,8 @@
 // client_bind.go).
 //
 // mac1 needs only the peer's public key, so it tells whether the packet was
-// built for that peer. The rest is drawn or encrypted anew for each handshake
-// and isn't compared.
+// built for that peer. The rest is drawn or encrypted anew for each handshake:
+// it isn't compared, only asked to be new (drawn.h).
 
 #include <cstdint>
 #include <expected>
@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "drawn.h"
 #include "quic_crypto.h"
 
 namespace sovereign::conformance {
@@ -32,4 +33,7 @@ namespace sovereign::conformance {
 std::expected<std::vector<std::string>, std::string> ReadWireGuardInitiation(std::span<const std::uint8_t> datagram,
                                                                              const crypto::Digest& peerKey);
 
+// What each handshake draws anew, out of a packet ReadWireGuardInitiation has
+// read; nothing for one of another size.
+std::vector<DrawnField> DrawnFields(std::span<const std::uint8_t> initiation);
 }  // namespace sovereign::conformance

@@ -1,6 +1,6 @@
 // Golden test: badoption.Duration's formatting and parsing (adapters/duration.h)
 // against the pinned sing code itself - tests/golden/fixtures/durations.golden.json,
-// regenerate with `go run ./tools/goldengen -fixture durations`. Every
+// written by tools/goldengen (main.go says how). Every
 // "format" case must print exactly as time.Duration.String() does, every
 // "parse" case must give the same nanoseconds, or fail where Go fails (null).
 #include <chrono>

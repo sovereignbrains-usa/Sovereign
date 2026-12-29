@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "drawn.h"
+
 namespace sovereign::conformance {
 
 struct Extension {
@@ -84,6 +86,11 @@ struct Canonical {
 };
 
 Canonical Canonicalize(const ClientHello& hello, const CanonicalOptions& options);
+
+// What Canonicalize masks because it is new on each connection, out of a hello
+// as it was sent - for Repeated (drawn.h). Under `options`' randomized orders,
+// the orders too.
+std::vector<DrawnField> DrawnFields(const ClientHello& hello, const CanonicalOptions& options);
 
 // What differs between two (canonical) ClientHellos, one readable line per
 // difference; empty means identical.

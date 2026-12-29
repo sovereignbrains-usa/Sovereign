@@ -121,7 +121,7 @@ class ControlHandler {
   // update_install's limit on the installer's path.
   static constexpr std::size_t kMaxInstallerPathBytes = 2048;
   // update_install's limit on the signed description (update.json).
-  static constexpr std::size_t kMaxSignedReleaseBytes = 64 * 1024;
+  static constexpr std::size_t kMaxSignedReleaseBytes = std::size_t{64} * 1024;
   // update_install with the VPN on and the kill switch off holds the kill
   // switch on - nothing goes out by the real address while the service is
   // replaced - and the next service keeps it (IUpdateRunner::HeldSince) till

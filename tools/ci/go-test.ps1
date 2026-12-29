@@ -10,8 +10,10 @@
 #
 #   pwsh tools/ci/go-test.ps1                  # go vet, then every test
 #   pwsh tools/ci/go-test.ps1 -Run TestSmart   # only the matching tests
+#   pwsh tools/ci/go-test.ps1 -Race            # every test under the race detector
 param(
-  [string]$Run = ''
+  [string]$Run = '',
+  [switch]$Race
 )
 $ErrorActionPreference = 'Stop'
 
@@ -38,12 +40,13 @@ $common = @("-tags=$tags", "-ldflags=$ldflags")
 Push-Location (Join-Path $root 'gocore')
 try {
   & go version
-  if (-not $Run) {
+  if (-not $Run -and -not $Race) {
     & go vet @common .
     if ($LASTEXITCODE -ne 0) { throw "go vet failed (exit $LASTEXITCODE)" }
   }
   $test = @('test', '-count=1', '-timeout=15m') + $common
   if ($Run) { $test += "-run=$Run" }
+  if ($Race) { $test += '-race' }
   & go @test .
   if ($LASTEXITCODE -ne 0) { throw "go test failed (exit $LASTEXITCODE)" }
 } finally {

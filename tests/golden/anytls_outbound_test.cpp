@@ -1,6 +1,6 @@
 // Golden test: the fixture is real sing-box output (see
 // tools/goldengen, tests/golden/fixtures/anytls_outbound.golden.json,
-// regenerate with `go run ./tools/goldengen -fixture anytls_outbound`).
+// rewritten by `go run . -out ../../tests/golden/fixtures` there).
 // We unmarshal it through our codegen'd type + envelope adapter and
 // re-marshal it; a structural JSON diff (key order doesn't matter for a
 // config object, unlike the P3 wire-format byte diffs) must be empty.

@@ -18,9 +18,10 @@
 namespace sovereign::tray {
 
 // A round is kept, and started if none ran by itself, this often: 12 a day.
-inline constexpr std::int64_t kHistoryEvery = 2 * 60 * 60;
+inline constexpr std::int64_t kHistoryEvery = std::int64_t{2} * 60 * 60;
 inline constexpr std::int64_t kHistoryDays = 7;
 
+// NOLINTNEXTLINE(bugprone-exception-escape): moving a std::map allocates in MSVC's library
 struct WayHistory {
   struct Day {
     int rounds = 0;

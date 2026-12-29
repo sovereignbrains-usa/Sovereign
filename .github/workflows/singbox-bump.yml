@@ -93,13 +93,15 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c $env:BRANCH
           git add -A
-          git commit -q -m "sing-box $env:CURRENT -> $env:TARGET (tools/bump-singbox.ps1)" -m "The pin, the Go modules, src/generated and the conformance reference. Golden ClientHellos are not re-recorded here, CI checks them against the new reference as they are."
+          git commit -q -m "sing-box $env:CURRENT -> $env:TARGET (tools/bump-singbox.ps1)" -m "The pin, the Go modules, src/generated, the golden fixtures and the conformance reference. Golden ClientHellos are not re-recorded here, CI checks them against the new reference as they are."
+          if ($LASTEXITCODE -ne 0) { throw "nothing was committed (git exit $LASTEXITCODE)" }
           git push -q origin $env:BRANCH
-
+          if ($LASTEXITCODE -ne 0) { throw "$env:BRANCH wasn't pushed (git exit $LASTEXITCODE)" }
           $compare = "v$env:CURRENT...v$env:TARGET"
           $files = gh api "repos/SagerNet/sing-box/compare/$compare" --paginate --jq '.files[].filename'
+          if ($LASTEXITCODE -ne 0) { throw "upstream's $compare can't be read (gh exit $LASTEXITCODE)" }
           $watched = @($files | Where-Object { $_ -match '^(adapter|route|common/trafficcontrol|experimental/clashapi|option)/' })
-          $notes = (gh api "repos/SagerNet/sing-box/releases/tags/v$env:TARGET" --jq '.body')
+          $notes = (gh api "repos/SagerNet/sing-box/releases/tags/v$env:TARGET" --jq '.body') -join "`n"
           if ($notes.Length -gt 3000) { $notes = $notes.Substring(0, 3000) + "`n..." }
           $stat = (git show --stat --format= HEAD | Select-Object -Last 40) -join "`n"
           $body = @"
@@ -120,7 +122,7 @@ jobs:
           - CI was started on the branch by the workflow (a push by the token doesn't start it): red is work for a person.
           - The old golden ClientHellos pass against the new reference in CI's build job, or the ClientHello changed and they are re-recorded on purpose (see 512db6e).
           - ``gocore/main.go`` against the changes to ``adapter`` and ``trafficcontrol`` above; ``sing-box check`` on the configurations the client writes (1.14.4 began to refuse a tag listed twice in a group).
-          - Local reference: ``sb-ref\sing-box-$env:TARGET-windows-amd64`` and the path in ``tools\sov-full.cmd``.
+          - The official ``sing-box-$env:TARGET-windows-amd64`` for the local build's ``SOVEREIGN_REFERENCE_SINGBOX``.
           - Then merge and tag: users get it through the update, in a quiet moment.
           "@
           Set-Content -Path "$env:RUNNER_TEMP/body.md" -Value $body -Encoding utf8
@@ -130,6 +132,7 @@ jobs:
             gh issue create --title "sing-box ${env:TARGET}: ветка bump готова, PR не открылся" --body "Ветка ``$env:BRANCH`` запушена, CI на ней запущен. PR не создался (настройка репозитория Actions: разрешить создавать pull request). Сравнение: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/compare/main...$env:BRANCH`n`n$body"
           }
           gh workflow run ci.yml --ref $env:BRANCH
+          if ($LASTEXITCODE -ne 0) { throw "CI wasn't started on $env:BRANCH (gh exit $LASTEXITCODE)" }
 
       - name: Failure issue
         if: steps.which.outputs.bump == 'true' && steps.bump.outcome == 'failure'

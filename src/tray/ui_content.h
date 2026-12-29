@@ -100,19 +100,35 @@ struct UiSite {
 
 // The label a site id is drawn as; empty for an id this client doesn't know.
 inline std::wstring SiteLabel(const std::string& site) {
-  if (site == "youtube") return L"YT";
-  if (site == "telegram") return L"TG";
-  if (site == "chatgpt") return L"GPT";
-  if (site == "instagram") return L"IG";
+  if (site == "youtube") {
+    return L"YT";
+  }
+  if (site == "telegram") {
+    return L"TG";
+  }
+  if (site == "chatgpt") {
+    return L"GPT";
+  }
+  if (site == "instagram") {
+    return L"IG";
+  }
   return {};
 }
 
 // The service's own name, for a tip.
 inline std::wstring SiteName(const std::string& site) {
-  if (site == "youtube") return L"YouTube";
-  if (site == "telegram") return L"Telegram";
-  if (site == "chatgpt") return L"ChatGPT";
-  if (site == "instagram") return L"Instagram";
+  if (site == "youtube") {
+    return L"YouTube";
+  }
+  if (site == "telegram") {
+    return L"Telegram";
+  }
+  if (site == "chatgpt") {
+    return L"ChatGPT";
+  }
+  if (site == "instagram") {
+    return L"Instagram";
+  }
   return {};
 }
 
@@ -1380,7 +1396,7 @@ inline std::wstring DiagnosisGuess(const UiPortDiagnosis& d) {
 
 // A dead way in its list: "AnyTLS + REALITY · TCP" - the port is the handle's.
 inline std::wstring DiagnosisWayText(const UiContent& c, std::size_t i) {
-  const std::wstring title = WayTitle(c, i);
+  std::wstring title = WayTitle(c, i);
   if (i >= c.protocolAddresses.size() || c.protocolAddresses[i].port.empty()) {
     return title;
   }

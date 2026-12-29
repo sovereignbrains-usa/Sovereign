@@ -13,6 +13,10 @@ constexpr std::uint8_t kInitiation = 1;
 constexpr std::size_t kInitiationSize = 148;
 constexpr std::size_t kReservedAt = 1;
 constexpr std::size_t kReservedSize = 3;
+constexpr std::size_t kSenderAt = 4;
+constexpr std::size_t kEphemeralAt = 8;
+constexpr std::size_t kStaticAt = 40;
+constexpr std::size_t kTimestampAt = 88;
 constexpr std::size_t kMac1At = 116;
 constexpr std::size_t kMac2At = 132;
 constexpr std::size_t kMacSize = 16;
@@ -52,4 +56,15 @@ std::expected<std::vector<std::string>, std::string> ReadWireGuardInitiation(std
   };
 }
 
+std::vector<DrawnField> DrawnFields(std::span<const std::uint8_t> initiation) {
+  if (initiation.size() != kInitiationSize) {
+    return {};
+  }
+  const auto field = [&](std::string_view name, std::size_t from, std::size_t to) {
+    const auto bytes = initiation.subspan(from, to - from);
+    return DrawnField{.name = std::string(name), .value = {bytes.begin(), bytes.end()}};
+  };
+  return {field("sender index", kSenderAt, kEphemeralAt), field("ephemeral key", kEphemeralAt, kStaticAt),
+          field("encrypted static key", kStaticAt, kTimestampAt), field("encrypted timestamp", kTimestampAt, kMac1At)};
+}
 }  // namespace sovereign::conformance

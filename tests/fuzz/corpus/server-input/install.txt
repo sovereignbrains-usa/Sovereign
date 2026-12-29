@@ -1,0 +1,18 @@
+starting sovereign-install
+@@sov run k3x9
+@@sov step check
+@@sov ok check
+@@sov step fetch
+Cloning into 'packetlab'...
+@@sov step base
+  apt-get upgrade: 14 packages
+@@sov ok base
+@@sov step reality
+@@sov skip reality already there
+@@sov step mystery
+@@sov config
+{"outbounds":[{"type":"vless","tag":"nl","uuid":"00000000-0000-4000-8000-000000000000"}]}
+@@sov end
+@@sov tg tg://proxy?server=203.0.113.7&secret=ee11
+@@sov warn core x
+@@sov done

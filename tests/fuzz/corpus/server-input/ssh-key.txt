@@ -1,0 +1,5 @@
+debug1: Authentications that can continue: publickey,password
+debug1: Offering public key: C:\Users\A B/.ssh/id_rsa RSA SHA256:aaa
+debug1: Offering public key: me@pc ED25519 SHA256:ddd agent
+debug1: Server accepts key: me@pc ED25519 SHA256:ddd agent
+Authenticated to 203.0.113.7 ([203.0.113.7]:22) using "publickey".

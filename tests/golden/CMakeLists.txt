@@ -7,8 +7,8 @@ add_test(
   COMMAND golden-anytls-outbound "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/anytls_outbound.golden.json"
 )
 
-# Every nested TLS object and field shape of OutboundTLSOptions (tools/goldengen
-# -fixture anytls_outbound_tls_full): the generated TLS structs against the real marshaler.
+# Every nested TLS object and field shape of OutboundTLSOptions (tools/goldengen):
+# the generated TLS structs against the real marshaler.
 add_test(
   NAME golden-anytls-outbound-tls-full
   COMMAND golden-anytls-outbound "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/anytls_outbound_tls_full.golden.json"
@@ -27,7 +27,7 @@ add_test(
   COMMAND golden-anytls-inbound-padding "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/anytls_inbound_padding_array.golden.json"
 )
 
-# badoption.Duration both ways against the pinned sing code (tools/goldengen -fixture durations).
+# badoption.Duration both ways against the pinned sing code (tools/goldengen).
 add_executable(golden-duration duration_test.cpp)
 target_link_libraries(golden-duration PRIVATE sovereign_common)
 sovereign_copy_asan_runtime(golden-duration)
@@ -36,7 +36,7 @@ add_test(
   COMMAND golden-duration "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/durations.golden.json"
 )
 
-# Integer fields against the pinned sing unmarshaler (tools/goldengen -fixture integers).
+# Integer fields against the pinned sing unmarshaler (tools/goldengen).
 add_executable(golden-integers integer_test.cpp)
 target_link_libraries(golden-integers PRIVATE sovereign_common)
 sovereign_copy_asan_runtime(golden-integers)

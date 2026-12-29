@@ -16,6 +16,6 @@ inline constexpr DWORD kPipeBufferSize = 4096;
 // sing-box config with several outbounds and inline rules is tens of KB and
 // arrives in pieces. This cap only stops a runaway client from growing the
 // service's memory without limit.
-inline constexpr std::size_t kMaxMessageBytes = 4 * 1024 * 1024;
+inline constexpr std::size_t kMaxMessageBytes = std::size_t{4} * 1024 * 1024;
 
 }  // namespace sovereign::ipc

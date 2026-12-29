@@ -5,6 +5,7 @@
 #   vendor/sing-box                        that tag, checked out (not committed)
 #   gocore, tools/boxrun, tools/goldengen  go mod tidy against it
 #   src/generated                          tools/codegen/generate.ps1
+#   tests/golden/fixtures                  tools/goldengen
 #   tools/conformance/reference-release.sha256
 #                                          the official windows-amd64 zip, its
 #                                          sha256 checked against the digest GitHub
@@ -116,6 +117,13 @@ if (-not $SkipGo) {
     }
   }
   & (Join-Path $root 'tools/codegen/generate.ps1')
+  Push-Location (Join-Path $root 'tools/goldengen')
+  try {
+    go run . -out ../../tests/golden/fixtures
+    if ($LASTEXITCODE -ne 0) { throw 'the golden fixtures were not written' }
+  } finally {
+    Pop-Location
+  }
 }
 
 Write-Output "sing-box $old -> $Version (commit $sha, reference sha256 $digest)"

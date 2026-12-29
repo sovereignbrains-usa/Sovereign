@@ -16,6 +16,7 @@
 
 namespace sovereign::tray {
 
+// NOLINTNEXTLINE(bugprone-exception-escape): moving a std::map allocates in MSVC's library
 struct ProtocolChoices {
   std::string selector;              // the selector's tag; empty if the config has none
   std::vector<std::string> options;  // its outbounds, in the config's order

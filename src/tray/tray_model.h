@@ -31,6 +31,7 @@ struct RecentSite {
   std::string program;
 };
 
+// NOLINTNEXTLINE(bugprone-exception-escape): moving a std::map allocates in MSVC's library
 struct Stats {
   bool running = false;
   std::int64_t uplinkBytes = 0;

@@ -25,9 +25,7 @@ Push-Location (Join-Path $root 'tools/codegen')
 try {
   foreach ($header in $headers.Keys) {
     $path = Join-Path $out $header
-    # main.go, not '.': smoke_test.cpp next to it makes Go refuse the package
-    # (C++ files without cgo) - on Linux at least.
-    go run main.go -src $src -type ($headers[$header] -join ',') -out $path
+    go run . -src $src -type ($headers[$header] -join ',') -out $path
     if ($LASTEXITCODE -ne 0) { throw "codegen failed for $header" }
   }
 } finally {

@@ -11,5 +11,9 @@ Checks: >
   readability-else-after-return,
   -bugprone-easily-swappable-parameters
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(src/common|src/service|src/tray)/.*'
+# Either slash: on Windows the paths have backslashes, and a pattern with '/' alone matched no header at all.
+HeaderFilterRegex: '[/\\](src[/\\](common|conformance|service|tray)|tests)[/\\]'
 FormatStyle: none
+# Fields left to their defaults are how options are written here. cl.exe says nothing of them, clang's /W4 does,
+# in some releases also of designated ones, and /WX makes that an error.
+ExtraArgs: ['-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers']

@@ -66,7 +66,11 @@
       "name": "ci-fuzz",
       "inherits": "ci-asan",
       "binaryDir": "${sourceDir}/build/ci-fuzz",
-      "cacheVariables": { "SOVEREIGN_ENABLE_FUZZ": "ON" }
+      "cacheVariables": {
+        "SOVEREIGN_ENABLE_FUZZ": "ON",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "/O2 /Ob2 /D_MSVC_STL_HARDENING=1 /D_MSVC_STL_USE_ABORT_AS_DOOM_FUNCTION"
+      }
     }
   ],
   "buildPresets": [
@@ -79,7 +83,7 @@
     {
       "name": "ci-fuzz",
       "configurePreset": "ci-fuzz",
-      "targets": ["fuzz-client-hello", "fuzz-config", "fuzz-tray-input", "fuzz-control"]
+      "targets": ["fuzz-targets"]
     }
   ]
 }

@@ -4,6 +4,11 @@
 // this fixture and re-marshals it; the two must be structurally identical.
 // This is what "golden" means here: the reference is the real upstream
 // marshaler, not our guess at its behavior.
+//
+//	cd tools/goldengen && go run . -out ../../tests/golden/fixtures
+//
+// CI does the same and fails when a file changes (codegen-drift), and so does
+// tools/bump-singbox.ps1 for a new sing-box.
 package main
 
 import (
@@ -13,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
@@ -20,45 +26,52 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
-func main() {
-	fixture := flag.String("fixture", "anytls_outbound", "which fixture to emit")
-	out := flag.String("out", "-", "output path ('-' for stdout)")
-	flag.Parse()
+// fixtures are the files of tests/golden/fixtures, <name>.golden.json each.
+var fixtures = map[string]func() ([]byte, error){
+	"anytls_outbound":               anyTLSOutbound,
+	"anytls_outbound_tls_full":      anyTLSOutboundTLSFull,
+	"durations":                     durations,
+	"integers":                      integers,
+	"anytls_inbound_padding_single": func() ([]byte, error) { return anyTLSInboundPaddingScheme([]string{"pad"}) },
+	"anytls_inbound_padding_array": func() ([]byte, error) {
+		return anyTLSInboundPaddingScheme([]string{"pad-a", "pad-b", "pad-c"})
+	},
+}
 
-	var data []byte
-	var err error
-	switch *fixture {
-	case "anytls_outbound":
-		data, err = anyTLSOutbound()
-	case "anytls_outbound_tls_full":
-		data, err = anyTLSOutboundTLSFull()
-	case "durations":
-		data, err = durations()
-	case "integers":
-		data, err = integers()
-	case "anytls_inbound_padding_single":
-		data, err = anyTLSInboundPaddingScheme([]string{"pad"})
-	case "anytls_inbound_padding_array":
-		data, err = anyTLSInboundPaddingScheme([]string{"pad-a", "pad-b", "pad-c"})
-	default:
-		fmt.Fprintf(os.Stderr, "unknown fixture %q\n", *fixture)
+func main() {
+	out := flag.String("out", "", "the folder to write them to, tests/golden/fixtures; those not made here are deleted from it")
+	flag.Parse()
+	if *out == "" || flag.NArg() != 0 {
+		flag.Usage()
 		os.Exit(2)
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "marshal:", err)
-		os.Exit(1)
-	}
-
-	if *out == "-" {
-		os.Stdout.Write(data)
-		return
-	}
-	if err := os.WriteFile(*out, data, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "write:", err)
+	if err := writeAll(*out); err != nil {
+		fmt.Fprintln(os.Stderr, "goldengen:", err)
 		os.Exit(1)
 	}
 }
 
+func writeAll(dir string) error {
+	old, err := filepath.Glob(filepath.Join(dir, "*.golden.json"))
+	if err != nil {
+		return err
+	}
+	for _, path := range old {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	for name, marshal := range fixtures {
+		data, err := marshal()
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".golden.json"), data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func anyTLSOutbound() ([]byte, error) {
 	opts := &option.AnyTLSOutboundOptions{}
 	opts.Server = "example.com"

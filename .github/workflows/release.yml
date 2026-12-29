@@ -61,9 +61,13 @@ jobs:
           $status = gh api "repos/$env:GITHUB_REPOSITORY/compare/main...$env:GITHUB_SHA" --jq .status
           if ($LASTEXITCODE -ne 0) { throw "the commit can't be compared with main (gh exit $LASTEXITCODE)" }
           if ($status -notin 'identical', 'behind') { throw "$env:GITHUB_SHA isn't on main ($status)" }
-          $green = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$env:GITHUB_SHA&status=success&per_page=1" --jq .total_count
+          # The last run to have ended is the one that counts, newest first: the nightly one fuzzes
+          # for longer and may be red on what the push's was green on.
+          $runs = @(gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$env:GITHUB_SHA&status=completed&per_page=50" --jq '.workflow_runs[].conclusion')
           if ($LASTEXITCODE -ne 0) { throw "CI's runs can't be listed (gh exit $LASTEXITCODE)" }
-          if ([int]$green -lt 1) { throw "CI hasn't passed on $env:GITHUB_SHA yet: when it has, run this again" }
+          $last = $runs | Where-Object { $_ -notin 'cancelled', 'skipped' } | Select-Object -First 1
+          if (-not $last) { throw "CI hasn't passed on $env:GITHUB_SHA yet: when it has, run this again" }
+          if ($last -ne 'success') { throw "the last CI run on $env:GITHUB_SHA ended in $last, not in success" }
 
   build:
     needs: check

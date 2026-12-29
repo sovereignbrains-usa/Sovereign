@@ -68,7 +68,7 @@ namespace sovereign::tray {
 
 // What the service seals and opens through (main.cpp: the pipe). Without one
 // set - the tests - files are written and read as they are.
-enum class SealError {
+enum class SealError : std::uint8_t {
   Unavailable,  // no answer, or not now: try again
   Refused,      // the service answered: this never opens here (another user's, another Windows', altered)
 };

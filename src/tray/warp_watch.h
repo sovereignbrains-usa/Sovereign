@@ -35,10 +35,12 @@ struct WarpWatch {
 
 // What to do after a check: the next one soon (the way has changed, WireGuard
 // needs its handshake) or at the usual time; `wentDirect`: directly has just
-// been found to work.
+// been found to work; `nowhere`: every way there is has been tried and WARP is
+// silent on all of them, with an internet that works - it may be the device.
 struct WarpStep {
   bool soon = false;
   bool wentDirect = false;
+  bool nowhere = false;
 };
 
 // A box has started: the servers it may go through and the way around them.
@@ -46,6 +48,11 @@ struct WarpStep {
 // last answered through, else the best of them.
 WarpWatch StartWarpWatch(const WarpWatch& was, std::vector<std::string> servers, std::string direct,
                          const std::map<std::string, Delay>& delays);
+
+// The PC is on another network: what was learned of the last one's - directly
+// it answers, a server there is silent - is forgotten, the server WARP last
+// answered through stays the first to try.
+void WarpNetworkChanged(WarpWatch& watch, const std::map<std::string, Delay>& delays);
 
 // A check is over: whether WARP answered, and whether the way it goes through
 // (WarpWatch::way) answered by itself. Moves `watch` on to its next way.

@@ -369,7 +369,7 @@ std::expected<Response, std::string> OneRequest(HINTERNET session, const Address
   if (IsRedirect(response.status)) {
     response.location = HeaderOf(request, L"Location").value_or(std::string());
   }
-  if (response.status != 200) {
+  if (response.status < 200 || response.status > 299) {
     return response;
   }
 

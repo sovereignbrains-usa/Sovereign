@@ -31,25 +31,7 @@ bool LooksLikeIpv4(std::string_view name) {
   return !last.empty() && (std::all_of(last.begin(), last.end(), IsDigit) || last.starts_with("0x"));
 }
 
-// Four numbers up to 255, no leading zeros (Windows reads those as octal).
-bool IsPlainIpv4(std::string_view name) {
-  int parts = 0;
-  while (true) {
-    const std::size_t dot = name.find('.');
-    const std::string_view part = name.substr(0, dot);
-    int number = 0;
-    const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), number);
-    if (part.empty() || part.size() > 3 || error != std::errc{} || end != part.data() + part.size() || number < 0 ||
-        number > 255 || (part.size() > 1 && part.front() == '0')) {
-      return false;
-    }
-    ++parts;
-    if (dot == std::string_view::npos) {
-      return parts == 4;
-    }
-    name.remove_prefix(dot + 1);
-  }
-}
+bool IsHexDigit(char c) { return IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
 // The authority of "scheme://authority/path", user info off; empty: there's none.
 std::wstring_view Authority(std::wstring_view url) {
@@ -113,6 +95,59 @@ std::wstring Scheme(std::wstring_view address) {
 
 }  // namespace
 
+bool IsIpv4(std::string_view text) {
+  int parts = 0;
+  while (true) {
+    const std::size_t dot = text.find('.');
+    const std::string_view part = text.substr(0, dot);
+    int number = 0;
+    const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), number);
+    if (part.empty() || part.size() > 3 || error != std::errc{} || end != part.data() + part.size() || number < 0 ||
+        number > 255 || (part.size() > 1 && part.front() == '0')) {
+      return false;
+    }
+    ++parts;
+    if (dot == std::string_view::npos) {
+      return parts == 4;
+    }
+    text.remove_prefix(dot + 1);
+  }
+}
+
+bool IsIpv6(std::string_view text) {
+  const std::size_t gap = text.find("::");
+  if (gap != std::string_view::npos && text.find("::", gap + 1) != std::string_view::npos) {
+    return false;
+  }
+  int groups = 0;
+  // One side of the "::" (or all of it): groups of 1-4 hex digits, an IPv4 address last.
+  const auto side = [&](std::string_view part, bool last) {
+    if (part.empty()) {
+      return true;
+    }
+    for (;;) {
+      const std::size_t colon = part.find(':');
+      const std::string_view group = part.substr(0, colon);
+      if (colon == std::string_view::npos && last && group.find('.') != std::string_view::npos) {
+        groups += 2;
+        return IsIpv4(group);
+      }
+      if (group.empty() || group.size() > 4 || !std::all_of(group.begin(), group.end(), IsHexDigit)) {
+        return false;
+      }
+      ++groups;
+      if (colon == std::string_view::npos) {
+        return true;
+      }
+      part.remove_prefix(colon + 1);
+    }
+  };
+  if (gap == std::string_view::npos) {
+    return side(text, true) && groups == 8;
+  }
+  return side(text.substr(0, gap), false) && side(text.substr(gap + 2), true) && groups < 8;
+}
+
 std::wstring WideText(std::string_view utf8) {
   if (utf8.empty()) {
     return {};
@@ -153,7 +188,7 @@ std::string HostName(std::wstring_view host) {
     name.pop_back();
   }
   if (bracketed || name.empty() || name.front() == '.' || !std::all_of(name.begin(), name.end(), IsNameChar) ||
-      (LooksLikeIpv4(name) && !IsPlainIpv4(name))) {
+      (LooksLikeIpv4(name) && !IsIpv4(name))) {
     return {};
   }
   return name;

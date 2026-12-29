@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,12 +19,27 @@ func silentServers(t *testing.T) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { tcp.Close() })
+	// Kept, not dropped: the garbage collector closes a connection nobody holds, and a server
+	// that hangs up isn't a silent one.
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		tcp.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range held {
+			conn.Close()
+		}
+	})
 	go func() {
 		for {
-			if _, err := tcp.Accept(); err != nil {
+			conn, err := tcp.Accept()
+			if err != nil {
 				return
 			}
+			mu.Lock()
+			held = append(held, conn)
+			mu.Unlock()
 		}
 	}()
 	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -61,7 +77,7 @@ func TestWarpDoesNotHoldTheStart(t *testing.T) {
 					    "peers": [{"address": %q, "port": 2408, "public_key": %q, "allowed_ips": ["0.0.0.0/0"],
 					      "persistent_keepalive_interval": 25}]}],
 					  "outbounds": [
-					    {"type": "selector", "tag": "warp-via", "outbounds": ["vpn", "direct"]}, %s,
+					    {"type": "sov-via", "tag": "warp-via", "outbounds": ["vpn", "direct"]}, %s,
 					    {"type": "direct", "tag": "direct"}
 					  ],
 					  "route": {"final": "warp", "default_domain_resolver": "dns"}

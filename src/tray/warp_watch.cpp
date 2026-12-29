@@ -102,6 +102,12 @@ WarpWatch StartWarpWatch(const WarpWatch& was, std::vector<std::string> servers,
   return w;
 }
 
+void WarpNetworkChanged(WarpWatch& watch, const std::map<std::string, Delay>& delays) {
+  WarpWatch was;
+  was.good = watch.good;
+  watch = StartWarpWatch(was, watch.servers, watch.direct, delays);
+}
+
 WarpStep JudgeWarp(WarpWatch& watch, bool answered, bool wayAnswered, const std::map<std::string, Delay>& delays) {
   WarpWatch& w = watch;
   if (w.probing) {
@@ -119,7 +125,7 @@ WarpStep JudgeWarp(WarpWatch& watch, bool answered, bool wayAnswered, const std:
   }
   w.answers = false;
   if (w.servers.empty()) {
-    return {};
+    return {.nowhere = wayAnswered};
   }
   if (w.way == w.direct) {
     const bool worked = w.directWorks;
@@ -127,7 +133,7 @@ WarpStep JudgeWarp(WarpWatch& watch, bool answered, bool wayAnswered, const std:
       return {.soon = true};  // no internet, it seems: not a reason to go round the servers yet
     }
     StartOver(w, delays);
-    return {.soon = worked};  // neither way: the next round at its time, over the VPN
+    return {.soon = worked, .nowhere = !worked};  // neither way: the next round at its time, over the VPN
   }
   w.blamed = w.blamed || wayAnswered;
   w.tried.push_back(w.way);
@@ -142,7 +148,7 @@ WarpStep JudgeWarp(WarpWatch& watch, bool answered, bool wayAnswered, const std:
   w.noUdp = NoUdp(w.servers, delays);
   if (w.direct.empty()) {
     StartOver(w, delays);
-    return {};
+    return {.nowhere = true};
   }
   w.way = w.direct;
   return {.soon = true};

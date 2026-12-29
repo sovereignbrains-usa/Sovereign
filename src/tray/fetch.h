@@ -64,7 +64,7 @@ using HostGate = std::function<bool(const std::string& host)>;
                                                  const std::stop_token& stop = {});
 
 // Any request over https with `headers` ("Name: value", CRLF between),
-// same client; the answer, whatever its status (the body only of a 200, a
+// same client; the answer, whatever its status (the body only of a 2xx, a
 // redirect as it is: the headers may carry a key), an error when there's none. Blocking: call it off the UI thread.
 struct HttpsAnswer {
   int status = 0;

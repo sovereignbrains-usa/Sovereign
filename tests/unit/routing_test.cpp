@@ -64,6 +64,20 @@ std::vector<std::pair<std::string, std::string>>& Checked() {
   return checked;
 }
 
+// The config as the reference sing-box takes it: the outbounds of our own
+// (gocore/smart.go) are unknown to it, a selector stands in their place.
+std::string ForReference(const std::string& config) {
+  json c = json::parse(config);
+  if (const auto outbounds = c.find("outbounds"); outbounds != c.end()) {
+    for (json& out : *outbounds) {
+      if (const std::string type = out.value("type", ""); type == "sov-smart" || type == "sov-via") {
+        out["type"] = "selector";
+      }
+    }
+  }
+  return c.dump();
+}
+
 std::map<std::string, std::string>& Files() {
   static std::map<std::string, std::string> files;
   return files;
@@ -996,7 +1010,7 @@ int TryReal(int argc, char** argv) {
   int failed = 0;
   for (const auto& [name, config] : Checked()) {
     const auto path = dir / (name + ".json");
-    std::ofstream(path, std::ios::binary) << config;
+    std::ofstream(path, std::ios::binary) << ForReference(config);
     const int code = Run(L"\"" + singBox.wstring() + L"\" check -c \"" + path.wstring() + L"\"");
     std::cout << (code == 0 ? "ok     " : "FAILED ") << name << "\n";
     failed += code == 0 ? 0 : 1;
@@ -1457,7 +1471,7 @@ void TestWarp() {
     via = out["tag"] == "warp-via" ? out : via;
     selector = out["tag"] == "proxy" ? out : selector;
   }
-  CHECK(via["type"] == "selector");  // the tray picks its server by WARP answering
+  CHECK(via["type"] == "sov-via");  // the tray picks its server by WARP answering
   // The servers, "auto" expanded, each once; the way around them last: gone to
   // with no restart, once a check has shown WARP to answer there.
   const std::string direct = DirectOutboundTag(text);
@@ -2086,14 +2100,8 @@ void TestPingAndNames() {
   CHECK(all["route"]["rules"].dump().find("icmp") == std::string::npos);  // through the VPN with the rest
   s.finalDirect = true;
   s.smart = true;
-  json c = Applied(s);
+  const json c = Applied(s);
   CHECK(c["route"]["rules"].back() == json({{"network", "icmp"}, {"outbound", "direct"}}));
-  // The reference has no sov-smart: a selector in its place.
-  for (json& out : c["outbounds"]) {
-    if (out.value("type", "") == "sov-smart") {
-      out["type"] = "selector";
-    }
-  }
   Checked().emplace_back("smart-as-selector", c.dump());
 }
 
@@ -2280,7 +2288,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
       int failed = 0;
       for (const auto& [name, config] : Checked()) {
         const auto path = dir / (name + ".json");
-        std::ofstream(path, std::ios::binary) << config;
+        std::ofstream(path, std::ios::binary) << ForReference(config);
         const int code = Run(L"\"" + std::filesystem::path(argv[2]).wstring() + L"\" check -c \"" + path.wstring() + L"\"");
         std::cout << (code == 0 ? "ok     " : "FAILED ") << name << "\n";
         failed += code == 0 ? 0 : 1;

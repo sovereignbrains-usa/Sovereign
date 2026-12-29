@@ -89,6 +89,8 @@ type delayResult struct {
 	// Its UDP goes inside a stream (udpInStream): one lost segment holds back
 	// every packet behind it, and a game stutters on a lossy line.
 	UDPInTCP bool `json:"udp_in_tcp,omitempty"`
+
+	before *delayResult // of a test still running: the last one that ended (measuredDelays)
 }
 
 // delayMu guards the results. They belong to one box_start (resetDelays) and
@@ -113,6 +115,24 @@ func resetDelays() {
 	delayRounds = map[string]int64{}
 	delayWarmed = map[string]bool{}
 	delayRound++
+}
+
+// beginDelays: a test of `tags` is under way; which one (delayRound).
+func beginDelays(tags []string) int64 {
+	delayMu.Lock()
+	defer delayMu.Unlock()
+	delayRound++
+	for _, tag := range tags {
+		before, seen := delays[tag]
+		if !seen {
+			delayOrder = append(delayOrder, tag)
+		} else if before.Pending {
+			before = before.before
+		}
+		delays[tag] = &delayResult{Tag: tag, Pending: true, before: before}
+		delayRounds[tag] = delayRound
+	}
+	return delayRound
 }
 
 type urlTestRequest struct {
@@ -141,18 +161,7 @@ func box_urltest(requestJSON *C.char) (reply *C.char) {
 		return C.CString("box not running")
 	}
 
-	delayMu.Lock()
-	delayRound++
-	round := delayRound
-	for _, tag := range request.Tags {
-		if _, seen := delays[tag]; !seen {
-			delayOrder = append(delayOrder, tag)
-		}
-		delays[tag] = &delayResult{Tag: tag, Pending: true}
-		delayRounds[tag] = round
-	}
-	delayMu.Unlock()
-
+	round := beginDelays(request.Tags)
 	timeout := time.Duration(request.TimeoutMs) * time.Millisecond
 	outbounds := instance.Outbound()
 	go func() {

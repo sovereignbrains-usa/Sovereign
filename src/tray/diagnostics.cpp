@@ -347,6 +347,27 @@ std::string SiteLine(const SiteWay& site, const RoutingSettings& routing) {
   return line;
 }
 
+CheckResult JudgeRussiaWarp(const std::optional<RouteWay>& way, bool serverIp, bool selective) {
+  CheckResult result;
+  if (way && WayAction(*way) == static_cast<int>(RouteRule::Action::Warp)) {
+    result.status = CheckResult::Status::Ok;
+    result.detail = "Российские сайты идут через WARP: видят адрес Cloudflare — не твой и не адрес сервера.";
+  } else if (selective) {
+    result.status = CheckResult::Status::Warn;
+    result.detail = "Через VPN идут только выбранные программы и сайты, и сама проверка прошла мимо WARP: "
+                    "как идут российские сайты у них, по ней не видно.";
+  } else if (way || serverIp) {
+    result.status = CheckResult::Status::Fail;
+    result.detail = std::format("Российские сайты идут {}, а не через WARP: правило «через WARP» не сработало.",
+                                way ? WayText(*way) : std::string("через VPN"));
+    result.fix = CheckFix::Routing;
+  } else {
+    result.status = CheckResult::Status::Warn;
+    result.detail = "Российский сайт видит этот адрес, а через WARP ли он идёт, узнать не вышло: проверь ещё раз.";
+  }
+  return result;
+}
+
 CheckResult JudgeRoutes(const std::vector<SiteWay>& sites, const RoutingSettings& routing, bool selective) {
   CheckResult result;
   result.status = CheckResult::Status::Ok;

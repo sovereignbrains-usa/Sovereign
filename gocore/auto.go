@@ -222,13 +222,17 @@ func (a *autoOutbound) SelectOutbound(tag string) bool {
 	return true
 }
 
-// measuredDelays: the last test's results of `tags` (urltest.go).
+// measuredDelays: the last test's results of `tags` (urltest.go) - of the one
+// before while a test is running, or its server would count as unmeasured.
 func measuredDelays(tags []string) map[string]delayResult {
 	delayMu.Lock()
 	defer delayMu.Unlock()
 	out := make(map[string]delayResult, len(tags))
 	for _, tag := range tags {
 		if d := delays[tag]; d != nil {
+			if d.Pending && d.before != nil {
+				d = d.before
+			}
 			result := *d
 			result.UDPInTCP = result.UDPInTCP || udpStreams[tag]
 			out[tag] = result

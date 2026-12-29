@@ -111,6 +111,62 @@ void TestRegistration() {
   CHECK(!WarpFromJson(nlohmann::json()));
 }
 
+// kAnswer with something else in it.
+std::string AnswerWith(std::string_view what, std::string_view instead) {
+  std::string answer(kAnswer);
+  const std::size_t at = answer.find(what);
+  CHECK(at != std::string::npos);
+  return at == std::string::npos ? answer : answer.replace(at, what.size(), instead);
+}
+
+// An address sing-box can't read stops the box, the whole VPN with it: none
+// gets into the account, from the API or from tray.json.
+void TestAddresses() {
+  constexpr std::string_view kHost = "engage.cloudflareclient.com:2408";
+  auto account = ParseWarpRegistration(AnswerWith(kHost, "[2606:4700:d0::a29f:c002]:500"), kPrivate);
+  CHECK(account && account->host == "2606:4700:d0::a29f:c002" && account->port == 500);
+  account = ParseWarpRegistration(AnswerWith(kHost, "162.159.192.1:4500"), kPrivate);
+  CHECK(account && account->host == "162.159.192.1" && account->port == 4500);
+  // Not one we can read: the usual one.
+  for (const char* host : {"", "engage.cloudflareclient.com", "engage.cloudflareclient.com:0", "engage.cloudflareclient.com:70000",
+                           "a b:2408", ":2408", "[]:2408", "[1.2.3]:2408", "2606:4700:d0::a29f:c002", "1.2.3.256:2408",
+                           "engage.cloudflareclient.com:x"}) {
+    account = ParseWarpRegistration(AnswerWith(kHost, host), kPrivate);
+    CHECK(account && account->host == "engage.cloudflareclient.com" && account->port == 2408);
+  }
+  // WARP does without the IPv6 address, not without the IPv4 one.
+  constexpr std::string_view k6 = "2606:4700:110:87bf:c0a0:2c80:262b:5924";
+  account = ParseWarpRegistration(AnswerWith(k6, "2606:4700:110:87bf"), kPrivate);
+  CHECK(account && account->address6.empty() && WarpEndpoint(*account, "warp", "")["address"].size() == 1);
+  CHECK(!ParseWarpRegistration(AnswerWith("172.16.0.2", "172.16.0"), kPrivate));
+  CHECK(!ParseWarpRegistration(AnswerWith("172.16.0.2", "abc.def"), kPrivate));
+
+  // The same from tray.json, edited by hand or in the JSON editor.
+  const auto good = ParseWarpRegistration(kAnswer, kPrivate);
+  CHECK(good.has_value());
+  if (good) {
+    auto json = WarpToJson(*good);
+    json["host"] = "[2606:4700:d0::a29f:c002]";
+    json["address6"] = "::zz";
+    account = WarpFromJson(json);
+    CHECK(account && account->host == "2606:4700:d0::a29f:c002" && account->address6.empty());
+    json["host"] = "::zz";
+    account = WarpFromJson(json);
+    CHECK(account && account->host == "engage.cloudflareclient.com");
+    json["address4"] = "172.16.0.2.1";
+    CHECK(!WarpFromJson(json));
+  }
+}
+
+// A device made by an answer the client can't read: its id and token, to delete it by.
+void TestDeviceIn() {
+  const auto made = WarpDeviceIn(AnswerWith("public_key", "another_name"));
+  CHECK(made && made->id == "675ff0e5-cc28-4921-a55c-831d0503d4f2" && made->token == "made-up-token" && made->privateKey.empty());
+  const auto inside = WarpDeviceIn(R"({"result":{"id":"a","token":"b"}})");
+  CHECK(inside && inside->id == "a" && inside->token == "b");
+  CHECK(!WarpDeviceIn(R"({"id":"a"})") && !WarpDeviceIn(R"({"token":"b"})") && !WarpDeviceIn("[]") && !WarpDeviceIn("<html>"));
+}
+
 // Why there's no device: a refusal isn't silence; the tries get rarer.
 void TestRefusal() {
   CHECK(kWarpRegisterUrl.starts_with("https://" + std::string(kWarpRegisterHost) + "/"));
@@ -118,7 +174,11 @@ void TestRefusal() {
   CHECK(WarpRefusal(403) == "Cloudflare отказал (403)");
   CHECK(WarpRefusal(429).contains("подождать"));
   CHECK(WarpRefusal(502) == "у Cloudflare сбой (502)");
-  CHECK(WarpRefusal(200).contains("не так"));
+  CHECK(WarpRefusal(200).contains("не так") && WarpRefusal(201) == WarpRefusal(200));
+  CHECK(WarpDeviceGone(401) && WarpDeviceGone(404));
+  for (const int status : {0, 200, 204, 403, 429, 500, 503}) {
+    CHECK(!WarpDeviceGone(status));
+  }
   CHECK(WarpRetryMinutes(1) == 1 && WarpRetryMinutes(2) == 5 && WarpRetryMinutes(4) == 30 && WarpRetryMinutes(90) == 30);
 }
 
@@ -198,6 +258,48 @@ void TestWatchDirect() {
   CHECK(JudgeWarp(offline, false, false, delays).soon && offline.way == "de" && !offline.directWorks);
 }
 
+// Silent every way there is, the internet well: said once a round, when the
+// last way is through - it may be the device (main.cpp RenewWarp).
+void TestWatchNowhere() {
+  const Delays delays = Measured();
+  WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  CHECK(!JudgeWarp(w, false, true, delays).nowhere && !JudgeWarp(w, false, true, delays).nowhere && w.way == "direct");
+  CHECK(JudgeWarp(w, false, true, delays).nowhere && w.way == "de");
+  // The internet is down: nothing said of the device.
+  WarpWatch offline = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  CHECK(!JudgeWarp(offline, false, false, delays).nowhere && !JudgeWarp(offline, false, false, delays).nowhere);
+  // Directly it answered and stopped: the servers first.
+  WarpWatch direct;
+  direct.directWorks = true;
+  direct = StartWarpWatch(direct, {"nl"}, "direct", delays);
+  CHECK(!JudgeWarp(direct, false, true, delays).nowhere && !JudgeWarp(direct, false, true, delays).nowhere);
+  CHECK(JudgeWarp(direct, false, true, delays).nowhere);
+  // No way directly in the box; no servers in it.
+  WarpWatch closed = StartWarpWatch({}, {"nl"}, "", delays);
+  CHECK(JudgeWarp(closed, false, true, delays).nowhere && closed.way == "nl");
+  WarpWatch alone = StartWarpWatch({}, {}, "", {});
+  CHECK(JudgeWarp(alone, false, true, {}).nowhere && !JudgeWarp(alone, true, true, {}).nowhere);
+}
+
+// Another network: what the last one let through is forgotten, the server WARP answered through isn't.
+void TestWatchNetwork() {
+  const Delays delays = Measured();
+  WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
+  JudgeWarp(w, false, true, delays);
+  JudgeWarp(w, true, true, delays);  // by nl
+  JudgeWarp(w, false, true, delays);
+  JudgeWarp(w, false, true, delays);
+  JudgeWarp(w, true, true, delays);
+  CHECK(w.way == "direct" && w.directWorks && w.answers == true && w.good == "nl");
+  WarpNetworkChanged(w, delays);
+  CHECK(w.way == "nl" && w.good == "nl" && !w.directWorks && !w.answers && w.tried.empty() && !w.probing);
+  CHECK(w.servers.size() == 2 && w.direct == "direct");
+  // Another box may be without that server.
+  w.good = "gone";
+  WarpNetworkChanged(w, delays);
+  CHECK(w.way == "de");
+}
+
 // WARP silent through both servers, both well themselves.
 WarpWatch SilentRound(const Delays& delays) {
   WarpWatch w = StartWarpWatch({}, {"nl", "de"}, "direct", delays);
@@ -230,9 +332,13 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestX25519();
     TestRegistration();
+    TestAddresses();
+    TestDeviceIn();
     TestRefusal();
     TestWatchServers();
     TestWatchDirect();
+    TestWatchNowhere();
+    TestWatchNetwork();
     TestWatchUdp();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

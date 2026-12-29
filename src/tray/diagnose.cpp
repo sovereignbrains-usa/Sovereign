@@ -464,11 +464,12 @@ struct Run {
       return r;
     }
     if (way == Action::Warp) {
-      r.status = same ? Status::Fail : Status::Ok;
-      r.detail = same ? "Российские сайты видят адрес сервера, а не WARP: правило «через WARP» не сработало."
-                      : "Российские сайты идут через WARP: видят адрес Cloudflare — не твой и не адрес сервера.";
-      r.fix = same ? CheckFix::Routing : CheckFix::None;
-      return r;
+      const std::string host = "ipv4-internet.yandex.net";
+      std::vector<std::string> targets = Addresses(host);
+      targets.push_back(host);
+      CheckResult judged = JudgeRussiaWarp(input.routeOf ? input.routeOf(targets) : std::nullopt, same, input.selective);
+      judged.summary = *ip;
+      return judged;
     }
     if (input.selective) {
       r.status = Status::Ok;

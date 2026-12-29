@@ -173,6 +173,35 @@ func TestAutoOrder(t *testing.T) {
 	}
 }
 
+// While a server is being tested again its last test counts: WARP's check asks for the server it
+// goes by every 5 minutes, and for those seconds new UDP - a game, a call - went by another one.
+func TestAutoKeepsTheMeasuredWhileTesting(t *testing.T) {
+	a := testAuto(nil, newFake("a", "open", 0), newFake("b", "open", 0))
+	measure(t,
+		delayResult{Tag: "a", Delay: 60, Connect: 100, UDPDelay: 50},
+		delayResult{Tag: "b", Delay: 50, UDPDelay: 45})
+	a.SelectOutbound("a")
+	now := time.Now()
+	for range 2 { // the second starts before the first is over
+		round := beginDelays([]string{"a", "new"})
+		if got := tagsOf(a.order(N.NetworkUDP, now)); got != "a,b" {
+			t.Fatalf("udp while testing: %s", got)
+		}
+		if got := staggerOf(a.ways[0]); got != max(200*time.Millisecond, autoStaggerMin) {
+			t.Fatalf("stagger while testing: %v", got)
+		}
+		if delayRounds["a"] != round || !delays["a"].Pending || !delays["new"].Pending || delays["b"].Pending {
+			t.Fatal("not under way")
+		}
+	}
+	if fresh, ok := measuredDelays([]string{"new"})["new"]; tcpScore(fresh, ok) != autoUnmeasured {
+		t.Fatalf("never measured: %+v", fresh)
+	}
+	if answer := delaysAnswer(now); !strings.Contains(answer, `{"tag":"a","pending":true}`) {
+		t.Fatalf("the tray is told: %s", answer)
+	}
+}
+
 func TestAutoUDPStaysWithPick(t *testing.T) {
 	a := testAuto(nil, newFake("a", "open", 0), newFake("b", "open", 0), newFake("c", "open", 0))
 	measure(t,

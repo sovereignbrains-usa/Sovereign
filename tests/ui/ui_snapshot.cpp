@@ -993,7 +993,6 @@ int Snapshots(const std::wstring& dir) {
     routed.blockedByFilters = 15402;  // the rest the Russian sites' block's
     routed.routeNow = {{{L"ya.ru", L"vk.com", L"sberbank.ru"}, {L"youtube.com", L"telegram.org", L"github.com"}, {L"mc.yandex.ru", L"doubleclick.net"}, {L"gemini.google.com"}}};
     routed.routeNowMore = {9, 14, 6, 0};
-    routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
     routed.routing.board = SampleBoard();
     routed.routing.lists = L"Списки правил на месте, обновлены 01.10 14:00; обновляются раз в сутки.";
     // A site asked about: the thing that sent it in a ring.
@@ -3515,7 +3514,6 @@ int LayoutTest(const std::wstring& dir) {
                           {L"chatgpt.com, openai.com", L"через WARP", true}};
   routed.routing.warp = true;
   routed.routing.warpRegistered = true;
-  routed.routing.services = {{.name = L"Netflix", .way = L"через WARP"}, {.name = L"ChatGPT", .way = L"через WARP"}};
   routed.routing.board = SampleBoard();
   routed.settingsStop = UiStop::Internet;
   routed.routing.remoteDns = L"авто · Cloudflare";

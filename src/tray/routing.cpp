@@ -269,53 +269,6 @@ bool IsNumberUpTo(std::string_view s, int most) {
   return n <= most;
 }
 
-bool IsIpv4(std::string_view s) {
-  int parts = 0;
-  for (;;) {
-    const std::size_t dot = s.find('.');
-    if (!IsNumberUpTo(s.substr(0, dot), 255) || ++parts > 4) {
-      return false;
-    }
-    if (dot == std::string_view::npos) {
-      return parts == 4;
-    }
-    s.remove_prefix(dot + 1);
-  }
-}
-
-bool IsIpv6(std::string_view s) {
-  const std::size_t gap = s.find("::");
-  if (gap != std::string_view::npos && s.find("::", gap + 1) != std::string_view::npos) {
-    return false;
-  }
-  int groups = 0;
-  // One side of the "::" (or all of it): groups of 1-4 hex digits, an IPv4 address last.
-  const auto side = [&](std::string_view part, bool last) {
-    if (part.empty()) {
-      return true;
-    }
-    for (;;) {
-      const std::size_t colon = part.find(':');
-      const std::string_view group = part.substr(0, colon);
-      if (colon == std::string_view::npos && last && group.find('.') != std::string_view::npos) {
-        groups += 2;
-        return IsIpv4(group);
-      }
-      if (group.empty() || group.size() > 4 || !std::all_of(group.begin(), group.end(), IsHexDigit)) {
-        return false;
-      }
-      ++groups;
-      if (colon == std::string_view::npos) {
-        return true;
-      }
-      part.remove_prefix(colon + 1);
-    }
-  };
-  if (gap == std::string_view::npos) {
-    return side(s, true) && groups == 8;
-  }
-  return side(s.substr(0, gap), false) && side(s.substr(gap + 2), true) && groups < 8;
-}
 
 bool IsTrue(const Json& object, const char* key) {
   if (!object.is_object()) {
@@ -2299,6 +2252,9 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     // WARP answering through it - not by the server's own speed: one can carry
     // TCP well and drop WireGuard's UDP (07.10.2026). Directly is its last
     // member: tried, and gone to, without the box restarted (24.12.2026).
+    // Of a type of its own (gocore/via.go): switched, it drops the connection
+    // still opening through the server that says nothing, where a selector
+    // kept WARP waiting for it - 14-20 s, over SOCKS for good (29.12.2026).
     std::string via;
     if (!proxy.empty()) {
       std::vector<std::string> servers;
@@ -2310,7 +2266,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
         for (int n = 2; taken.contains(via); ++n) {
           via = std::format("{} {}", kWarpViaTag, n);
         }
-        outbounds.push_back(Json{{"type", "selector"}, {"tag", via}, {"outbounds", servers}});
+        outbounds.push_back(Json{{"type", "sov-via"}, {"tag", via}, {"outbounds", servers}});
       }
     }
     config["endpoints"].push_back(WarpEndpoint(*settings.warpAccount, warp, via));

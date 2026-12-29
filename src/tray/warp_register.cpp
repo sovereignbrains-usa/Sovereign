@@ -75,8 +75,13 @@ std::expected<WarpAccount, int> RegisterWarpDevice(const std::stop_token& stop) 
   if (!answer) {
     return std::unexpected(0);
   }
-  auto account = answer->status == 200 ? ParseWarpRegistration(answer->body, Base64(privateKey)) : std::nullopt;
+  const bool took = answer->status >= 200 && answer->status <= 299;
+  auto account = took ? ParseWarpRegistration(answer->body, Base64(privateKey)) : std::nullopt;
   if (!account) {
+    // Made all the same, and no use to us: off the books again, or every try would leave another one there.
+    if (const auto made = took ? WarpDeviceIn(answer->body) : std::nullopt) {
+      [[maybe_unused]] const int deleted = DeleteWarpDevice(*made, stop);
+    }
     return std::unexpected(answer->status);
   }
   // Switched on, as the official client does next; a failure here isn't
@@ -87,11 +92,12 @@ std::expected<WarpAccount, int> RegisterWarpDevice(const std::stop_token& stop) 
   return std::move(*account);
 }
 
-int DeleteWarpDevice(const WarpAccount& account) {
-  if (account.id.empty()) {
-    return 0;  // (without it the address would be the registrations' own)
-  }
-  return SendAbout(account, L"DELETE", {});
+int AskWarpDevice(const WarpAccount& account, const std::stop_token& stop) {
+  return account.id.empty() ? 0 : SendAbout(account, L"GET", {}, stop);  // (without it: the registrations' own address)
+}
+
+int DeleteWarpDevice(const WarpAccount& account, const std::stop_token& stop) {
+  return account.id.empty() ? 0 : SendAbout(account, L"DELETE", {}, stop);
 }
 
 }  // namespace sovereign::tray

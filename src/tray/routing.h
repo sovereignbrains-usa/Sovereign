@@ -232,8 +232,9 @@ struct RoutingSettings {
 inline constexpr std::string_view kWarpTag = "warp";
 // "В обход блокировок": the core's sov-smart outbound everything else goes to.
 inline constexpr std::string_view kSmartTag = "sov-smart";
-// WARP goes out through this selector of the proxy's servers, the direct
-// outbound last; which one is the tray's to pick (warp_watch.h).
+// WARP goes out through this one of the proxy's servers, the direct outbound
+// last (the core's sov-via outbound); which one is the tray's to pick
+// (warp_watch.h).
 inline constexpr std::string_view kWarpViaTag = "warp-via";
 
 // Whether WARP has work: on, and some rule sends sites to it.

@@ -354,6 +354,27 @@ void TestRoutes() {
   CHECK(r.summary == "ya.ru → через VPN · chatgpt.com → не видно · nx.example → не находится");
 }
 
+// The Russian sites through WARP, and one answered: by the way the core says, not by the address alone.
+void TestRussiaWarp() {
+  using Status = CheckResult::Status;
+  const RouteWay warp{.outbound = "warp", .type = "wireguard", .chain = {"warp"}, .rule = {}};
+  const RouteWay direct{.outbound = "direct", .type = "direct", .chain = {"direct"}, .rule = {}};
+  const RouteWay vpn{.outbound = "NL", .type = "vless", .chain = {"NL", "proxy"}, .rule = {}};
+  CHECK(JudgeRussiaWarp(warp, false, false).status == Status::Ok && JudgeRussiaWarp(warp, false, true).status == Status::Ok);
+  // Directly: the address isn't the server's, as WARP's isn't.
+  CheckResult r = JudgeRussiaWarp(direct, false, false);
+  CHECK(r.status == Status::Fail && r.fix == CheckFix::Routing && r.detail.starts_with("Российские сайты идут напрямую, "));
+  r = JudgeRussiaWarp(vpn, true, false);
+  CHECK(r.status == Status::Fail && r.detail.starts_with("Российские сайты идут через VPN, "));
+  // The core doesn't say: the server's address is no WARP, another one may be.
+  CHECK(JudgeRussiaWarp(std::nullopt, true, false).status == Status::Fail);
+  r = JudgeRussiaWarp(std::nullopt, false, false);
+  CHECK(r.status == Status::Warn && r.fix == CheckFix::None);
+  // Only chosen things through the VPN, the check not among them.
+  r = JudgeRussiaWarp(direct, false, true);
+  CHECK(r.status == Status::Warn && r.fix == CheckFix::None);
+}
+
 void TestExposure() {
   using Status = CheckResult::Status;
   ExposureFacts facts;
@@ -414,6 +435,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestSite();
     TestProgram();
     TestRules();
+    TestRussiaWarp();
     TestExposure();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

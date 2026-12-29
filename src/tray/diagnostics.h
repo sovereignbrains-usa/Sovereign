@@ -164,6 +164,14 @@ std::string SiteLine(const SiteWay& site, const RoutingSettings& routing);
 // not seen, warns.
 CheckResult JudgeRoutes(const std::vector<SiteWay>& sites, const RoutingSettings& routing, bool selective = false);
 
+// Judged: a Russian site that answered, the Russian ones being sent through
+// WARP - by the way the core says the request went (nullopt: it doesn't).
+// `serverIp`: the site saw the VPN server's address. The address alone won't
+// do: the user's own isn't the server's either, and "directly" passed for WARP
+// (till 0.6.115). `selective` - only chosen things through the VPN: the
+// request, the client's own, may go past them.
+CheckResult JudgeRussiaWarp(const std::optional<RouteWay>& way, bool serverIp, bool selective);
+
 // Which of the client's rules - the user's, or Russia's zones - names `host`
 // (lists aren't read: they're the core's), as a line for the user; empty if
 // none does.

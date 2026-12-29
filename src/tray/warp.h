@@ -43,8 +43,17 @@ std::string WarpRegisterBody(std::string_view publicKey, std::string_view tos);
 // nullopt if something it needs isn't there or isn't what it should be.
 std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std::string privateKey);
 
+// The device an answer ParseWarpRegistration can't read has made all the same:
+// its id and token, nothing else - enough to delete it by.
+std::optional<WarpAccount> WarpDeviceIn(std::string_view response);
+
+// Asked about the device (AskWarpDevice), Cloudflare answered `status`: it
+// knows no such one, or not by this token. A failure, a refusal of the address
+// asked from (403) or no answer (0) says nothing of it.
+bool WarpDeviceGone(int status);
+
 // Why there's no device, for the user: Cloudflare's answer was `status` - a
-// refusal, a failure of its own, or a 200 that isn't a device; 0: no answer.
+// refusal, a failure of its own, or a success that isn't a device; 0: no answer.
 std::string WarpRefusal(int status);
 
 // How long to wait after the `failures`th try in vain (from 1), in minutes.

@@ -11,6 +11,7 @@
 
 #include "outbounds.gen.h"
 #include "share_links.h"
+#include "web_address.h"
 
 namespace sovereign::tray {
 
@@ -35,17 +36,18 @@ bool IsKey(std::string_view base64) {
   return bytes && bytes->size() == 32;
 }
 
-// An address in the API's answer, without a prefix: digits, hex, dots, colons.
-bool IsAddress(std::string_view text) {
-  return !text.empty() && text.size() <= 45 && std::all_of(text.begin(), text.end(), [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':';
-  });
+// A host as the endpoint takes it: a name or an address, an IPv6 one without
+// its brackets. Empty: it's neither.
+std::string EndpointHost(std::string_view text) {
+  std::string host = HostName(WideText(text));
+  return host.contains(':') && !IsIpv6(host) ? std::string() : host;
 }
 
-// "engage.cloudflareclient.com:2408" -> host and port.
+// "engage.cloudflareclient.com:2408", "[2606:4700:d0::a29f:c002]:2408" -> host
+// and port. Anything else: false, the two as they were.
 bool SplitHostPort(std::string_view text, std::string& host, int& port) {
   const std::size_t colon = text.rfind(':');
-  if (colon == std::string_view::npos || colon == 0 || text.front() == '[') {
+  if (colon == std::string_view::npos) {
     return false;
   }
   int value = 0;
@@ -55,12 +57,20 @@ bool SplitHostPort(std::string_view text, std::string& host, int& port) {
     }
     value = value * 10 + (c - '0');
   }
-  if (value <= 0 || value > 65535) {
+  const std::string_view before = text.substr(0, colon);
+  std::string name = EndpointHost(before);
+  if (value <= 0 || value > 65535 || name.empty() || (name.contains(':') && !before.starts_with('['))) {
     return false;
   }
-  host = std::string(text.substr(0, colon));
+  host = std::move(name);
   port = value;
   return true;
+}
+
+// The answer is the device - in some API versions under "result".
+const Json& DeviceIn(const Json& answer) {
+  const Json& result = Object(answer, "result");
+  return result.empty() ? answer : result;
 }
 
 }  // namespace
@@ -76,10 +86,9 @@ std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std:
   if (!json.is_object() || !IsKey(privateKey)) {
     return std::nullopt;
   }
-  // The answer is the device, its config inside: {"config": {"peers": [...],
-  // "interface": {"addresses": {...}}, "client_id": "..."}} - in some API
-  // versions under "result".
-  const Json& root = json.contains("result") && json["result"].is_object() ? json["result"] : json;
+  // The device, its config inside: {"config": {"peers": [...], "interface":
+  // {"addresses": {...}}, "client_id": "..."}}.
+  const Json& root = DeviceIn(json);
   const Json& config = Object(root, "config");
   WarpAccount account;
   account.privateKey = std::move(privateKey);
@@ -87,36 +96,50 @@ std::optional<WarpAccount> ParseWarpRegistration(std::string_view response, std:
   account.token = Text(root, "token");
   const Json& addresses = Object(Object(config, "interface"), "addresses");
   account.address4 = Text(addresses, "v4");
-  account.address6 = Text(addresses, "v6");
+  // What isn't an address stops the box from starting, the whole VPN with it
+  // (sing-box's parser). WARP does without the IPv6 one, not without this:
+  if (const std::string v6 = Text(addresses, "v6"); IsIpv6(v6)) {
+    account.address6 = v6;
+  }
   const auto peers = config.find("peers");
   if (peers == config.end() || !peers->is_array() || peers->empty() || !(*peers)[0].is_object()) {
     return std::nullopt;
   }
   const Json& peer = (*peers)[0];
   account.peerKey = Text(peer, "public_key");
-  if (const std::string host = Text(Object(peer, "endpoint"), "host"); !host.empty()) {
-    if (!SplitHostPort(host, account.host, account.port)) {
-      return std::nullopt;
-    }
-  }
+  // Not one we can read: the one every device has always been given.
+  SplitHostPort(Text(Object(peer, "endpoint"), "host"), account.host, account.port);
   // client_id: 3 bytes, base64 - WireGuard's "reserved" field.
   if (const auto id = DecodeBase64(Text(config, "client_id")); id && id->size() == 3) {
     for (std::size_t i = 0; i < 3; ++i) {
       account.reserved[i] = static_cast<unsigned char>((*id)[i]);
     }
   }
-  if (!IsAddress(account.address4) || (!account.address6.empty() && !IsAddress(account.address6)) ||
-      !IsKey(account.peerKey)) {
+  if (!IsIpv4(account.address4) || !IsKey(account.peerKey)) {
     return std::nullopt;
   }
   return account;
 }
 
+std::optional<WarpAccount> WarpDeviceIn(std::string_view response) {
+  const Json json = Json::parse(response, nullptr, /*allow_exceptions=*/false);
+  if (!json.is_object()) {
+    return std::nullopt;
+  }
+  const Json& root = DeviceIn(json);
+  WarpAccount account;
+  account.id = Text(root, "id");
+  account.token = Text(root, "token");
+  return account.id.empty() || account.token.empty() ? std::nullopt : std::optional(std::move(account));
+}
+
+bool WarpDeviceGone(int status) { return status == 401 || status == 404; }
+
 std::string WarpRefusal(int status) {
   if (status == 0) {
     return "Cloudflare не ответил через VPN";
   }
-  if (status == 200) {
+  if (status >= 200 && status <= 299) {
     return "Cloudflare ответил не так, как раньше";
   }
   if (status == 429) {
@@ -145,10 +168,12 @@ std::optional<WarpAccount> WarpFromJson(const nlohmann::json& json) {
   account.id = Text(json, "id");
   account.token = Text(json, "token");
   account.address4 = Text(json, "address4");
-  account.address6 = Text(json, "address6");
+  if (const std::string v6 = Text(json, "address6"); IsIpv6(v6)) {
+    account.address6 = v6;
+  }
   account.peerKey = Text(json, "peerKey");
-  if (const std::string host = Text(json, "host"); !host.empty()) {
-    account.host = host;
+  if (std::string host = EndpointHost(Text(json, "host")); !host.empty()) {
+    account.host = std::move(host);
   }
   if (const auto port = json.find("port"); port != json.end() && port->is_number_integer()) {
     account.port = std::clamp(port->get<int>(), 1, 65535);
@@ -160,13 +185,7 @@ std::optional<WarpAccount> WarpFromJson(const nlohmann::json& json) {
       account.reserved[i] = value.is_number_integer() ? std::clamp(value.get<int>(), 0, 255) : 0;
     }
   }
-  const bool hostOk = !account.host.empty() && account.host.size() <= 253 &&
-                      std::all_of(account.host.begin(), account.host.end(), [](char c) {
-                        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                               c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
-                      });
-  if (!IsKey(account.privateKey) || !IsKey(account.peerKey) || !IsAddress(account.address4) ||
-      (!account.address6.empty() && !IsAddress(account.address6)) || !hostOk) {
+  if (!IsKey(account.privateKey) || !IsKey(account.peerKey) || !IsIpv4(account.address4)) {
     return std::nullopt;
   }
   return account;

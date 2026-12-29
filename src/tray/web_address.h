@@ -20,6 +20,11 @@ std::string HostName(std::wstring_view host);
 // HostName of a URL's host: no port, no user info, no path. Empty if there's none.
 std::string UrlHostName(std::wstring_view url);
 
+// An IPv4 address: four numbers up to 255, no leading zeros (Windows reads
+// those as octal, Go's netip takes none); an IPv6 one, without brackets.
+bool IsIpv4(std::string_view text);
+bool IsIpv6(std::string_view text);
+
 // UTF-8 text as Windows takes it.
 std::wstring WideText(std::string_view utf8);
 

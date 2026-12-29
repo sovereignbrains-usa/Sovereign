@@ -3311,7 +3311,7 @@ class Painter {
                                                 : L".";
       if (id == kBucketWarp && !r.warp) {
         head.tip += std::format(L"\n\nСейчас WARP выключен: то, что здесь, идёт как всё остальное{}", butServices);
-      } else if (id == kBucketWarp && !warpUp) {
+      } else if (id == kBucketWarp && !warpUp && !bare) {
         head.tip += std::format(L"\n\nWARP ещё не включился: ему нужен ключ от Cloudflare, Sovereign берёт его сам и "
                                 L"только через VPN. До тех пор то, что здесь, идёт как всё остальное{}",
                                 butServices);

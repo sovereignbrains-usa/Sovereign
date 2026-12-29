@@ -241,10 +241,7 @@ struct UiRule {
   std::wstring action;  // "напрямую" / "через VPN" / "блокировать" / "через WARP"
   bool warp = false;    // "через WARP": listed in WARP's own card while it's on
 };
-struct UiService {
-  std::wstring name;  // "Netflix"
-  std::wstring way;   // "через WARP"
-};
+
 // A thing on the routing board: a service, a site or a program (a rule), the
 // Russian sites (the local network is the settings' only, since 17.10.2026).
 // Its bucket is where it goes, a RouteRule::Action's number: 0 directly, 1
@@ -334,8 +331,7 @@ struct UiRouting {
   // Its tone: 1 green (answers), -1 amber, 0 grey.
   std::wstring warpState;
   int warpTone = 0;
-  std::vector<UiService> services;  // sent their own way, in order
-  std::vector<UiChip> board;        // everything sent somewhere, as the board shows it
+  std::vector<UiChip> board;  // everything sent somewhere, as the board shows it
 };
 
 // A check's line (diagnostics.h): no page of its own since 11.11.2026 (his: "в этой вкладке нихуя толком не

@@ -79,7 +79,7 @@ func TestWarpFollowsItsSelector(t *testing.T) {
 	    "detour": "warp-via",
 	    "peers": [{"address": "127.0.0.1", "port": %d, "public_key": %q, "allowed_ips": ["0.0.0.0/0"]}]}],
 	  "outbounds": [
-	    {"type": "selector", "tag": "warp-via", "outbounds": ["dead", "direct"], "interrupt_exist_connections": true},
+	    {"type": "sov-via", "tag": "warp-via", "outbounds": ["dead", "direct"]},
 	    {"type": "socks", "tag": "dead", "server": "127.0.0.1", "server_port": %d},
 	    {"type": "direct", "tag": "direct"}
 	  ],

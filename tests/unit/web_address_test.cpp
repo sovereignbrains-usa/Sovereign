@@ -83,10 +83,29 @@ void TestRedirectTarget() {
   CHECK(!RedirectTarget(L"http://a.example/", "/x"));
 }
 
+void TestAddresses() {
+  for (const char* v4 : {"0.0.0.0", "172.16.0.2", "255.255.255.255"}) {
+    CHECK(IsIpv4(v4) && !IsIpv6(v4));
+  }
+  for (const char* no : {"", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.", ".1.2.3", "1..2.3", "1.2.3.4 ", "+1.2.3.4",
+                         "1.2.3.-4", "1.2.3.0004", "a.b.c.d", "172.16.0.2/32", "::1"}) {
+    CHECK(!IsIpv4(no));
+  }
+  for (const char* v6 : {"::", "::1", "1::", "2606:4700:110:87bf:c0a0:2c80:262b:5924", "2606:4700:d0::a29f:c002", "FE80::1",
+                         "::ffff:1.2.3.4", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::"}) {
+    CHECK(IsIpv6(v6) && !IsIpv4(v6));
+  }
+  for (const char* no : {"", ":", ":::", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "g::1", "[::1]", "::1/128",
+                         "fe80::1%12", "1.2.3.4::", "::1.2.3", "1:2:3:4:5:6:7:1.2.3.4", "1:2:3:4:5:6:7:8::", "2606:4700:"}) {
+    CHECK(!IsIpv6(no));
+  }
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
+    TestAddresses();
     TestHostName();
     TestUrlHostName();
     TestWithoutFragment();

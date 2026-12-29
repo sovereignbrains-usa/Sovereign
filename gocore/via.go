@@ -171,16 +171,77 @@ func (c *viaConn) Upstream() any           { return c.Conn }
 func (c *viaConn) ReaderReplaceable() bool { return true }
 func (c *viaConn) WriterReplaceable() bool { return true }
 
+// viaPacketConn keeps WireGuard's handshake initiations apart, and of those
+// written close together sends the last alone. One that waited out a silent
+// server goes as soon as there is a way, and the first packet after it makes
+// WireGuard, whose last was over 5 s ago, begin another at once. The other end
+// answers the first, which is forgotten here by then, and drops the second as a
+// flood (20 ms): 5 s more without WARP nearly every time. And when that answer
+// came just as the second was being made, wireguard-go put the keys of the one
+// under the index of the other: a tunnel nothing comes back through, for 15 s
+// (seen 29.12.2026, 4 of 168 on loopback).
 type viaPacketConn struct {
 	N.NetPacketConn
 	stop context.CancelCauseFunc
+
+	mu     sync.Mutex
+	held   []byte // the initiation waiting for its time
+	to     net.Addr
+	timer  *time.Timer
+	closed bool
+}
+
+// Over the 20 ms in which WireGuard takes a second initiation for a flood
+// (HandshakeInitationRate), with room for a timer's own lateness.
+const initiationGap = 50 * time.Millisecond
+
+// A WireGuard handshake initiation: its type and its size. The three bytes
+// after the type are zero, or WARP's "reserved".
+func isInitiation(packet []byte) bool {
+	return len(packet) == 148 && packet[0] == 1
+}
+
+func (c *viaPacketConn) WriteTo(packet []byte, to net.Addr) (int, error) {
+	if !isInitiation(packet) {
+		return c.NetPacketConn.WriteTo(packet, to)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	// A copy: the buffer is WireGuard's again once this returns.
+	c.held, c.to = append([]byte(nil), packet...), to
+	if c.timer == nil {
+		c.timer = time.AfterFunc(initiationGap, c.sendHeld)
+	}
+	return len(packet), nil
+}
+
+func (c *viaPacketConn) sendHeld() {
+	c.mu.Lock()
+	packet, to := c.held, c.to
+	c.held, c.timer = nil, nil
+	c.mu.Unlock()
+	if packet == nil { // closed meanwhile
+		return
+	}
+	if _, err := c.NetPacketConn.WriteTo(packet, to); err != nil {
+		c.Close() // WireGuard's reader sees it and opens another, as after a write that failed
+	}
 }
 
 func (c *viaPacketConn) Close() error {
+	c.mu.Lock()
+	c.closed, c.held = true, nil
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.mu.Unlock()
 	defer c.stop(net.ErrClosed)
 	return c.NetPacketConn.Close()
 }
 
 func (c *viaPacketConn) Upstream() any           { return c.NetPacketConn }
 func (c *viaPacketConn) ReaderReplaceable() bool { return true }
-func (c *viaPacketConn) WriterReplaceable() bool { return true }
+func (c *viaPacketConn) WriterReplaceable() bool { return false } // the initiations go through WriteTo

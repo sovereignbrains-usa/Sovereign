@@ -13,13 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
 // WARP on a server that takes the connection and says nothing, moved to a way that works: the
-// tunnel comes up there within WireGuard's own retry (5 s) and not when the silent server's
-// handshake times out. Moved at once (the handshake just begun), and in its middle.
+// tunnel comes up there at once, not with WireGuard's own retry (5 s) and not when the silent
+// server's handshake times out. Moved at once (the handshake just begun), and in its middle, when
+// WireGuard has a second initiation for the first packet (viaPacketConn).
 func TestWarpLeavesASilentServer(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok")
@@ -65,9 +67,9 @@ func TestWarpLeavesASilentServer(t *testing.T) {
 				}
 				began := time.Now()
 				var last error
-				for time.Since(began) < 10*time.Second {
+				for time.Since(began) < 4*time.Second {
 					proxy := &url.URL{Scheme: "socks5", Host: fmt.Sprintf("127.0.0.1:%d", inbound)}
-					c := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
+					c := http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
 					var answer *http.Response
 					if answer, last = c.Get(fmt.Sprintf("http://10.77.0.1:%d/", sitePort)); last == nil {
 						answer.Body.Close()
@@ -96,6 +98,93 @@ func testVia(t *testing.T) *viaOutbound {
 		t.Fatal("no warp-via")
 	}
 	return via.(*viaOutbound)
+}
+
+type sentPackets struct {
+	net.PacketConn
+	sent chan []byte
+	fail error
+}
+
+func (c *sentPackets) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if c.fail != nil {
+		return 0, c.fail
+	}
+	c.sent <- append([]byte(nil), b...)
+	return len(b), nil
+}
+
+func (c *sentPackets) Close() error { return nil }
+
+func TestViaInitiations(t *testing.T) {
+	initiation := func(n byte) []byte {
+		b := make([]byte, 148)
+		b[0], b[1], b[147] = 1, 0xAB, n // 1..3: WARP's "reserved"
+		return b
+	}
+	open := func(fail error) (*viaPacketConn, *sentPackets, context.Context) {
+		ctx, stop := context.WithCancelCause(t.Context())
+		under := &sentPackets{sent: make(chan []byte, 8), fail: fail}
+		return &viaPacketConn{NetPacketConn: bufio.NewPacketConn(under), stop: stop}, under, ctx
+	}
+	next := func(c *sentPackets) []byte {
+		t.Helper()
+		select {
+		case b := <-c.sent:
+			return b
+		case <-time.After(5 * time.Second):
+			t.Fatal("nothing sent")
+			return nil
+		}
+	}
+	write := func(c *viaPacketConn, b []byte) {
+		t.Helper()
+		if n, err := c.WriteTo(b, &net.UDPAddr{}); err != nil || n != len(b) {
+			t.Fatalf("%d, %v", n, err)
+		}
+	}
+
+	// The last of those together, whole, though the buffer is used again; everything else at once.
+	conn, under, _ := open(nil)
+	buffer := initiation(1)
+	write(conn, buffer)
+	copy(buffer, initiation(2))
+	write(conn, buffer)
+	clear(buffer)
+	write(conn, []byte{4, 0, 0, 0})
+	write(conn, append([]byte{4}, make([]byte, 147)...)) // of an initiation's size
+	if a, b := next(under), next(under); len(a) != 4 || b[0] != 4 {
+		t.Fatalf("not at once: %v, %v", a, b)
+	}
+	if b := next(under); string(b) != string(initiation(2)) {
+		t.Fatalf("not the last one: %v", b)
+	}
+	// The next one isn't lost, and comes no closer than the gap.
+	began := time.Now()
+	write(conn, initiation(3))
+	if b := next(under); b[147] != 3 || time.Since(began) < initiationGap {
+		t.Fatalf("%d after %v", b[147], time.Since(began))
+	}
+	// Closed: what was held isn't sent, and nothing more is taken.
+	write(conn, initiation(4))
+	conn.Close()
+	select {
+	case b := <-under.sent:
+		t.Fatalf("sent after the close: %d", b[147])
+	case <-time.After(3 * initiationGap):
+	}
+	if _, err := conn.WriteTo(initiation(5), &net.UDPAddr{}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("written after the close: %v", err)
+	}
+
+	// A write that fails later closes the connection: WireGuard opens another.
+	conn, _, ctx := open(errors.New("no buffer"))
+	write(conn, initiation(1))
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("still open")
+	}
 }
 
 func (v *viaOutbound) openingNow() int {

@@ -28,8 +28,8 @@ bool IsHttpsUrl(std::wstring_view url);
 std::wstring UrlHost(std::wstring_view url);
 
 // A subscription answer the tray will hand to box_start: a JSON object with a
-// non-empty "outbounds" array. On success, how many outbounds (proxies and the
-// rest) it has; otherwise why not, for the user.
+// non-empty "outbounds" or "endpoints" array. On success, how many of them
+// (proxies and the rest) it has; otherwise why not, for the user.
 struct ConfigCheck {
   bool ok = false;
   std::size_t outbounds = 0;

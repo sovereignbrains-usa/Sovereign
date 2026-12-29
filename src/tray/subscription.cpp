@@ -1,5 +1,6 @@
 #include "subscription.h"
 
+#include "config_sync.h"
 #include "json_field.h"
 
 #include <nlohmann/json.hpp>
@@ -77,18 +78,37 @@ ConfigCheck CheckSubscriptionConfig(std::string_view body) {
   if (body.size() > kMaxSubscriptionBytes) {
     return {.error = "ответ больше 4 МБ — это не конфиг"};
   }
+  if (NestingDepth(body) > kMaxConfigDepth) {
+    return {.error = "вложенность больше " + std::to_string(kMaxConfigDepth) + " уровней — это не конфиг sing-box"};
+  }
   const auto json = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
   if (json.is_discarded()) {
-    return {.error = "ответ не JSON (ссылка отдаёт не конфиг sing-box?)"};
+    const std::size_t first = body.find_first_not_of(" \t\r\n\xEF\xBB\xBF");  // and a BOM's bytes
+    if (first == std::string_view::npos) {
+      return {.error = "ответ пустой"};
+    }
+    if (body[first] == '<') {
+      return {.error = "по ссылке открывается веб-страница, а не подписка"};
+    }
+    return {.error = "в ответе ни конфига, ни ключей"};
   }
   if (!json.is_object()) {
     return {.error = "ответ — не объект конфига sing-box"};
   }
-  const auto outbounds = json.find("outbounds");
-  if (outbounds == json.end() || !outbounds->is_array() || outbounds->empty()) {
+  // A WireGuard server is an endpoint: a config of nothing else has no outbounds.
+  std::size_t ways = 0;
+  for (const char* list : {"outbounds", "endpoints"}) {
+    if (const auto it = json.find(list); it != json.end()) {
+      if (!it->is_array()) {
+        return {.error = std::string("в конфиге ") + list + " — не список"};
+      }
+      ways += it->size();
+    }
+  }
+  if (ways == 0) {
     return {.error = "в конфиге нет outbounds"};
   }
-  return {.ok = true, .outbounds = outbounds->size(), .error = {}};
+  return {.ok = true, .outbounds = ways, .error = {}};
 }
 
 std::string ProviderNotice(std::string_view config) {

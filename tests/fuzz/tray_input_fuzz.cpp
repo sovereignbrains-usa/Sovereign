@@ -27,6 +27,7 @@
 #include "log_level.h"
 #include "protocol_choice.h"
 #include "routing.h"
+#include "server_check.h"
 #include "share_links.h"
 #include "subscription.h"
 #include "update.h"
@@ -138,6 +139,25 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         CombineConfigs({{"b", std::string(kSample), {"direct"}}, {"a", std::string(text), {"nl"}}})}) {
     if (combined.config ? !nlohmann::json::parse(*combined.config, nullptr, /*allow_exceptions=*/false).is_object()
                         : combined.error.empty()) {
+      std::abort();
+    }
+  }
+  // The server a start failed on: the core's error, or the config it was given.
+  for (const auto& failed : {FailedServer(text, kSample), FailedServer("create box: initialize outbound[1]: bad key", text),
+                             FailedServer("start box: start outbound/vless[nl]: bad key", text)}) {
+    if (failed && failed->tag.empty()) {
+      std::abort();
+    }
+    (void)ServerKey(text, failed ? failed->tag : "nl");
+  }
+  // A server put right stays as it is the second time.
+  if (nlohmann::ordered_json server = nlohmann::ordered_json::parse(text, nullptr, /*allow_exceptions=*/false);
+      server.is_object() && NestingDepth(text) <= kMaxConfigDepth) {
+    MendServer(server);
+    const std::string mended = ServerTrouble(server);
+    const nlohmann::ordered_json once = server;
+    MendServer(server);
+    if (server != once || ServerTrouble(server) != mended) {
       std::abort();
     }
   }

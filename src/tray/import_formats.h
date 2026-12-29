@@ -20,6 +20,10 @@ using Json = nlohmann::ordered_json;
 // or lists no server - a whole sing-box config among them.
 [[nodiscard]] bool ImportJson(const Json& document, ImportItems& items);
 
+// WireGuard's own .conf (wg-quick, and AmneziaWG's, which is told apart). A
+// server for every [Interface] with a key; false if there's none.
+[[nodiscard]] bool ImportWireGuardConf(std::string_view text, ImportItems& items);
+
 // A line that starts "proxies:" or "proxy-providers:".
 bool LooksLikeClashYaml(std::string_view text);
 [[nodiscard]] bool ImportYaml(std::string_view text, ImportItems& items);

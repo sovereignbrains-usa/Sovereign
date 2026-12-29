@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,8 +17,10 @@
 // A server switched off takes with it what can't work without it - outbounds
 // chained through it (detour), groups left empty - and what pointed at it
 // (route.final, rules, DNS detours, rule-set downloads) points at the proxy
-// selector instead. No Win32 here: unit-tested, the results through the
-// pinned sing-box's `check`, in tests/unit/combine_test.cpp.
+// selector instead. A server the core refuses (server_check.h) is left out
+// with a note, for the others' sake: with it nothing would start. No Win32
+// here: unit-tested, the results through the pinned sing-box's `check`, in
+// tests/unit/combine_test.cpp.
 
 namespace sovereign::tray {
 
@@ -44,12 +47,23 @@ struct CombinedConfig {
   std::vector<std::string> notes;  // what was left out on the way ("B: не JSON")
 };
 
+// Servers a box's start failed on (server_check.h FailedServer), by their
+// ServerKey, and why.
+using RefusedServers = std::map<std::string, std::string, std::less<>>;
+
+// What a server is by, whatever the config calls it and however it's chained:
+// its text without the tag and the ways. `config` as CombineConfigs made it;
+// empty if it has no server by that tag.
+std::string ServerKey(std::string_view config, std::string_view tag);
+
 // `parts` in the order they're listed; the first is the frame - unless
 // `ownFrame` is given (routing.h's OwnFrame: the client's own TUN, DNS and
 // routing), then every part only gives servers. One part with nothing
-// switched off and no own frame comes back as it is.
+// switched off and no own frame comes back as it is. `refused`: left out like
+// the ones known to be bad.
 CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts,
-                              const std::optional<std::string>& ownFrame = std::nullopt);
+                              const std::optional<std::string>& ownFrame = std::nullopt,
+                              const RefusedServers& refused = {});
 
 // Whether `combined` is the server `tag` of the part named `partName` as
 // CombineConfigs left it: the tag itself, "<tag> · <name>", "<tag> · <name> N",

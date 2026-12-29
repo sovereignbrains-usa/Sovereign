@@ -4,9 +4,14 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <deque>
 #include <exception>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -15,9 +20,11 @@ namespace sovereign::tray::detail {
 namespace {
 
 // YAML turned into JSON: deep enough for any Clash file, and an anchor
-// referred to over and over (a "billion laughs") stops at the budget.
+// referred to over and over (a "billion laughs") stops at the budget. A map's
+// keys are looked for one by one, so there's an end to them too.
 constexpr int kMaxYamlDepth = 64;
-constexpr std::size_t kMaxYamlNodes = 200'000;
+constexpr std::size_t kMaxYamlNodes = 500'000;
+constexpr std::size_t kMaxYamlFields = 4096;
 
 std::string Lower(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(),
@@ -61,8 +68,7 @@ bool Bool(const Json& object, const char* key) {
 }
 
 // A list of scalars, or one scalar.
-std::vector<std::string> List(const Json& object, const char* key) {
-  const Json& value = Member(object, key);
+std::vector<std::string> Texts(const Json& value) {
   std::vector<std::string> out;
   if (value.is_array()) {
     for (const Json& item : value) {
@@ -75,6 +81,22 @@ std::vector<std::string> List(const Json& object, const char* key) {
   }
   return out;
 }
+
+std::vector<std::string> List(const Json& object, const char* key) { return Texts(Member(object, key)); }
+
+// The Host among HTTP headers, whose names have no case.
+std::vector<std::string> HostHeader(const Json& headers) {
+  if (headers.is_object()) {
+    for (const auto& header : headers.items()) {
+      if (Lower(header.key()) == "host") {
+        return Texts(header.value());
+      }
+    }
+  }
+  return {};
+}
+
+std::string FirstText(const std::vector<std::string>& items) { return items.empty() ? std::string() : items.front(); }
 
 std::string Join(const std::vector<std::string>& items) {
   std::string out;
@@ -149,7 +171,44 @@ void Deliver(const LinkParts& parts, const std::string& error, ImportItems& item
   }
 }
 
+// "host:port", "[2001:db8::1]:port".
+void SetEndpoint(const std::string& endpoint, LinkParts& link) {
+  const std::size_t colon = endpoint.rfind(':');
+  link.host = endpoint.substr(0, colon);
+  if (link.host.size() > 2 && link.host.front() == '[' && link.host.back() == ']') {
+    link.host = link.host.substr(1, link.host.size() - 2);
+  }
+  link.port = colon == std::string::npos ? std::string() : endpoint.substr(colon + 1);
+}
+
+// AmneziaWG, by its parameters (`get`, by their lower-case names): padding
+// and message headers of its own make another protocol of it. The junk it
+// sends before the handshake is nothing to a plain WireGuard.
+template <typename Get>
+std::string AmneziaTrouble(const Get& get) {
+  bool own = false;
+  for (const std::string i : {"1", "2", "3", "4"}) {
+    const std::string padding = get("s" + i);
+    const std::string header = get("h" + i);
+    own = own || (!padding.empty() && padding != "0") || (!header.empty() && header != "0" && header != i);
+  }
+  return own ? "это AmneziaWG со своими заголовками пакетов: sing-box его не поддерживает" : std::string();
+}
+
+std::string ChainTrouble(const std::string& through) {
+  return "подключается через «" + through + "»: такую цепочку Sovereign не импортирует";
+}
+
 // ---- Clash / Mihomo ----
+
+// The hash of a certificate to hold the server to. "fingerprint: chrome" is
+// an old way to ask for uTLS.
+std::string ClashPin(const Json& p) {
+  std::string hash = Str(p, "fingerprint");
+  std::erase(hash, ':');
+  const bool pin = hash.size() == 64 && hash.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+  return pin ? hash : std::string();
+}
 
 void ClashTls(const Json& p, LinkParts& link, bool tlsByDefault) {
   const Json& reality = Member(p, "reality-opts");
@@ -161,6 +220,7 @@ void ClashTls(const Json& p, LinkParts& link, bool tlsByDefault) {
   }
   link.Add("sni", sni);
   link.Add("fp", Str(p, "client-fingerprint"));
+  link.Add("pinSHA256", ClashPin(p));
   link.Add("alpn", Join(List(p, "alpn")));
   if (Bool(p, "skip-cert-verify")) {
     link.Add("allowInsecure", "1");
@@ -180,7 +240,7 @@ void ClashTransport(const Json& p, LinkParts& link) {
     }
     link.Add("type", Bool(ws, "v2ray-http-upgrade") ? "httpupgrade" : "ws");
     link.Add("path", path);
-    link.Add("host", Str(Member(ws, "headers"), "Host"));
+    link.Add("host", FirstText(HostHeader(Member(ws, "headers"))));
   } else if (network == "grpc") {
     link.Add("type", "grpc");
     link.Add("serviceName", Str(Member(p, "grpc-opts"), "grpc-service-name"));
@@ -194,9 +254,8 @@ void ClashTransport(const Json& p, LinkParts& link) {
     const Json& http = Member(p, "http-opts");
     link.Add("type", "tcp");
     link.Add("headerType", "http");
-    const auto paths = List(http, "path");
-    link.Add("path", paths.empty() ? std::string() : paths.front());
-    link.Add("host", Join(List(Member(http, "headers"), "Host")));
+    link.Add("path", FirstText(List(http, "path")));
+    link.Add("host", Join(HostHeader(Member(http, "headers"))));
   } else if (!network.empty() && network != "tcp") {
     link.Add("type", network);  // xhttp and the like: the parser says sing-box has none
   }
@@ -233,6 +292,9 @@ std::string ClashShadowsocksPlugin(const Json& p, LinkParts& link) {
     link.Add("plugin", value);
     return {};
   }
+  if (plugin == "shadow-tls") {
+    return "Shadowsocks внутри shadow-tls Sovereign не импортирует";
+  }
   return "плагин " + plugin + " sing-box не поддерживает";
 }
 
@@ -259,7 +321,9 @@ std::string ClashWireGuard(const Json& p, LinkParts& link) {
   const Json& reserved = Member(peer, "reserved");
   link.Add("reserved", reserved.is_array() ? Join(List(peer, "reserved")) : Text(reserved));
   link.Add("allowedips", Join(List(peer, "allowed-ips")));
-  return {};
+  link.Add("keepalive", Str(p, "persistent-keepalive"));
+  const Json& amnezia = Member(p, "amnezia-wg-option");
+  return AmneziaTrouble([&](const std::string& key) { return Str(amnezia, key.c_str()); });
 }
 
 std::string ClashProxy(const Json& p, LinkParts& link) {
@@ -273,6 +337,7 @@ std::string ClashProxy(const Json& p, LinkParts& link) {
     link.userinfo = Str(p, "uuid");
     if (type == "vless") {
       link.Add("flow", Str(p, "flow"));
+      link.Add("encryption", Str(p, "encryption"));
     } else {
       link.Add("encryption", Str(p, "cipher"));
       link.Add("aid", Str(p, "alterId"));
@@ -307,6 +372,7 @@ std::string ClashProxy(const Json& p, LinkParts& link) {
       link.Add("obfs-password", Str(p, "obfs-password"));
     }
     link.Add("mport", Str(p, "ports"));
+    link.Add("pinSHA256", ClashPin(p));
     link.Add("sni", Str(p, "sni"));
     link.Add("alpn", Join(List(p, "alpn")));
     if (Bool(p, "skip-cert-verify")) {
@@ -322,6 +388,7 @@ std::string ClashProxy(const Json& p, LinkParts& link) {
     link.userinfo = Str(p, "uuid") + ":" + password;
     link.Add("congestion_control", Str(p, "congestion-controller"));
     link.Add("udp_relay_mode", Str(p, "udp-relay-mode"));
+    link.Add("pinSHA256", ClashPin(p));
     link.Add("sni", Str(p, "sni"));
     link.Add("alpn", Join(List(p, "alpn")));
     if (Bool(p, "disable-sni")) {
@@ -350,6 +417,7 @@ std::string ClashProxy(const Json& p, LinkParts& link) {
     }
     link.scheme = Bool(p, "tls") ? "https" : "http";
     link.Add("sni", Str(p, "sni"));
+    link.Add("pinSHA256", ClashPin(p));
     if (Bool(p, "skip-cert-verify")) {
       link.Add("insecure", "1");
     }
@@ -384,24 +452,34 @@ std::string ClashProxy(const Json& p, LinkParts& link) {
 }
 
 void ImportClash(const Json& document, ImportItems& items) {
+  const std::size_t before = items.links.size();
   const Json& proxies = Member(document, "proxies");
   if (proxies.is_array()) {
     for (const Json& proxy : proxies) {
       if (proxy.is_object()) {
         LinkParts link;
-        const std::string error = ClashProxy(proxy, link);
+        std::string error = ClashProxy(proxy, link);
+        if (const std::string through = Str(proxy, "dialer-proxy");
+            error.empty() && !link.scheme.empty() && !through.empty() && through != "DIRECT") {
+          error = ChainTrouble(through);
+        }
         Deliver(link, error, items);
       }
     }
   }
-  // A provider is another subscription: its link.
+  // A provider is another subscription: its link. Beside servers it can't be
+  // one configuration with them, and is said - without the link, a secret.
   const Json& providers = Member(document, "proxy-providers");
   if (providers.is_object()) {
     for (const auto& provider : providers.items()) {
-      if (const std::string url = Str(provider.value(), "url"); url.starts_with("http")) {
-        if (std::find(items.urls.begin(), items.urls.end(), url) == items.urls.end()) {
-          items.urls.push_back(url);
-        }
+      const std::string url = Str(provider.value(), "url");
+      if (!url.starts_with("http")) {
+        continue;
+      }
+      if (items.links.size() == before) {
+        items.urls.push_back(url);
+      } else {
+        items.skipped.push_back(provider.key() + ": это отдельная подписка, добавь её по ссылке из этого конфига");
       }
     }
   }
@@ -409,30 +487,71 @@ void ImportClash(const Json& document, ImportItems& items) {
 
 // ---- Xray / V2Ray ----
 
-void XrayStream(const Json& outbound, LinkParts& link) {
+// The first of the names that says anything: Xray renamed much of its config
+// and goes by the newer one when both are there.
+std::string Newest(const Json& object, std::initializer_list<const char*> keys) {
+  for (const char* key : keys) {
+    if (std::string text = Str(object, key); !text.empty()) {
+      return text;
+    }
+  }
+  return {};
+}
+
+std::string XrayNetwork(const Json& outbound) {
+  return Lower(Newest(Member(outbound, "streamSettings"), {"method", "network"}));
+}
+
+bool PlainTcp(const std::string& network) { return network.empty() || network == "tcp" || network == "raw"; }
+
+bool IsIp(const std::string& host) {
+  return host.find(':') != std::string::npos || host.find_first_not_of("0123456789.") == std::string::npos;
+}
+
+void XrayTls(const Json& tls, LinkParts& link) {
+  // Unnamed, it's the server's own - whatever Host the transport says.
+  const std::string name = Str(tls, "serverName");
+  link.Add("sni", name.empty() && !IsIp(link.host) ? link.host : name);
+  link.Add("fp", Str(tls, "fingerprint"));
+  link.Add("alpn", Join(List(tls, "alpn")));
+  if (Bool(tls, "allowInsecure")) {
+    link.Add("allowInsecure", "1");
+  }
+  link.Add("pinSHA256", Str(tls, "pinnedPeerCertSha256"));
+}
+
+std::string MaskTrouble(const std::string& type) { return "маскировку " + type + " sing-box не поддерживает"; }
+
+std::string XrayStream(const Json& outbound, LinkParts& link) {
   const Json& stream = Member(outbound, "streamSettings");
   const std::string security = Lower(Str(stream, "security"));
-  if (security == "tls" || security == "reality" || security == "xtls") {
-    const Json& tls = Member(stream, security == "reality" ? "realitySettings" : "tlsSettings");
-    link.Add("security", security == "xtls" ? "tls" : security);
-    link.Add("sni", Str(tls, "serverName"));
-    link.Add("fp", Str(tls, "fingerprint"));
-    link.Add("alpn", Join(List(tls, "alpn")));
-    if (Bool(tls, "allowInsecure")) {
-      link.Add("allowInsecure", "1");
-    }
-    link.Add("pbk", Str(tls, "publicKey"));
-    link.Add("sid", Str(tls, "shortId"));
+  if (security == "reality") {
+    const Json& reality = Member(stream, "realitySettings");
+    link.Add("security", security);
+    link.Add("sni", Str(reality, "serverName"));
+    link.Add("fp", Str(reality, "fingerprint"));
+    link.Add("pbk", Newest(reality, {"password", "publicKey"}));
+    link.Add("sid", Str(reality, "shortId"));
+  } else if (security == "tls" || security == "xtls") {
+    link.Add("security", "tls");
+    XrayTls(Member(stream, "tlsSettings"), link);
   } else {
     link.Add("security", "none");
   }
-  const std::string network = Lower(Str(stream, "network"));
+  // What the server takes off its connections before anything else; only
+  // fragments are nothing to it.
+  for (const Json& mask : Member(Member(stream, "finalmask"), "tcp")) {
+    if (const std::string type = Lower(Str(mask, "type")); !type.empty() && type != "fragment") {
+      return MaskTrouble(type);
+    }
+  }
+  const std::string network = XrayNetwork(outbound);
   if (network == "ws" || network == "websocket") {
     const Json& ws = Member(stream, "wsSettings");
     link.Add("type", "ws");
     link.Add("path", Str(ws, "path"));
-    std::string host = Str(ws, "host");
-    link.Add("host", host.empty() ? Str(Member(ws, "headers"), "Host") : host);
+    const std::string host = Str(ws, "host");
+    link.Add("host", host.empty() ? FirstText(HostHeader(Member(ws, "headers"))) : host);
   } else if (network == "grpc" || network == "gun") {
     link.Add("type", "grpc");
     link.Add("serviceName", Str(Member(stream, "grpcSettings"), "serviceName"));
@@ -445,20 +564,68 @@ void XrayStream(const Json& outbound, LinkParts& link) {
     const Json& upgrade = Member(stream, "httpupgradeSettings");
     link.Add("type", "httpupgrade");
     link.Add("path", Str(upgrade, "path"));
-    link.Add("host", Str(upgrade, "host"));
-  } else if (network.empty() || network == "tcp" || network == "raw") {
-    const Json& tcp = Member(stream, network == "raw" ? "rawSettings" : "tcpSettings");
-    const Json& header = Member(tcp, "header");
+    const std::string host = Str(upgrade, "host");
+    link.Add("host", host.empty() ? FirstText(HostHeader(Member(upgrade, "headers"))) : host);
+  } else if (PlainTcp(network)) {
+    const Json& raw = Member(stream, "rawSettings");
+    const Json& header = Member(raw.is_object() ? raw : Member(stream, "tcpSettings"), "header");
     if (Lower(Str(header, "type")) == "http") {
       const Json& request = Member(header, "request");
       link.Add("headerType", "http");
-      const auto paths = List(request, "path");
-      link.Add("path", paths.empty() ? std::string() : paths.front());
-      link.Add("host", Join(List(Member(request, "headers"), "Host")));
+      link.Add("path", FirstText(List(request, "path")));
+      link.Add("host", Join(HostHeader(Member(request, "headers"))));
     }
   } else {
     link.Add("type", network);  // kcp, xhttp: the parser says sing-box has none
   }
+  return {};
+}
+
+// SOCKS and HTTP: sing-box has them over TCP, HTTP over TLS too.
+std::string XrayPlain(const Json& outbound, LinkParts& link, bool socks) {
+  const Json& stream = Member(outbound, "streamSettings");
+  const std::string what = socks ? "SOCKS" : "HTTP";
+  if (const std::string network = XrayNetwork(outbound); !PlainTcp(network)) {
+    return what + " через " + network + " sing-box не поддерживает";
+  }
+  link.scheme = socks ? "socks5" : "http";
+  const std::string security = Lower(Str(stream, "security"));
+  if (security.empty() || security == "none") {
+    return {};
+  }
+  if (socks || security == "reality") {
+    return what + " через " + (security == "reality" ? "REALITY" : "TLS") + " sing-box не поддерживает";
+  }
+  link.scheme = "https";
+  XrayTls(Member(stream, "tlsSettings"), link);
+  return {};
+}
+
+// Hysteria 2: its password and its masks are the transport's.
+std::string XrayHysteria(const Json& outbound, LinkParts& link) {
+  const Json& stream = Member(outbound, "streamSettings");
+  link.scheme = "hysteria2";
+  link.userinfo = Str(Member(stream, "hysteriaSettings"), "auth");
+  XrayTls(Member(stream, "tlsSettings"), link);
+  for (const Json& mask : Member(Member(stream, "finalmask"), "udp")) {
+    const Json& settings = Member(mask, "settings");
+    const std::string type = Lower(Str(mask, "type"));
+    if (type == "salamander") {
+      link.Add("obfs", type);
+      link.Add("obfs-password", Str(settings, "password"));
+    } else if (type == "udphop") {
+      link.Add("mport", Join(List(settings, "remotePorts")));
+    } else if (!type.empty()) {
+      return MaskTrouble(type);
+    }
+  }
+  return {};
+}
+
+// What Xray does with traffic itself, no server behind it.
+bool XrayLocal(const std::string& protocol) {
+  return protocol.empty() || protocol == "freedom" || protocol == "direct" || protocol == "blackhole" ||
+         protocol == "block" || protocol == "dns" || protocol == "loopback";
 }
 
 std::string XrayOutbound(const Json& outbound, const std::string& remarks, LinkParts& link) {
@@ -475,12 +642,12 @@ std::string XrayOutbound(const Json& outbound, const std::string& remarks, LinkP
     link.userinfo = Str(user, "id");
     if (protocol == "vless") {
       link.Add("flow", Str(user, "flow"));
+      link.Add("encryption", Str(user, "encryption"));
     } else {
       link.Add("encryption", Str(user, "security"));
       link.Add("aid", Str(user, "alterId"));
     }
-    XrayStream(outbound, link);
-    return {};
+    return XrayStream(outbound, link);
   }
   const Json& server = settings.contains("servers") ? FirstOf(settings, "servers") : settings;
   link.host = Str(server, "address");
@@ -488,32 +655,27 @@ std::string XrayOutbound(const Json& outbound, const std::string& remarks, LinkP
   if (protocol == "trojan") {
     link.scheme = "trojan";
     link.userinfo = Str(server, "password");
-    XrayStream(outbound, link);
-    return {};
+    return XrayStream(outbound, link);
   }
   if (protocol == "shadowsocks") {
     link.scheme = "ss";
     link.userinfo = Str(server, "method") + ":" + Str(server, "password");
-    return {};
+    return XrayStream(outbound, link);  // a transport it can't have here: the parser says so
   }
   if (protocol == "socks" || protocol == "http") {
-    const Json& user = FirstOf(server, "users");
+    const Json& user = server.contains("users") ? FirstOf(server, "users") : server;
     const std::string name = Str(user, "user");
     const std::string pass = Str(user, "pass");
-    link.scheme = protocol == "socks" ? "socks5" : "http";
     link.userinfo = name.empty() && pass.empty() ? std::string() : name + ":" + pass;
-    return {};
+    return XrayPlain(outbound, link, protocol == "socks");
+  }
+  if (protocol == "hysteria") {
+    return XrayHysteria(outbound, link);
   }
   if (protocol == "wireguard") {
     const Json& peer = FirstOf(settings, "peers");
-    const std::string endpoint = Str(peer, "endpoint");
-    const std::size_t colon = endpoint.rfind(':');
     link.scheme = "wireguard";
-    link.host = endpoint.substr(0, colon);
-    if (link.host.size() > 2 && link.host.front() == '[' && link.host.back() == ']') {
-      link.host = link.host.substr(1, link.host.size() - 2);
-    }
-    link.port = colon == std::string::npos ? std::string() : endpoint.substr(colon + 1);
+    SetEndpoint(Str(peer, "endpoint"), link);
     link.userinfo = Str(settings, "secretKey");
     link.Add("publickey", Str(peer, "publicKey"));
     link.Add("presharedkey", Str(peer, "preSharedKey"));
@@ -521,21 +683,33 @@ std::string XrayOutbound(const Json& outbound, const std::string& remarks, LinkP
     link.Add("mtu", Str(settings, "mtu"));
     link.Add("reserved", Join(List(settings, "reserved")));
     link.Add("allowedips", Join(List(peer, "allowedIPs")));
+    link.Add("keepalive", Str(peer, "keepAlive"));
     return {};
   }
-  if (protocol == "freedom" || protocol == "blackhole" || protocol == "dns" || protocol == "loopback" ||
-      protocol.empty()) {
-    return {};  // not a server
-  }
-  return "протокол " + protocol + " sing-box не поддерживает";
+  return XrayLocal(protocol) ? std::string() : "протокол " + protocol + " sing-box не поддерживает";
 }
 
 void ImportXray(const Json& config, ImportItems& items) {
   const std::string remarks = Str(config, "remarks");
+  // The servers' tags: an outbound may go through one. Through any other
+  // (a "fragment" freedom, as half the configs have it) it goes by itself.
+  std::unordered_set<std::string> tags;
+  for (const Json& outbound : Member(config, "outbounds")) {
+    if (!XrayLocal(Lower(Str(outbound, "protocol")))) {
+      tags.insert(Str(outbound, "tag"));
+    }
+  }
   std::size_t servers = 0;
   for (const Json& outbound : Member(config, "outbounds")) {
     LinkParts link;
-    const std::string error = XrayOutbound(outbound, remarks, link);
+    std::string error = XrayOutbound(outbound, remarks, link);
+    std::string through = Str(Member(Member(outbound, "streamSettings"), "sockopt"), "dialerProxy");
+    if (through.empty()) {
+      through = Str(Member(outbound, "proxySettings"), "tag");
+    }
+    if (error.empty() && !link.scheme.empty() && !through.empty() && tags.contains(through)) {
+      error = ChainTrouble(through);
+    }
     if (!link.scheme.empty() || !error.empty()) {
       ++servers;
     }
@@ -635,6 +809,24 @@ std::size_t Count(const ImportItems& items) {
   return items.links.size() + items.outbounds.size() + items.skipped.size() + items.urls.size();
 }
 
+// "<<: *base", "<<: [*one, *two]": what `out` doesn't say itself, the first of
+// a list winning.
+void Merge(const Json& base, Json& out) {
+  if (base.is_array()) {
+    for (const Json& one : base) {
+      if (one.is_object()) {
+        Merge(one, out);
+      }
+    }
+  } else if (base.is_object()) {
+    for (const auto& field : base.items()) {
+      if (out.size() < kMaxYamlFields && !out.contains(field.key())) {
+        out[field.key()] = field.value();
+      }
+    }
+  }
+}
+
 // yaml-cpp's tree as JSON: scalars as strings, keys that aren't scalars dropped.
 bool YamlToJson(const YAML::Node& node, Json& out, int depth, std::size_t& budget) {
   if (depth > kMaxYamlDepth || budget == 0) {
@@ -655,19 +847,28 @@ bool YamlToJson(const YAML::Node& node, Json& out, int depth, std::size_t& budge
         out.push_back(std::move(converted));
       }
       return true;
-    case YAML::NodeType::Map:
+    case YAML::NodeType::Map: {
       out = Json::object();
+      std::vector<Json> bases;
       for (const auto& entry : node) {
         if (!entry.first.IsScalar()) {
           continue;
         }
         Json converted;
-        if (!YamlToJson(entry.second, converted, depth + 1, budget)) {
+        if (out.size() >= kMaxYamlFields || !YamlToJson(entry.second, converted, depth + 1, budget)) {
           return false;
         }
-        out[entry.first.Scalar()] = std::move(converted);
+        if (entry.first.Scalar() == "<<") {
+          bases.push_back(std::move(converted));
+        } else {
+          out[entry.first.Scalar()] = std::move(converted);
+        }
+      }
+      for (const Json& base : bases) {
+        Merge(base, out);
       }
       return true;
+    }
     case YAML::NodeType::Null:
     case YAML::NodeType::Undefined:
       out = nullptr;
@@ -676,7 +877,79 @@ bool YamlToJson(const YAML::Node& node, Json& out, int depth, std::size_t& budge
   return false;
 }
 
+std::string_view Trimmed(std::string_view text) {
+  constexpr std::string_view kSpace = " \t\r\n\f\v";
+  const std::size_t first = text.find_first_not_of(kSpace);
+  return first == std::string_view::npos ? std::string_view()
+                                         : text.substr(first, text.find_last_not_of(kSpace) - first + 1);
+}
+
+// A section of a WireGuard .conf: its names in lower case; a name repeated,
+// as "Address" may be, has its values joined.
+using WgSection = std::map<std::string, std::string>;
+
+std::string Value(const WgSection& section, const std::string& name) {
+  const auto it = section.find(name);
+  return it == section.end() ? std::string() : it->second;
+}
+
+void ImportWireGuard(const WgSection& self, const std::vector<WgSection>& peers, ImportItems& items) {
+  LinkParts link;
+  const auto peer = std::ranges::find_if(peers, [](const WgSection& p) { return p.contains("endpoint"); });
+  if (peer == peers.end()) {
+    link.name = "WireGuard";
+    Deliver(link, "в конфиге нет адреса сервера (Endpoint)", items);
+    return;
+  }
+  link.scheme = "wireguard";
+  SetEndpoint(Value(*peer, "endpoint"), link);
+  link.userinfo = Value(self, "privatekey");
+  link.Add("publickey", Value(*peer, "publickey"));
+  link.Add("presharedkey", Value(*peer, "presharedkey"));
+  link.Add("address", Value(self, "address"));
+  link.Add("mtu", Value(self, "mtu"));
+  link.Add("allowedips", Value(*peer, "allowedips"));
+  link.Add("keepalive", Value(*peer, "persistentkeepalive"));
+  Deliver(link, AmneziaTrouble([&](const std::string& key) { return Value(self, key); }), items);
+}
+
 }  // namespace
+
+bool ImportWireGuardConf(std::string_view text, ImportItems& items) {
+  struct Conf {
+    WgSection self;
+    std::vector<WgSection> peers;
+  };
+  std::deque<Conf> confs;
+  WgSection* section = nullptr;
+  while (!text.empty()) {
+    const std::size_t end = std::min(text.find('\n'), text.size());
+    std::string_view line = text.substr(0, end);
+    text.remove_prefix(std::min(end + 1, text.size()));
+    line = Trimmed(line.substr(0, line.find_first_of("#;")));
+    if (line.starts_with('[')) {
+      const std::string name = Lower(std::string(line));
+      section = nullptr;
+      if (name == "[interface]") {
+        section = &confs.emplace_back().self;
+      } else if (name == "[peer]" && !confs.empty()) {
+        section = &confs.back().peers.emplace_back();
+      }
+    } else if (const std::size_t equals = line.find('=');
+               section != nullptr && equals != std::string_view::npos) {
+      std::string& value = (*section)[Lower(std::string(Trimmed(line.substr(0, equals))))];
+      value.append(value.empty() ? "" : ",").append(Trimmed(line.substr(equals + 1)));
+    }
+  }
+  bool found = false;
+  for (const Conf& conf : confs) {
+    if (conf.self.contains("privatekey")) {
+      ImportWireGuard(conf.self, conf.peers, items);
+      found = true;
+    }
+  }
+  return found;
+}
 
 bool ImportJson(const Json& document, ImportItems& items) {
   ImportItems found;
@@ -690,6 +963,8 @@ bool ImportJson(const Json& document, ImportItems& items) {
   append(items.links, found.links);
   append(items.outbounds, found.outbounds);
   append(items.skipped, found.skipped);
+  std::unordered_set<std::string> seen;
+  std::erase_if(found.urls, [&](const std::string& url) { return !seen.insert(url).second; });
   append(items.urls, found.urls);
   return true;
 }
@@ -711,12 +986,19 @@ bool LooksLikeClashYaml(std::string_view text) {
 }
 
 bool ImportYaml(std::string_view text, ImportItems& items) {
-  Json document;
+  Json document = Json::object();
   try {
     const YAML::Node root = YAML::Load(std::string(text));
-    std::size_t budget = kMaxYamlNodes;
-    if (!YamlToJson(root, document, 0, budget)) {
+    if (!root.IsMap()) {
       return false;
+    }
+    std::size_t budget = kMaxYamlNodes;
+    // The rest - rules, a hundred thousand of them at times - has no servers.
+    for (const char* key : {"proxies", "proxy-providers"}) {
+      if (const YAML::Node member = root[key];
+          member.IsDefined() && !YamlToJson(member, document[key], 1, budget)) {
+        return false;
+      }
     }
   } catch (const std::exception&) {
     return false;  // not YAML after all (YAML::Exception), or too big for memory

@@ -38,10 +38,21 @@ void TestConfigCheck() {
   const auto ok = CheckSubscriptionConfig(R"({"outbounds":[{"type":"direct"},{"type":"anytls"}]})");
   CHECK(ok.ok && ok.outbounds == 2 && ok.error.empty());
   CHECK(!CheckSubscriptionConfig("<html>login</html>").ok);
+  CHECK(CheckSubscriptionConfig("\xEF\xBB\xBF\r\n <!DOCTYPE html>").error == "по ссылке открывается веб-страница, а не подписка");
+  CHECK(CheckSubscriptionConfig(" \r\n").error == "ответ пустой" && CheckSubscriptionConfig("").error == "ответ пустой");
+  CHECK(CheckSubscriptionConfig("Subscription expired").error == "в ответе ни конфига, ни ключей");
   CHECK(!CheckSubscriptionConfig("[1,2]").ok);
   CHECK(!CheckSubscriptionConfig(R"({"inbounds":[]})").ok);
   CHECK(!CheckSubscriptionConfig(R"({"outbounds":[]})").ok);
   CHECK(!CheckSubscriptionConfig(R"({"outbounds":{}})").ok);
+  // A WireGuard server is an endpoint: sing-box runs a config of nothing else.
+  CHECK(CheckSubscriptionConfig(R"({"endpoints":[{"type":"wireguard","tag":"w"}],"route":{"final":"w"}})").ok);
+  CHECK(!CheckSubscriptionConfig(R"({"outbounds":[],"endpoints":[]})").ok);
+  CHECK(!CheckSubscriptionConfig(R"({"outbounds":[{"type":"direct"}],"endpoints":{}})").ok);
+  // What would take the stack down once it's written out again.
+  CHECK(!CheckSubscriptionConfig(R"({"outbounds":[{"type":"direct"}],"x":)" + std::string(100'000, '[') +
+                                 std::string(100'000, ']') + "}")
+             .ok);
   CHECK(!CheckSubscriptionConfig(std::string(kMaxSubscriptionBytes + 1, ' ')).ok);
   CHECK(!CheckSubscriptionConfig("").error.empty());
 }

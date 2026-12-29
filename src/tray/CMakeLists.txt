@@ -69,6 +69,8 @@ add_library(sovereign_tray_lib STATIC
   other_vpn.h
   import_formats.cpp
   import_formats.h
+  server_check.cpp
+  server_check.h
   qr_codes.cpp
   qr_codes.h
   flags.h

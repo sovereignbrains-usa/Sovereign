@@ -34,6 +34,7 @@
 namespace {
 
 using nlohmann::json;
+using namespace nlohmann::literals;  // NOLINT(google-build-using-namespace) - _json_pointer
 using sovereign::tray::BuildConfig;
 using sovereign::tray::ConfigFromSubscription;
 using sovereign::tray::EncodeBase64;
@@ -370,6 +371,248 @@ void TestXray() {
   }
 }
 
+// Why the one server in `text` isn't taken; empty when it is.
+std::string Refusal(std::string_view text) {
+  const auto result = BuildConfig(RecognizeImport(text));
+  if (result.servers != 0 || result.errors.size() != 1) {
+    return {};
+  }
+  return result.errors.front();
+}
+
+bool Has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+// The one server in `text`, as sing-box is to have it.
+json Only(const std::string& name, std::string_view text) {
+  const auto items = RecognizeImport(text);
+  CHECK(items.links.size() + items.outbounds.size() == 1);
+  const json config = Config(name, items, 1);
+  for (const char* list : {"endpoints", "outbounds"}) {
+    for (const json& item : config.value(list, json::array())) {
+      const std::string type = item.value("type", "");
+      if (type != "direct" && type != "selector" && type != "urltest") {
+        return item;
+      }
+    }
+  }
+  return json::object();
+}
+
+std::string Str(const json& value, const char* pointer) {
+  const json::json_pointer at(pointer);
+  return value.contains(at) && value[at].is_string() ? value[at].get<std::string>() : std::string();
+}
+
+// What a real Clash config has around its servers, and in them.
+void TestClashReal() {
+  // Anchors merged in: what's written beside them wins, the first of a list.
+  const auto merged = RecognizeImport(
+      "base: &base\n"
+      "  type: trojan\n"
+      "  port: 443\n"
+      "  password: common\n"
+      "  sni: base.example.com\n"
+      "more: &more\n"
+      "  sni: more.example.com\n"
+      "  alpn: [h2]\n"
+      "proxies:\n"
+      "  - <<: *base\n"
+      "    name: One\n"
+      "    server: one.example.com\n"
+      "  - name: Two\n"
+      "    server: two.example.com\n"
+      "    password: own\n"
+      "    <<: [*more, *base]\n");
+  const json config = Config("clash-merge", merged, 2);
+  CHECK(Str(Tagged(config, "One"), "/password") == "common");
+  CHECK(Str(Tagged(config, "One"), "/tls/server_name") == "base.example.com");
+  CHECK(Str(Tagged(config, "Two"), "/password") == "own");
+  CHECK(Str(Tagged(config, "Two"), "/tls/server_name") == "more.example.com");
+  CHECK(Str(Tagged(config, "Two"), "/tls/alpn") == "h2");
+
+  // The rules of a whole config are no servers, however many.
+  std::string rules = "proxies:\n  - {name: A, type: trojan, server: a.example.com, port: 443, password: p}\nrules:\n";
+  for (int i = 0; i < 210000; ++i) {
+    rules += "  - a\n";
+  }
+  CHECK(RecognizeImport(rules).links.size() == 1);
+
+  // Header names have no case.
+  const json ws = Only("clash-host",
+                       "proxies:\n  - {name: W, type: vless, server: w.example.com, port: 443, uuid: " +
+                           std::string(kUuid) +
+                           ", tls: true, network: ws, ws-opts: {path: /w, headers: {host: h.example.com}}}\n");
+  CHECK(ws.value("/transport/headers/Host"_json_pointer, json()) == "h.example.com");
+
+  // Through another server: alone it would go straight, or nowhere.
+  const std::string trojan = "proxies:\n  - {name: T, type: trojan, server: t.example.com, port: 443, password: p, ";
+  CHECK(Has(Refusal(trojan + "dialer-proxy: Front}\n"), "Front"));
+  CHECK(Refusal(trojan + "dialer-proxy: DIRECT}\n").empty());
+
+  // A pinned certificate; "fingerprint: chrome" is an old way to say uTLS.
+  const std::string hash(64, 'a');
+  CHECK(Has(Refusal(trojan + "skip-cert-verify: true, fingerprint: " + hash + "}\n"), "сертификат"));
+  CHECK(Refusal(trojan + "skip-cert-verify: true, fingerprint: chrome}\n").empty());
+  CHECK(Refusal(trojan + "fingerprint: " + hash + "}\n").empty());
+
+  // VLESS with encryption of its own.
+  const std::string vless = "proxies:\n  - {name: V, type: vless, server: v.example.com, port: 443, uuid: " +
+                            std::string(kUuid) + ", encryption: ";
+  CHECK(Has(Refusal(vless + "mlkem768x25519plus.native.1rtt.abc}\n"), "encryption"));
+  CHECK(Refusal(vless + "none}\n").empty());
+
+  // sing-box has shadow-tls: it's the client that doesn't make it of this.
+  const std::string shadow = Refusal(
+      "proxies:\n  - {name: S, type: ss, server: s.example.com, port: 443, cipher: aes-128-gcm, password: p, "
+      "plugin: shadow-tls, plugin-opts: {host: x.example.com, password: q, version: 3}}\n");
+  CHECK(Has(shadow, "shadow-tls"));
+  CHECK(!Has(shadow, "sing-box не поддерживает"));
+
+  // AmneziaWG: with its own headers or padding a plain WireGuard gets no
+  // answer; junk before the handshake alone doesn't matter to it.
+  const std::string wg = "proxies:\n  - {name: G, type: wireguard, server: 1.2.3.4, port: 51820, ip: 10.0.0.2, "
+                         "private-key: " + WgKey('a') + ", public-key: " + WgKey('b') + ", amnezia-wg-option: ";
+  CHECK(Has(Refusal(wg + "{jc: 4, jmin: 40, jmax: 70, s1: 10, s2: 20, h1: 5, h2: 6, h3: 7, h4: 8}}\n"), "AmneziaWG"));
+  CHECK(Refusal(wg + "{jc: 4, jmin: 40, jmax: 70, s1: 0, s2: 0, h1: 1, h2: 2, h3: 3, h4: 4}}\n").empty());
+
+  // Servers with a provider beside them: the provider is said, not lost.
+  const auto both = RecognizeImport(
+      trojan + "tfo: false}\nproxy-providers:\n  sub:\n    type: http\n    url: https://sub.example.com/x\n");
+  CHECK(both.links.size() == 1);
+  CHECK(both.urls.empty());
+  CHECK(both.skipped.size() == 1 && both.skipped[0].starts_with("sub: ") && !Has(both.skipped[0], "https://"));
+
+  // Sent to hang the window: thousands of providers, a map that never ends.
+  std::string providers = "proxy-providers:\n";
+  for (int i = 0; i < 30000; ++i) {
+    providers += "  p" + std::to_string(i) + ": {url: \"https://s.example.com/" + std::to_string(i) + "\"}\n";
+  }
+  (void)RecognizeImport(providers);
+}
+
+std::string XrayOne(std::string_view protocol, std::string_view settings, std::string_view stream) {
+  return R"({"outbounds":[{"tag":"X","protocol":")" + std::string(protocol) + R"(","settings":)" +
+         std::string(settings) + R"(,"streamSettings":)" + std::string(stream) +
+         R"(},{"tag":"direct","protocol":"direct"},{"tag":"block","protocol":"block"},)"
+         R"({"tag":"fragment","protocol":"freedom","settings":{"fragment":{"packets":"tlshello"}}},)"
+         R"({"tag":"other","protocol":"freedom"}]})";
+}
+
+// What Xray's configs say in ways of their own.
+void TestXrayReal() {
+  const std::string vless = R"({"address":"v.example.com","port":443,"id":")" + std::string(kUuid) + R"("})";
+
+  // The newer names win over the older ones.
+  const json reality = Only(
+      "xray-reality", XrayOne("vless", vless,
+                              R"({"method":"tcp","security":"reality","realitySettings":{"serverName":"r.example.com",)"
+                              R"("password":")" + std::string(kRealityKey) + R"(","shortId":"6ba8"}})"));
+  CHECK(Str(reality, "/tls/reality/public_key") == kRealityKey);
+  const json raw = Only("xray-raw", XrayOne("vless", vless,
+                                            R"({"network":"tcp","rawSettings":{"header":{"type":"http","request":)"
+                                            R"({"path":["/r"],"headers":{"host":["h.example.com"]}}}}})"));
+  CHECK(Str(raw, "/transport/type") == "http");
+  CHECK(Str(raw, "/transport/host") == "h.example.com");
+  const json method = Only("xray-method", XrayOne("vless", vless,
+                                                  R"({"network":"tcp","method":"ws","security":"tls",)"
+                                                  R"("wsSettings":{"path":"/m","headers":{"host":"w.example.com"}}})"));
+  CHECK(Str(method, "/transport/type") == "ws");
+  CHECK(Str(method, "/transport/headers/Host") == "w.example.com");
+
+  // Users with no "users" around them.
+  const std::string flat = R"({"address":"1.2.3.4","port":1080,"user":"u","pass":"p"})";
+  const json socks = Only("xray-socks", XrayOne("socks", flat, "{}"));
+  CHECK(Str(socks, "/username") == "u" && Str(socks, "/password") == "p");
+  CHECK(Has(Refusal(XrayOne("socks", flat, R"({"security":"tls"})")), "TLS"));
+  CHECK(Has(Refusal(XrayOne("socks", flat, R"({"network":"ws"})")), "ws"));
+  const json http = Only("xray-http", XrayOne("http", flat, R"({"security":"tls","tlsSettings":{"serverName":"s.example.com"}})"));
+  CHECK(Str(http, "/type") == "http" && Str(http, "/username") == "u");
+  CHECK(Str(http, "/tls/server_name") == "s.example.com");
+  CHECK(Has(Refusal(XrayOne("http", flat, R"({"network":"ws"})")), "ws"));
+
+  // Shadowsocks inside a WebSocket or TLS isn't Shadowsocks alone.
+  const std::string ss = R"({"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"p"})";
+  CHECK(Str(Only("xray-ss", XrayOne("shadowsocks", ss, R"({"network":"tcp"})")), "/type") == "shadowsocks");
+  CHECK(Has(Refusal(XrayOne("shadowsocks", ss, R"({"network":"ws","wsSettings":{"path":"/"}})")), "ws"));
+
+  // Hysteria 2, as Xray writes it.
+  const std::string hysteria = R"({"version":2,"address":"h.example.com","port":443})";
+  const json hy2 = Only(
+      "xray-hysteria",
+      XrayOne("hysteria", hysteria,
+              R"({"network":"hysteria","security":"tls","tlsSettings":{"serverName":"q.example.com","alpn":["h3"]},)"
+              R"("hysteriaSettings":{"version":2,"auth":"pa:ss"},"finalmask":{"udp":[{"type":"salamander",)"
+              R"("settings":{"password":"ob"}},{"type":"udphop","settings":{"remotePorts":"20000-30000"}}]}})"));
+  CHECK(Str(hy2, "/type") == "hysteria2" && Str(hy2, "/password") == "pa:ss");
+  CHECK(Str(hy2, "/tls/server_name") == "q.example.com");
+  CHECK(Str(hy2, "/obfs/type") == "salamander" && Str(hy2, "/obfs/password") == "ob");
+  CHECK(Str(hy2, "/server_ports") == "20000:30000");
+  CHECK(Has(Refusal(XrayOne("hysteria", hysteria,
+                            R"({"security":"tls","hysteriaSettings":{"auth":"p"},"finalmask":{"udp":[{"type":"mkcp-original"}]}})")),
+            "mkcp-original"));
+
+  // A mask over TCP the server waits for; fragments are only the client's.
+  CHECK(Has(Refusal(XrayOne("vless", vless, R"({"finalmask":{"tcp":[{"type":"sudoku"}]}})")), "sudoku"));
+  CHECK(Refusal(XrayOne("vless", vless, R"({"finalmask":{"tcp":[{"type":"fragment"}]}})")).empty());
+
+  // Through another outbound: only one that is a server matters.
+  CHECK(Refusal(XrayOne("vless", vless, R"({"sockopt":{"dialerProxy":"fragment"}})")).empty());
+  CHECK(Refusal(XrayOne("vless", vless, R"({"sockopt":{"dialerProxy":"nowhere"}})")).empty());
+  const auto chained = RecognizeImport(
+      R"({"outbounds":[{"tag":"A","protocol":"vless","settings":)" + vless +
+      R"(,"streamSettings":{"sockopt":{"dialerProxy":"B"}}},{"tag":"B","protocol":"vless","settings":)" + vless +
+      R"(},{"tag":"C","protocol":"vless","settings":)" + vless + R"(,"proxySettings":{"tag":"B"}}]})");
+  CHECK(chained.links.size() == 1);
+  CHECK(chained.skipped.size() == 2 && Has(chained.skipped[0], "B") && Has(chained.skipped[1], "B"));
+
+  // VLESS with encryption of its own.
+  CHECK(Has(Refusal(XrayOne("vless", R"({"address":"v.example.com","port":443,"id":")" + std::string(kUuid) +
+                                         R"(","encryption":"mlkem768x25519plus.native.0rtt.abc"})",
+                            "{}")),
+            "encryption"));
+}
+
+std::string WgConf(std::string_view interfaceMore, std::string_view endpoint = "wg.example.com:51820") {
+  return "[Interface]\nPrivateKey = " + WgKey('a') + "\nAddress = 10.7.0.2/32, fd00::2/128\nDNS = 1.1.1.1\n" +
+         std::string(interfaceMore) + "\n[Peer]\nPublicKey = " + WgKey('b') + "\nPresharedKey = " + WgKey('c') +
+         "\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = " + std::string(endpoint) + "\nPersistentKeepalive = 25\n";
+}
+
+// WireGuard's own file, the one every panel and router gives.
+void TestWireGuardConf() {
+  const json wg = Only("wg-conf", "# my server\r\n" + WgConf("MTU = 1280 # small"));
+  CHECK(Str(wg, "/type") == "wireguard");
+  CHECK(Str(wg, "/private_key") == WgKey('a'));
+  CHECK(wg.value("mtu", 0) == 1280);
+  CHECK(wg.value("address", json()) == json::array({"10.7.0.2/32", "fd00::2/128"}));
+  const json peer = wg.value("/peers/0"_json_pointer, json::object());
+  CHECK(Str(peer, "/address") == "wg.example.com");
+  CHECK(peer.value("port", 0) == 51820);
+  CHECK(Str(peer, "/public_key") == WgKey('b'));
+  CHECK(Str(peer, "/pre_shared_key") == WgKey('c'));
+  CHECK(peer.value("persistent_keepalive_interval", 0) == 25);
+
+  const json six = Only("wg-conf-v6", WgConf("", "[2001:db8::1]:51820"));
+  CHECK(Str(six, "/peers/0/address") == "2001:db8::1");
+
+  // Names have no case; two files in one text are two servers.
+  std::string lower = WgConf("");
+  lower.replace(lower.find("PrivateKey"), 10, "privatekey");
+  lower.replace(lower.find("[Interface]"), 11, "[interface]");
+  (void)Config("wg-conf-two", RecognizeImport(lower + "\n" + WgConf("", "second.example.com:1234")), 2);
+
+  // AmneziaWG's.
+  CHECK(Has(Refusal(WgConf("Jc = 4\nJmin = 40\nJmax = 70\nS1 = 86\nS2 = 12\nH1 = 11\nH2 = 22\nH3 = 33\nH4 = 44")),
+            "AmneziaWG"));
+  CHECK(Refusal(WgConf("Jc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4")).empty());
+
+  // A server's file, not a client's: nobody to connect to.
+  CHECK(Has(Refusal("[Interface]\nPrivateKey = " + WgKey('a') +
+                    "\nAddress = 10.7.0.1/24\nListenPort = 51820\n[Peer]\nPublicKey = " + WgKey('b') +
+                    "\nAllowedIPs = 10.7.0.2/32\n"),
+            "Endpoint"));
+}
+
 void TestSip008AndSingBox() {
   const auto sip = RecognizeImport(
       R"({"version":1,"servers":[{"id":"1","remarks":"S1","server":"1.1.1.1","server_port":8388,"password":"p",)"
@@ -534,6 +777,47 @@ void TestSchemes() {
   Config("schemes", items, links.size());
 }
 
+// Servers the core refuses among good ones: left out with the reason, or the
+// config made of them all wouldn't start at all.
+void TestUnfitServers() {
+  const std::string id(kUuid);
+  const std::string keys = "vless://" + id + "@a.example.com:443?security=reality&pbk=short&sni=x.com#BadKey\n" +
+                           "vless://" + id + "@b.example.com:443?security=reality&pbk=" + std::string(kRealityKey) +
+                           "&sni=x.com&fp=hellochrome_120#OddPrint\n" + "ss://" + EncodeBase64("rc4-x:p") +
+                           "@c.example.com:8388#Rc4\n" + "vless://" + id + "@d.example.com:443?security=tls&flow=xtls-rprx-direct#Flow";
+  const auto items = RecognizeImport(keys);
+  CHECK(items.links.size() == 4);
+  const json config = Config("unfit-keys", items, 1);
+  CHECK(Tagged(config, "OddPrint")["tls"]["utls"]["fingerprint"] == "chrome");
+  const auto built = BuildConfig(items);
+  CHECK(built.found == 4 && built.errors.size() == 3);
+  if (built.errors.size() == 3) {
+    CHECK(built.errors[0].starts_with("BadKey: ") && built.errors[0].find("REALITY") != std::string::npos);
+    CHECK(built.errors[1].starts_with("Rc4: ") && built.errors[1].find("rc4-x") != std::string::npos);
+    CHECK(built.errors[2].starts_with("Flow: "));
+  }
+
+  // sing-box outbounds by themselves: a chain holds by the tag its link gets
+  // here ("proxy" is ours), the link itself isn't a server; what leads
+  // nowhere is left out; the DNS server of the config they came from isn't here.
+  const auto chains = RecognizeImport(R"({"outbounds":[
+    {"type":"shadowsocks","tag":"SS","server":"1.2.3.4","server_port":8388,"method":"aes-128-gcm","password":"p","detour":"proxy"},
+    {"type":"trojan","tag":"proxy","server":"s.example.com","server_port":443,"password":"p",
+     "tls":{"enabled":true,"server_name":"x.com"},"domain_resolver":"their-dns"},
+    {"type":"trojan","tag":"plain","server":"t.example.com","server_port":443,"password":"p","tls":{"enabled":true},
+     "detour":"direct"},
+    {"type":"trojan","tag":"lost","server":"t.example.com","server_port":443,"password":"p","tls":{"enabled":true},
+     "detour":"group"},
+    {"type":"selector","tag":"group","outbounds":["SS","plain"]}]})");
+  const json chained = Config("chains", chains, 2);
+  CHECK(Tagged(chained, "SS")["detour"] == "proxy 2");
+  CHECK(Tagged(chained, "proxy 2")["type"] == "trojan" && !Tagged(chained, "proxy 2").contains("domain_resolver"));
+  CHECK(Tagged(chained, "proxy")["outbounds"] == json::array({"auto", "SS", "plain"}));
+  CHECK(!Tagged(chained, "plain").contains("detour"));
+  const auto lost = BuildConfig(chains);
+  CHECK(lost.found == 3 && lost.errors.size() == 1 && lost.errors[0].starts_with("lost: подключается через «group»"));
+}
+
 int RunSingBox(const std::string& singBox, const std::wstring& arguments) {
   std::wstring command = L"\"" + std::filesystem::path(singBox).wstring() + L"\" " + arguments;
   STARTUPINFOW startup{};
@@ -660,12 +944,16 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
   try {
     TestClashYaml();
     TestClashProviders();
+    TestClashReal();
     TestXray();
+    TestXrayReal();
+    TestWireGuardConf();
     TestSip008AndSingBox();
     TestDeepLinks();
     TestSubscriptionWithXhttp();
     TestShapes();
     TestSchemes();
+    TestUnfitServers();
     if (argc == 3 && std::string_view(argv[1]) == "--check") {
       if (CheckWithSingBox(argv[2]) != 0) {
         return 1;

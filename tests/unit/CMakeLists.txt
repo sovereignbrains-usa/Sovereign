@@ -191,6 +191,16 @@ if (SOVEREIGN_REFERENCE_SINGBOX)
            COMMAND unit-import-formats --check "${SOVEREIGN_REFERENCE_SINGBOX}")
 endif()
 
+add_executable(unit-server-check server_check_test.cpp check.h)
+target_link_libraries(unit-server-check PRIVATE sovereign_tray_lib)
+sovereign_copy_asan_runtime(unit-server-check)
+add_test(NAME unit-server-check COMMAND unit-server-check)
+# Its table of what sing-box refuses, asked of the pinned sing-box itself.
+if (SOVEREIGN_REFERENCE_SINGBOX)
+  add_test(NAME server-check-singbox-check
+           COMMAND unit-server-check --check "${SOVEREIGN_REFERENCE_SINGBOX}")
+endif()
+
 add_executable(unit-combine combine_test.cpp check.h)
 target_link_libraries(unit-combine PRIVATE sovereign_tray_lib)
 sovereign_copy_asan_runtime(unit-combine)

@@ -1,6 +1,7 @@
 #include "combine.h"
 
 #include "config_sync.h"
+#include "server_check.h"
 
 #include <nlohmann/json.hpp>
 
@@ -8,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <format>
+#include <iterator>
 #include <map>
 #include <set>
 #include <utility>
@@ -292,22 +294,89 @@ std::optional<Json> Parse(const ProfileConfig& part, std::string& error) {
   return json;
 }
 
+// A server left out of what runs, and why.
+struct LeftOut {
+  std::string tag;
+  std::string why;
+};
+
+// "Ключи, сервер «NL»: неверный ключ REALITY (pbk)"; several are counted, the
+// first one's reason said.
+std::string Note(const std::string& part, const std::vector<LeftOut>& out) {
+  const LeftOut& first = out.front();
+  return out.size() == 1 ? std::format("{}, сервер «{}»: {}", part, first.tag, first.why)
+                         : std::format("{}, серверов: {}. «{}»: {}", part, out.size(), first.tag, first.why);
+}
+
+// ServerKey's text. The port a WireGuard listens on goes with its way: a
+// chained one has none (MakeChains).
+std::string Key(const Json& server) {
+  Json bare = server;
+  for (const char* key : {"tag", "detour", "domain_resolver", "listen_port"}) {
+    bare.erase(key);
+  }
+  return bare.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
+// The servers of `part` that would keep the box from starting - and with it
+// every other server - into `off`; the rest put right where the core spells a
+// thing its own way.
+std::vector<LeftOut> Sift(Json& part, const RefusedServers& refused, std::set<std::string>& off) {
+  std::vector<LeftOut> out;
+  for (const char* name : kLists) {
+    Json* list = List(part, name);
+    if (list == nullptr) {
+      continue;
+    }
+    for (Json& o : *list) {
+      std::string tag = Tag(o);
+      if (!IsServer(o) || tag.empty() || off.contains(tag)) {
+        continue;
+      }
+      MendServer(o);
+      std::string why = ServerTrouble(o);
+      if (why.empty() && !refused.empty()) {
+        if (const auto known = refused.find(Key(o)); known != refused.end()) {
+          why = known->second;
+        }
+      }
+      if (!why.empty()) {
+        off.insert(tag);
+        out.push_back({std::move(tag), std::move(why)});
+      }
+    }
+  }
+  return out;
+}
+
 // A part's servers, ready to go into the frame: renamed where their tag is
-// taken, chains within the part kept, what the frame can't resolve dropped.
+// taken, chains within the part kept, the ones whose chain the frame can't
+// have left out.
 struct Moved {
   Json outbounds = Json::array();
   Json endpoints = Json::array();
   std::vector<std::string> tags;
+  std::vector<LeftOut> out;
 };
 
 Moved TakeServers(Json& part, const std::string& partName, std::set<std::string>& taken,
                   const std::set<std::string>& frameDns) {
+  struct Server {
+    bool endpoint = false;
+    std::string fresh;  // its tag in the frame
+    Json json;
+  };
   std::map<std::string, std::string> renamed;  // the part's tag -> its tag in the frame
-  std::vector<std::pair<const char*, Json>> servers;
+  std::vector<Server> servers;
+  std::vector<ChainLink> chain;
+  std::set<std::string> direct;  // the part's plain ways out: through one of them is directly
   for (const char* name : kLists) {
     if (Json* list = List(part, name)) {
       for (Json& o : *list) {
         const std::string tag = Tag(o);
+        if (Str(o, "type") == "direct" && o.size() == 2 && !tag.empty()) {
+          direct.insert(tag);
+        }
         if (!IsServer(o) || tag.empty()) {
           continue;
         }
@@ -323,37 +392,33 @@ Moved TakeServers(Json& part, const std::string& partName, std::set<std::string>
           }
         }
         taken.insert(fresh);
-        renamed[tag] = fresh;
-        servers.emplace_back(name, std::move(o));
+        renamed.emplace(tag, fresh);  // a tag twice in the part: a chain means the first
+        servers.push_back({std::string_view(name) == "endpoints", std::move(fresh), std::move(o)});
       }
     }
   }
-  // Chains: through another server of the part (renamed with it), or dropped.
-  std::set<std::string> dropped;
-  for (bool changed = true; changed;) {
-    changed = false;
-    for (auto& [list, o] : servers) {
-      const std::string tag = Tag(o);
-      const std::string detour = Str(o, "detour");
-      if (dropped.contains(tag) || detour.empty()) {
-        continue;
-      }
-      if (!renamed.contains(detour) || dropped.contains(detour)) {
-        dropped.insert(tag);
-        changed = true;
-      }
+  chain.reserve(servers.size());
+  for (Server& server : servers) {
+    std::string detour = Str(server.json, "detour");
+    if (direct.contains(detour)) {
+      server.json.erase("detour");  // sing-box takes it for a mistake and doesn't start
+      detour.clear();
     }
+    chain.push_back({Tag(server.json), std::move(detour)});
   }
+  // Chains: through another server of the part (renamed with it), or left out.
+  std::vector<std::string> troubles = ChainTroubles(chain);
   Moved moved;
-  for (auto& [list, o] : servers) {
-    const std::string tag = Tag(o);
-    if (dropped.contains(tag)) {
-      taken.erase(renamed[tag]);
+  for (std::size_t i = 0; i < servers.size(); ++i) {
+    Json& o = servers[i].json;
+    if (!troubles[i].empty()) {
+      taken.erase(servers[i].fresh);
+      moved.out.push_back({std::move(chain[i].tag), std::move(troubles[i])});
       continue;
     }
-    o["tag"] = renamed[tag];
-    if (const std::string detour = Str(o, "detour"); !detour.empty()) {
-      o["detour"] = renamed[detour];
+    o["tag"] = servers[i].fresh;
+    if (!chain[i].through.empty()) {
+      o["detour"] = renamed[chain[i].through];
     }
     // Its DNS server names are the part's: the frame's own resolver serves it
     // unless the frame has one by that name.
@@ -364,8 +429,8 @@ Moved TakeServers(Json& part, const std::string& partName, std::set<std::string>
         o.erase("domain_resolver");
       }
     }
-    moved.tags.push_back(renamed[tag]);
-    (std::string_view(list) == "endpoints" ? moved.endpoints : moved.outbounds).push_back(std::move(o));
+    moved.tags.push_back(std::move(servers[i].fresh));
+    (servers[i].endpoint ? moved.endpoints : moved.outbounds).push_back(std::move(o));
   }
   return moved;
 }
@@ -424,6 +489,7 @@ void MakeChains(Json& frame, const std::vector<ProfileConfig>& parts, const std:
         for (Json& o : *list) {
           if (mine.contains(Tag(o)) && Str(o, "detour").empty()) {
             o["detour"] = group;
+            MendServer(o);  // a WireGuard with a port of its own to listen on: not through another
           }
         }
       }
@@ -497,7 +563,25 @@ bool IsRenamedTag(std::string_view combined, std::string_view tag, std::string_v
   return rest.empty() || numbered(rest);
 }
 
-CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts, const std::optional<std::string>& ownFrame) {
+std::string ServerKey(std::string_view config, std::string_view tag) {
+  if (NestingDepth(config) > kMaxConfigDepth) {
+    return {};
+  }
+  Json json = Json::parse(config, nullptr, /*allow_exceptions=*/false);
+  for (const char* name : kLists) {
+    if (const Json* list = List(json, name)) {
+      for (const Json& o : *list) {
+        if (IsServer(o) && Tag(o) == tag) {
+          return Key(o);
+        }
+      }
+    }
+  }
+  return {};
+}
+
+CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts, const std::optional<std::string>& ownFrame,
+                              const RefusedServers& refused) {
   CombinedConfig result;
   if (parts.empty()) {
     result.error = "ни одна конфигурация не включена";
@@ -522,7 +606,18 @@ CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts, const std
   if (!frame) {
     return result;
   }
+  std::string unfit;  // the first server left out as unfit: what there's nothing to run for
+  const auto leftOut = [&](const std::string& part, const std::vector<LeftOut>& out) {
+    if (out.empty()) {
+      return;
+    }
+    result.notes.push_back(Note(part, out));
+    if (unfit.empty()) {
+      unfit = std::format("«{}»: {}", out.front().tag, out.front().why);
+    }
+  };
   if (!ownFrame) {
+    leftOut(parts[0].name, Sift(*frame, refused, removed));
     Remove(*frame, removed);  // the own frame's groups are empty until the servers come
   }
 
@@ -577,8 +672,11 @@ CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts, const std
       continue;
     }
     std::set<std::string> off(parts[i].disabled.begin(), parts[i].disabled.end());
+    std::vector<LeftOut> out = Sift(*part, refused, off);
     Remove(*part, off);
     Moved moved = TakeServers(*part, parts[i].name, taken, frameDns);
+    out.insert(out.end(), std::make_move_iterator(moved.out.begin()), std::make_move_iterator(moved.out.end()));
+    leftOut(parts[i].name, out);
     partTags[i] = moved.tags;
     // A key added to the frame moves its other values: endpoints first, the
     // reference to outbounds after.
@@ -617,7 +715,7 @@ CombinedConfig CombineConfigs(const std::vector<ProfileConfig>& parts, const std
   MakeChains(*frame, parts, partTags, replacement, result.notes);
 
   if (ServerTags(*frame).empty()) {
-    result.error = "все серверы выключены";
+    result.error = unfit.empty() ? "все серверы выключены" : "ни один сервер не подошёл. " + unfit;
     return result;
   }
   if (selector != std::string::npos && Members((*frame)["outbounds"][selector]).empty()) {

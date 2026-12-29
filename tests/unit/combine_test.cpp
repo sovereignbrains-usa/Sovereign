@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <format>
@@ -70,6 +71,35 @@ std::string Keys() {
   const auto built = BuildConfigFromLinks({"trojan://pw@nl2.example.com:443#NL", "trojan://pw@de.example.com:443#DE",
                                            "ss://YWVzLTEyOC1nY206cA@1.2.3.4:8388#SS"});
   return built.config.value_or("{}");
+}
+
+ordered_json WireGuard(const std::string& tag) {
+  const std::string key = EncodeBase64(std::string(32, 'k'));
+  return {{"type", "wireguard"},
+          {"tag", tag},
+          {"address", {"10.0.0.2/32"}},
+          {"private_key", key},
+          {"listen_port", 51820},
+          {"peers", {{{"address", "192.0.2.1"}, {"port", 51820}, {"public_key", key}, {"allowed_ips", {"0.0.0.0/0"}}}}}};
+}
+
+ordered_json Trojan(const std::string& tag, const std::string& through = {}) {
+  ordered_json server = {{"type", "trojan"}, {"tag", tag},        {"server", "t.example.com"}, {"server_port", 443},
+                         {"password", "p"},  {"tls", {{"enabled", true}}}};
+  if (!through.empty()) {
+    server["detour"] = through;
+  }
+  return server;
+}
+
+// A provider's whole config over these servers.
+std::string Config(const std::vector<ordered_json>& servers) {
+  ordered_json config = {{"inbounds", ordered_json::array({{{"type", "mixed"}, {"listen_port", 2080}}})},
+                         {"outbounds", ordered_json::array()}};
+  for (const ordered_json& server : servers) {
+    config[server["type"] == "wireguard" ? "endpoints" : "outbounds"].push_back(server);
+  }
+  return config.dump();
 }
 
 json Parsed(const CombinedConfig& combined) {
@@ -333,8 +363,7 @@ void TestNoSelector() {
   CHECK(b["route"]["final"] == "proxy");
   CHECK(Members(b, "proxy") == std::vector<std::string>({"NL", "DE", "SS"}));
   ordered_json withWg = ordered_json::parse(Keys());
-  withWg["endpoints"] = ordered_json::array({{{"type", "wireguard"}, {"tag", "wg"}, {"address", {"10.0.0.2/32"}},
-                                              {"private_key", "a"}, {"peers", ordered_json::array()}}});
+  withWg["endpoints"] = ordered_json::array({WireGuard("wg")});
   const auto endpoint = CombineConfigs({{"x", R"({"cmd":1})", {}}, {"W", withWg.dump(), {}}});
   const json e = Parsed(endpoint);
   CHECK(!Tagged(e, "wg").is_null());
@@ -343,6 +372,109 @@ void TestNoSelector() {
   // A part that isn't JSON is left out, and said so.
   const auto broken = CombineConfigs({{"A", Frame(), {}}, {"B", "{oops", {}}});
   CHECK(broken.config.has_value() && broken.notes.size() == 1);
+}
+
+// The core checks a config whole: one server it refuses, and nothing starts.
+// Left out, and said why; what's only spelled another way is put right.
+void TestUnfit() {
+  ordered_json badKey = Trojan("BAD");
+  badKey["tls"]["reality"] = {{"enabled", true}, {"public_key", "short"}};
+  badKey["tls"]["utls"] = {{"enabled", true}, {"fingerprint", "chrome"}};
+  ordered_json oddPrint = Trojan("ODD");
+  oddPrint["tls"]["utls"] = {{"enabled", true}, {"fingerprint", "hellochrome_120"}};
+  ordered_json cipher = {{"type", "shadowsocks"}, {"tag", "RC4"},      {"server", "s.example.com"},
+                         {"server_port", 8388},   {"method", "rc4-x"}, {"password", "p"}};
+  const std::string own = Keys();
+
+  const auto one = CombineConfigs({{"Подписка", Config({Trojan("OK"), badKey, oddPrint}), {}}}, own);
+  const json c = Parsed(one);
+  Checked().emplace_back("unfit-one", one.config.value_or("{}"));
+  CHECK(Tagged(c, "BAD").is_null() && !Tagged(c, "OK").is_null() && !Tagged(c, "ODD").is_null());
+  CHECK(Tagged(c, "ODD")["tls"]["utls"]["fingerprint"] == "chrome");
+  CHECK(one.notes.size() == 1 && one.notes[0].starts_with("Подписка, сервер «BAD»: ") &&
+        one.notes[0].find("REALITY") != std::string::npos);
+
+  // Several: one note, not one for each of a hundred. Switched off ones say nothing.
+  const auto two = CombineConfigs({{"П", Config({badKey, cipher, Trojan("OK")}), {}}}, own);
+  CHECK(two.config && two.notes.size() == 1 && two.notes[0].starts_with("П, серверов: 2. «BAD»: "));
+  CHECK(CombineConfigs({{"П", Config({badKey, cipher, Trojan("OK")}), {"BAD", "RC4"}}}, own).notes.empty());
+
+  // As the frame, the way the first configuration was before the client's own.
+  const auto frame = CombineConfigs({{"A", Config({Trojan("OK"), badKey}), {}}, {"Ключи", own, {}}});
+  Checked().emplace_back("unfit-frame", frame.config.value_or("{}"));
+  CHECK(Tagged(Parsed(frame), "BAD").is_null() && frame.notes.size() == 1);
+
+  // What went through it goes with it.
+  const auto chained = CombineConfigs({{"П", Config({Trojan("Q", "BAD"), badKey, Trojan("OK")}), {}}}, own);
+  CHECK(Tagged(Parsed(chained), "Q").is_null() && !Tagged(Parsed(chained), "OK").is_null());
+}
+
+// The ones only the core could tell: by what they are, whatever they're called.
+void TestRefused() {
+  const std::string own = R"({"outbounds":[{"type":"selector","tag":"proxy","outbounds":[]}],"route":{"final":"proxy"}})";
+  const std::vector<ProfileConfig> parts = {
+      {.name = "A", .config = Config({Trojan("NL"), WireGuard("WG")}), .disabled = {}, .id = "a", .via = {}},
+      {.name = "B", .config = Config({[] {
+                      ordered_json other = Trojan("NL");
+                      other["password"] = "other";
+                      return other;
+                    }(), WireGuard("W")}),
+       .disabled = {}, .id = "b", .via = "a"}};
+  const auto all = CombineConfigs(parts, own);
+  const json c = Parsed(all);
+  Checked().emplace_back("refused-before", all.config.value_or("{}"));
+  CHECK(Tagged(c, "WG")["listen_port"] == 51820);
+  // Through another there's no port to listen on: the core refuses the two together.
+  CHECK(Tagged(c, "W")["detour"] == "«A»" && !Tagged(c, "W").contains("listen_port"));
+
+  const std::string key = ServerKey(all.config.value_or("{}"), "NL · B");
+  CHECK(!key.empty() && key != ServerKey(all.config.value_or("{}"), "NL"));
+  CHECK(ServerKey(all.config.value_or("{}"), "proxy").empty() && ServerKey(all.config.value_or("{}"), "«A»").empty() &&
+        ServerKey("{oops", "NL").empty());
+  const auto without = CombineConfigs(parts, own, {{key, "ядро его не приняло"}});
+  const json w = Parsed(without);
+  CHECK(Tagged(w, "NL · B").is_null() && !Tagged(w, "NL").is_null() && !Tagged(w, "W").is_null());
+  CHECK(without.notes.size() == 1 && without.notes[0] == "B, сервер «NL»: ядро его не приняло");
+
+  // A chained one is known again by its key too: its way and its port aren't it.
+  // (The same WireGuard in A is the same server, refused there as well.)
+  const std::string chained = ServerKey(all.config.value_or("{}"), "W");
+  const json n = Parsed(CombineConfigs(parts, own, {{chained, "нет"}}));
+  CHECK(Tagged(n, "W").is_null() && Tagged(n, "WG").is_null() && !Tagged(n, "NL · B").is_null());
+
+  // Nothing left: why, not "all switched off".
+  const auto none = CombineConfigs({{"A", Config({Trojan("NL")}), {}}}, own,
+                                   {{ServerKey(Config({Trojan("NL")}), "NL"), "ядро его не приняло"}});
+  CHECK(!none.config && none.error.find("«NL»: ядро его не приняло") != std::string::npos);
+  CHECK(CombineConfigs({{"A", Config({Trojan("NL")}), {"NL"}}}, own).error == "все серверы выключены");
+}
+
+// Chains within a configuration that lead nowhere, and a tag given twice.
+void TestLooseChains() {
+  const std::string own = Keys();
+  ordered_json direct = {{"type", "direct"}, {"tag", "out"}};
+  const auto combined = CombineConfigs(
+      {{"П",
+        Config({Trojan("gone", "nowhere"), Trojan("a", "b"), Trojan("b", "a"), Trojan("self", "self"), Trojan("to-a", "a"),
+                Trojan("plain", "out"), Trojan("outer", "inner"), Trojan("inner"), Trojan("twice"), Trojan("twice"), direct}),
+        {}}},
+      own);
+  const json c = Parsed(combined);
+  Checked().emplace_back("loose-chains", combined.config.value_or("{}"));
+  for (const char* tag : {"gone", "a", "b", "self", "to-a"}) {
+    CHECK(Tagged(c, tag).is_null());
+  }
+  CHECK(combined.notes.size() == 1 && combined.notes[0].starts_with("П, серверов: 5. «gone»: ") &&
+        combined.notes[0].find("«nowhere»") != std::string::npos);
+  CHECK(!Tagged(c, "plain").is_null() && !Tagged(c, "plain").contains("detour"));
+  CHECK(Tagged(c, "outer")["detour"] == "inner");
+  std::vector<std::string> tags;
+  for (const json& o : c["outbounds"]) {
+    tags.push_back(o["tag"].get<std::string>());
+  }
+  std::ranges::sort(tags);
+  CHECK(std::ranges::adjacent_find(tags) == tags.end());
+  CHECK(!Tagged(c, "twice").is_null() && !Tagged(c, "twice · П").is_null());
 }
 
 int CheckWithSingBox(const std::string& singBox) {
@@ -406,6 +538,9 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestNoSelector();
     TestNamedAfterServer();
     TestProviderBalancers();
+    TestUnfit();
+    TestRefused();
+    TestLooseChains();
     if (argc == 3 && std::string_view(argv[1]) == "--check" && CheckWithSingBox(argv[2]) != 0) {
       return 1;
     }

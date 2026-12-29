@@ -4,10 +4,12 @@
 #include <nlohmann/json.hpp>
 
 #include <exception>
+#include <format>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -16,7 +18,9 @@
 namespace {
 
 using nlohmann::json;
+using namespace nlohmann::literals;  // _json_pointer
 using sovereign::tray::BuildConfigFromLinks;
+using sovereign::tray::ConfigFromSubscription;
 using sovereign::tray::DecodeBase64;
 using sovereign::tray::EncodeBase64;
 using sovereign::tray::ExtractShareLinks;
@@ -37,7 +41,7 @@ json Outbound(std::string_view link) {
   const auto parsed = ParseShareLink(link);
   if (!parsed.outbound) {
     std::cerr << "  " << link << ": " << parsed.error << "\n";
-    return json();
+    return json::object();
   }
   return json::parse(*parsed.outbound);
 }
@@ -288,6 +292,260 @@ void TestServerLinks() {
   CHECK(sovereign::tray::ServerLinks("packetlab: команда не найдена\n").empty());
 }
 
+// Why a link was turned down ("" if it wasn't).
+std::string Refusal(std::string_view link) { return ParseShareLink(link).error; }
+
+bool Has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+// What different apps write into their links, and mean by it.
+void TestLinkFields() {
+  // A ':' inside the user's name comes encoded; the halves are parted before
+  // anything is decoded.
+  const json socks = Outbound("socks5://us%3Aer:p%3Aw@1.2.3.4:1080#S");
+  CHECK(socks["username"] == "us:er");
+  CHECK(socks["password"] == "p:w");
+  const json whole = Outbound("socks5://user%3Apass@1.2.3.4:1080#S");  // encoded as one
+  CHECK(whole["username"] == "user");
+  CHECK(whole["password"] == "pass");
+  const json tuic = Outbound("tuic://11111111-2222-3333-4444-555555555555:p%3Aw%40@t.example.com:443");
+  CHECK(tuic["uuid"] == "11111111-2222-3333-4444-555555555555");
+  CHECK(tuic["password"] == "p:w@");
+  // SOCKS with the names resolved by the proxy: what sing-box does anyway.
+  CHECK(Outbound("socks5h://u:p@1.2.3.4:1080#S").value("type", "") == "socks");
+
+  // vmess's JSON with REALITY, and with a certificate not to be checked.
+  const json reality = Outbound(
+      "vmess://" +
+      EncodeBase64(R"({"v":"2","ps":"R","add":"h.example.com","port":443,"id":"11111111-2222-3333-4444-555555555555",)"
+                   R"("net":"tcp","tls":"reality","sni":"a.example.com","fp":"firefox",)"
+                   R"("pbk":"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE","sid":"6ba8"})"));
+  CHECK(reality.value("/tls/reality/public_key"_json_pointer, "") == "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE");
+  CHECK(reality.value("/tls/reality/short_id"_json_pointer, "") == "6ba8");
+  for (const std::string flag :
+       {R"("allowInsecure":true)", R"("insecure":"1")", R"("skip-cert-verify":true)", R"("allowInsecure":1)"}) {
+    const json open = Outbound(
+        "vmess://" +
+        EncodeBase64(R"({"add":"h.example.com","port":"443","id":"i","net":"tcp","tls":"tls",)" + flag + "}"));
+    CHECK(open.value("/tls/insecure"_json_pointer, false));
+  }
+
+  // Shadowsocks over anything of V2Ray's isn't Shadowsocks: sing-box would
+  // speak the bare protocol to a server that doesn't.
+  CHECK(Refusal("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388?type=tcp&security=none#SS").empty());
+  CHECK(Has(Refusal("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388?type=ws&path=%2Fx#SS"), "ws"));
+  CHECK(Has(Refusal("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388?type=tcp&security=tls#SS"), "TLS"));
+  CHECK(!Refusal("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388?type=tcp&headerType=http#SS").empty());
+
+  // Hysteria's bandwidth, with its unit.
+  const auto up = [](const std::string& value) {
+    return Outbound("hysteria://h.example.com:443?auth=a&upmbps=" + value).value("up_mbps", -1);
+  };
+  CHECK(up("30") == 30);
+  CHECK(up("30%20Mbps") == 30);
+  CHECK(up("1%20Gbps") == 1000);
+  CHECK(up("2gbps") == 2000);
+  CHECK(up("20MBps") == 160);  // bytes
+  CHECK(up("5000%20Kbps") == 5);
+  CHECK(up("0") == 10);
+  CHECK(up("100%20bps") == 10);
+  CHECK(up("99999999999") == 10);
+
+  // VLESS's own encryption, which sing-box doesn't have.
+  CHECK(Refusal("vless://i@h.example.com:443?encryption=none").empty());
+  CHECK(Refusal("vless://i@h.example.com:443?encryption=").empty());
+  CHECK(Has(Refusal("vless://i@h.example.com:443?encryption=mlkem768x25519plus.native.0rtt.abc"), "encryption"));
+
+  // No SNI: the host of the transport, if it's a name (v2rayN does the same).
+  const auto sni = [](const std::string& link) { return Outbound(link).value("/tls/server_name"_json_pointer, std::string()); };
+  CHECK(sni("vless://i@1.2.3.4:443?security=tls&type=ws&host=cdn.example.com") == "cdn.example.com");
+  CHECK(sni("vless://i@1.2.3.4:443?security=tls&type=ws&host=cdn.example.com&sni=") == "cdn.example.com");
+  CHECK(sni("trojan://p@1.2.3.4:443?type=h2&host=a.example.com,b.example.com") == "a.example.com");
+  CHECK(sni("trojan://p@h.example.com:443?sni=&peer=p.example.com") == "p.example.com");
+  CHECK(sni("vless://i@1.2.3.4:443?security=tls&type=ws&host=1.2.3.4&insecure=1").empty());
+  CHECK(sni("vless://i@1.2.3.4:443?security=reality&host=cdn.example.com&pbk="
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE")
+            .empty());
+  CHECK(sni("vmess://" + EncodeBase64(R"({"add":"1.2.3.4","port":443,"id":"i","net":"ws","tls":"tls",)"
+                                      R"("host":"cdn.example.com","sni":""})")) == "cdn.example.com");
+
+  // A pinned certificate sing-box can't check, with the check off: nothing
+  // would be checked at all.
+  const std::string pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  for (const std::string link :
+       {"hy2://p@h.example.com:443?insecure=1&pinSHA256=", "tuic://i:p@h.example.com:443?insecure=1&pinSHA256=",
+        "anytls://p@h.example.com:443?insecure=1&pcs=", "trojan://p@h.example.com:443?allowInsecure=1&pcs=",
+        "vless://i@h.example.com:443?security=tls&allowInsecure=1&pcs="}) {
+    CHECK(Has(Refusal(link + pin), "сертификат"));
+  }
+  CHECK(Refusal("trojan://p@h.example.com:443?pcs=" + pin).empty());
+}
+
+// The keys of protocols sing-box doesn't have are named and turned down, not
+// lost without a word.
+void TestForeignSchemes() {
+  for (const std::string link : {"ssr://YWJj", "mieru://YWJj", "mierus://u:p@1.2.3.4?port=1", "juicity://u:p@1.2.3.4:1",
+                                 "vpn://AAAAAHicq1YqSy0qzszPU7JSUFIqSi0uAQAWkQQN"}) {
+    const auto items = RecognizeImport("Вот ключ: " + link + "\n");
+    CHECK(items.links == std::vector<std::string>{link});
+    CHECK(!Refusal(link).empty());
+    CHECK(!Has(Refusal(link), "схема"));
+    CHECK(sovereign::tray::DescribeImport(items).empty());  // nothing to offer
+  }
+  const auto mixed = RecognizeImport("mieru://YWJj\n" + std::string(kTrojan));
+  CHECK(mixed.links.size() == 2);
+  CHECK(sovereign::tray::DescribeImport(mixed) == "ключ Trojan");
+  // "wss://" ends with "ss" and isn't a key.
+  CHECK(RecognizeImport("wss://example.com/socket").Empty());
+  CHECK(RecognizeImport("openvpn://x").Empty());
+}
+
+// Where a link ends: the text around it isn't a part of it.
+void TestLinkEnds() {
+  const auto links = [](const std::string& text) { return RecognizeImport(text).links; };
+  const auto urls = [](const std::string& text) { return RecognizeImport(text).urls; };
+  const std::string key = "trojan://p@h.example.com:443?sni=a.example.com";
+  const std::string sub = "https://s.example.com/sub/abc";
+  using List = std::vector<std::string>;
+  for (const auto& [before, after] : std::vector<std::pair<std::string, std::string>>{
+           {"", "."}, {"", "!"}, {"", ":"}, {"(", ")"}, {"[ключ](", ")"}, {"`", "`"}, {"`", "` и текст"},
+           {"**", "**"}, {"«", "»"}, {"«", "», и дальше"}, {"“", "”"}, {"(вот ", ")."}, {"[", "]"},
+           {"", "\xC2\xA0текст"}, {"\xE2\x80\x8B", "\xE2\x80\x8B"}, {"\xE2\x81\xA0", "\xE2\x81\xA0"},
+           {"\xE2\x80\x8E", "\xE2\x80\x8E"}}) {
+    const bool found = links(std::format("{}{}{}", before, key, after)) == List{key} &&
+                       urls(std::format("{}{}{}", before, sub, after)) == List{sub};
+    CHECK(found);
+    if (!found) {
+      std::cerr << "  around it: '" << before << "' and '" << after << "'\n";
+    }
+  }
+  // With a name, the pair the link stands in ends it.
+  CHECK(links("`" + key + "#My Key` скопируй") == List{key + "#My Key"});
+  CHECK(links("«" + key + "#My Key» скопируй") == List{key + "#My Key"});
+  CHECK(links("[ключ](" + key + "#Key (1)) скопируй") == List{key + "#Key (1)"});
+  CHECK(links(key + "#Key (1)") == List{key + "#Key (1)"});
+  CHECK(links(key + "#Fast!") == List{key + "#Fast!"});
+  const std::string coder = key + "#\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x92\xBB dev";  // a joiner inside an emoji
+  CHECK(links(coder) == List{coder});
+  CHECK(links("ss://YWVzLTI1Ni1nY206c2VjcmV0@[2001:db8::1]:8388") ==
+        List{"ss://YWVzLTI1Ni1nY206c2VjcmV0@[2001:db8::1]:8388"});
+  CHECK(links("socks5://[2001:db8::1]") == List{"socks5://[2001:db8::1]"});
+  // Zero-width characters some pages put into long lines.
+  CHECK(links("trojan://p@h.example.com:443?\xE2\x80\x8Bsni=a.example.com") == List{key});
+
+  // A web link right after a word or a colon.
+  CHECK(urls("Подписка:" + sub) == List{sub});
+  CHECK(urls("Подписка:" + sub + ", а вот вторая—" + sub + "2") == (List{sub, sub + "2"}));
+  CHECK(urls("url=" + sub) == List{sub});
+  CHECK(urls("vless://id@h.com:443?spx=https://x.com/a#N").empty());
+  CHECK(urls("trojan://p@h.example.com:443#https://x.com/a").empty());
+  // The channel's address beside the key: never a subscription.
+  const auto channel = RecognizeImport(key + "#Free https://t.me/channel\nhttps://telegram.me/x\nhttp://t.me\n");
+  CHECK(channel.links == List{key + "#Free"});
+  CHECK(channel.urls.empty());
+  CHECK(urls("https://t.me.example.com/sub") == List{"https://t.me.example.com/sub"});
+}
+
+// A config as people write it by hand: sing-box takes comments and a comma
+// too many, and so does the import.
+void TestLooseJson() {
+  const std::string loose =
+      "// мой конфиг\n{\n  # сервер\n  \"outbounds\": [\n    {\"type\": \"direct\", \"tag\": \"d // # ,]\",}, /* всё\n */\n"
+      "  ],\n  \"inbounds\": [{\"type\": \"tun\"}],\n}\n";
+  const auto items = RecognizeImport(loose);
+  CHECK(items.jsonError.empty());
+  CHECK(items.json.has_value());
+  if (items.json) {
+    const json config = json::parse(*items.json, nullptr, false);
+    CHECK(!config.is_discarded());
+    CHECK(config["outbounds"][0]["tag"] == "d // # ,]");
+  }
+  // Copied off a web page: its spaces are not JSON's.
+  const auto web = RecognizeImport(
+      "{\n\xC2\xA0\xC2\xA0\"outbounds\": [{\"type\": \"direct\", \"tag\": \"a\xC2\xA0-b\"}], \"inbounds\": [{\"type\": "
+      "\"tun\"}]\n}");
+  CHECK(web.jsonError.empty());
+  CHECK(web.json && json::parse(*web.json, nullptr, false)["outbounds"][0]["tag"] == "a\xC2\xA0-b");
+  // What it says of a config with a mistake: the place, and in Russian.
+  const auto broken = RecognizeImport("{\n  \"outbounds\": [}\n}");
+  CHECK(Has(broken.jsonError, "строка 2"));
+  CHECK(!Has(broken.jsonError, "parse_error"));
+}
+
+// What could be sent to hang or fell the window: the text is anybody's.
+// A subscription that can't be used says why.
+void TestSubscriptionTrouble() {
+  const auto refused = ConfigFromSubscription("vless://" + std::string("00000000-0000-4000-8000-000000000001") +
+                                              "@x.example.com:443?type=xhttp#One");
+  CHECK(!refused.config && refused.found == 1);
+  CHECK(refused.errors.size() == 1 && refused.errors[0].starts_with("One: "));
+  const auto broken = ConfigFromSubscription("{\"outbounds\": [\n  {\"type\": \"direct\"]\n}");
+  CHECK(!broken.config && broken.found == 0 && broken.errors.size() == 1);
+  const auto providers =
+      ConfigFromSubscription("proxy-providers:\n  one:\n    type: http\n    url: https://sub.example.com/x\n");
+  CHECK(!providers.config && providers.errors.size() == 1);
+  // A login page: nothing is known of it.
+  CHECK(ConfigFromSubscription("<html><a href=\"https://example.com/login\">login</a></html>").errors.empty());
+}
+
+// A file saved as "Unicode": UTF-16 behind a BOM.
+void TestUtf16() {
+  const std::string text = "trojan://p@x.example.com:443#Мой сервер 🚀";
+  std::string little = "\xFF\xFE";
+  std::string big = "\xFE\xFF";
+  for (const char16_t c : std::u16string_view(u"trojan://p@x.example.com:443#Мой сервер 🚀")) {
+    const auto low = static_cast<char>(c & 0xFF);
+    const auto high = static_cast<char>(c >> 8);
+    little += {low, high};
+    big += {high, low};
+  }
+  for (const std::string& file : {little, big, little + "\n"}) {
+    const auto items = RecognizeImport(file);
+    CHECK(items.links.size() == 1 && ParseShareLink(items.links[0]).name == ParseShareLink(text).name);
+  }
+  CHECK(RecognizeImport("\xFF\xFE").Empty());
+  CHECK(RecognizeImport(std::string("\xFF\xFE\x00\xD8", 4)).Empty());  // half a character
+}
+
+// The configuration is named after the first server that is in it.
+void TestFirstServer() {
+  const auto built = BuildConfig(RecognizeImport("vless://00000000-0000-4000-8000-000000000001@x:443?type=xhttp#Bad\n"
+                                                 "trojan://p@x.example.com:443#Good\n"
+                                                 "trojan://p@y.example.com:443#Next\n"));
+  CHECK(built.servers == 2 && built.first == "Good");
+  CHECK(BuildConfig(RecognizeImport("trojan://p@x.example.com:443")).first == "x.example.com:443");
+}
+
+void TestHostileText() {
+  const std::string deep = R"({"type":"vless","server":"a","server_port":1,"x":)" + std::string(200000, '[') +
+                           std::string(200000, ']') + "}";
+  CHECK(!RecognizeImport(deep).jsonError.empty());
+  CHECK(RecognizeImport("[" + deep + "]").outbounds.empty());
+  CHECK(RecognizeImport(R"({"outbounds":)" + std::string(200000, '[') + std::string(200000, ']') + "}").outbounds.empty());
+
+  std::string wide = "{\"outbounds\":[],\"m\":{";
+  for (int i = 0; i < 300000; ++i) {
+    wide += "\"" + std::to_string(1000000 + i) + "\":0,";
+  }
+  wide += "\"z\":0}}";
+  CHECK(!RecognizeImport(wide).jsonError.empty());
+
+  std::string many;
+  std::string amps = "https://s.example.com/?";
+  for (int i = 0; i < 60000; ++i) {
+    many += "trojan://p@h.example.com:443#" + std::to_string(i) + "\n";
+    amps += "&amp;";
+  }
+  CHECK(RecognizeImport(many + many).links.size() == 60000);
+  CHECK(RecognizeImport(amps + "a").urls ==
+        std::vector<std::string>{"https://s.example.com/?" + std::string(60000, '&') + "a"});
+
+  std::string glued;
+  for (int i = 0; i < 300000; ++i) {
+    glued += "\xD1\x8Ahttps://";
+  }
+  CHECK(RecognizeImport(glued).urls.size() <= 1);
+}
+
 }  // namespace
 
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -302,7 +560,15 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestRecognize();
     TestBuildConfig();
     TestDescribeImport();
+  TestSubscriptionTrouble();
+  TestUtf16();
+  TestFirstServer();
     TestServerLinks();
+    TestLinkFields();
+    TestForeignSchemes();
+    TestLinkEnds();
+    TestLooseJson();
+    TestHostileText();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 1;

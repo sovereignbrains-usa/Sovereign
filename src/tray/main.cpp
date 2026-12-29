@@ -92,6 +92,7 @@
 #include "profiles.h"
 #include "relay.h"
 #include "sealing.h"
+#include "server_check.h"
 #include "settings.h"
 #include "settings_file.h"
 #include "share_links.h"
@@ -1325,6 +1326,9 @@ class Worker {
                  return change.what == What::Enabled || change.what == What::Server || change.what == What::Config;
                });
     if (want) {
+      if (*want) {
+        refused_.clear();  // asked for anew: every server gets its try
+      }
       settings_.wantOn = *want;
       const Action action = model_.SetWantOn(*want, TrayModel::Clock::now());
       PublishToggle();  // the window turns now; the service's stop or start may take a moment
@@ -1556,6 +1560,7 @@ class Worker {
     if (reconnect && nothingHeld_) {
       nothingTold_ = false;  // nothing to start it with: what runs isn't given up, and why is said again
     } else if (reconnect && model_.WantOn()) {
+      refused_.clear();
       Act(Action::Stop, std::nullopt, false);
     } else if (recheck) {
       // No restart to start the check after (ScheduleProtectionCheck): the
@@ -1662,9 +1667,49 @@ class Worker {
     }
     Execute(model_, action, config, atBoot,
             configsLocked_ || nothingHeld_ ? std::string_view(combineError_) : std::string_view());
+    if (action == Action::Start) {
+      StartWithoutFailed(config, atBoot);
+    }
     if (action == Action::Start && model_.GetDisplay() == Display::On) {
       StopFetches(/*all=*/true);
     }
+  }
+
+  // One server the core doesn't take keeps every other from starting: it's
+  // left out and the rest start at once, not after kRetryAfter. Those known to
+  // be bad never got this far (server_check.h); a list with many the core
+  // alone can tell goes on in the next round - the clicks aren't kept waiting.
+  void StartWithoutFailed(std::optional<std::string> config, bool atBoot) {
+    const auto until = TrayModel::Clock::now() + std::chrono::seconds(2);
+    while (config && (config = LeaveOutFailed(*config))) {
+      model_.SetExpectedConfig(ExpectedConfigHash(config));
+      if (TrayModel::Clock::now() >= until) {
+        model_.OnStartWaits();
+        return;
+      }
+      Execute(model_, Action::Start, config, atBoot);
+    }
+  }
+
+  // The start of `config` just failed on one of the configurations' servers:
+  // the config without it, now left out (refused_). None if it failed for
+  // something else, or on the last one: then the core's error is what there is
+  // to say.
+  std::optional<std::string> LeaveOutFailed(const std::string& config) {
+    const auto failed = sovereign::tray::FailedServer(model_.LastError(), config);
+    if (!failed) {
+      return std::nullopt;
+    }
+    const std::string key = sovereign::tray::ServerKey(plainCombined_, failed->tag);
+    if (key.empty() || !refused_.try_emplace(key, "ядро его не приняло: " + failed->why).second) {
+      return std::nullopt;  // a group, WARP, the tray's own
+    }
+    auto without = EffectiveConfig();
+    if (!without) {
+      refused_.erase(key);
+      static_cast<void>(Combined());  // what there is, as it was
+    }
+    return without;
   }
 
   // What the worker knows about a configuration besides its settings.
@@ -1795,7 +1840,8 @@ class Worker {
     routing.lanClosed = LanClosedNow();
     routing.appsMode = settings_.appsMode;  // their rule in its place among the routing's (routing.h)
     routing.apps = settings_.apps;
-    auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing));
+    auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing), refused_);
+    plainCombined_ = combined.config.value_or(std::string());
     combineError_ = combined.error;
     if (parts.empty() && std::ranges::any_of(settings_.profiles, &Profile::enabled)) {
       combineError_ = "у включённых конфигураций нет файла конфига";  // not "none is on"
@@ -2960,8 +3006,10 @@ class Worker {
       // Nothing came: no configuration to keep - the link was wrong, or the
       // server is down (then pasting it again later adds it).
       const std::string error = runtime_[id].error;
+      const std::string name = sovereign::tray::FindProfile(settings_.profiles, id)->name;  // one of several, maybe
       ForgetProfile(id);
-      Notify(L"Sovereign: подписка не добавлена", Widen(error), true, UiPage::Subscription);
+      Notify(L"Sovereign: подписка не добавлена", L"«" + Widen(name) + L"»: " + Widen(error), true,
+             UiPage::Subscription);
       return;
     }
     const Profile* added = sovereign::tray::FindProfile(settings_.profiles, id);
@@ -2991,26 +3039,25 @@ class Worker {
     }
     std::string error;
     sovereign::tray::ConfigCheck check;
+    sovereign::tray::LinksConfig made;
     if (!fetched) {
       error = fetched.error();
     } else {
       // Whatever the server answers with - a sing-box config, keys (a base64
       // list, as for V2Ray clients), Clash YAML, Xray JSON: when it isn't a
       // sing-box config itself, the config is made from its servers.
-      state.skipped.clear();
-      if (auto made = sovereign::tray::ConfigFromSubscription(fetched->body); made.config) {
+      made = sovereign::tray::ConfigFromSubscription(fetched->body);
+      if (made.config) {
         fetched->body = std::move(*made.config);
-        if (!made.errors.empty()) {
-          state.skipped = made.errors.front();
-          state.skippedOf = made.found;
-          state.taken = made.servers;
-        }
       }
       check = sovereign::tray::CheckSubscriptionConfig(fetched->body);
-      error = check.error;
-      if (const std::string notice = sovereign::tray::ProviderNotice(fetched->body); error.empty() && !notice.empty()) {
+      if (!made.config && !made.errors.empty()) {
+        error = (made.found > 0 ? "ни один сервер не подошёл: " : "") + made.errors.front();
+      } else if (!check.ok) {
+        error = check.error;
+      } else if (const std::string notice = sovereign::tray::ProviderNotice(fetched->body); !notice.empty()) {
         error = "провайдер прислал вместо серверов сообщение: «" + notice + "»";
-      } else if (error.empty() && sovereign::tray::ListServers(fetched->body).empty()) {
+      } else if (sovereign::tray::ListServers(fetched->body).empty()) {
         error = "в подписке нет ни одного сервера";
       }
     }
@@ -3025,6 +3072,9 @@ class Worker {
     }
     state.lastFailure.reset();
     state.error.clear();
+    state.skipped = made.errors.empty() ? std::string() : made.errors.front();
+    state.skippedOf = made.found;
+    state.taken = made.servers;
 
     // Taken whole if the config has no edits of its own; otherwise it waits
     // for the user (config_sync.h).
@@ -5393,6 +5443,8 @@ class Worker {
   unsigned lastRuleId_ = 0;  // RouteRule::id given last (GiveRuleIds)
   std::optional<TrayModel::Clock::time_point> lastPathLookup_;
   std::optional<std::string> combined_;  // the configurations that are on, together, with the routing
+  std::string plainCombined_;  // the same before the routing: the servers as CombineConfigs left them (ServerKey)
+  sovereign::tray::RefusedServers refused_;  // the ones starts failed on (LeaveOutFailed), till the user turns it on again
   std::map<std::string, sovereign::tray::ServerTitle> serverTitles_;  // ServerTitles of combined_
   std::map<std::string, std::string> ruleFiles_;  // the routing's lists there are: tag -> path (UTF-8)
   std::optional<TrayModel::Clock::time_point> lastRuleCheck_;
@@ -5656,21 +5708,26 @@ void RequestSwitch(std::optional<bool> Shared::*asked, bool View::*shown, std::o
   PostMessageW(window, kViewChangedMessage, 0, 0);
 }
 
-std::wstring ClipboardText(HWND window) {
-  if (!OpenClipboard(window)) {
-    return {};
+// The text on the clipboard, no more than `most` of it. nullopt while another
+// program holds the clipboard, `tries` times over - a clipboard manager does,
+// for a moment after every copy.
+std::optional<std::wstring> ClipboardText(HWND window, std::size_t most, int tries) {
+  while (!OpenClipboard(window)) {
+    if (--tries <= 0) {
+      return std::nullopt;
+    }
+    Sleep(20);
   }
+  const auto close = wil::scope_exit([] { CloseClipboard(); });
   std::wstring text;
-  if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-    if (const auto* locked = static_cast<const wchar_t*>(GlobalLock(data))) {
-      text = locked;
+  if (HANDLE data = GetClipboardData(CF_UNICODETEXT); data != nullptr) {
+    if (const auto* locked = static_cast<const wchar_t*>(GlobalLock(data)); locked != nullptr) {
+      // Another program's: its zero at the end may not be there.
+      text.assign(locked, wcsnlen(locked, (std::min)(GlobalSize(data) / sizeof(wchar_t), most)));
       GlobalUnlock(data);
     }
   }
-  CloseClipboard();
-  const auto first = text.find_first_not_of(L" \t\r\n");
-  const auto last = text.find_last_not_of(L" \t\r\n");
-  return first == std::wstring::npos ? std::wstring{} : text.substr(first, last - first + 1);
+  return text;
 }
 
 void RequestLocalConfig(std::string text, std::string name) {
@@ -5707,18 +5764,9 @@ void RequestRemoveProfile(std::string id) {
 
 // A configuration made of servers is named after them: the first one's
 // name, and how many more.
-std::string ServersName(const sovereign::tray::ImportItems& items, std::size_t servers) {
-  std::string first;
-  if (!items.links.empty()) {
-    first = sovereign::tray::ParseShareLink(items.links.front()).name;
-  } else if (!items.outbounds.empty()) {
-    first = sovereign::tray::Field<std::string>(
-        nlohmann::json::parse(items.outbounds.front(), nullptr, /*allow_exceptions=*/false), "tag", {});
-  }
-  if (first.empty()) {
-    first = "Ключи";
-  }
-  return servers > 1 ? std::format("{} и ещё {}", first, servers - 1) : first;
+std::string ServersName(const sovereign::tray::LinksConfig& built) {
+  const std::string first = built.first.empty() ? std::string("Ключи") : built.first;
+  return built.servers > 1 ? std::format("{} и ещё {}", first, built.servers - 1) : first;
 }
 
 void ImportBalloon(const std::wstring& message) {
@@ -5731,23 +5779,25 @@ void Ask(HWND owner, sovereign::tray::UiQuestion question, std::function<void()>
          std::function<void()> onOther = {});  // below
 void RequestRelay(RelayChange change);       // below
 
-// A subscription link to add (the worker's AddSubscription); `direct`: fetched
+// Subscription links to add (the worker's AddSubscription); `direct`: fetched
 // directly whatever the way.
-void QueueSubscription(std::string url, bool direct) {
+void QueueSubscriptions(const std::vector<std::string>& urls, bool direct) {
   {
     auto& shared = State();
     const std::scoped_lock lock(shared.mutex);
-    shared.pendingImports.push_back({.what = std::move(url), .direct = direct});
+    for (const std::string& url : urls) {
+      shared.pendingImports.push_back({.what = url, .direct = direct});
+    }
   }
   Wake();
 }
 
-// A subscription link to add. With no connection, none coming and no relay
-// it would only be held back (Refresh) - on a clean client, the very first
+// Subscription links to add. With no connection, none coming and no relay
+// they would only be held back (Refresh) - on a clean client, the very first
 // one (28.10.2026: "can't add a subscription on a clean client"): asked
-// right away how to fetch it - through Sovereign's relay (remembered: the
+// right away how to fetch them - through Sovereign's relay (remembered: the
 // setting), directly (this once), or not at all.
-void RequestSubscription(std::string url) {
+void RequestSubscriptions(const std::vector<std::string>& urls) {
   bool ask = false;
   {
     auto& shared = State();
@@ -5757,11 +5807,11 @@ void RequestSubscription(std::string url) {
     ask = v.display != Display::On && !v.wantOn && !own && !v.sharedRelay;
   }
   if (!ask) {
-    QueueSubscription(std::move(url), /*direct=*/false);
+    QueueSubscriptions(urls, /*direct=*/false);
     return;
   }
   Ask(nullptr,
-      {.title = L"Как скачать подписку?",
+      {.title = urls.size() > 1 ? std::format(L"Как скачать подписки ({})?", urls.size()) : L"Как скачать подписку?",
        .text = L"Подключения нет. Напрямую сервер подписки увидит твой настоящий IP-адрес. Через сервер Sovereign "
                L"(Cloudflare) он увидит адрес Cloudflare, но ссылку на подписку увидит тот, кто держит этот сервер, "
                L"— автор Sovereign. Выбор запомнится: Подписки → «Обновлять без VPN».",
@@ -5770,14 +5820,19 @@ void RequestSubscription(std::string url) {
        .other = L"Напрямую",
        .tone = sovereign::tray::UiQuestion::Tone::Warning,
        .glyph = L"\xE896"},  // Download
-      [url] {
+      [urls = std::vector(urls)] {
         RequestRelay({.url = std::nullopt, .key = std::nullopt, .shared = true});
-        QueueSubscription(url, /*direct=*/false);
+        QueueSubscriptions(urls, /*direct=*/false);
       },
-      [url] { QueueSubscription(url, /*direct=*/true); });
-}constexpr const wchar_t* kNothingToImport =
+      [urls = std::vector(urls)] { QueueSubscriptions(urls, /*direct=*/true); });
+}
+
+constexpr const wchar_t* kNothingToImport =
     L"Не нашёл ни ссылки на подписку, ни конфига, ни ключей (vless://, vmess://, trojan://, ss://, hy2://, tuic://, "
-    L"anytls://, wireguard://...), ни Clash/Xray-конфига.";
+    L"anytls://, wireguard://...), ни конфига Clash, Xray или WireGuard.";
+
+// Subscriptions taken from one text: more links than this is a page, not a list of one's own.
+constexpr std::size_t kMaxSubscriptionsAtOnce = 10;
 
 // What was pasted, read from a file or from QR codes, whatever it is
 // (share_links.h): a subscription link, a whole config, servers in any of
@@ -5820,14 +5875,19 @@ bool ImportText(const std::string& text, bool quiet = false, const std::string& 
     if (!built.errors.empty()) {
       ImportBalloon(std::format(L"Взято серверов: {} из {}. {}", built.servers, built.found, why));
     }
-    RequestLocalConfig(*built.config, source.empty() ? ServersName(items, built.servers) : source);
+    RequestLocalConfig(*built.config, source.empty() ? ServersName(built) : source);
     return true;
   }
-  for (const std::string& url : items.urls) {
-    if (sovereign::tray::IsHttpsUrl(Widen(url))) {
-      RequestSubscription(url);
-      return true;
-    }
+  std::vector<std::string> subscriptions = items.urls;
+  std::erase_if(subscriptions, [](const std::string& url) { return !sovereign::tray::IsHttpsUrl(Widen(url)); });
+  if (subscriptions.size() > kMaxSubscriptionsAtOnce) {
+    ImportBalloon(std::format(L"Ссылок {}: беру первые {}, остальные вставь отдельно.", subscriptions.size(),
+                              kMaxSubscriptionsAtOnce));
+    subscriptions.resize(kMaxSubscriptionsAtOnce);
+  }
+  if (!subscriptions.empty()) {
+    RequestSubscriptions(subscriptions);
+    return true;
   }
   if (!items.urls.empty()) {
     ImportBalloon(L"Подписка берётся только по https://, а тут " + Widen(items.urls.front()));
@@ -5906,15 +5966,26 @@ bool ImportPath(const std::wstring& path, bool quiet) {
 // (a screenshot, an image copied from a browser or a messenger), files
 // copied in Explorer.
 void RequestImport(HWND window) {
-  const std::wstring text = ClipboardText(window);
-  // A path copied as text (Explorer's "Copy as path"): the file it names.
-  if (!text.empty() && text.find_first_of(L"\r\n") == std::wstring::npos) {
+  const auto copied = ClipboardText(window, sovereign::tray::kMaxSubscriptionBytes + 1, /*tries=*/10);
+  if (!copied) {
+    ImportBalloon(L"Буфер обмена занят другой программой. Попробуй ещё раз.");
+    return;
+  }
+  const auto first = copied->find_first_not_of(L" \t\r\n");
+  const std::wstring text = first == std::wstring::npos
+                                ? std::wstring()
+                                : copied->substr(first, copied->find_last_not_of(L" \t\r\n") - first + 1);
+  // A path copied as text (Explorer's "Copy as path"): the file it names - on
+  // a disk: asking after \\host\share would log on to a host anybody could
+  // have named.
+  if (text.size() < 32768 && text.find_first_of(L"\r\n") == std::wstring::npos) {
     std::wstring path = text;
     if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
       path = path.substr(1, path.size() - 2);
     }
     std::error_code error;
-    if (std::filesystem::is_regular_file(std::filesystem::path(path), error)) {
+    if (path.size() > 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') &&
+        std::filesystem::is_regular_file(std::filesystem::path(path), error)) {
       ImportPath(path, /*quiet=*/false);
       return;
     }
@@ -5933,7 +6004,7 @@ void RequestImport(HWND window) {
     }
   }
   ImportBalloon(picture && text.empty() ? L"В картинке из буфера не нашёл QR-кода."
-                : text.empty() && !picture ? L"Буфер пуст: скопируйте ссылку, ключи, конфиг или картинку с QR-кодом."
+                : text.empty() && !picture ? L"Буфер пуст: скопируй ссылку, ключи, конфиг или картинку с QR-кодом."
                                           : kNothingToImport);
 }
 
@@ -5944,7 +6015,7 @@ void ScanScreen() {
   const auto codes = sovereign::tray::ScreenQrCodes();
   SetCursor(before);
   if (codes.empty()) {
-    ImportBalloon(L"На экране не нашёл QR-кода: откройте его так, чтобы он был виден целиком.");
+    ImportBalloon(L"На экране не нашёл QR-кода: открой его так, чтобы он был виден целиком.");
     return;
   }
   ImportQrCodes(codes, /*quiet=*/false);
@@ -6011,20 +6082,16 @@ std::wstring ClipboardOffer() {
   if (now == seen) {
     return offer;
   }
-  seen = now;
   offer.clear();
-  if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(nullptr)) {
-    return offer;
+  std::optional<std::wstring> text(std::in_place);
+  if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+    text = ClipboardText(nullptr, std::size_t{1} << 20U, /*tries=*/1);  // a megabyte is enough to look at
   }
-  std::wstring text;
-  if (HANDLE data = GetClipboardData(CF_UNICODETEXT); data != nullptr) {
-    if (const auto* locked = static_cast<const wchar_t*>(GlobalLock(data)); locked != nullptr) {
-      text.assign(locked, wcsnlen(locked, std::size_t{1} << 20U));  // a megabyte of text is enough to look at
-      GlobalUnlock(data);
-    }
+  if (!text) {
+    return offer;  // held by another program: looked at again the next time
   }
-  CloseClipboard();
-  offer = Widen(sovereign::tray::DescribeImport(sovereign::tray::RecognizeImport(Narrow(text))));
+  seen = now;
+  offer = Widen(sovereign::tray::DescribeImport(sovereign::tray::RecognizeImport(Narrow(*text))));
   return offer;
 }
 

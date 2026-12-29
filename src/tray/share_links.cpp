@@ -1,7 +1,10 @@
 #include "share_links.h"
 
+#include "config_sync.h"
+#include "config_text.h"
 #include "import_formats.h"
 #include "outbounds.gen.h"
+#include "server_check.h"
 
 #include <nlohmann/json.hpp>
 
@@ -13,8 +16,11 @@
 #include <format>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <optional>
+#include <set>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,9 +53,33 @@ std::string_view Trim(std::string_view text) {
 }
 
 // The proxy schemes, longest first: "vless" must win over the "ss" it ends with.
-constexpr std::array<std::string_view, 17> kProxySchemes = {
-    "hysteria2", "wireguard", "hysteria", "socks4a", "anytls", "socks5", "socks4", "trojan", "socks",
-    "vless",     "vmess",     "snell",    "tuic",    "hy2",    "ssh",    "wg",     "ss"};
+constexpr std::array<std::string_view, 22> kProxySchemes = {
+    "hysteria2", "wireguard", "hysteria", "socks4a", "socks5h", "juicity", "anytls", "socks5",
+    "socks4",    "trojan",    "mierus",   "socks",   "vless",   "vmess",   "snell",  "mieru",
+    "tuic",      "hy2",       "ssh",      "ssr",     "wg",      "ss"};
+
+// The keys that are found only to say why they don't fit: sing-box has no
+// such protocol. ("vpn" is AmneziaVPN's own, a whole word: "openvpn" isn't.)
+struct ForeignScheme {
+  std::string_view scheme;
+  std::string_view why;
+};
+constexpr std::array<ForeignScheme, 5> kForeignSchemes = {{
+    {"ssr", "ShadowsocksR sing-box больше не поддерживает"},
+    {"mieru", "протокол Mieru sing-box не поддерживает"},
+    {"mierus", "протокол Mieru sing-box не поддерживает"},
+    {"juicity", "протокол Juicity sing-box не поддерживает"},
+    {"vpn", "это ключ приложения AmneziaVPN, другие его не читают: возьми в Amnezia конфиг WireGuard или ссылку XRay"},
+}};
+
+const ForeignScheme* FindForeign(std::string_view scheme) {
+  for (const ForeignScheme& foreign : kForeignSchemes) {
+    if (foreign.scheme == scheme) {
+      return &foreign;
+    }
+  }
+  return nullptr;
+}
 
 // Apps' deep links that carry a subscription link (DeepLinkUrl finds it).
 constexpr std::array<std::string_view, 29> kDeepSchemes = {
@@ -100,14 +130,41 @@ std::optional<int> ParseInt(std::string_view text) {
   return value;
 }
 
-// The number a value starts with: "100", "100 Mbps", "100mbps".
-std::optional<int> LeadingInt(std::string_view text) {
+// A bandwidth in Mbps: "100", "100 Mbps", "1 Gbps", "20 MBps" (bytes);
+// nothing when it's none, or less than one.
+std::optional<int> Mbps(std::string_view text) {
+  constexpr double kMost = 1'000'000;
   text = Trim(text);
   std::size_t digits = 0;
   while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9') {
     ++digits;
   }
-  return ParseInt(text.substr(0, digits));
+  const auto number = ParseInt(text.substr(0, digits));
+  if (!number) {
+    return std::nullopt;
+  }
+  const std::string_view unit = Trim(text.substr(digits));
+  double rate = *number;
+  switch (unit.empty() ? 'm' : Lower(unit.front())) {
+    case 't':
+      rate *= 1'000'000;
+      break;
+    case 'g':
+      rate *= 1'000;
+      break;
+    case 'm':
+      break;
+    case 'k':
+      rate /= 1'000;
+      break;
+    default:
+      rate /= 1'000'000;
+      break;
+  }
+  if (unit.ends_with("Bps") || unit.ends_with("B/s")) {
+    rate *= 8;
+  }
+  return rate >= 1 && rate <= kMost ? std::optional<int>(static_cast<int>(rate)) : std::nullopt;
 }
 
 std::optional<int> ParsePort(std::string_view text) {
@@ -228,19 +285,30 @@ std::vector<std::string> SplitList(std::string_view text, char sep) {
   return out;
 }
 
-// "user:pass", percent-encoded or base64 (v2rayN's socks links): the two halves.
-std::pair<std::string, std::string> Credentials(const Uri& uri) {
-  std::string raw = PercentDecode(uri.userinfo);
-  if (!raw.empty() && raw.find(':') == std::string::npos) {
-    if (const auto decoded = DecodeBase64(raw); decoded && decoded->find(':') != std::string::npos) {
-      raw = *decoded;
-    }
+// "user:pass", percent-encoded - each half or, by some, the whole: parted at
+// the ':' that's there before decoding, as one inside a half comes encoded.
+std::pair<std::string, std::string> Halves(std::string_view userinfo) {
+  if (const std::size_t colon = userinfo.find(':'); colon != std::string_view::npos) {
+    return {PercentDecode(userinfo.substr(0, colon)), PercentDecode(userinfo.substr(colon + 1))};
   }
+  const std::string raw = PercentDecode(userinfo);
   const std::size_t colon = raw.find(':');
   if (colon == std::string::npos) {
     return {raw, {}};
   }
   return {raw.substr(0, colon), raw.substr(colon + 1)};
+}
+
+// The same, or base64 of it (v2rayN's socks links).
+std::pair<std::string, std::string> Credentials(const Uri& uri) {
+  const std::string raw = PercentDecode(uri.userinfo);
+  if (raw.find(':') == std::string::npos) {
+    if (const auto decoded = DecodeBase64(raw); decoded && decoded->find(':') != std::string::npos) {
+      const std::size_t colon = decoded->find(':');
+      return {decoded->substr(0, colon), decoded->substr(colon + 1)};
+    }
+  }
+  return Halves(uri.userinfo);
 }
 
 namespace opt = sovereign::codegen::option;
@@ -294,6 +362,27 @@ std::optional<opt::OutboundTLSOptions> Tls(const std::string& security, const Ur
 bool Insecure(const Uri& uri) {
   return uri.Flag("allowinsecure") || uri.Flag("insecure") || uri.Flag("allow_insecure") ||
          uri.Flag("skip-cert-verify");
+}
+
+// A pinned certificate (pinSHA256, Xray's pcs) is the hash of the whole of
+// it: sing-box can't check it, and with the usual check off too the server
+// would be checked by nothing at all.
+bool PinLost(const Uri& uri) { return !uri.Any({"pinsha256", "pcs"}).empty() && Insecure(uri); }
+
+// The name TLS asks for. Without one of its own it's the transport's host -
+// a server behind a CDN, given by its address (v2rayN does the same).
+std::string TlsName(const std::string& sni, const std::string& security, std::string_view host) {
+  if (!sni.empty() || security == "reality") {
+    return sni;
+  }
+  const auto hosts = SplitList(host, ',');
+  if (hosts.empty()) {
+    return {};
+  }
+  const std::string& name = hosts.front();
+  const bool domain = name.find('.') != std::string::npos && name.find(':') == std::string::npos &&
+                      std::ranges::any_of(name, [](char c) { return IsAlnum(c) && (c < '0' || c > '9'); });
+  return domain ? name : std::string();
 }
 
 // The transport for a V2Ray `type`/`net`; an error for the ones sing-box
@@ -369,7 +458,8 @@ bool SetServer(Options& out, const Uri& uri, std::string& error, int defaultPort
 template <typename Options>
 void AddTransportAndTls(Options& out, const Uri& uri, const std::string& defaultSecurity, std::string& error) {
   const std::string security = LowerCopy(uri.Get("security", defaultSecurity));
-  out.tls = Tls(security, uri, uri.Get("sni", uri.Get("peer")), uri.Get("alpn"), uri.Get("fp"), Insecure(uri));
+  out.tls = Tls(security, uri, TlsName(uri.Any({"sni", "peer"}), security, uri.Get("host")), uri.Get("alpn"),
+                uri.Get("fp"), Insecure(uri));
   auto [transport, transportError] =
       Transport(uri.Get("type", "tcp"), uri.Get("host"), uri.Get("path"), uri.Get("servicename"), uri.Get("headertype"));
   if (!transportError.empty()) {
@@ -391,6 +481,10 @@ std::string Vless(const Uri& uri, Json& out) {
   vless.packetEncoding = "xudp";
   if (vless.uuid.empty()) {
     return "нет UUID";
+  }
+  // Xray's encryption inside VLESS: "mlkem768x25519plus.native.0rtt.<key>".
+  if (uri.Get("encryption").find('.') != std::string::npos) {
+    return "шифрование внутри VLESS (encryption) sing-box не поддерживает";
   }
   out = Written("vless", vless);
   return error;
@@ -441,11 +535,20 @@ std::string Vmess(const Uri& uri, Json& out) {
     if (it->is_number_integer()) {
       return std::to_string(it->get<std::int64_t>());
     }
+    if (it->is_boolean()) {
+      return it->get<bool>() ? "true" : "false";
+    }
     return {};
   };
   Uri server;
   server.host = str("add");
   server.port = str("port");
+  // What the rest reads from a link's query (its keys are lowercase).
+  for (const auto& [from, to] : std::initializer_list<std::pair<const char*, const char*>>{
+           {"pbk", "pbk"}, {"sid", "sid"}, {"insecure", "insecure"}, {"allowInsecure", "allowinsecure"},
+           {"skip-cert-verify", "skip-cert-verify"}}) {
+    server.query.emplace_back(to, str(from));
+  }
   std::string error;
   if (!SetServer(vmess, server, error)) {
     return error;
@@ -457,7 +560,8 @@ std::string Vmess(const Uri& uri, Json& out) {
     vmess.alterId = *alterId;
   }
   const std::string net = str("net");
-  vmess.tls = Tls(LowerCopy(str("tls")), server, str("sni"), str("alpn"), str("fp"), false);
+  const std::string security = LowerCopy(str("tls"));
+  vmess.tls = Tls(security, server, TlsName(str("sni"), security, str("host")), str("alpn"), str("fp"), Insecure(server));
   auto [transport, transportError] =
       Transport(net, str("host"), str("path"), LowerCopy(net) == "grpc" ? str("path") : std::string(), str("type"));
   if (!transportError.empty()) {
@@ -504,6 +608,17 @@ std::string Shadowsocks(const Uri& uri, Json& out) {
   const std::size_t colon = credentials.find(':');
   if (colon == std::string::npos || colon == 0) {
     return "нет метода шифрования или пароля";
+  }
+  // Panels put Shadowsocks into V2Ray's transports and TLS (3x-ui's links):
+  // without them the server hears not what it waits for.
+  if (const std::string type = LowerCopy(uri.Get("type")); !type.empty() && type != "tcp" && type != "raw") {
+    return "Shadowsocks через транспорт " + type + " sing-box не поддерживает";
+  }
+  if (const std::string security = LowerCopy(uri.Get("security")); !security.empty() && security != "none") {
+    return "Shadowsocks поверх TLS sing-box не поддерживает";
+  }
+  if (LowerCopy(uri.Get("headertype")) == "http") {
+    return "Shadowsocks с маскировкой под HTTP (headerType) sing-box не поддерживает";
   }
   opt::ShadowsocksOutboundOptions ss;
   std::string error;
@@ -657,9 +772,7 @@ std::string Hysteria2(const Uri& uri, Json& out) {
     }
     hy2.tls->certificatePublicKeySHA256 = std::vector<std::string>{pin};
     hy2.tls->insecure = false;
-  } else if (!uri.Get("pinsha256").empty() && hy2.tls->insecure) {
-    // pinSHA256 is the hash of the whole certificate: sing-box can't check
-    // it, and with insecure the server would be checked by nothing at all.
+  } else if (PinLost(uri)) {
     return "ссылка закрепляет сертификат (pinSHA256), а Sovereign умеет только хеш ключа сервера "
            "(pubkey-sha256): без него сервер не проверялся бы вовсе";
   }
@@ -678,8 +791,8 @@ std::string Hysteria(const Uri& uri, Json& out) {
   }
   // The bandwidth is how fast Hysteria sends: it can't be left out. The
   // defaults are modest - too high a rate loses packets.
-  hy.upMbps = LeadingInt(uri.Any({"upmbps", "up"})).value_or(10);
-  hy.downMbps = LeadingInt(uri.Any({"downmbps", "down"})).value_or(50);
+  hy.upMbps = Mbps(uri.Any({"upmbps", "up"})).value_or(10);
+  hy.downMbps = Mbps(uri.Any({"downmbps", "down"})).value_or(50);
   hy.authString = uri.Any({"auth", "auth_str", "auth-str"});
   if (hy.authString.empty()) {
     hy.authString = PercentDecode(uri.userinfo);
@@ -698,17 +811,12 @@ std::string Tuic(const Uri& uri, Json& out) {
   if (!SetServer(tuic, uri, error)) {
     return error;
   }
-  const std::string credentials = PercentDecode(uri.userinfo);
-  const std::size_t colon = credentials.find(':');
-  tuic.uuid = credentials.substr(0, colon);
-  if (colon != std::string::npos) {
-    tuic.password = credentials.substr(colon + 1);
-  }
+  std::tie(tuic.uuid, tuic.password) = Halves(uri.userinfo);
   tuic.congestionControl = uri.Any({"congestion_control", "congestion-control", "congestion-controller"});
   tuic.udpRelayMode = uri.Any({"udp_relay_mode", "udp-relay-mode"});
   tuic.tls = QuicTls(uri, {"h3"});
   tuic.tls->disableSNI = uri.Flag("disable_sni") || uri.Flag("disable-sni");
-  if (colon == 0 || credentials.empty()) {
+  if (tuic.uuid.empty()) {
     return "нет UUID";
   }
   out = Written("tuic", tuic);
@@ -914,12 +1022,188 @@ std::string Snell(const Uri& uri, Json& out) {
   return {};
 }
 
+// What takes no width, or a space that isn't one, copied along with a text
+// off a web page or a messenger.
+struct Invisible {
+  std::size_t bytes = 0;  // 0: a plain character
+  bool space = false;
+};
+
+Invisible InvisibleAt(std::string_view text, std::size_t at) {
+  const auto byte = [&](std::size_t i) { return at + i < text.size() ? static_cast<unsigned char>(text[at + i]) : 0U; };
+  if (byte(0) == 0xC2 && (byte(1) == 0xA0 || byte(1) == 0xAD)) {
+    return {.bytes = 2, .space = byte(1) == 0xA0};  // no-break space, soft hyphen
+  }
+  if (byte(0) == 0xEF && byte(1) == 0xBB && byte(2) == 0xBF) {
+    return {.bytes = 3, .space = false};  // BOM
+  }
+  if (byte(0) != 0xE2) {
+    return {};
+  }
+  const unsigned last = byte(2);
+  // U+200B, the marks and embeddings of direction, U+2060, the isolates; the
+  // joiners (U+200C, U+200D) belong to their letters and emoji.
+  const bool none = byte(1) == 0x80 ? last == 0x8B || last == 0x8E || last == 0x8F || (last >= 0xAA && last <= 0xAE)
+                                    : byte(1) == 0x81 && (last == 0xA0 || (last >= 0xA6 && last <= 0xA9));
+  if (byte(1) == 0x80 && last == 0xAF) {
+    return {.bytes = 3, .space = true};  // the narrow no-break space
+  }
+  return none ? Invisible{.bytes = 3, .space = false} : Invisible{};
+}
+
+// `text` without them.
+std::string Visible(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size();) {
+    if (const Invisible hidden = InvisibleAt(text, i); hidden.bytes != 0) {
+      if (hidden.space) {
+        out.push_back(' ');
+      }
+      i += hidden.bytes;
+    } else {
+      out.push_back(text[i++]);
+    }
+  }
+  return out;
+}
+
+// JSON the way sing-box takes it and nlohmann's parser doesn't: comments
+// (//, /* */, #), a comma before the closing bracket, and spaces off a web
+// page. They become spaces, so every line and column stays where it was.
+struct LooseJson {
+  std::string text;
+  bool changed = false;
+  int depth = 0;              // of the brackets; stops past kMaxConfigDepth
+  std::size_t fields = 0;     // the most in one object
+};
+
+LooseJson Loosen(std::string_view text) {
+  struct Open {
+    bool object = false;
+    std::size_t commas = 0;
+  };
+  LooseJson out{.text = std::string(text)};
+  std::string& t = out.text;
+  const auto blank = [&](std::size_t from, std::size_t to) {
+    for (; from < to; ++from) {
+      if (t[from] != '\n' && t[from] != '\r') {
+        t[from] = ' ';
+      }
+    }
+    out.changed = true;
+  };
+  std::vector<Open> open;
+  std::size_t comma = std::string::npos;  // one with nothing after it yet
+  for (std::size_t i = 0; i < t.size();) {
+    const char c = t[i];
+    const char next = i + 1 < t.size() ? t[i + 1] : '\0';
+    if (IsSpace(c)) {
+      ++i;
+      continue;
+    }
+    if (c == '#' || (c == '/' && next == '/')) {
+      const std::size_t end = std::min(t.find('\n', i), t.size());
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c == '/' && next == '*') {
+      const std::size_t close = t.find("*/", i + 2);
+      const std::size_t end = close == std::string::npos ? t.size() : close + 2;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (const Invisible hidden = InvisibleAt(t, i); hidden.bytes != 0) {
+      blank(i, i + hidden.bytes);
+      i += hidden.bytes;
+      continue;
+    }
+    const std::size_t before = std::exchange(comma, std::string::npos);
+    if (c == '"') {
+      for (++i; i < t.size() && t[i] != '"'; ++i) {
+        i += t[i] == '\\' ? 1 : 0;
+      }
+    } else if (c == '{' || c == '[') {
+      open.push_back({.object = c == '{'});
+      out.depth = std::max(out.depth, static_cast<int>(open.size()));
+      if (out.depth > kMaxConfigDepth) {
+        break;
+      }
+    } else if (c == '}' || c == ']') {
+      if (before != std::string::npos) {
+        blank(before, before + 1);
+      }
+      if (!open.empty()) {
+        open.pop_back();
+      }
+    } else if (c == ',') {
+      comma = i;
+      if (!open.empty() && open.back().object) {
+        out.fields = std::max(out.fields, ++open.back().commas);
+      }
+    }
+    ++i;
+  }
+  return out;
+}
+
+// More fields in one object than any config has: they are kept in a list,
+// each new one looked for in all of it.
+constexpr std::size_t kMaxFields = 4096;
+
+std::string Utf8(std::wstring_view text) {
+  std::string out;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    auto code = static_cast<std::uint32_t>(text[i]);
+    if (code >= 0xD800 && code < 0xDC00 && i + 1 < text.size()) {
+      code = 0x10000 + ((code - 0xD800) << 10) + (static_cast<std::uint32_t>(text[++i]) - 0xDC00);
+    }
+    if (code < 0x80) {
+      out += static_cast<char>(code);
+    } else if (code < 0x800) {
+      out += {static_cast<char>(0xC0 | (code >> 6)), static_cast<char>(0x80 | (code & 63))};
+    } else if (code < 0x10000) {
+      out += {static_cast<char>(0xE0 | (code >> 12)), static_cast<char>(0x80 | ((code >> 6) & 63)),
+              static_cast<char>(0x80 | (code & 63))};
+    } else {
+      out += {static_cast<char>(0xF0 | ((code >> 18) & 7)), static_cast<char>(0x80 | ((code >> 12) & 63)),
+              static_cast<char>(0x80 | ((code >> 6) & 63)), static_cast<char>(0x80 | (code & 63))};
+    }
+  }
+  return out;
+}
+
+// What's wrong with a config that isn't JSON, and where.
+std::string JsonTrouble(const LooseJson& loose) {
+  const ConfigTextCheck check = CheckConfigText(loose.text);
+  const std::string error = Utf8(check.error);
+  return check.line == 0 ? error : std::format("строка {}, столбец {}: {}", check.line, check.column, error);
+}
+
 enum class LinkKind : std::uint8_t { Proxy, Web, Deep };
 
 struct Found {
   std::size_t start = 0;
   LinkKind kind = LinkKind::Proxy;
 };
+
+// Whether a web link at `begin` stands on its own. Inside a key or a deep
+// link it's a parameter's value ("...&spx=https://...", "import/https://...").
+bool StandsAlone(std::string_view text, std::size_t begin) {
+  if (begin == 0 || IsSpace(text[begin - 1]) ||
+      std::string_view("\"'<>(),;[]").find(text[begin - 1]) != std::string_view::npos) {
+    return true;
+  }
+  if (std::string_view("+-.").find(text[begin - 1]) != std::string_view::npos) {
+    return false;  // a scheme of its own: "xx+https://"
+  }
+  // Glued to a word ("Подписка:https://..."): to one with no link in it.
+  const std::size_t last = text.substr(0, begin).rfind("://");
+  return last == std::string_view::npos ||
+         text.substr(last, begin - last).find_first_of(" \t\r\n\f\v\"'<>") != std::string_view::npos;
+}
 
 // Where a link starts that has "://" at `sep`, and what it is - or nothing.
 std::optional<Found> StartAt(std::string_view text, std::size_t sep) {
@@ -936,21 +1220,23 @@ std::optional<Found> StartAt(std::string_view text, std::size_t sep) {
   if (whole.ends_with("naive+https") || whole.ends_with("naive+quic")) {
     return Found{sep - (whole.ends_with("naive+https") ? 11 : 10), LinkKind::Proxy};
   }
+  if (whole == "vpn") {
+    return Found{word, LinkKind::Proxy};
+  }
   std::size_t begin = sep;
   while (begin > 0 && IsAlnum(text[begin - 1])) {
     --begin;
   }
   const std::string run = LowerCopy(text.substr(begin, sep - begin));
+  if (run == "wss") {
+    return std::nullopt;  // a WebSocket's address, not Shadowsocks
+  }
   for (const std::string_view scheme : kProxySchemes) {
     if (run.ends_with(scheme)) {
       return Found{sep - scheme.size(), LinkKind::Proxy};
     }
   }
-  // A web link starts its own word: inside a key or a deep link it's a
-  // parameter's value ("...&spx=https://...", "import/https://...").
-  if ((run == "https" || run == "http") &&
-      (begin == 0 || IsSpace(text[begin - 1]) ||
-       std::string_view("\"'<>(),;[]").find(text[begin - 1]) != std::string_view::npos)) {
+  if ((run == "https" || run == "http") && StandsAlone(text, begin)) {
     return Found{begin, LinkKind::Web};
   }
   return std::nullopt;
@@ -973,32 +1259,97 @@ std::vector<Found> FindStarts(std::string_view text) {
   return starts;
 }
 
-// One link's text: from its start to the next link's; whitespace ends it
-// before the name, a line (or HTML around it) ends the name. A web link
+// The first `close` in `text` that has no `open` before it.
+std::size_t Unpaired(std::string_view text, char open, char close) {
+  std::size_t inside = 0;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == open) {
+      ++inside;
+    } else if (text[i] == close && inside-- == 0) {
+      return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
+// Up to where the pair it stands in is closed: `link`, «link», [name](link).
+std::string_view InsidePair(std::string_view link, std::string_view before) {
+  if (before.ends_with('(')) {
+    return link.substr(0, Unpaired(link, '(', ')'));
+  }
+  if (before.ends_with('[')) {
+    return link.substr(0, Unpaired(link, '[', ']'));
+  }
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kPairs = {
+      {{"`", "`"}, {"**", "**"}, {"«", "»"}, {"“", "”"}}};
+  for (const auto& [open, close] : kPairs) {
+    if (before.ends_with(open)) {
+      return link.substr(0, link.find(close));
+    }
+  }
+  return link;
+}
+
+// The punctuation of the sentence after a link with no name.
+std::string_view WithoutPunctuation(std::string_view link) {
+  const auto extra = [&](char open, char close) {
+    return std::ranges::count(link, close) - std::ranges::count(link, open);
+  };
+  auto round = extra('(', ')');
+  auto square = extra('[', ']');
+  const auto trails = [&](char last) {
+    if (last == ')') {
+      return round-- > 0;
+    }
+    if (last == ']') {
+      return square-- > 0;
+    }
+    return std::string_view(".,;:!*").find(last) != std::string_view::npos;
+  };
+  while (!link.empty() && trails(link.back())) {
+    link.remove_suffix(1);
+  }
+  return link;
+}
+
+// One link's text: from its start to the next link's; whitespace, a quote or
+// HTML around it ends it before the name, a line ends the name. A web link
 // has no name.
 std::string LinkAt(std::string_view text, const Found& found, std::size_t end) {
-  std::string_view link = text.substr(found.start, end - found.start);
+  std::string_view link = InsidePair(text.substr(found.start, end - found.start), text.substr(0, found.start));
   if (found.kind == LinkKind::Web) {
     link = link.substr(0, link.find('#'));  // a fragment never reaches the server
   }
-  const std::size_t hash = found.kind == LinkKind::Web ? std::string_view::npos : link.find('#');
-  const std::size_t space = link.find_first_of(" \t\r\n\f\v\"'<>");
-  if (space != std::string_view::npos && (hash == std::string_view::npos || space < hash)) {
-    link = link.substr(0, space);
-  } else if (hash != std::string_view::npos) {
-    link = link.substr(0, link.find_first_of("\r\n\"<>", hash));
+  std::size_t stop = std::min(link.find('#'), link.size());
+  stop = std::min(stop, link.find_first_of(" \t\r\n\f\v\"'<>`"));
+  for (const std::string_view quote : {"»", "“", "”"}) {
+    stop = std::min(stop, link.find(quote));
   }
-  // A list's separator glued to the next key: "vless://...,vless://...".
-  link = Trim(link);
-  while (!link.empty() && (link.back() == ',' || link.back() == ';')) {
-    link.remove_suffix(1);
+  if (stop < link.size() && link[stop] == '#') {
+    link = Trim(link.substr(0, link.find_first_of("\r\n\"<>", stop)));
+    // A list's separator glued to the next key: "vless://...,vless://...".
+    while (link.ends_with(',') || link.ends_with(';')) {
+      link.remove_suffix(1);
+    }
+  } else {
+    link = WithoutPunctuation(link.substr(0, stop));
   }
   // Copied out of a web page's source.
-  std::string out(link);
-  for (std::size_t at = out.find("&amp;"); at != std::string::npos; at = out.find("&amp;", at + 1)) {
-    out.erase(at + 1, 4);
+  std::string out;
+  out.reserve(link.size());
+  for (std::size_t at = link.find("&amp;"); at != std::string_view::npos; at = link.find("&amp;")) {
+    out += link.substr(0, at + 1);
+    link.remove_prefix(at + 5);
   }
-  return out;
+  return out += link;
+}
+
+// A Telegram address: the channel or the bot beside a key, never a
+// subscription.
+bool IsTelegram(std::string_view url) {
+  std::string_view host = url.substr(url.find("://") + 3);
+  const std::string name = LowerCopy(host.substr(0, host.find_first_of("/?#:")));
+  return name == "t.me" || name.ends_with(".t.me") || name == "telegram.me" || name == "telegram.dog";
 }
 
 bool StartsWithHttp(std::string_view text) {
@@ -1058,13 +1409,21 @@ std::optional<std::string> DeepLinkUrl(std::string_view link) {
   return std::nullopt;
 }
 
-void AddUnique(std::vector<std::string>& into, std::string item) {
-  if (std::find(into.begin(), into.end(), item) == into.end()) {
+using Seen = std::unordered_set<std::string>;
+
+void AddUnique(std::vector<std::string>& into, std::string item, Seen& seen) {
+  if (seen.insert(item).second) {
     into.push_back(std::move(item));
   }
 }
 
-void Collect(std::string_view text, ImportItems& items, int depth) {
+void AddUrl(ImportItems& items, std::string url, Seen& seen) {
+  if (!IsTelegram(url)) {
+    AddUnique(items.urls, std::move(url), seen);
+  }
+}
+
+void Collect(std::string_view text, ImportItems& items, Seen& seen, int depth) {
   const auto starts = FindStarts(text);
   for (std::size_t i = 0; i < starts.size(); ++i) {
     const std::size_t end = i + 1 < starts.size() ? starts[i + 1].start : text.size();
@@ -1074,54 +1433,110 @@ void Collect(std::string_view text, ImportItems& items, int depth) {
     }
     switch (starts[i].kind) {
       case LinkKind::Proxy:
-        AddUnique(items.links, std::move(link));
+        AddUnique(items.links, std::move(link), seen);
         break;
       case LinkKind::Web:
-        AddUnique(items.urls, std::move(link));
+        AddUrl(items, std::move(link), seen);
         break;
       case LinkKind::Deep:
         if (auto url = DeepLinkUrl(link)) {
-          AddUnique(items.urls, std::move(*url));
+          AddUrl(items, std::move(*url), seen);
         } else if (depth < 2) {
           // A deep link that imports a key rather than a subscription
           // (v2rayng://install-config?url=vless%3A%2F%2F...).
-          Collect(PercentDecode(std::string_view(link).substr(link.find("://") + 3)), items, depth + 1);
+          Collect(PercentDecode(std::string_view(link).substr(link.find("://") + 3)), items, seen, depth + 1);
         }
         break;
     }
   }
 }
 
+void Collect(std::string_view text, ImportItems& items) {
+  Seen seen;
+  Collect(text, items, seen, 0);
+}
+
 bool ContainsNoCase(std::string_view text, std::string_view needle) {
   return LowerCopy(text).find(needle) != std::string::npos;
 }
 
-void Recognize(std::string_view text, ImportItems& items, int depth) {
-  if (text.starts_with("\xEF\xBB\xBF")) {
-    text.remove_prefix(3);  // a BOM from Notepad
+// A text that is JSON; false when it isn't, with items.jsonError set if it
+// was meant to be.
+bool RecognizeJson(std::string_view text, ImportItems& items) {
+  const LooseJson loose = Loosen(text);
+  const std::string_view body = Trim(loose.text);
+  const bool object = body.starts_with('{');
+  if (!object && !body.starts_with('[')) {
+    return false;
   }
-  text = Trim(text);
-  if (text.starts_with('{') || text.starts_with('[')) {
-    try {
-      const auto json = Json::parse(text);
-      if (detail::ImportJson(json, items)) {
-        return;
-      }
-      if (json.is_object()) {
-        items.json = std::string(text);
-        return;
-      }
-    } catch (const nlohmann::json::parse_error& e) {
-      // Its message says where: "at line 3, column 7".
-      if (text.starts_with('{')) {
-        items.jsonError = e.what();
+  std::string trouble;
+  if (loose.depth > kMaxConfigDepth) {
+    trouble = std::format("вложенность больше {} уровней", kMaxConfigDepth);
+  } else if (loose.fields > kMaxFields) {
+    trouble = std::format("в одном объекте больше {} полей", kMaxFields);
+  } else if (const auto json = Json::parse(body, nullptr, /*allow_exceptions=*/false); json.is_discarded()) {
+    trouble = object ? JsonTrouble(loose) : std::string();
+  } else {
+    if (detail::ImportJson(json, items)) {
+      return true;
+    }
+    if (!object) {
+      return false;
+    }
+    if (!json.contains("outbounds") && !json.contains("endpoints")) {
+      // A panel's answer about the user, the keys in it.
+      Collect(body, items);
+      items.urls.clear();
+      if (!items.links.empty()) {
+        return true;
       }
     }
+    items.json = loose.changed ? json.dump(2, ' ', false, Json::error_handler_t::replace) : std::string(Trim(text));
+    return true;
   }
-  if (detail::LooksLikeClashYaml(text) && detail::ImportYaml(text, items)) {
+  if (object) {
+    items.jsonError = std::move(trouble);
+  }
+  return false;
+}
+
+// Notepad's "Unicode" and PowerShell's ">": UTF-16 behind its BOM, as UTF-8.
+std::optional<std::string> FromUtf16(std::string_view raw) {
+  const bool big = raw.starts_with("\xFE\xFF");
+  if (!big && !raw.starts_with("\xFF\xFE")) {
+    return std::nullopt;
+  }
+  std::wstring wide;
+  wide.reserve(raw.size() / 2);
+  for (std::size_t i = 2; i + 1 < raw.size(); i += 2) {
+    const auto one = static_cast<unsigned char>(raw[i]);
+    const auto two = static_cast<unsigned char>(raw[i + 1]);
+    wide += static_cast<wchar_t>(big ? (one << 8) | two : (two << 8) | one);
+  }
+  return Utf8(wide);
+}
+
+void Recognize(std::string_view raw, ImportItems& items, int depth) {
+  if (const auto text = FromUtf16(raw)) {
+    Recognize(*text, items, depth);  // no UTF-8 starts like that: once
     return;
   }
-  Collect(text, items, 0);
+  if (raw.starts_with("\xEF\xBB\xBF")) {
+    raw.remove_prefix(3);  // a BOM from Notepad
+  }
+  if (RecognizeJson(raw, items)) {
+    return;
+  }
+  const std::string visible = Visible(raw);
+  const std::string_view text = Trim(visible);
+  if (detail::ImportWireGuardConf(text, items) ||
+      (detail::LooksLikeClashYaml(text) && detail::ImportYaml(text, items))) {
+    return;
+  }
+  Collect(text, items);
+  if (!items.jsonError.empty() && !StartsWithHttp(Trim(text.substr(text.find('{') + 1)))) {
+    items.urls.clear();  // a config with a mistake: the addresses in it are its rule sets'
+  }
   if (!items.Empty() || depth > 0) {
     return;
   }
@@ -1212,10 +1627,11 @@ std::string EncodeBase64(std::string_view bytes) {
 
 std::vector<std::string> ExtractShareLinks(std::string_view text) {
   ImportItems items;
-  Collect(text, items, 0);
+  const std::string visible = Visible(text);
+  Collect(visible, items);
   if (items.links.empty()) {
-    if (const auto decoded = DecodeBase64(Trim(text))) {
-      Collect(*decoded, items, 1);
+    if (const auto decoded = DecodeBase64(visible)) {
+      Collect(*decoded, items);
     }
   }
   return items.links;
@@ -1228,6 +1644,13 @@ ImportItems RecognizeImport(std::string_view text) {
 }
 
 std::string DescribeImport(const ImportItems& items) {
+  // The keys that can become servers: the others are only turned down.
+  std::vector<std::string> links;
+  for (const std::string& link : items.links) {
+    if (std::string scheme = LowerCopy(std::string_view(link).substr(0, link.find("://"))); !FindForeign(scheme)) {
+      links.push_back(std::move(scheme));
+    }
+  }
   // 1 ключ, 2 ключа, 5 ключей, 21 ключ.
   const auto count = [](std::size_t n, const char* one, const char* few, const char* many) {
     const std::size_t tens = n % 100;
@@ -1254,21 +1677,20 @@ std::string DescribeImport(const ImportItems& items) {
   if (items.json) {
     return "конфиг sing-box";
   }
-  if (items.links.size() == 1 && items.outbounds.empty()) {
+  if (links.size() == 1 && items.outbounds.empty()) {
     static constexpr std::array<std::pair<std::string_view, std::string_view>, 13> kNames = {{
         {"vless", "VLESS"}, {"vmess", "VMess"}, {"trojan", "Trojan"}, {"ss", "Shadowsocks"},
         {"hysteria2", "Hysteria2"}, {"hy2", "Hysteria2"}, {"hysteria", "Hysteria"}, {"tuic", "TUIC"},
         {"anytls", "AnyTLS"}, {"wireguard", "WireGuard"}, {"wg", "WireGuard"}, {"ssh", "SSH"}, {"snell", "Snell"},
     }};
-    const std::string scheme = LowerCopy(std::string_view(items.links[0]).substr(0, items.links[0].find("://")));
     for (const auto& [name, shown] : kNames) {
-      if (scheme == name) {
+      if (links[0] == name) {
         return "ключ " + std::string(shown);
       }
     }
     return "ключ";
   }
-  if (const std::size_t servers = items.links.size() + items.outbounds.size(); servers > 0) {
+  if (const std::size_t servers = links.size() + items.outbounds.size(); servers > 0) {
     return count(servers, "ключ", "ключа", "ключей");
   }
   return {};
@@ -1300,7 +1722,8 @@ ParsedLink ParseShareLink(std::string_view link) {
     error = Tuic(*uri, out);
   } else if (scheme == "anytls") {
     error = AnyTls(*uri, out);
-  } else if (scheme == "socks" || scheme == "socks5" || scheme == "socks4" || scheme == "socks4a") {
+  } else if (scheme == "socks" || scheme == "socks5" || scheme == "socks5h" || scheme == "socks4" ||
+             scheme == "socks4a") {
     error = Socks(*uri, out);
   } else if (scheme == "http" || scheme == "https") {
     error = HttpProxy(*uri, out);
@@ -1312,10 +1735,14 @@ ParsedLink ParseShareLink(std::string_view link) {
     error = Ssh(*uri, out);
   } else if (scheme == "snell") {
     error = Snell(*uri, out);
-  } else if (scheme == "ssr") {
-    error = "ShadowsocksR sing-box больше не поддерживает";
+  } else if (const ForeignScheme* foreign = FindForeign(scheme)) {
+    error = foreign->why;
   } else {
     error = "схема " + scheme + " не поддерживается";
+  }
+  if (error.empty() && scheme != "hysteria2" && scheme != "hy2" && PinLost(*uri)) {
+    error = "ссылка закрепляет сертификат сервера, но sing-box такой хеш не сверяет, а обычная проверка в ней "
+            "выключена: сервер не проверялся бы вовсе";
   }
   if (!error.empty()) {
     parsed.error = std::move(error);
@@ -1353,29 +1780,26 @@ LinksConfig BuildConfig(const ImportItems& items) {
   LinksConfig result;
   result.found = items.links.size() + items.outbounds.size() + items.skipped.size();
   result.errors = items.skipped;
-  Json servers = Json::array();
-  Json endpoints = Json::array();
-  std::vector<std::string> tags;
-  const auto add = [&](Json outbound, const std::string& name) {
-    // Tags are unique in a config: a repeated name gets a number.
-    const std::string base = name.empty() ? std::string("server") : name;
-    std::string tag = base;
-    for (int n = 2; std::find(tags.begin(), tags.end(), tag) != tags.end() || tag == "proxy" || tag == "auto" ||
-                    tag == "direct";
-         ++n) {
-      tag = std::format("{} {}", base, n);
+  std::vector<Json> built;
+  std::vector<ChainLink> chain;  // by the names they came with, not the tags given here
+  const auto add = [&](Json outbound, const std::string& name, const std::string& label) {
+    // One the core refuses would keep the others from starting.
+    MendServer(outbound);
+    if (const std::string trouble = ServerTrouble(outbound); !trouble.empty()) {
+      result.errors.push_back(label + ": " + trouble);
+      return;
     }
-    Json tagged = Json::object();
-    tagged["type"] = outbound["type"];
-    tagged["tag"] = tag;
-    for (auto it = outbound.begin(); it != outbound.end(); ++it) {
-      if (it.key() != "type" && it.key() != "tag") {
-        tagged[it.key()] = it.value();
+    std::string through;
+    if (const auto detour = outbound.find("detour"); detour != outbound.end()) {
+      if (detour->is_string() && *detour != "direct") {
+        through = detour->get<std::string>();
+      } else {
+        outbound.erase("detour");  // through "direct" is directly: sing-box takes it for a mistake
       }
     }
-    // WireGuard is an endpoint in sing-box; selectors and routes take its tag all the same.
-    (tagged["type"] == "wireguard" ? endpoints : servers).push_back(std::move(tagged));
-    tags.push_back(tag);
+    outbound.erase("domain_resolver");  // a DNS server of the config it came from
+    chain.push_back({name, std::move(through)});
+    built.push_back(std::move(outbound));
   };
   for (std::size_t i = 0; i < items.links.size(); ++i) {
     const ParsedLink parsed = ParseShareLink(items.links[i]);
@@ -1383,7 +1807,7 @@ LinksConfig BuildConfig(const ImportItems& items) {
       result.errors.push_back(LinkLabel(items.links[i], i) + ": " + parsed.error);
       continue;
     }
-    add(Json::parse(*parsed.outbound), parsed.name);
+    add(Json::parse(*parsed.outbound), parsed.name, LinkLabel(items.links[i], i));
   }
   for (const std::string& text : items.outbounds) {
     Json outbound = Json::parse(text, nullptr, /*allow_exceptions=*/false);
@@ -1392,10 +1816,69 @@ LinksConfig BuildConfig(const ImportItems& items) {
     }
     const auto tag = outbound.find("tag");
     const std::string name = tag != outbound.end() && tag->is_string() ? tag->get<std::string>() : std::string();
-    add(std::move(outbound), name);
+    const std::string label = name.empty() ? outbound["type"].get<std::string>() : name;
+    add(std::move(outbound), name, label);
   }
-  result.servers = tags.size();
-  if (tags.empty()) {
+
+  const std::vector<std::string> troubles = ChainTroubles(chain);
+  // Tags are unique in a config: a repeated name gets a number.
+  std::set<std::string> taken = {"proxy", "auto", "direct"};
+  std::map<std::string, int> numbers;          // a repeated name -> the last number it was given
+  std::map<std::string, std::string> renamed;  // the name a server came with -> its tag: what a chain goes by
+  std::vector<std::string> tags(built.size());
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    const std::string base = chain[i].tag.empty() ? std::string("server") : chain[i].tag;
+    if (!troubles[i].empty()) {
+      result.errors.push_back(base + ": " + troubles[i]);
+      continue;
+    }
+    std::string tag = base;
+    if (taken.contains(tag)) {
+      int& n = numbers.try_emplace(base, 1).first->second;
+      do {
+        tag = std::format("{} {}", base, ++n);
+      } while (taken.contains(tag));
+    }
+    taken.insert(tag);
+    renamed.emplace(chain[i].tag, tag);
+    tags[i] = std::move(tag);
+  }
+  std::set<std::string> inner;  // the links others go through: no servers of their own (combine.h)
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    if (!tags[i].empty() && !chain[i].through.empty()) {
+      inner.insert(renamed[chain[i].through]);
+    }
+  }
+  Json servers = Json::array();
+  Json endpoints = Json::array();
+  std::vector<std::string> offered;
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    if (tags[i].empty()) {
+      continue;
+    }
+    Json tagged = Json::object();
+    tagged["type"] = built[i]["type"];
+    tagged["tag"] = tags[i];
+    for (auto it = built[i].begin(); it != built[i].end(); ++it) {
+      if (it.key() != "type" && it.key() != "tag") {
+        tagged[it.key()] = std::move(it.value());
+      }
+    }
+    if (!chain[i].through.empty()) {
+      tagged["detour"] = renamed[chain[i].through];
+    }
+    // WireGuard is an endpoint in sing-box; selectors and routes take its tag all the same.
+    (tagged["type"] == "wireguard" ? endpoints : servers).push_back(std::move(tagged));
+    if (!inner.contains(tags[i])) {
+      if (offered.empty()) {
+        result.first = chain[i].tag;
+      }
+      offered.push_back(std::move(tags[i]));
+    }
+  }
+  result.servers = offered.size();
+  result.found -= inner.size();
+  if (offered.empty()) {
     return result;
   }
 
@@ -1416,15 +1899,15 @@ LinksConfig BuildConfig(const ImportItems& items) {
   }
   Json outbounds = Json::array();
   Json selector = {{"type", "selector"}, {"tag", "proxy"}};
-  if (tags.size() > 1) {
+  if (offered.size() > 1) {
     std::vector<std::string> options = {"auto"};
-    options.insert(options.end(), tags.begin(), tags.end());
+    options.insert(options.end(), offered.begin(), offered.end());
     selector["outbounds"] = options;
     selector["default"] = "auto";
     outbounds.push_back(selector);
-    outbounds.push_back(Json{{"type", "urltest"}, {"tag", "auto"}, {"outbounds", tags}});
+    outbounds.push_back(Json{{"type", "urltest"}, {"tag", "auto"}, {"outbounds", offered}});
   } else {
-    selector["outbounds"] = tags;
+    selector["outbounds"] = offered;
     outbounds.push_back(selector);
   }
   for (auto& server : servers) {
@@ -1453,7 +1936,13 @@ LinksConfig ConfigFromSubscription(std::string_view body) {
   if (items.Servers() || !items.skipped.empty()) {
     return BuildConfig(items);
   }
-  return {};
+  LinksConfig result;
+  if (!items.jsonError.empty()) {
+    result.errors.push_back("в ответе конфиг с ошибкой: " + items.jsonError);
+  } else if (!items.urls.empty() && detail::LooksLikeClashYaml(body)) {
+    result.errors.emplace_back("в подписке нет своих серверов, только ссылки на другие подписки");
+  }
+  return result;
 }
 
 namespace {

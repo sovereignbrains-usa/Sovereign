@@ -19,7 +19,8 @@
 //    inside HTML, percent-encoded, or the whole lot base64-encoded the way
 //    subscription servers send them;
 //  - other clients' formats: Clash/Mihomo YAML (proxies:, proxy-providers:),
-//    Xray/V2Ray JSON configs (one, or v2rayN's list of them), SIP008.
+//    Xray/V2Ray JSON configs (one, or v2rayN's list of them), SIP008,
+//    WireGuard's .conf.
 // Servers become sing-box outbounds and a config around them. No Win32 here:
 // unit-tested in tests/unit/share_links_test.cpp and import_formats_test.cpp,
 // fuzzed in tests/fuzz/tray_input_fuzz.cpp.
@@ -70,6 +71,7 @@ ParsedLink ParseShareLink(std::string_view link);
 struct LinksConfig {
   std::optional<std::string> config;
   std::size_t servers = 0;
+  std::string first;                // the first server's tag; empty if it came without a name
   std::size_t found = 0;            // servers there were, converted or not
   std::vector<std::string> errors;  // "ключ 2: ..." / "NL-1: ..." for the user
 };
@@ -78,7 +80,7 @@ LinksConfig BuildConfig(const ImportItems& items);
 
 // A subscription's answer as a sing-box config: as it is when it is one,
 // made from the servers it lists otherwise (keys, Clash, Xray...). No
-// config when it holds neither.
+// config when it holds neither: `errors` say why, if that's known.
 LinksConfig ConfigFromSubscription(std::string_view body);
 
 // A link of the user's own server to hand on ("Поделиться"): what packetlab

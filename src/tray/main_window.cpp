@@ -128,6 +128,8 @@ constexpr UINT kLidUpMs = 5000;
 constexpr UINT_PTR kCodeTimer = 6;   // the Config page's text checked: this long after the last key
 constexpr UINT kCodeCheckMs = 500;
 constexpr UINT kPanFrameMs = 16;
+constexpr UINT_PTR kRestTimer = 7;  // the window is hidden: this long after, the video card is given back (Painter::GiveBack)
+constexpr UINT kRestMs = 60'000;
 constexpr float kPanStill = 10;
 constexpr ULONGLONG kPanHoldMs = 300;
 
@@ -1864,7 +1866,6 @@ class Painter {
   float questionShown = 1;
 
   Painter() {
-    THROW_IF_FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()));
     THROW_IF_FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                         reinterpret_cast<IUnknown**>(dwrite_.put())));
     wic_ = wil::CoCreateInstanceNoThrow<IWICImagingFactory>(CLSID_WICImagingFactory);
@@ -1908,18 +1909,41 @@ class Painter {
     const std::wstring glyphs = ui::GlyphFamily(dwrite_.get());
     glyph_ = MakeFormat(glyphs.c_str(), 16);
     glyph_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    THROW_IF_FAILED(d2d_->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0,
-        roundCaps_.put()));
-    // A ghost key's outline: dashes of 3 and gaps of 3 at a width of 1.
-    constexpr std::array<float, 2> kDashes = {3, 3};
-    THROW_IF_FAILED(d2d_->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND,
-                                    10, D2D1_DASH_STYLE_CUSTOM, 0),
-        kDashes.data(), static_cast<UINT32>(kDashes.size()), dashed_.put()));
   }
 
-  ID2D1Factory* D2d() const { return d2d_.get(); }
+  // Direct2D's factory and the strokes that are no one target's: made as a target is asked for, and again after
+  // GiveBack. Null if Direct2D fails.
+  ID2D1Factory* D2d() const {
+    if (!d2d_) {
+      // A ghost key's outline: dashes of 3 and gaps of 3 at a width of 1.
+      constexpr std::array<float, 2> kDashes = {3, 3};
+      wil::com_ptr<ID2D1Factory> factory;
+      if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.put())) ||
+          FAILED(factory->CreateStrokeStyle(
+              D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0,
+              roundCaps_.put())) ||
+          FAILED(factory->CreateStrokeStyle(
+              D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                          D2D1_LINE_JOIN_ROUND, 10, D2D1_DASH_STYLE_CUSTOM, 0),
+              kDashes.data(), static_cast<UINT32>(kDashes.size()), dashed_.put()))) {
+        return nullptr;
+      }
+      d2d_ = std::move(factory);
+    }
+    return d2d_.get();
+  }
+
+  // The video card given back: its device, and with it the driver's memory and threads, lives as long as anything
+  // the factory made does - the target let go alone frees nothing. The target goes first, it's the window's.
+  void GiveBack() const {
+    ForgetIcons();
+    flowDots_.reset();
+    dashed_.reset();
+    roundCaps_.reset();
+    d2d_.reset();
+  }
+
+  bool HoldsDevice() const { return d2d_ != nullptr; }
 
   // The layout of `page` in a client area of `width` x `height` DIPs, the
   // page scrolled by `scroll` (clamped here).
@@ -10907,12 +10931,12 @@ class Painter {
                    hand.hover > 0.5f, hand.press > 0.5f);
   }
 
-  wil::com_ptr<ID2D1Factory> d2d_;
+  mutable wil::com_ptr<ID2D1Factory> d2d_;  // D2d()'s, with the two strokes; GiveBack
   wil::com_ptr<IDWriteFactory> dwrite_;
   wil::com_ptr<IDWriteFontCollection> fonts_;  // Geist; null if missing
   wil::com_ptr<IWICImagingFactory> wic_;
-  wil::com_ptr<ID2D1StrokeStyle> roundCaps_;  // the title bar's cross and dash
-  wil::com_ptr<ID2D1StrokeStyle> dashed_;     // a ghost key's outline
+  mutable wil::com_ptr<ID2D1StrokeStyle> roundCaps_;  // the title bar's cross and dash
+  mutable wil::com_ptr<ID2D1StrokeStyle> dashed_;     // a ghost key's outline
   mutable wil::com_ptr<ID2D1StrokeStyle> flowDots_;  // the routing scheme's traffic at flowAt_ (FlowDots)
   mutable float flowAt_ = -1;
   wil::com_ptr<IDWriteInlineObject> ellipsis_;
@@ -14759,6 +14783,14 @@ struct MainWindow::Impl {
           InvalidateRect(w, nullptr, FALSE);
           return 0;
         }
+        if (wParam == kRestTimer) {
+          KillTimer(w, kRestTimer);
+          if (IsWindowVisible(w) == FALSE) {
+            target.reset();
+            painter.GiveBack();
+          }
+          return 0;
+        }
         if (wParam == kPanTimer) {
           if (log.pan) {
             PanStep();
@@ -15029,6 +15061,9 @@ struct MainWindow::Impl {
           // no longer where it is, and the window shown lights nothing up.
           mouse.reset();
           Hover(-1);
+          SetTimer(w, kRestTimer, kRestMs, nullptr);  // not at once: closed and opened again, it's there at once
+        } else {
+          KillTimer(w, kRestTimer);
         }
         return DefWindowProcW(w, message, wParam, lParam);
       default:
@@ -15199,7 +15234,9 @@ struct MainWindow::Impl {
       const auto dpi = static_cast<float>(Dpi());
       const D2D1_RENDER_TARGET_PROPERTIES props =
           D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(), dpi, dpi);
-      if (FAILED(painter.D2d()->CreateHwndRenderTarget(
+      ID2D1Factory* const d2d = painter.D2d();
+      if (d2d == nullptr ||
+          FAILED(d2d->CreateHwndRenderTarget(
               props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(rc.right, rc.bottom)), target.put()))) {
         return;
       }
@@ -15455,6 +15492,9 @@ void MainWindow::Show(UiPlace place) {
   }
   if (hidden) {
     m.Fit();  // the page measured anew: the log's new rows, another screen
+    if (!m.target) {
+      m.Paint();  // the video card taken (a tenth of a second) before the window shows, not while it stands empty
+    }
   }
   ShowWindow(m.hwnd, IsIconic(m.hwnd) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(m.hwnd);
@@ -15480,6 +15520,8 @@ void MainWindow::Toggle() {
     Show(IsVisible() || m.code.dirty ? m.page : UiPage::Overview);  // unsaved config text: back to it
   }
 }
+
+bool MainWindow::HoldsDevice() const { return impl_->painter.HoldsDevice(); }
 
 bool MainWindow::IsVisible() const { return impl_->hwnd != nullptr && IsWindowVisible(impl_->hwnd) != FALSE; }
 
@@ -15615,7 +15657,9 @@ void RenderMainWindowSnapshot(const UiContent& content, UiPage page, const std::
   const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
       D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi,
       dpi);
-  THROW_IF_FAILED(painter.D2d()->CreateWicBitmapRenderTarget(bitmap.get(), props, target.put()));
+  ID2D1Factory* const d2d = painter.D2d();
+  THROW_HR_IF_NULL(E_FAIL, d2d);
+  THROW_IF_FAILED(d2d->CreateWicBitmapRenderTarget(bitmap.get(), props, target.put()));
   target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
   LogView log;

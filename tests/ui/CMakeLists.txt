@@ -24,6 +24,8 @@ add_test(NAME ui-layout COMMAND ui-snapshot --layout-test "${CMAKE_CURRENT_BINAR
 add_test(NAME ui-tip COMMAND ui-snapshot --tip-test)
 # The overview's frames stop while another window covers all of it, and go on after (a desktop, as above).
 add_test(NAME ui-cover COMMAND ui-snapshot --cover-test)
+# The window closed gives the video card back, and opened again draws the same (a desktop, as above).
+add_test(NAME ui-rest COMMAND ui-snapshot --rest-test)
 # A fold opening under the window that shows it: a frame between the folded and
 # the open one, then the frames stop (a desktop, as above).
 add_test(NAME ui-fold COMMAND ui-snapshot --fold-test)

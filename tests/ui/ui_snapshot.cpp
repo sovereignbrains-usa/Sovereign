@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <psapi.h>
 #include <richedit.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -26,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <exception>
 #include <filesystem>
@@ -2844,6 +2846,87 @@ int CoverTest(HINSTANCE instance) {
   return open >= 4 && covered <= 1 && again >= 4 ? 0 : 1;
 }
 
+// --rest-test: the window closed gives the video card back a minute later - that the timer is set is looked at, and
+// its message sent at once - and opened again it draws the page as it was: a thing kept of the old device would cost
+// the whole frame. Needs a desktop.
+int RestTest(HINSTANCE instance) {
+  if (!OnDesktop("rest")) {
+    return 0;
+  }
+  constexpr UINT_PTR kRestTimer = 7;  // main_window.cpp's
+  const auto megabytes = [] {
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof memory);
+    return static_cast<double>(memory.PrivateUsage) / 1048576;
+  };
+  sovereign::tray::MainWindow window(instance, [](sovereign::tray::UiCommand, const sovereign::tray::UiArgs&) {});
+  window.Update(SampleContent());
+  const HWND hwnd = OwnWindow();
+  if (hwnd == nullptr) {
+    std::fputs("rest: no window of this test's own\n", stderr);
+    return 1;
+  }
+  int failures = 0;
+  const auto expect = [&failures](bool held, const char* what) {
+    if (!held) {
+      std::fprintf(stderr, "rest: %s\n", what);
+      ++failures;
+    }
+  };
+  // The pixels that aren't the same in both, of pictures as large.
+  const auto differing = [](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+    std::size_t other = 0;
+    for (std::size_t i = 0; i + 3 < std::min(a.size(), b.size()); i += 4) {
+      const auto differs = [&](std::size_t at) { return std::abs(int{a[at]} - int{b[at]}) > 24; };
+      other += differs(i) || differs(i + 1) || differs(i + 2) ? 1 : 0;
+    }
+    return other;
+  };
+  std::vector<std::uint8_t> last;
+  expect(!window.HoldsDevice(), "the video card is held before the window was ever shown");
+  for (const UiPage page : {UiPage::Settings, UiPage::Overview, UiPage::Servers}) {
+    window.Show(page);
+    Pump();
+    Pump();
+    const std::vector<std::uint8_t> before = WindowFrame(hwnd);
+    // On a desktop that isn't the one on the screen every picture is white, and any two are the same.
+    bool drawn = false;
+    for (std::size_t i = 4; i < before.size() && !drawn; ++i) {
+      drawn = std::abs(int{before[i]} - int{before[i % 4]}) > 64;
+    }
+    expect(drawn, "the window's picture is of one colour");
+    // A frame that failed leaves the one before it: the same picture on every page.
+    expect(last.empty() || differing(last, before) * 100 > before.size() / 4, "another page is the same picture");
+    const double shown = megabytes();
+    window.Hide();
+    expect(window.HoldsDevice(), "the video card is given back at once");
+    expect(KillTimer(hwnd, kRestTimer) != FALSE, "closed, no timer is set");
+    SendMessageW(hwnd, WM_TIMER, kRestTimer, 0);
+    expect(!window.HoldsDevice(), "the video card is still held");
+    const double hidden = megabytes();
+    expect(hidden < shown, "given back, it frees no memory");
+    const auto from = std::chrono::steady_clock::now();
+    window.Show(page);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
+    expect(window.HoldsDevice(), "shown before it's drawn");
+    expect(KillTimer(hwnd, kRestTimer) == FALSE, "shown, the timer still runs");
+    SendMessageW(hwnd, WM_TIMER, kRestTimer, 0);  // one already on its way as the window came
+    expect(window.HoldsDevice(), "the video card is taken from a window that shows");
+    Pump();
+    Pump();
+    const std::vector<std::uint8_t> after = WindowFrame(hwnd);
+    // The traffic's dots and the case's glow move: a tenth of the pixels may differ.
+    const std::size_t other = differing(before, after);
+    std::printf("rest: page %d: %.1f MB shown, %.1f given back; opened again in %lld ms, %zu of %zu pixels differ\n",
+                static_cast<int>(page), shown, hidden, static_cast<long long>(took.count()), other, before.size() / 4);
+    expect(!before.empty() && before.size() == after.size() && other * 10 < before.size() / 4,
+           "opened again it draws another picture");
+    last = after;
+    window.Hide();
+  }
+  return failures == 0 ? 0 : 1;
+}
+
 // --fold-test: a stop of the settings' road clicked in a window that shows it:
 // the frame meanwhile is neither the shut one nor the open one, and a while
 // later it is the open one and stays - the frames stopped; an arrow takes the
@@ -4139,6 +4222,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--ask-test"  ? AskTest(GetModuleHandleW(nullptr))
              : arg == L"--tip-test"  ? TipTest(GetModuleHandleW(nullptr))
              : arg == L"--cover-test" ? CoverTest(GetModuleHandleW(nullptr))
+             : arg == L"--rest-test" ? RestTest(GetModuleHandleW(nullptr))
              : arg == L"--fold-test" ? FoldTest(GetModuleHandleW(nullptr))
              : arg == L"--trip-test" ? TripTest(GetModuleHandleW(nullptr))
              : arg == L"--drag-test" ? DragTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)

@@ -91,6 +91,8 @@ class MainWindow {
 
   // What takes the files dragged over it (program_drop.h) - for tests/ui.
   IDropTarget* DropTarget() const;
+  // Whether it holds the video card: hidden for a minute, it has given it back - for tests/ui.
+  bool HoldsDevice() const;
 
  private:
   struct Impl;

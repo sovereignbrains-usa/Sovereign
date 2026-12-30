@@ -2134,6 +2134,39 @@ std::vector<RuleSetSource> NeededRuleSets(const RoutingSettings& settingsIn) {
   return sets;
 }
 
+std::vector<std::string> ListUsers(const RoutingSettings& settingsIn, std::span<const std::string> missing) {
+  const RoutingSettings settings = Effective(settingsIn);
+  const auto misses = [&](std::string_view tag) { return std::find(missing.begin(), missing.end(), tag) != missing.end(); };
+  std::vector<std::string> users;
+  for (const ServiceRoute& r : settings.services) {
+    const ServiceInfo* info = FindService(r.id);
+    if (info != nullptr && (misses(std::string(kServicePrefix) + r.id) || misses(ServiceIpsTag(r.id)))) {
+      users.emplace_back(info->name);
+    }
+  }
+  const auto& categories = BlockCategories();
+  if (std::any_of(categories.begin(), categories.end(), [&](const BlockCategory& category) {
+        return settings.*category.on && std::any_of(category.lists.begin(), category.lists.end(),
+                                                    [&](const RuleSetSource& list) { return misses(list.tag); });
+      })) {
+    users.emplace_back("фильтры");
+  }
+  if (settings.russia && (misses(kGeositeRu) || misses(kGeositeGovRu) || misses(kGeoipRu))) {
+    users.emplace_back("российские сайты");
+  }
+  return users;
+}
+
+std::chrono::seconds RuleSetRest(int failures) {
+  switch (failures) {
+    case 1: return std::chrono::seconds(30);
+    case 2: return std::chrono::minutes(1);
+    case 3: return std::chrono::minutes(2);
+    case 4: return std::chrono::minutes(5);
+    default: return std::chrono::minutes(10);
+  }
+}
+
 std::optional<std::string> RuleSetRound::Next(std::span<const std::string> due) {
   for (const std::string& tag : due) {
     if (tried_.insert(tag).second) {

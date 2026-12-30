@@ -399,7 +399,9 @@ struct View {
   std::size_t listsReady = 0;             // the routing's lists downloaded
   std::size_t listsNeeded = 0;
   std::int64_t listsUpdated = 0;          // unix seconds of the last one downloaded
+  std::vector<std::string> listsMissing;  // what needs the ones that aren't (ListUsers)
   std::string listsError;
+  bool listsRetry = false;                // ...and they're fetched again by themselves
   // The checks' page (diagnose.h): written by the checks' thread, not the worker.
   std::array<sovereign::tray::CheckResult, sovereign::tray::kCheckCount> checks{};
   bool checksRunning = false;
@@ -1986,9 +1988,27 @@ class Worker {
     return fetched;
   }
 
+  // Whether the box runs the config it should. A change to the routing restarts it in the very round
+  // that asks for the new list: the download began on the old box and lost its DNS with it - "код 12007",
+  // and Steam just added had no list for ten minutes (30.12.2026). Not waited for longer than a minute:
+  // one whose hash never matches (TrayModel restarts it once) still gets its lists.
+  bool Settled(const sovereign::tray::Stats& stats) {
+    const auto config = EffectiveConfig();
+    if (!config || stats.configSha256 == ExpectedConfigHash(config)) {
+      unsettledSince_.reset();
+      return true;
+    }
+    const auto now = TrayModel::Clock::now();
+    if (!unsettledSince_) {
+      unsettledSince_ = now;
+    }
+    return now - *unsettledSince_ > std::chrono::minutes(1);
+  }
+
   // The routing's lists: downloaded when missing or a day old, checked every
-  // ten minutes (at once after the routing changed), one after another on a
-  // thread of their own (listFetch_), the missing ones first: a download that
+  // ten minutes (at once after the routing changed, sooner after a failure -
+  // RuleSetRest), one after another on a thread of their own (listFetch_),
+  // the missing ones first: a download that
   // hangs keeps neither the window nor a click waiting. The box gets them as
   // local files - a list that can't be fetched never keeps it from starting -
   // the new ones once the round is over (RuleSetRound): one restart for them
@@ -2003,6 +2023,7 @@ class Worker {
           rulesUpdated_ = std::time(nullptr);
         } else {
           rulesRoundError_ = fetched->error;
+          rulesRoundFailed_ = true;
         }
       } catch (...) {
         LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
@@ -2013,12 +2034,14 @@ class Worker {
     }
     const auto now = TrayModel::Clock::now();
     if (!rulesRound_) {
-      if (lastRuleCheck_ && now - *lastRuleCheck_ < std::chrono::minutes(10) && !rulesDirty_) {
+      if (lastRuleCheck_ && now - *lastRuleCheck_ < sovereign::tray::RuleSetRest(rulesFailures_) && !rulesDirty_) {
         return;
       }
       rulesDirty_ = false;
       rulesRound_.emplace();
+      unsettledSince_.reset();
       rulesRoundError_.clear();
+      rulesRoundFailed_ = false;
     }
     const auto sources = sovereign::tray::NeededRuleSets(settings_.routing);
     std::vector<std::string> due;
@@ -2044,8 +2067,8 @@ class Worker {
     }
     if (!rulesRound_->Over(due)) {
       const auto stats = PollStats();
-      if (model_.WantOn() && !(stats && stats->running)) {
-        return;  // once the box is up
+      if (model_.WantOn() && !(stats && stats->running && Settled(*stats))) {
+        return;  // once the box is up, with the config as it is now
       }
       auto tag = rulesRound_->Next(missing);
       if (!tag) {
@@ -2060,9 +2083,11 @@ class Worker {
       return;
     }
     TakeRuleFiles();
-    rulesError_ = std::move(rulesRoundError_);
+    rulesFailures_ = rulesRoundFailed_ ? rulesFailures_ + 1 : 0;
+    // The first failure says nothing yet: the next try is half a minute away.
+    rulesError_ = rulesFailures_ == 1 ? std::string() : rulesRoundError_;
     rulesRound_.reset();
-    lastRuleCheck_ = now;  // ten minutes' rest
+    lastRuleCheck_ = now;  // a rest (RuleSetRest)
   }
 
   // A change to the routing from its page.
@@ -5266,12 +5291,18 @@ class Worker {
           return false;
         }
       };
-      v.listsReady = static_cast<std::size_t>(std::count_if(lists.begin(), lists.end(), [&](const sovereign::tray::RuleSetSource& s) {
-        return ruleFiles_.contains(s.tag) || fetched(s);
-      }));
+      std::vector<std::string> missing;
+      for (const sovereign::tray::RuleSetSource& s : lists) {
+        if (!ruleFiles_.contains(s.tag) && !fetched(s)) {
+          missing.push_back(s.tag);
+        }
+      }
+      v.listsReady = lists.size() - missing.size();
+      v.listsMissing = sovereign::tray::ListUsers(settings_.routing, missing);
       v.listsNeeded = lists.size();
       v.listsUpdated = rulesUpdated_;
       v.listsError = rulesError_;
+      v.listsRetry = rulesFailures_ > 0;
       v.profiles.clear();
       for (const Profile& profile : settings_.profiles) {
         const ProfileRuntime& state = runtime_[profile.id];
@@ -5468,7 +5499,10 @@ class Worker {
   std::optional<TrayModel::Clock::time_point> lastRuleCheck_;
   bool rulesDirty_ = true;      // check the lists at the next poll
   std::optional<sovereign::tray::RuleSetRound> rulesRound_;  // the check under way
+  std::optional<TrayModel::Clock::time_point> unsettledSince_;  // it waits for the box's new config (Settled)
   std::string rulesRoundError_;  // a download in it failed with this
+  bool rulesRoundFailed_ = false;  // a download in it failed
+  int rulesFailures_ = 0;          // the checks in a row one failed in
   std::string rulesError_;      // the last check's download failed with this
   std::string brokenChecked_;   // the start error DropBrokenRuleSet looked at last
   std::map<std::string, int> brokenLists_;  // tag -> the starts it failed (DropBrokenRuleSet)
@@ -8080,7 +8114,17 @@ UiContent ContentFrom(const View& v) {
     c.routing.warpTone = -1;
   }
   if (!v.listsError.empty() && v.listsReady < v.listsNeeded) {
-    c.routing.lists = L"Списки правил не скачались: " + Widen(v.listsError) + L". Пока работают зоны .ru/.рф/.su.";
+    // All of them missing (a first start with no network): the first few by name.
+    const std::size_t named = v.listsMissing.size() > 4 ? 3 : v.listsMissing.size();
+    std::string users;
+    for (std::size_t i = 0; i < named; ++i) {
+      users += (i == 0 ? "" : ", ") + v.listsMissing[i];
+    }
+    if (named < v.listsMissing.size()) {
+      users += " и ещё " + std::to_string(v.listsMissing.size() - named);
+    }
+    c.routing.lists = L"Без списков сайтов пока работают не полностью: " + Widen(users) + L". Причина: " +
+                      Widen(v.listsError) + (v.listsRetry ? L". Sovereign скачает их сам." : L".");
     c.routing.listsFailed = true;
   } else if (v.listsReady < v.listsNeeded) {
     c.routing.lists = std::format(L"Списки правил скачиваются: {} из {}.", v.listsReady, v.listsNeeded);

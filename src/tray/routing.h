@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <optional>
 #include <set>
@@ -341,6 +342,9 @@ struct RuleSetSource {
   bool adguard = false;  // an AdGuard filter, text: AdGuardRuleSet makes it a source rule-set
 };
 std::vector<RuleSetSource> NeededRuleSets(const RoutingSettings& settings);
+// What needs the lists of `missing` (their tags), as the user knows it, each once: the services by
+// their names, "фильтры", "российские сайты".
+std::vector<std::string> ListUsers(const RoutingSettings& settings, std::span<const std::string> missing);
 
 // What the core's smart outbound decided itself (the service's box_smart): a
 // site, or "ip:<address>" (a whole address), the outbound it goes by now, why
@@ -398,6 +402,9 @@ class RuleSetRound {
  private:
   std::set<std::string> tried_;
 };
+// How long the lists rest till the next check, after `failures` checks in a row with a download that
+// failed: soon after the first (a network that was just restarting), ten minutes with none or many.
+std::chrono::seconds RuleSetRest(int failures);
 // What a download must start with to be a list (sing-box's "SRS" magic) -
 // not a captive portal's page or an error text.
 inline bool IsRuleSetFile(std::string_view bytes) { return bytes.starts_with("SRS"); }

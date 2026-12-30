@@ -2301,6 +2301,37 @@ void TestRuleSetRound() {
   CHECK(round.Over(due));
   RuleSetRound next;  // ten minutes on: the failed one again
   CHECK(next.Next(due) == "geosite-gov-ru");
+  // After a failure sooner, and never slower than with none.
+  CHECK(RuleSetRest(0) == std::chrono::minutes(10));
+  CHECK(RuleSetRest(1) == std::chrono::seconds(30));
+  for (int failures = 1; failures < 8; ++failures) {
+    CHECK(RuleSetRest(failures) <= RuleSetRest(failures + 1));
+    CHECK(RuleSetRest(failures) <= RuleSetRest(0));
+  }
+}
+
+// Whose lists are missing, as the user knows them.
+void TestListUsers() {
+  using Users = std::vector<std::string>;
+  RoutingSettings s;
+  s.russia.reset();
+  s.blockAds = s.cookieWindows = s.trackers = s.malware = false;
+  s.services = {{.id = "steam", .way = ServiceRoute::Way::Proxy}, {.id = "telegram", .way = ServiceRoute::Way::Proxy}};
+  const auto all = [&] {
+    std::vector<std::string> tags;
+    for (const auto& source : NeededRuleSets(s)) {
+      tags.push_back(source.tag);
+    }
+    return tags;
+  };
+  CHECK(ListUsers(s, {}).empty());
+  CHECK(ListUsers(s, std::vector<std::string>{"sov-svc-steam"}) == Users({"Steam"}));
+  CHECK(ListUsers(s, all()) == Users({"Steam", "Telegram"}));  // Telegram's two lists: once
+  s.blockAds = s.trackers = true;
+  s.russia = RouteRule::Action::Direct;
+  CHECK(ListUsers(s, all()) == Users({"Steam", "Telegram", "фильтры", "российские сайты"}));
+  s.russia.reset();  // off: a list of theirs is nobody's
+  CHECK(ListUsers(s, std::vector<std::string>{"sov-geosite-ru"}).empty());
 }
 
 int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see the catch below
@@ -2347,6 +2378,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestDnsProbes();
     TestWarpWatch();
     TestRuleSetRound();
+    TestListUsers();
     TestQuic();
     TestOrder();
     TestAdGuard();

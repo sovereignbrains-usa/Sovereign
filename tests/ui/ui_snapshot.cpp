@@ -1039,7 +1039,8 @@ int Snapshots(const std::wstring& dir) {
                                               dir + L"\\routing-plain.png");
     routed.routeDetailed = true;
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1640, 96, dir + L"\\routing.png");
-    routed.routing.lists = L"Списки правил не скачались: сервер ответил 503. Пока работают зоны .ru/.рф/.su.";
+    routed.routing.lists = L"Без списков сайтов пока работают не полностью: Steam, фильтры. Причина: сервер ответил 503. "
+                           L"Sovereign скачает их сам.";
     routed.routing.listsFailed = true;
     sovereign::tray::RenderMainWindowSnapshot(routed, UiPage::Settings, logs, 400, 1340, 96,
                                               dir + L"\\routing-lists-failed.png");

@@ -6461,7 +6461,7 @@ class Painter {
     const UiRouting& r = c.routing;
     y = Board(l, c, x0, x1, y);
     if (!r.lists.empty()) {  // only while the lists are downloading, or failed
-      y = Paragraph(l, r.listsFailed ? Kind::ErrorText : Kind::Caption, r.lists, x0 + kSchemeIndent, x1, y) + 4;
+      y = Paragraph(l, r.listsFailed ? Kind::ErrorText : Kind::Caption, r.lists, x0 + kSchemeIndent, x1, y + 12) + 4;
     }
     return c.appsInclude ? Apps(l, c, x0, x1, y + 20) : y;
   }

@@ -162,7 +162,7 @@ jobs:
         shell: pwsh
         run: |
           $log = 'build/ci/Testing/Temporary/LastTest.log'
-          $left = @(Select-String -Path $log -Pattern ': skipped \(set ', '^not an administrator', '^a kill switch is in force here')
+          $left = @(Select-String -Path $log -Pattern ': skipped \(', '^not an administrator', '^a kill switch is in force here', 'the covered window not checked')
           if ($left) { $left | ForEach-Object Line; throw 'a test went without a part of itself (above)' }
           foreach ($name in 'conformance-reference-', '-singbox-check') {
             if (-not (Select-String -Path $log -Quiet -SimpleMatch $name)) { throw "no $name test ran: the reference sing-box wasn't configured" }

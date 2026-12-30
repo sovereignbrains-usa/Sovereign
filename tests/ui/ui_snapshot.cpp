@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <richedit.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 #include <wil/com.h>
@@ -2069,12 +2070,22 @@ int Window(HINSTANCE instance, std::wstring_view page) {
 }
 
 // The tests in the real window need a desktop: ctest runs them in CI (CI is
-// set) or with SOVEREIGN_DESKTOP_TESTS=1, else they say they're skipped.
+// set) or with SOVEREIGN_DESKTOP_TESTS=1, else they say they're skipped. On a
+// person's own desktop never over a film or a game: their windows took the
+// screen from one (30.12.2026).
 bool OnDesktop(const char* test) {
   std::array<wchar_t, 8> flag{};
-  if (GetEnvironmentVariableW(L"CI", flag.data(), static_cast<DWORD>(flag.size())) == 0 &&
-      GetEnvironmentVariableW(L"SOVEREIGN_DESKTOP_TESTS", flag.data(), static_cast<DWORD>(flag.size())) == 0) {
+  if (GetEnvironmentVariableW(L"CI", flag.data(), static_cast<DWORD>(flag.size())) != 0) {
+    return true;
+  }
+  if (GetEnvironmentVariableW(L"SOVEREIGN_DESKTOP_TESTS", flag.data(), static_cast<DWORD>(flag.size())) == 0) {
     std::printf("%s: skipped (set SOVEREIGN_DESKTOP_TESTS=1; CI runs it)\n", test);
+    return false;
+  }
+  QUERY_USER_NOTIFICATION_STATE shell = QUNS_ACCEPTS_NOTIFICATIONS;
+  if (SUCCEEDED(SHQueryUserNotificationState(&shell)) &&
+      (shell == QUNS_BUSY || shell == QUNS_RUNNING_D3D_FULL_SCREEN || shell == QUNS_PRESENTATION_MODE)) {
+    std::printf("%s: skipped (something has the whole screen)\n", test);
     return false;
   }
   return true;
@@ -2727,15 +2738,46 @@ LRESULT CALLBACK CountFrames(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
   return CallWindowProcW(countedWindow, hwnd, message, wParam, lParam);
 }
 
+// `window` (this thread's) to the front, and whether it's there. A test started by a window that isn't in front may not
+// take the front, but beside the thread that has it.
+bool ToFront(HWND window) {
+  const DWORD front = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+  const bool beside = front != 0 && AttachThreadInput(GetCurrentThreadId(), front, TRUE) != FALSE;
+  SetForegroundWindow(window);
+  if (beside) {
+    AttachThreadInput(GetCurrentThreadId(), front, FALSE);
+  }
+  return window != nullptr && GetForegroundWindow() == window;
+}
+
 // --cover-test: the overview with the VPN on draws frame after frame; a window over all of it - none; that window
-// gone - again. With Windows' animations off there are no frames to stop. Needs a desktop.
+// gone - again. With Windows' animations off there are no frames to stop: CI's machine has them off, so there they're
+// turned on for the test (not saved, and put back), a person's own setting isn't touched. Needs a desktop.
 int CoverTest(HINSTANCE instance) {
   if (!OnDesktop("cover")) {
     return 0;
   }
-  BOOL animations = TRUE;
-  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-  if (animations == FALSE) {
+  const auto animated = [] {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on != FALSE;
+  };
+  struct Animations {
+    bool turnedOn = false;
+    Animations() = default;
+    Animations(const Animations&) = delete;
+    Animations& operator=(const Animations&) = delete;
+    ~Animations() {
+      if (turnedOn) {
+        SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, nullptr, 0);
+      }
+    }
+  } animations;
+  if (!animated() && GetEnvironmentVariableW(L"CI", nullptr, 0) != 0) {
+    void* const on = reinterpret_cast<void*>(INT_PTR{TRUE});  // NOLINT(performance-no-int-to-ptr) - the API's shape
+    animations.turnedOn = SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, on, 0) != FALSE;
+  }
+  if (!animated()) {
     std::puts("cover: skipped (Windows' animations are off)");
     return 0;
   }
@@ -2762,25 +2804,22 @@ int CoverTest(HINSTANCE instance) {
   GetWindowRect(hwnd, &over);
   HWND cover = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE, over.left, over.top,
                                over.right - over.left, over.bottom - over.top, nullptr, nullptr, instance, nullptr);
-  // A test started by a window that isn't in front may not take the front either, but beside the thread that has it.
-  const DWORD front = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
-  const bool beside = front != 0 && AttachThreadInput(GetCurrentThreadId(), front, TRUE) != FALSE;
-  SetForegroundWindow(cover);
-  if (beside) {
-    AttachThreadInput(GetCurrentThreadId(), front, FALSE);
-  }
-  const bool inFront = cover != nullptr && GetForegroundWindow() == cover;
+  bool inFront = ToFront(cover);
   frames();  // the timer's last quick tick, and the frame asked for before it
   const int covered = frames();
+  inFront = inFront && GetForegroundWindow() == cover;
   if (cover != nullptr) {
     DestroyWindow(cover);
   }
+  // Whatever Windows brings in front now may cover the window as well.
+  bool seen = ToFront(hwnd);
   frames();  // seen again at the next look
   const int again = frames();
+  seen = seen && GetForegroundWindow() == hwnd;
   SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(countedWindow));
   std::printf("cover: frames open %d, covered %d, open again %d\n", open, covered, again);
-  if (!inFront) {
-    std::puts("cover: Windows let no window of the test's come in front; the covered window not checked");
+  if (!inFront || !seen) {
+    std::puts("cover: another program's window took the front; the covered window not checked");
     return open >= 4 ? 0 : 1;
   }
   return open >= 4 && covered <= 1 && again >= 4 ? 0 : 1;

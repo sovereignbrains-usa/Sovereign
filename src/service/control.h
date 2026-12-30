@@ -52,9 +52,10 @@ using CommandObserver = std::function<void(const CommandRecord&)>;
 // seal {data} -> sealed {blob}, unseal {blob} -> unsealed {data} (base64 both ways; seal.h).
 class ControlHandler {
  public:
-  // box_urltest's limits: what one test may ask of the core.
-  static constexpr std::size_t kMaxUrlTestTags = 256;
-  static constexpr std::size_t kMaxTagBytes = 256;
+  // box_urltest's limits: what one test may ask of the core. More servers than a config of
+  // kMaxMessageBytes has room for: at 256 (until 0.6.123) a subscription of 256 had no latency at all.
+  static constexpr std::size_t kMaxUrlTestTags = 16384;
+  static constexpr std::size_t kMaxTagBytes = 2048;  // a subscription's name for a server, however long
   // box_dns's: the servers one run may ask, and what their JSON may take.
   static constexpr std::size_t kMaxDnsServers = 16;
   static constexpr std::size_t kMaxDnsBytes = 16384;
@@ -226,6 +227,7 @@ class ControlHandler {
   ICore* core_;
   LogRing& coreLog_;
   std::optional<std::string>& lastConfig_;
+  std::string lastConfigHash_;  // its SHA-256, once asked for (box_stats, every second); empty: not yet
   CommandObserver observer_;
   IKillSwitch* killSwitch_;
   IBootStore* boot_;
@@ -248,7 +250,7 @@ class ControlHandler {
   // started since.
   std::optional<std::chrono::system_clock::time_point> heldSince_;
   bool heldBoxUp_ = false;
-  // Guards lastConfig_, lanGuard_'s and restartHold_'s calls, guardAllowed_, what is known of the
+  // Guards lastConfig_ and its hash, lanGuard_'s and restartHold_'s calls, guardAllowed_, what is known of the
   // kill switch's filters (killSettings_ to filtersChecked_), bootDone_, startedAtBoot_, resumeOwed_,
   // heldSince_, the boot store and the core's start/stop sequence - between Handle(), ResumeAfterSleep(),
   // RetryAfterSleep() and StartAtBoot() (see the constructor).

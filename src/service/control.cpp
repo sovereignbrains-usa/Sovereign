@@ -428,6 +428,7 @@ void ControlHandler::StartKept(BootOutcome& outcome) {
   outcome.tried = true;
   outcome.error = core_->Start(*config);
   if (outcome.error.empty()) {
+    lastConfigHash_.clear();
     lastConfig_ = *config;  // replayed after sleep, reported by box_stats - as if the tray had started it
     startedAtBoot_ = true;  // but said: a tray that wants it off stops it
     heldBoxUp_ = heldSince_.has_value();
@@ -585,6 +586,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
       }
       return fail(error);
     }
+    lastConfigHash_.clear();
     lastConfig_ = configJson;
     startedAtBoot_ = false;
     resumeOwed_ = false;
@@ -632,6 +634,7 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     // of it before it closes it): its config kept, the next wake-up from sleep
     // turned the VPN on again after the user turned it off.
     if (error.empty() || !core_->Stats().running) {
+      lastConfigHash_.clear();
       lastConfig_.reset();
       startedAtBoot_ = false;
     }
@@ -669,7 +672,10 @@ std::string ControlHandler::Dispatch(const std::string& request, std::string_vie
     // the tray compares it with its own config.json and restarts the box on a
     // mismatch - e.g. config.json changed while the tray wasn't running.
     if (lastConfig_) {
-      response["config_sha256"] = Sha256Hex(*lastConfig_);
+      if (lastConfigHash_.empty()) {
+        lastConfigHash_ = Sha256Hex(*lastConfig_);
+      }
+      response["config_sha256"] = lastConfigHash_;
     }
     response["at_boot"] = startedAtBoot_;
     // As Windows has it, not as it was once told (CheckFilters): the tray asks

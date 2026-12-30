@@ -28,7 +28,11 @@ func compileSourceRuleSets(options *option.Options) {
 	if options.Route == nil {
 		return
 	}
-	dir := filepath.Join(os.Getenv("ProgramData"), "Sovereign", "rules")
+	data := os.Getenv("ProgramData")
+	if data == "" {
+		return // as smartStorePath: nowhere of its own, and not wherever the process happens to be
+	}
+	dir := filepath.Join(data, "Sovereign", "rules")
 	keep := map[string]bool{}
 	for i := range options.Route.RuleSet {
 		set := &options.Route.RuleSet[i]

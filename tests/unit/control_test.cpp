@@ -286,8 +286,11 @@ void TestUrlTest() {
   CHECK(rejected(R"({"cmd":"box_urltest","tags":"a"})"));
   CHECK(rejected(R"({"cmd":"box_urltest","tags":["a",5]})"));
   CHECK(rejected(R"({"cmd":"box_urltest","tags":[""]})"));
-  CHECK(rejected(json{{"cmd", "box_urltest"}, {"tags", {std::string(300, 'x')}}}.dump()));
-  CHECK(rejected(json{{"cmd", "box_urltest"}, {"tags", std::vector<std::string>(257, "a")}}.dump()));
+  CHECK(rejected(json{{"cmd", "box_urltest"}, {"tags", std::vector<std::string>{std::string(ControlHandler::kMaxTagBytes + 1, 'x')}}}
+                     .dump()));
+  CHECK(rejected(json{{"cmd", "box_urltest"},
+                      {"tags", std::vector<std::string>(ControlHandler::kMaxUrlTestTags + 1, "a")}}
+                     .dump()));
   CHECK(rejected(R"({"cmd":"box_urltest","tags":["a"],"url":"file:///c:/x"})"));
   CHECK(rejected(R"({"cmd":"box_urltest","tags":["a"],"url":"https:///path"})"));
   CHECK(rejected(R"({"cmd":"box_urltest","tags":["a"],"url":"http://h/a b"})"));
@@ -324,6 +327,12 @@ void TestUrlTest() {
             .value("cmd", "") == "box_urltest_started");
   CHECK(core.urlTest && core.urlTest->url == "http://cp.cloudflare.com/" &&
         core.urlTest->timeout == std::chrono::milliseconds(2000));
+
+  // A subscription of hundreds of servers in one test, and a name in Cyrillic and emoji past 256 bytes.
+  std::vector<std::string> many(1500, "server");
+  many.front() = std::string(300, 'x');
+  CHECK(Send(handler, json{{"cmd", "box_urltest"}, {"tags", many}}.dump()).value("cmd", "") == "box_urltest_started");
+  CHECK(core.urlTest && core.urlTest->tags == many);
 
   // Public hosts stay: names, ports, paths, queries, and addresses just outside the private ranges.
   for (const char* url :
@@ -364,7 +373,7 @@ void TestSelect() {
   CHECK(rejected(R"({"cmd":"box_select","selector":"proxy"})"));
   CHECK(rejected(R"({"cmd":"box_select","selector":"","outbound":"nl"})"));
   CHECK(rejected(R"({"cmd":"box_select","selector":"proxy","outbound":5})"));
-  CHECK(rejected(json{{"cmd", "box_select"}, {"selector", "proxy"}, {"outbound", std::string(300, 'x')}}.dump()));
+  CHECK(rejected(json{{"cmd", "box_select"}, {"selector", "proxy"}, {"outbound", std::string(ControlHandler::kMaxTagBytes + 1, 'x')}}.dump()));
 
   CHECK(Send(handler, R"({"cmd":"box_select","selector":"proxy","outbound":"nl"})").value("cmd", "") ==
         "box_selected");
@@ -385,7 +394,7 @@ void TestExitIp() {
   CHECK(rejected(R"({"cmd":"box_exitip"})"));
   CHECK(rejected(R"({"cmd":"box_exitip","tag":""})"));
   CHECK(rejected(R"({"cmd":"box_exitip","tag":5})"));
-  CHECK(rejected(json{{"cmd", "box_exitip"}, {"tag", std::string(300, 'x')}}.dump()));
+  CHECK(rejected(json{{"cmd", "box_exitip"}, {"tag", std::string(ControlHandler::kMaxTagBytes + 1, 'x')}}.dump()));
   CHECK(rejected(R"({"cmd":"box_exitip","tag":"a","refresh":"yes"})"));
 
   core.exitIp.pending = true;
@@ -503,7 +512,7 @@ void TestExitIp() {
   CHECK(sitesRejected(R"({"cmd":"box_sites"})"));
   CHECK(sitesRejected(R"({"cmd":"box_sites","tag":""})"));
   CHECK(sitesRejected(R"({"cmd":"box_sites","tag":5})"));
-  CHECK(sitesRejected(json{{"cmd", "box_sites"}, {"tag", std::string(300, 'x')}}.dump()));
+  CHECK(sitesRejected(json{{"cmd", "box_sites"}, {"tag", std::string(ControlHandler::kMaxTagBytes + 1, 'x')}}.dump()));
   CHECK(sitesRejected(R"({"cmd":"box_sites","tag":"a","refresh":"yes"})"));
 
   core.sites = {.tag = {}, .pending = true, .results = {}, .error = {}};
@@ -1069,6 +1078,15 @@ void TestLifecycleAndLastConfig() {
   const json stopped = Send(handler, R"({"cmd":"box_stats"})");
   CHECK(stopped["running"] == false);
   CHECK(!stopped.contains("config_sha256"));
+
+  // The hash is worked out once, and is the next config's with the next config.
+  const std::string first = stats.value("config_sha256", "");
+  CHECK(Send(handler, R"({"cmd":"box_start","config":{"outbounds":[{"type":"block"}]}})").value("cmd", "") == "box_started");
+  for (int i = 0; i < 2; ++i) {
+    const json next = Send(handler, R"({"cmd":"box_stats"})");
+    CHECK(next.value("config_sha256", "") == sovereign::Sha256Hex(core.startedWith) && next["config_sha256"] != first);
+  }
+  CHECK(Send(handler, R"({"cmd":"box_stop"})").value("cmd", "") == "box_stopped");
 
   // A stop that failed and left the box running keeps its config.
   core.running = true;

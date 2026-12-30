@@ -41,8 +41,7 @@ import (
 const (
 	exitIPTimeout  = 15 * time.Second // a lookup, all its sources together
 	exitIPMaxBody  = 8192
-	exitIPParallel = 4   // lookups at a time: a list of servers asks for each
-	exitIPMaxTags  = 512 // outbounds with a state kept, per box
+	exitIPParallel = 4 // lookups at a time: a list of servers asks for each
 	exitISPMaxRune = 64
 )
 
@@ -126,10 +125,7 @@ func box_exitip(requestJSON *C.char) (reply *C.char) {
 	if !found {
 		return marshalExitIP(exitIPState{Tag: request.Tag, Error: "no such outbound"})
 	}
-	if !known {
-		if len(exitStates) >= exitIPMaxTags {
-			return marshalExitIP(exitIPState{Tag: request.Tag, Error: "too many outbounds asked"})
-		}
+	if !known { // an outbound of the box: no more states than it has of those
 		entry = &exitIPEntry{}
 		exitStates[request.Tag] = entry
 	}

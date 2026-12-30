@@ -1437,6 +1437,76 @@ void TestServiceCountry() {
   CHECK(IsCountryCode("US") && !IsCountryCode("us") && !IsCountryCode("USA"));
 }
 
+// The servers behind the main group: the groups in it opened, in order, each once - ways past the VPN
+// none of them - and a subscription of thousands isn't gone through anew for each server of each group.
+void TestServersOfGroups() {
+  RoutingSettings s;
+  s.services.push_back({.id = "netflix", .way = ServiceRoute::Way::Country, .country = "US"});
+  const std::map<std::string, std::string> lists = {{"sov-svc-netflix", "C:/lists/netflix.json"}};
+  const auto members = [&](const json& outbounds) {
+    const json made = json::parse(
+        ApplyRouting(json{{"outbounds", outbounds}, {"route", {{"final", "proxy"}}}}.dump(), s, lists));
+    for (const json& out : made["outbounds"]) {
+      if (out.value("tag", "") == ServiceOutboundTag("netflix")) {
+        return out["outbounds"];
+      }
+    }
+    return json();
+  };
+  const auto group = [](const char* type, const char* tag, const std::vector<std::string>& in) {
+    return json{{"type", type}, {"tag", tag}, {"outbounds", in}};
+  };
+  const auto server = [](const std::string& tag) {
+    return json{{"type", "trojan"}, {"tag", tag}, {"server", "a.example.com"}, {"server_port", 443}, {"password", "p"}};
+  };
+  // A group in a group, one that holds its own holder, a member that isn't there, and direct among the servers.
+  CHECK(members({group("selector", "proxy", {"auto", "B", "direct", "gone", "A"}), group("urltest", "auto", {"A", "inner"}),
+                 group("selector", "inner", {"C", "proxy", "A"}), server("A"), server("B"), server("C"),
+                 json{{"type", "direct"}, {"tag", "direct"}}}) == json::array({"proxy", "A", "C", "B"}));
+
+  constexpr std::size_t kMany = 4000;
+  std::vector<std::string> tags;
+  json outbounds = json::array();
+  json expected = json::array({"proxy"});
+  for (std::size_t i = 0; i < kMany; ++i) {
+    tags.push_back("server " + std::to_string(i));
+    outbounds.push_back(server(tags.back()));
+    expected.push_back(tags.back());
+  }
+  outbounds.push_back(group("urltest", "auto", tags));
+  tags.insert(tags.begin(), "auto");
+  outbounds.push_back(group("selector", "proxy", tags));
+  outbounds.push_back(json{{"type", "direct"}, {"tag", "direct"}});
+  CHECK(members(outbounds) == expected);
+}
+
+// What the tray goes by to leave the config as it is (main.cpp CombineInputs): any setting changed, a
+// rule's or a service's too, is a change.
+void TestSettingsCompared() {
+  RoutingSettings a;
+  a.rules.push_back({.domains = {"example.com"}, .action = RouteRule::Action::Proxy});
+  a.services.push_back({.id = "netflix"});
+  a.warpAccount = WarpAccount{.privateKey = "key"};
+  RoutingSettings b = a;
+  CHECK(a == b);
+  b.rules[0].domains.emplace_back("example.org");
+  CHECK(a != b);
+  b = a;
+  b.services[0].way = ServiceRoute::Way::Direct;
+  CHECK(a != b);
+  b = a;
+  b.warpAccount = WarpAccount{.privateKey = "key", .reserved = {0, 0, 7}};
+  CHECK(a != b);
+  b = a;
+  b.directIpv4Only = true;
+  CHECK(a != b);
+  sovereign::tray::ProfileConfig part{.name = "A", .config = "{}", .disabled = {"NL"}, .id = "p1"};
+  sovereign::tray::ProfileConfig other = part;
+  CHECK(part == other);
+  other.disabled.clear();
+  CHECK(part != other);
+}
+
 void TestWarp() {
   RoutingSettings s;
   s.rules.push_back(*ParseRule("chatgpt.com", RouteRule::Action::Warp));
@@ -2364,6 +2434,8 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestPassSites();
     TestServices();
     TestServiceCountry();
+    TestServersOfGroups();
+    TestSettingsCompared();
     TestAppsInRouting();
     TestFailedRuleSet();
     TestServiceApps();

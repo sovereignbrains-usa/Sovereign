@@ -39,6 +39,7 @@ struct ProfileConfig {
   std::vector<std::string> disabled;  // tags of its servers switched off
   std::string id{};                   // what another part's `via` names it by
   std::string via{};                  // the part to connect through; empty: directly
+  bool operator==(const ProfileConfig&) const = default;
 };
 
 struct CombinedConfig {

@@ -266,6 +266,12 @@ void TestFiles(const fs::path& data) {
   RemoveProfileDir("pa");  // gone: not an error
   CHECK(!fs::exists(a) && fs::exists(b));
 
+  // The folders are there after asking for them, the ones gone since the last time too.
+  fs::remove_all(b);
+  CHECK(ProfileDir("pb") == b && fs::is_directory(b));
+  fs::remove_all(data / "rules");
+  CHECK(RuleSetPath("x").parent_path() == data / "rules" && fs::is_directory(data / "rules"));
+
   bool threw = false;
   try {
     (void)ProfileDir("..");

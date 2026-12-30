@@ -12,6 +12,8 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace sovereign::tray {
@@ -437,42 +439,59 @@ std::vector<std::string> ServerNames(const Json& config) {
   return {names.begin(), names.end()};
 }
 
-// The servers behind a group, groups inside it expanded, in order, each once:
-// the selector "proxy" -> "auto" and the servers -> the servers.
-void GroupServers(const Json& outbounds, const std::string& tag, std::vector<std::string>& out, int depth = 0) {
+// The outbounds by their tag; of two by one tag (sing-box takes no such config) the first.
+using ByTag = std::unordered_map<std::string, const Json*>;
+
+ByTag TagsOf(const Json& outbounds) {
+  ByTag tags;
+  tags.reserve(outbounds.size());
   for (const Json& o : outbounds) {
-    if (Str(o, "tag") != tag) {
-      continue;
-    }
-    const std::string type = Str(o, "type");
-    if (type != "selector" && type != "urltest") {
-      if (type != "direct" && type != "block" && std::find(out.begin(), out.end(), tag) == out.end()) {
-        out.push_back(tag);
-      }
-      return;
-    }
-    if (depth < 4 && o.contains("outbounds")) {
-      for (const std::string& member : Strings(o["outbounds"])) {
-        GroupServers(outbounds, member, out, depth + 1);
-      }
+    tags.try_emplace(Str(o, "tag"), &o);
+  }
+  return tags;
+}
+
+void AddGroupServers(const ByTag& tags, const std::string& tag, std::vector<std::string>& out,
+                     std::unordered_set<std::string>& listed, int depth) {
+  const auto found = tags.find(tag);
+  if (found == tags.end()) {
+    return;
+  }
+  const Json& o = *found->second;
+  const std::string type = Str(o, "type");
+  if (type != "selector" && type != "urltest") {
+    if (type != "direct" && type != "block" && listed.insert(tag).second) {
+      out.push_back(tag);
     }
     return;
   }
+  if (depth < 4 && o.contains("outbounds")) {
+    for (const std::string& member : Strings(o["outbounds"])) {
+      AddGroupServers(tags, member, out, listed, depth + 1);
+    }
+  }
+}
+
+// The servers behind a group, groups inside it expanded, in order, each once:
+// the selector "proxy" -> "auto" and the servers -> the servers. By an index of
+// the tags: looked for among all the outbounds, each member of each group, a
+// subscription of 1500 servers took 200 ms (30.12.2026).
+std::vector<std::string> GroupServers(const ByTag& tags, const std::string& group) {
+  std::vector<std::string> out;
+  std::unordered_set<std::string> listed;
+  AddGroupServers(tags, group, out, listed, 0);
+  return out;
 }
 
 // Whether every server behind `proxy` carries UDP as UDP - Hysteria, TUIC:
 // QUIC goes through them as well as anything. Through any other (VLESS,
 // Trojan, AnyTLS, Shadowsocks over TCP...) it'd be UDP packed in TCP.
 bool ServersCarryQuic(const Json& outbounds, const std::string& proxy) {
-  std::vector<std::string> servers;
-  if (!proxy.empty()) {
-    GroupServers(outbounds, proxy, servers);
-  }
+  const ByTag tags = TagsOf(outbounds);
+  const std::vector<std::string> servers = proxy.empty() ? std::vector<std::string>() : GroupServers(tags, proxy);
   return !servers.empty() && std::all_of(servers.begin(), servers.end(), [&](const std::string& tag) {
-    return std::any_of(outbounds.begin(), outbounds.end(), [&](const Json& o) {
-      const std::string type = Str(o, "type");
-      return Str(o, "tag") == tag && (type == "hysteria" || type == "hysteria2" || type == "tuic");
-    });
+    const std::string type = Str(*tags.at(tag), "type");
+    return type == "hysteria" || type == "hysteria2" || type == "tuic";
   });
 }
 
@@ -2390,8 +2409,7 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
     // kept WARP waiting for it - 14-20 s, over SOCKS for good (29.12.2026).
     std::string via;
     if (!proxy.empty()) {
-      std::vector<std::string> servers;
-      GroupServers(outbounds, proxy, servers);
+      std::vector<std::string> servers = GroupServers(TagsOf(outbounds), proxy);
       std::erase(servers, direct);
       if (!servers.empty()) {
         servers.push_back(direct);
@@ -2636,8 +2654,8 @@ std::string ApplyRouting(std::string_view text, const RoutingSettings& settingsI
       // A selector of its own: the main group first (its default - as usual
       // until the tray knows which server is in that country), then the
       // servers; the tray switches it (box_select) as exits are measured.
-      std::vector<std::string> members = {proxy};
-      GroupServers(outbounds, proxy, members);
+      std::vector<std::string> members = GroupServers(TagsOf(outbounds), proxy);
+      members.insert(members.begin(), proxy);
       const std::string out = ServiceOutboundTag(s.id);
       if (members.size() > 1 && !Tags(outbounds).contains(out)) {
         outbounds.push_back(Json{{"type", "selector"}, {"tag", out}, {"outbounds", members}, {"default", proxy}});

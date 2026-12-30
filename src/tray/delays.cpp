@@ -191,6 +191,11 @@ AutoPick JudgeAuto(AutoPick pick, const std::vector<std::string>& members,
   return next;
 }
 
+std::chrono::steady_clock::duration TestPeriod(std::chrono::steady_clock::duration least,
+                                               std::chrono::steady_clock::duration took) {
+  return took > std::chrono::minutes(1) ? (std::max)(least, 5 * took) : least;
+}
+
 LocalNetwork JudgeLocalNetwork(const Delay& direct, int failedInRow, std::optional<int> bestMs, bool serversDown) {
   LocalNetwork n;
   if (direct.state == Delay::State::Failed && failedInRow >= 1 && serversDown) {

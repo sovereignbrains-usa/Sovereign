@@ -40,13 +40,16 @@
 #include <ctime>
 #include <deque>
 #include <expected>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,6 +57,7 @@
 #include <random>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -214,9 +218,12 @@ constexpr const char* kDirectSpeedTag = "sov-direct";
 // (QUIC-based servers drop a first connection now and then).
 constexpr int kServerExitTries = 3;
 constexpr int kServerSitesTries = 2;  // reached by a server whose site check is answered or can't be asked
+// Of either, under way in the core at a time (it does three or four at once): each is a request to the
+// service every kExitIpPoll, and a subscription may have hundreds of servers.
+constexpr std::ptrdiff_t kServerLookups = 16;
 
-// A latency test the service never finishes stops being waited for (a server
-// takes up to 12 s, eight at a time).
+// A latency test that brings nothing new for this long stops being waited for (a server takes up to 12 s,
+// eight at a time: hundreds of them take minutes, and that's no reason to drop the rest).
 constexpr std::chrono::seconds kUrlTestGiveUp{120};
 
 // With an auto pick the servers are measured again this often (a test takes
@@ -1486,7 +1493,7 @@ class Worker {
         nothingTold_ = false;
       }
     }
-    std::string expected = ExpectedConfigHash(config);
+    std::string expected = ExpectedHash(config);
     model_.SetExpectedConfig(expected);
     const auto stats = PollStats();
     if (configsLocked_ && stats) {
@@ -1496,7 +1503,7 @@ class Worker {
         Save();
       }
       config = EffectiveConfig();
-      expected = ExpectedConfigHash(config);
+      expected = ExpectedHash(config);
       model_.SetExpectedConfig(expected);
     }
     const Action action = model_.OnPoll(stats, TrayModel::Clock::now());
@@ -1706,7 +1713,7 @@ class Worker {
   void StartWithoutFailed(std::optional<std::string> config, bool atBoot) {
     const auto until = TrayModel::Clock::now() + std::chrono::seconds(2);
     while (config && (config = LeaveOutFailed(*config))) {
-      model_.SetExpectedConfig(ExpectedConfigHash(config));
+      model_.SetExpectedConfig(ExpectedHash(config));
       if (TrayModel::Clock::now() >= until) {
         model_.OnStartWaits();
         return;
@@ -1774,13 +1781,24 @@ class Worker {
   static constexpr std::chrono::seconds kUnreadHold{60};
   static constexpr std::chrono::seconds kUnreadHoldAtStart{10};
 
+  // All that the config put together is made of. It's asked for every second
+  // for as long as the computer is on, and changes a few times a day: made
+  // anew only when one of these isn't what it was.
+  struct CombineInputs {
+    std::vector<sovereign::tray::ProfileConfig> parts;  // `disabled`: the servers the user switched off
+    sovereign::tray::RoutingSettings routing;
+    sovereign::tray::RefusedServers refused;
+    std::map<std::string, std::string> ruleFiles;
+    std::vector<std::string> hosts;  // go through the VPN ahead of every rule
+    bool nativeIpv6 = false;
+    bool operator==(const CombineInputs&) const = default;
+  };
+
   // The configurations that are on, together (combine.h): what the box runs
   // before the tray's own additions. combineError_ says why there's none.
   std::optional<std::string> Combined() {
-    using sovereign::tray::RoutingSettings;
-    std::vector<sovereign::tray::ProfileConfig> parts;
+    CombineInputs from;
     std::vector<std::string> notes;
-    std::vector<std::string> rulesFrom;
     bool unread = false;
     configsLocked_ = false;
     configsHeld_ = false;
@@ -1831,24 +1849,13 @@ class Worker {
         }
         continue;
       }
-      // Rules of its own the user hasn't taken: "from the subscription" offered.
-      std::vector<sovereign::tray::RouteRule> taken = settings_.routing.rules;
-      const std::size_t before = taken.size();
-      sovereign::tray::MergeRules(taken, sovereign::tray::ImportRules(*config));
-      if (taken.size() > before) {
-        rulesFrom.push_back(profile.id);
-      }
-      // Off: what the user switched off, and the provider's balancers - the
-      // client picks the server itself (combine.h IsProviderBalancer).
-      std::vector<std::string> off = profile.disabled;
-      for (std::string& tag : sovereign::tray::ProviderBalancers(*config)) {
-        if (std::find(off.begin(), off.end(), tag) == off.end()) {
-          off.push_back(std::move(tag));
-        }
-      }
-      parts.push_back({.name = profile.name, .config = *config, .disabled = std::move(off), .id = profile.id, .via = profile.via});
+      from.parts.push_back({.name = profile.name,
+                            .config = std::move(*config),
+                            .disabled = profile.disabled,
+                            .id = profile.id,
+                            .via = profile.via});
     }
-    if (unread && parts.empty()) {
+    if (unread && from.parts.empty()) {
       // Nothing else to run: not "nothing to run", which turns the VPN off.
       configsLocked_ = true;
       combineError_ = std::string(kBusyWait);
@@ -1857,49 +1864,87 @@ class Worker {
     // The frame is always the client's own: from the configurations only their
     // servers - their routing and DNS never (one client's routing for everyone,
     // services like Netflix included).
-    RoutingSettings routing = settings_.routing;
+    from.routing = settings_.routing;
     if (const auto instead = DnsInstead()) {
-      routing.localDns = *instead;  // the pick isn't answering (WatchLocalDns), or the network's closed
+      from.routing.localDns = *instead;  // the pick isn't answering (WatchLocalDns), or the network's closed
     }
-    routing.lanClosed = LanClosedNow();
-    routing.appsMode = settings_.appsMode;  // their rule in its place among the routing's (routing.h)
-    routing.apps = settings_.apps;
-    auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing), refused_);
-    plainCombined_ = combined.config.value_or(std::string());
-    combineError_ = combined.error;
-    if (parts.empty() && std::ranges::any_of(settings_.profiles, &Profile::enabled)) {
+    from.routing.lanClosed = LanClosedNow();
+    from.routing.appsMode = settings_.appsMode;  // their rule in its place among the routing's (routing.h)
+    from.routing.apps = settings_.apps;
+    from.refused = refused_;
+    from.ruleFiles = ruleFiles_;
+    // The subscription servers through the VPN, ahead of every rule - a
+    // Russian one too, and one the user sends directly: a panel sees the
+    // VPN's address, not the user's. Where WARP's devices are registered
+    // too: directly Cloudflare may be blocked, and it would see the user
+    // (RegisterWarpDue).
+    from.hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
+    std::erase_if(from.hosts, [this](const std::string& host) { return FetchedPastBox(host); });
+    from.hosts.emplace_back(sovereign::tray::kWarpRegisterHost);
+    from.nativeIpv6 = sovereign::tray::HasNativeIpv6();
+    const bool noFiles = from.parts.empty();
+    if (from != combinedFrom_) {
+      MakeCombined(from);
+    }
+    // What is said of it is this round's: a download begins and ends beside the files.
+    combineError_ = combinedError_;
+    if (noFiles && std::ranges::any_of(settings_.profiles, &Profile::enabled)) {
       combineError_ = "у включённых конфигураций нет файла конфига";  // not "none is on"
     }
-    rulesFrom_ = std::move(rulesFrom);
-    notes.insert(notes.end(), combined.notes.begin(), combined.notes.end());
-    combineNotes_ = std::move(notes);
-    if (combined.config) {
-      // The subscription servers through the VPN, ahead of every rule - a
-      // Russian one too, and one the user sends directly: a panel sees the
-      // VPN's address, not the user's. Where WARP's devices are registered
-      // too: directly Cloudflare may be blocked, and it would see the user
-      // (RegisterWarpDue).
-      auto hosts = sovereign::tray::SubscriptionHosts(settings_.profiles);
-      std::erase_if(hosts, [this](const std::string& host) { return FetchedPastBox(host); });
-      hosts.emplace_back(sovereign::tray::kWarpRegisterHost);
-      if (auto throughVpn = sovereign::tray::HostsRule(hosts, sovereign::tray::RouteRule::Action::Proxy)) {
-        routing.rules.insert(routing.rules.begin(), std::move(*throughVpn));
-      }
-      combinedHosts_ = std::move(hosts);  // the ones the rule holds, no others (BoxCovers)
-      // The client's rules first in whatever runs (routing.h).
-      quicBlocked_ = sovereign::tray::QuicBlocked(routing, *combined.config);
-      routing.directIpv4Only = !sovereign::tray::HasNativeIpv6();
-      combined.config = sovereign::tray::ApplyRouting(*combined.config, routing, ruleFiles_);
-      // Auto on one server: each server's own auto over its ways, picked as auto is.
-      combined.config = sovereign::tray::AddHostAuto(*combined.config);
-    }
-    combined_ = combined.config;
     if (FirstOnItsWay()) {
       combineError_ = "подписка ещё скачивается";
     }
+    notes.insert(notes.end(), combinedNotes_.begin(), combinedNotes_.end());
+    combineNotes_ = std::move(notes);
+    return combined_;
+  }
+
+  // combined_ and what is known of it, from `from` alone: anything more this
+  // looked at, CombineInputs has to have.
+  void MakeCombined(const CombineInputs& from) {
+    combinedFrom_.reset();  // broken off half-way it's made again, not taken for done
+    std::vector<std::string> rulesFrom;
+    std::vector<sovereign::tray::ProfileConfig> parts = from.parts;
+    for (sovereign::tray::ProfileConfig& part : parts) {
+      // Rules of its own the user hasn't taken: "from the subscription" offered.
+      std::vector<sovereign::tray::RouteRule> taken = from.routing.rules;
+      const std::size_t before = taken.size();
+      sovereign::tray::MergeRules(taken, sovereign::tray::ImportRules(part.config));
+      if (taken.size() > before) {
+        rulesFrom.push_back(part.id);
+      }
+      // Off: what the user switched off, and the provider's balancers - the
+      // client picks the server itself (combine.h IsProviderBalancer).
+      for (std::string& tag : sovereign::tray::ProviderBalancers(part.config)) {
+        if (std::find(part.disabled.begin(), part.disabled.end(), tag) == part.disabled.end()) {
+          part.disabled.push_back(std::move(tag));
+        }
+      }
+    }
+    sovereign::tray::RoutingSettings routing = from.routing;
+    auto combined = sovereign::tray::CombineConfigs(parts, sovereign::tray::OwnFrame(routing), from.refused);
+    plainCombined_ = combined.config.value_or(std::string());
+    combinedError_ = std::move(combined.error);
+    combinedNotes_ = std::move(combined.notes);
+    rulesFrom_ = std::move(rulesFrom);
+    if (combined.config) {
+      combinedHosts_ = from.hosts;  // HostsRule leaves the ones the rule holds, no others (BoxCovers)
+      if (auto throughVpn = sovereign::tray::HostsRule(combinedHosts_, sovereign::tray::RouteRule::Action::Proxy)) {
+        routing.rules.insert(routing.rules.begin(), std::move(*throughVpn));
+      }
+      // The client's rules first in whatever runs (routing.h).
+      quicBlocked_ = sovereign::tray::QuicBlocked(routing, *combined.config);
+      routing.directIpv4Only = !from.nativeIpv6;
+      combined.config = sovereign::tray::ApplyRouting(*combined.config, routing, from.ruleFiles);
+      // Auto on one server: each server's own auto over its ways, picked as auto is.
+      combined.config = sovereign::tray::AddHostAuto(*combined.config);
+    }
+    effective_.reset();
+    combined_ = std::move(combined.config);
+    choices_ = combined_ ? sovereign::tray::FindProtocolChoices(*combined_) : sovereign::tray::ProtocolChoices{};
     serverTitles_ = combined_ ? sovereign::tray::ServerTitles(*combined_)
                               : std::map<std::string, sovereign::tray::ServerTitle>();
-    return std::move(combined.config);
+    combinedFrom_ = from;
   }
 
   // A start failed on one of these lists (FailedRuleSet: one that downloaded fine but the core
@@ -1996,7 +2041,7 @@ class Worker {
   // one whose hash never matches (TrayModel restarts it once) still gets its lists.
   bool Settled(const sovereign::tray::Stats& stats) {
     const auto config = EffectiveConfig();
-    if (!config || stats.configSha256 == ExpectedConfigHash(config)) {
+    if (!config || stats.configSha256 == ExpectedHash(config)) {
       unsettledSince_.reset();
       return true;
     }
@@ -2371,14 +2416,23 @@ class Worker {
     if (!config) {
       return std::nullopt;
     }
-    return sovereign::tray::EffectiveConfig(*config, {.logLevel = settings_.logLevel, .cacheFile = cacheFile_});
+    if (!effective_ || effective_->logLevel != settings_.logLevel) {
+      effective_ = Effective{
+          .logLevel = settings_.logLevel,
+          .config = sovereign::tray::EffectiveConfig(*config, {.logLevel = settings_.logLevel, .cacheFile = cacheFile_})};
+    }
+    return effective_->config;
   }
 
-  // The selector's options in the combined config and which one the box
-  // uses: the user's pick if it's still there, else the config's default.
-  std::pair<std::vector<std::string>, int> Protocols() const {
-    auto [choices, current] = Choices();
-    return {std::move(choices.options), current};
+  // ExpectedConfigHash, worked out once for EffectiveConfig's.
+  std::string ExpectedHash(const std::optional<std::string>& config) {
+    if (!effective_ || config != effective_->config) {
+      return ExpectedConfigHash(config);
+    }
+    if (effective_->hash.empty()) {
+      effective_->hash = ExpectedConfigHash(config);
+    }
+    return effective_->hash;
   }
 
   // What the selector should be on: the pick; for an auto pick the server the
@@ -2401,20 +2455,20 @@ class Worker {
     return current >= 0 && choices.groups.contains(choices.options[static_cast<std::size_t>(current)]);
   }
 
-  std::pair<sovereign::tray::ProtocolChoices, int> Choices() const {
-    if (!combined_) {
-      return {{}, -1};
-    }
-    auto choices = sovereign::tray::FindProtocolChoices(*combined_);
-    const auto find = [&](const std::string& tag) {
-      const auto it = std::find(choices.options.begin(), choices.options.end(), tag);
-      return it == choices.options.end() ? -1 : static_cast<int>(it - choices.options.begin());
+  // The selector's options in the combined config (none without one) and
+  // which one the box uses: the user's pick if it's still there, else the
+  // config's default. The options are choices_ themselves: good till the
+  // next Combined().
+  std::pair<const sovereign::tray::ProtocolChoices&, int> Choices() const {
+    const auto find = [this](const std::string& tag) {
+      const auto it = std::find(choices_.options.begin(), choices_.options.end(), tag);
+      return it == choices_.options.end() ? -1 : static_cast<int>(it - choices_.options.begin());
     };
     int current = settings_.protocol.empty() ? -1 : find(settings_.protocol);
     if (current < 0) {
-      current = find(choices.configDefault);
+      current = find(choices_.configDefault);
     }
-    return {std::move(choices), current};
+    return {choices_, current};
   }
 
   // The protection checked quietly while a connection is up (16.10.2026: the
@@ -3857,11 +3911,11 @@ class Worker {
     // A speed run the user started holds the background rounds off: their requests through the
     // same ways would take from its figure. The one the user asks for still goes.
     const bool speedRunning = std::ranges::any_of(serverSpeeds_, [](const auto& run) { return run.second.pending; });
-    const bool autoDue = IsAuto(choices, current) && !testing_ && !speedRunning && now - testStarted_ >= kAutoRetest;
+    const bool retestDue = !testing_ && !speedRunning && now >= AutoRetestAt();
+    const bool autoDue = IsAuto(choices, current) && retestDue;
     const bool recheckDue = recheckAt_ && !testing_ && !speedRunning && now >= *recheckAt_;
     // No sooner than kAutoRetest after the last: a round on a bad line isn't kept (KeepWays), and is still due.
-    const bool historyDue = !testing_ && !speedRunning && now - testStarted_ >= kAutoRetest &&
-                            choices.options.size() > choices.groups.size() + 1 &&
+    const bool historyDue = retestDue && choices.options.size() > choices.groups.size() + 1 &&
                             sovereign::tray::HistoryDue(wayHistory_, std::time(nullptr));
     // Asked while off (the VPN went off between the click and now - the page's key isn't pressable
     // then, and the page says so): the round is over at once, for a report waiting on it.
@@ -4034,10 +4088,9 @@ class Worker {
     if (!combined_) {
       return false;
     }
-    const auto choices = sovereign::tray::FindProtocolChoices(*combined_);
     bool any = false;
-    for (const std::string& tag : choices.options) {
-      if (choices.groups.contains(tag)) {
+    for (const std::string& tag : choices_.options) {
+      if (choices_.groups.contains(tag)) {
         continue;  // "auto": its servers are options too
       }
       const auto it = delays_.find(tag);
@@ -4146,6 +4199,9 @@ class Worker {
     }
     serverExitsPolled_ = now;
     const auto [choices, current] = Choices();
+    auto running = std::ranges::count_if(choices.options, [&](const std::string& tag) {
+      return serverExitsTries_[tag] > 0 && serverExits_[tag].pending;
+    });
     for (const std::string& tag : choices.options) {
       if (choices.groups.contains(tag)) {
         continue;  // auto: it's wherever its server is
@@ -4156,6 +4212,9 @@ class Worker {
         continue;
       }
       const bool refresh = !known.pending || tries == 0;  // else: polling the lookup this box runs
+      if (refresh && running >= kServerLookups) {
+        continue;  // in its turn, once one of those is over
+      }
       const auto response = sovereign::tray::RequestService(
           nlohmann::json{{"cmd", "box_exitip"}, {"tag", tag}, {"refresh", refresh}}.dump());
       const auto parsed = response ? sovereign::tray::ParseExitIpResponse(*response) : std::nullopt;
@@ -4163,6 +4222,7 @@ class Worker {
         continue;  // the service didn't answer: asked again at the next poll
       }
       tries += refresh ? 1 : 0;
+      running += (parsed->pending ? 1 : 0) - (refresh ? 0 : 1);
       if (parsed->pending || parsed->ip.empty()) {
         known.pending = parsed->pending;  // a failure keeps what was known, and is tried again
       } else {
@@ -4189,6 +4249,7 @@ class Worker {
     }
     serverSitesPolled_ = now;
     const auto [choices, current] = Choices();
+    auto running = std::ranges::count_if(serverSites_, [](const auto& checks) { return checks.second.pending; });
     for (const std::string& tag : choices.options) {
       const auto delay = delays_.find(tag);
       if (choices.groups.contains(tag) || delay == delays_.end() ||
@@ -4201,6 +4262,9 @@ class Worker {
         continue;
       }
       const bool refresh = !known.pending || tries == 0;  // else: polling the check this box runs
+      if (refresh && running >= kServerLookups) {
+        continue;  // in its turn, once one of those is over
+      }
       const auto response = sovereign::tray::RequestService(
           nlohmann::json{{"cmd", "box_sites"}, {"tag", tag}, {"refresh", refresh}}.dump());
       const auto parsed = response ? sovereign::tray::ParseSitesResponse(*response) : std::nullopt;
@@ -4208,6 +4272,7 @@ class Worker {
         continue;  // the service didn't answer: asked again at the next poll
       }
       tries += refresh ? 1 : 0;
+      running += (parsed->pending ? 1 : 0) - (refresh ? 0 : 1);
       if (!parsed->error.empty() && parsed->sites.empty()) {
         known = {};
         tries = kServerSitesTries;  // can't tell (an older core, a box going down): not asked again this box
@@ -4529,7 +4594,15 @@ class Worker {
     return hosts;
   }
 
+  // When auto's servers are due to be measured again.
+  TrayModel::Clock::time_point AutoRetestAt() const {
+    return testStarted_ + sovereign::tray::TestPeriod(kAutoRetest, testTook_);
+  }
+
   void StartUrlTest() {
+    testStarted_ = testMoved_ = TrayModel::Clock::now();
+    testTook_ = {};
+    testPending_ = (std::numeric_limits<std::ptrdiff_t>::max)();
     // The servers, not the groups: auto's own result would only repeat one of theirs.
     const auto choices = Choices().first;
     std::vector<std::string> tags;
@@ -4549,10 +4622,10 @@ class Worker {
     delayError_ = error;
     if (!error.empty()) {
       ++delaysRound_;
+      recheckAt_ = testStarted_ + kFailRecheck;  // not every round: what's refused once is refused again
       return;
     }
     testing_ = true;
-    testStarted_ = TrayModel::Clock::now();
     for (const std::string& tag : tags) {
       delays_[tag] = sovereign::tray::Delay{};  // pending until the service says
     }
@@ -4577,7 +4650,8 @@ class Worker {
       failing = failing || (server && count > 0);
     }
     if (failing) {
-      recheckAt_ = TrayModel::Clock::now() + (first ? kFailRecheck : std::chrono::seconds(kFailRetest));
+      const auto wait = testTook_ + (first ? kFailRecheck : std::chrono::seconds(kFailRetest));
+      recheckAt_ = testStarted_ + sovereign::tray::TestPeriod(wait, testTook_);
     }
     ++delaysRound_;
   }
@@ -4694,11 +4768,20 @@ class Worker {
         kept = delay;
       }
     }
-    const bool pending = std::any_of(delays_.begin(), delays_.end(), [](const auto& entry) {
+    const auto pending = std::ranges::count_if(delays_, [](const auto& entry) {
       return entry.second.state == sovereign::tray::Delay::State::Pending;
     });
-    if (!pending || TrayModel::Clock::now() - testStarted_ > kUrlTestGiveUp) {
+    const auto now = TrayModel::Clock::now();
+    if (pending < testPending_) {
+      testPending_ = pending;
+      testMoved_ = now;
+    }
+    if (autoPick_.server.empty() && now - testStarted_ > kUrlTestGiveUp) {
+      PickAutoServer();  // a round of hundreds of servers: the first pick doesn't wait for its end
+    }
+    if (pending == 0 || now - testMoved_ > kUrlTestGiveUp) {
       testing_ = false;
+      testTook_ = now - testStarted_;
       CountFailures();
       KeepWays();
       PickAutoServer();
@@ -5162,7 +5245,7 @@ class Worker {
     // configuration was turned off: the config's default (auto) runs instead,
     // as before, but said now, once - the pick is forgotten with it.
     if (combined_ && !settings_.protocol.empty()) {
-      const auto options = sovereign::tray::FindProtocolChoices(*combined_).options;
+      const std::vector<std::string>& options = choices_.options;
       if (!options.empty() && std::find(options.begin(), options.end(), settings_.protocol) == options.end()) {
         const std::string gone = settings_.protocol;
         const bool host = sovereign::tray::IsHostAuto(gone);
@@ -5190,7 +5273,7 @@ class Worker {
         }
       }
     }
-    auto [choices, current] = Choices();
+    const auto [choices, current] = Choices();
     std::string autoServer;  // "" until measured
     bool autoIsBest = true;
     if (IsAuto(choices, current)) {
@@ -5214,15 +5297,19 @@ class Worker {
     });
     // Per option, its server's own auto (AddHostAuto): for a way, the one it's in; for that auto, itself.
     std::vector<int> hostAuto(choices.options.size(), -1);
+    std::map<std::string_view, std::size_t> optionAt;
+    for (std::size_t i = 0; i < choices.options.size(); ++i) {
+      optionAt.emplace(choices.options[i], i);
+    }
     for (std::size_t i = 0; i < choices.options.size(); ++i) {
       const auto group = choices.groups.find(choices.options[i]);
       if (group == choices.groups.end() || !sovereign::tray::IsHostAuto(group->first)) {
         continue;
       }
       hostAuto[i] = static_cast<int>(i);
-      for (std::size_t j = 0; j < choices.options.size(); ++j) {
-        if (std::find(group->second.begin(), group->second.end(), choices.options[j]) != group->second.end()) {
-          hostAuto[j] = static_cast<int>(i);
+      for (const std::string& way : group->second) {
+        if (const auto at = optionAt.find(way); at != optionAt.end()) {
+          hostAuto[at->second] = static_cast<int>(i);
         }
       }
     }
@@ -5230,15 +5317,15 @@ class Worker {
     // AddHostAuto counts (AutoHosts): one server there is no server's own auto here.
     const bool autoOneHost = autoOption != choices.options.end() &&
                              sovereign::tray::AutoHosts(choices, serverTitles_).size() < 2;
-    // When the next round starts by itself (UpdateDelays): a failing server's recheck or auto's every
-    // kAutoRetest, the earlier (the week's, hours away, isn't said) - none while one runs, a speed run
+    // When the next round starts by itself (UpdateDelays): a failing server's recheck or auto's
+    // (AutoRetestAt), the earlier (the week's, hours away, isn't said) - none while one runs, a speed run
     // holds them off, or the VPN is off.
     std::int64_t nextCheckAt = 0;
     {
       const auto clock = TrayModel::Clock::now();
       std::optional<TrayModel::Clock::time_point> next = recheckAt_;
       if (IsAuto(choices, current)) {
-        next = next ? (std::min)(*next, testStarted_ + kAutoRetest) : testStarted_ + kAutoRetest;
+        next = next ? (std::min)(*next, AutoRetestAt()) : AutoRetestAt();
       }
       const bool held = testing_ || model_.GetDisplay() != Display::On ||
                         std::ranges::any_of(serverSpeeds_, [](const auto& run) { return run.second.pending; });
@@ -5501,6 +5588,17 @@ class Worker {
   std::string plainCombined_;  // the same before the routing: the servers as CombineConfigs left them (ServerKey)
   sovereign::tray::RefusedServers refused_;  // the ones starts failed on (LeaveOutFailed), till the user turns it on again
   std::map<std::string, sovereign::tray::ServerTitle> serverTitles_;  // ServerTitles of combined_
+  sovereign::tray::ProtocolChoices choices_;                          // FindProtocolChoices of combined_
+  std::optional<CombineInputs> combinedFrom_;                         // what combined_ was made of
+  std::string combinedError_;               // what CombineConfigs said then: combineError_ is this round's
+  std::vector<std::string> combinedNotes_;  // likewise for combineNotes_
+  // EffectiveConfig of combined_, and its hash once asked for (ExpectedHash).
+  struct Effective {
+    std::string logLevel;
+    std::string config;
+    std::string hash{};
+  };
+  std::optional<Effective> effective_;
   std::map<std::string, std::string> ruleFiles_;  // the routing's lists there are: tag -> path (UTF-8)
   std::optional<TrayModel::Clock::time_point> lastRuleCheck_;
   bool rulesDirty_ = true;      // check the lists at the next poll
@@ -5606,7 +5704,10 @@ class Worker {
   std::optional<TrayModel::Clock::time_point> recheckAt_;  // the next test while a server fails
   std::uint64_t delaysRound_ = 0;  // tests over (or that couldn't start), ever: what a report waits on
   bool testing_ = false;
-  TrayModel::Clock::time_point testStarted_{};
+  TrayModel::Clock::time_point testStarted_{};  // the last one, refused or not
+  TrayModel::Clock::duration testTook_{};       // and how long it went on, once over
+  TrayModel::Clock::time_point testMoved_{};    // when it last had a new result
+  std::ptrdiff_t testPending_ = 0;              // the servers without one then
   std::int64_t generation_ = -1;        // the box the results belong to
   std::int64_t testedGeneration_ = -1;  // the box last tested automatically
   std::string delayError_;
@@ -5691,6 +5792,7 @@ class TrayIcon {
     for (auto& icon : icons_) {
       icon.reset();
     }
+    shownAt_.reset();
     Update(view);
   }
 
@@ -5705,12 +5807,23 @@ class TrayIcon {
     if (!icon) {
       icon = sovereign::tray::MakeStateIcon(view.display);
     }
-    data_.hIcon = icon.get();
-    wcsncpy_s(data_.szTip, (L"Sovereign — " + StatusLine(view)).c_str(), _TRUNCATE);
+    NOTIFYICONDATAW next = data_;
+    next.hIcon = icon.get();
+    wcsncpy_s(next.szTip, (L"Sovereign — " + StatusLine(view)).c_str(), _TRUNCATE);
+    // The worker has a word every second, mostly the same one: Explorer isn't asked to draw it again.
+    // But now and then it is, in case the icon went without a word from it.
+    const auto now = std::chrono::steady_clock::now();
+    if (removed_ || (shownAt_ && now - *shownAt_ < std::chrono::seconds(30) && next.hIcon == data_.hIcon &&
+                     std::wcscmp(next.szTip, data_.szTip) == 0)) {
+      return;
+    }
+    data_ = next;
     // Not there to change: at the logon the notification area may come up after this process, or be
     // too busy to answer - the icon is put there with the next word from the worker then.
-    if (!removed_ && !Shell_NotifyIconW(NIM_MODIFY, &data_)) {
-      Shell_NotifyIconW(NIM_ADD, &data_);
+    if (Shell_NotifyIconW(NIM_MODIFY, &data_) || Shell_NotifyIconW(NIM_ADD, &data_)) {
+      shownAt_ = now;
+    } else {
+      shownAt_.reset();
     }
   }
 
@@ -5732,6 +5845,7 @@ class TrayIcon {
   NOTIFYICONDATAW data_{};
   std::array<wil::unique_hicon, 5> icons_;
   std::optional<UiPlace> balloonPage_;
+  std::optional<std::chrono::steady_clock::time_point> shownAt_;  // the icon as data_ has it; none: it isn't there
   bool removed_ = false;
 };
 

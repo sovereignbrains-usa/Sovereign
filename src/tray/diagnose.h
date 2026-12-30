@@ -79,6 +79,8 @@ void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, c
 // Whether an adapter of the computer (not the tunnel) has a global IPv6
 // address: where a direct connection could go out over IPv6. Without one,
 // an IPv6 answer for a direct name is a reset waiting (05.11.2026: ya.ru).
+// Asked every second: Windows is, only when it said something of the network
+// changed, or half a minute after the last time. From any thread.
 bool HasNativeIpv6();
 
 }  // namespace sovereign::tray

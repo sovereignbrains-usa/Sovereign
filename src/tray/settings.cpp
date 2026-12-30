@@ -366,18 +366,32 @@ void DropLocked(TraySettings& settings, std::string_view key) {
   std::erase_if(settings.locked, [&](const auto& entry) { return entry.first == key; });
 }
 
-std::filesystem::path DataDir() {
+namespace {
+
+// %LOCALAPPDATA%\Sovereign, there or not.
+std::filesystem::path DataPath() {
   wchar_t localAppData[MAX_PATH]{};
   const DWORD n = ExpandEnvironmentStringsW(L"%LOCALAPPDATA%", localAppData, MAX_PATH);
   THROW_LAST_ERROR_IF(n == 0 || n > MAX_PATH);
   // No such variable: left as it's written, and a folder of that name would be made wherever the tray runs.
   THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND), localAppData[0] == L'%');
-  std::filesystem::path dir = std::filesystem::path(localAppData) / L"Sovereign";
+  return std::filesystem::path(localAppData) / L"Sovereign";
+}
+
+// `dir`, made if missing. Looked at first: create_directories opens every folder on the way from the disk's root,
+// and the worker asks for the configurations' folders every second - ninety opens of a hundred were these.
+std::filesystem::path Made(std::filesystem::path dir) {
   std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
+  if (!std::filesystem::is_directory(dir, ec)) {
+    std::filesystem::create_directories(dir, ec);
+    THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
+  }
   return dir;
 }
+
+}  // namespace
+
+std::filesystem::path DataDir() { return Made(DataPath()); }
 
 const std::string* AppPath(const TraySettings& settings, const std::string& app) {
   const auto it = std::find_if(settings.appPaths.begin(), settings.appPaths.end(),
@@ -924,11 +938,7 @@ void SaveSettings(const TraySettings& settings, Flush how) {
 
 std::filesystem::path RuleSetPath(const std::string& tag, std::string_view extension) {
   THROW_HR_IF(E_INVALIDARG, !IsProfileId(tag));  // the same safe-name rule: [a-z0-9-]
-  const std::filesystem::path dir = DataDir() / L"rules";
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
-  return dir / std::filesystem::path(tag + std::string(extension));
+  return Made(DataPath() / L"rules") / std::filesystem::path(tag + std::string(extension));
 }
 
 void SaveRuleSet(const std::string& tag, const std::string& bytes, std::string_view extension) {
@@ -954,11 +964,7 @@ void SaveWayHistory(const std::string& text) { WriteWhole(DataDir() / L"way-hist
 
 std::filesystem::path ProfileDir(const std::string& id) {
   THROW_HR_IF(E_INVALIDARG, !IsProfileId(id));
-  const std::filesystem::path dir = DataDir() / L"profiles" / std::filesystem::path(id);
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  THROW_HR_IF(HRESULT_FROM_WIN32(ec.value()), ec.operator bool());
-  return dir;
+  return Made(DataPath() / L"profiles" / std::filesystem::path(id));
 }
 
 void RemoveProfileDir(const std::string& id) {

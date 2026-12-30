@@ -202,6 +202,24 @@ func TestAutoKeepsTheMeasuredWhileTesting(t *testing.T) {
 	}
 }
 
+// A round started again - another network, another box - leaves nothing of the old one to be measured beside it.
+func TestOvertakenRound(t *testing.T) {
+	resetDelays()
+	t.Cleanup(resetDelays)
+	first := beginDelays([]string{"a", "b"})
+	if overtaken("a", first) || overtaken("b", first) {
+		t.Fatal("the only round is overtaken")
+	}
+	second := beginDelays([]string{"a"})
+	if !overtaken("a", first) || overtaken("b", first) || overtaken("a", second) {
+		t.Fatal("a is the second round's, b the first's still")
+	}
+	resetDelays()
+	if !overtaken("b", first) || !overtaken("a", second) {
+		t.Fatal("the box is gone, its rounds aren't")
+	}
+}
+
 func TestAutoUDPStaysWithPick(t *testing.T) {
 	a := testAuto(nil, newFake("a", "open", 0), newFake("b", "open", 0), newFake("c", "open", 0))
 	measure(t,

@@ -1261,6 +1261,9 @@ int Run(const Options& o) {
 
 int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
+    // The core keeps what it learns, and its compiled rule-sets, there: run on a computer with
+    // Sovereign installed, the cases wiped the lists of the one in use (30.12.2026).
+    SetEnvironmentVariableW(L"ProgramData", L"");
     const Options options = Parse(std::vector<std::string>(argv + 1, argv + argc));
     return Run(options);
   } catch (const std::invalid_argument& e) {

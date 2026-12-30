@@ -9,12 +9,14 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <windns.h>
 
 #include <wil/resource.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -136,11 +138,14 @@ StunAnswer StunMappedAddress(const std::stop_token& stop) {
   return {};
 }
 
+using Ipv6Prefixes = std::vector<std::array<unsigned char, 8>>;
+
 // The first 64 bits of every global IPv6 address of the computer's own
 // adapters (not the tunnel's: its are private) - where IPv6 could leave
-// without the VPN. Empty: there is no way out but the tunnel.
-std::vector<std::array<unsigned char, 8>> NativeIpv6Prefixes() {
-  std::vector<std::array<unsigned char, 8>> prefixes;
+// without the VPN. Empty: there is no way out but the tunnel. Nullopt:
+// Windows didn't say.
+std::optional<Ipv6Prefixes> NativeIpv6Prefixes() {
+  Ipv6Prefixes prefixes;
   ULONG size = 16 * 1024;
   std::vector<std::byte> buffer(size);
   constexpr ULONG kFlags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -149,8 +154,11 @@ std::vector<std::array<unsigned char, 8>> NativeIpv6Prefixes() {
     buffer.resize(size);
     result = GetAdaptersAddresses(AF_INET6, kFlags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
   }
+  if (result == ERROR_NO_DATA || result == ERROR_ADDRESS_NOT_ASSOCIATED) {
+    return prefixes;  // no IPv6 address at all
+  }
   if (result != NO_ERROR) {
-    return prefixes;
+    return std::nullopt;
   }
   for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a != nullptr; a = a->Next) {
     const std::wstring_view description = a->Description != nullptr ? a->Description : L"";
@@ -176,7 +184,7 @@ std::vector<std::array<unsigned char, 8>> NativeIpv6Prefixes() {
 }
 
 // Whether `address` (text) is in one of `prefixes`' /64.
-bool InPrefixes(const std::string& address, const std::vector<std::array<unsigned char, 8>>& prefixes) {
+bool InPrefixes(const std::string& address, const Ipv6Prefixes& prefixes) {
   in6_addr parsed{};
   if (inet_pton(AF_INET6, address.c_str(), &parsed) != 1) {
     return false;
@@ -394,7 +402,7 @@ struct Run {
   CheckResult Ipv6() const {
     const auto body = Fetch(kIpv6Trace, std::size_t{64} * 1024);
     const auto trace = body ? ParseTrace(*body) : std::nullopt;
-    return JudgeIpv6(trace, trace && InPrefixes(trace->ip, NativeIpv6Prefixes()), facts);
+    return JudgeIpv6(trace, trace && InPrefixes(trace->ip, NativeIpv6Prefixes().value_or(Ipv6Prefixes{})), facts);
   }
 
   // A real request to `host` - the core sees the name (TLS SNI) and routes
@@ -454,9 +462,48 @@ CheckResult Blank(CheckId id, const DiagnoseInput& input) {
   return r;
 }
 
+// Windows' word that an address or an adapter came, went or changed: what was
+// read of them before is old. Registered once and for as long as the process
+// runs. `heard` false: it couldn't be, and nothing will be said.
+struct NetworkNews {
+  NetworkNews() {
+    HANDLE addresses = nullptr;
+    HANDLE adapters = nullptr;
+    heard = NotifyUnicastIpAddressChange(
+                AF_INET6, [](PVOID, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) { changed.store(true); }, nullptr,
+                FALSE, &addresses) == NO_ERROR &&
+            NotifyIpInterfaceChange(
+                AF_UNSPEC, [](PVOID, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) { changed.store(true); }, nullptr, FALSE,
+                &adapters) == NO_ERROR;
+  }
+  bool heard = false;
+  static inline std::atomic<bool> changed{true};
+};
+
 }  // namespace
 
-bool HasNativeIpv6() { return !NativeIpv6Prefixes().empty(); }
+bool HasNativeIpv6() {
+  // The adapters' list costs Windows some thirty reads of the registry: every
+  // second of a day on end, for an answer that changes with the network.
+  using Clock = std::chrono::steady_clock;
+  static const NetworkNews news;
+  static std::mutex mutex;
+  static bool last = false;
+  static std::optional<Clock::time_point> asked;
+  const std::scoped_lock lock(mutex);
+  const auto now = Clock::now();
+  const bool changed = NetworkNews::changed.exchange(false);  // before the reading: what changes during it is read next time
+  if (news.heard && !changed && asked && now - *asked < std::chrono::seconds(30)) {
+    return last;
+  }
+  if (const auto prefixes = NativeIpv6Prefixes()) {
+    last = !prefixes->empty();
+    asked = now;
+  } else {
+    asked.reset();  // not "none": as it was, and asked again
+  }
+  return last;
+}
 
 void RunChecks(const std::stop_token& stop, const std::vector<CheckId>& which, const DiagnoseInput& input,
                const DiagnoseProgress& progress) {

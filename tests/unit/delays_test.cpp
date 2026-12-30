@@ -1,5 +1,6 @@
 // Reading the service's box_delays answers (src/tray/delays.h).
 
+#include <chrono>
 #include <exception>
 #include <iostream>
 
@@ -548,6 +549,18 @@ void TestLocalNetwork() {
   CHECK(JudgeLocalNetwork(failed, 3, 15, false).state == LocalNetwork::State::Fine);
 }
 
+// The next test by itself: a few servers' as often as asked, hundreds of servers' a fifth of the time at most.
+void TestPeriods() {
+  using std::chrono::minutes;
+  using std::chrono::seconds;
+  CHECK(TestPeriod(minutes(10), seconds(0)) == minutes(10));   // refused, or none yet
+  CHECK(TestPeriod(minutes(10), seconds(15)) == minutes(10));
+  CHECK(TestPeriod(seconds(75), seconds(45)) == seconds(75));  // a failing server's, 30 s after it
+  CHECK(TestPeriod(minutes(10), minutes(1)) == minutes(10));
+  CHECK(TestPeriod(minutes(10), minutes(10)) == minutes(50));
+  CHECK(TestPeriod(seconds(150), minutes(2)) == minutes(10));
+}
+
 int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestParsesResults();
@@ -573,6 +586,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestProvenMs();
     TestOpenCellAndSeam();
     TestHeadAndBanner();
+    TestPeriods();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";
     return 2;

@@ -135,6 +135,15 @@ func beginDelays(tags []string) int64 {
 	return delayRound
 }
 
+// overtaken: a newer test of tag is under way, or the box this one was for is gone - nobody waits for this
+// one's result. A round of hundreds of servers takes minutes: started again (another network), the rest of the
+// old one would be measured beside the new.
+func overtaken(tag string, round int64) bool {
+	delayMu.Lock()
+	defer delayMu.Unlock()
+	return delayRounds[tag] != round
+}
+
 type urlTestRequest struct {
 	Tags      []string `json:"tags"`
 	URL       string   `json:"url"`
@@ -173,6 +182,9 @@ func box_urltest(requestJSON *C.char) (reply *C.char) {
 			go func(tag string) {
 				defer wg.Done()
 				defer func() { <-slots }()
+				if overtaken(tag, round) {
+					return
+				}
 				var result delayResult
 				if outbound, found := outbounds.Outbound(tag); !found {
 					result = delayResult{Tag: tag, Error: "no such outbound"}

@@ -37,8 +37,7 @@ import (
 const (
 	sitesTimeout  = 12 * time.Second // one site
 	sitesMaxBody  = 4096
-	sitesParallel = 3   // servers checked at a time
-	sitesMaxTags  = 512 // outbounds with a state kept, per box
+	sitesParallel = 3 // servers checked at a time
 )
 
 // The sites, in the order the tray shows them. judge reads the status and the
@@ -148,9 +147,6 @@ func box_sites(requestJSON *C.char) (reply *C.char) {
 		return marshalSites(sitesReply{Tag: request.Tag, Error: "no such outbound"})
 	}
 	if !known {
-		if len(sitesStates) >= sitesMaxTags {
-			return marshalSites(sitesReply{Tag: request.Tag, Error: "too many outbounds asked"})
-		}
 		entry = &sitesEntry{}
 		sitesStates[request.Tag] = entry
 	}

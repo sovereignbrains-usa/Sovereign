@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -109,6 +110,12 @@ struct AutoPick {
 AutoPick JudgeAuto(AutoPick pick, const std::vector<std::string>& members,
                    const std::map<std::string, Delay>& delays,
                    const std::map<std::string, std::string>& hosts = {});
+
+// From the start of a latency test that took `took` to the start of the next one by itself: `least`, and
+// for one of over a minute (dozens of servers and more, tens of requests to each) long enough for the tests
+// to run a fifth of the time at most - a subscription of hundreds would be measured without end.
+std::chrono::steady_clock::duration TestPeriod(std::chrono::steady_clock::duration least,
+                                               std::chrono::steady_clock::duration took);
 
 // The user's own network, judged by the way around the proxy - the config's
 // direct outbound, measured with the servers to the same site: slow or lossy

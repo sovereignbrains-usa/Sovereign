@@ -26,6 +26,7 @@ struct WarpAccount {
   std::string host = "engage.cloudflareclient.com";
   int port = 2408;
   std::array<int, 3> reserved{};  // from client_id: Cloudflare tells devices apart by it
+  bool operator==(const WarpAccount&) const = default;
 };
 
 // Where a device is registered, and as what client.

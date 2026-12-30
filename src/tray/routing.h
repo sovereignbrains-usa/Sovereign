@@ -52,6 +52,7 @@ struct RouteRule {
   // window names the one it means by it - its place may be another's by the
   // time the change is made.
   unsigned id = 0;
+  bool operator==(const RouteRule&) const = default;
 };
 
 // A whole service sent its own way: Netflix through WARP (from a VPS's
@@ -69,6 +70,7 @@ struct ServiceRoute {
   std::string id;       // ServiceCatalog's, "netflix"
   Way way = Way::Warp;
   std::string country;  // Country: "US"
+  bool operator==(const ServiceRoute&) const = default;
 };
 
 // The outbound a service sent through a country goes to: a selector of the
@@ -226,6 +228,7 @@ struct RoutingSettings {
   // RegisterWarpDue), till then its rules wait.
   bool warp = false;
   std::optional<WarpAccount> warpAccount;
+  bool operator==(const RoutingSettings&) const = default;
 };
 
 // The WARP endpoint's tag in the config - "warp 2" where a server of the

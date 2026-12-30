@@ -44,9 +44,8 @@ import (
 
 const (
 	traceBudget   = 40 * time.Second // the whole run, whatever its steps do
-	traceMaxTags  = 512
-	traceMaxError = 100 // of a step's words: the answer fits the pipe's one read
-	traceMaxPorts = 3   // the server's other ports tried
+	traceMaxError = 100              // of a step's words: the answer fits the pipe's one read
+	traceMaxPorts = 3                // the server's other ports tried
 )
 
 // traceStep: one thing tried. Kind says how it failed: "silent" (nothing
@@ -151,9 +150,6 @@ func traceAnswer(ctx context.Context, request traceRequest, outbound, via adapte
 	}
 	entry, known := traceStates[request.Tag]
 	if !known {
-		if len(traceStates) >= traceMaxTags {
-			return traceState{Tag: request.Tag, Error: "too many outbounds asked"}
-		}
 		entry = &traceEntry{}
 		traceStates[request.Tag] = entry
 	}

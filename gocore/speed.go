@@ -50,7 +50,6 @@ const (
 	speedLeast      = 2 * time.Second // the shortest stretch after it that says a figure
 	speedFlows      = 3               // one flow's speed is its congestion control's mood (150 of 250 Mbit/s on his line)
 	speedSample     = 100 * time.Millisecond
-	speedMaxTags    = 512
 )
 
 // nextPiece: what to ask after the answer `status` to a piece of `size`
@@ -173,9 +172,6 @@ func box_speed(requestJSON *C.char) (reply *C.char) {
 	}
 	entry, known := speedStates[request.Tag]
 	if !known {
-		if len(speedStates) >= speedMaxTags {
-			return marshalSpeed(speedState{Tag: request.Tag, Error: "too many outbounds asked"})
-		}
 		entry = &speedEntry{}
 		speedStates[request.Tag] = entry
 	}

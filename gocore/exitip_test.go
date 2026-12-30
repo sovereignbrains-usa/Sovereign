@@ -9,13 +9,16 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // The exit lookups' answers, as the services give them (trimmed), and what
@@ -150,5 +153,72 @@ func TestEOFConnUnwrapsEOF(t *testing.T) {
 	other := errors.New("reset")
 	if _, err := (eofConn{wrappedEOFConn{err: other}}).Read(buf); err != other {
 		t.Errorf("another error: got %v", err)
+	}
+}
+
+// quietWay: a server that says nothing - to the dial itself, or to all that
+// comes after it.
+type quietWay struct {
+	fallbackWay
+	dials bool           // the dial succeeds, and then nothing is answered
+	conns chan *deafConn // what it opened
+	ended chan struct{}  // a dial given up
+}
+
+func (w quietWay) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	if !w.dials {
+		<-ctx.Done()
+		w.ended <- struct{}{}
+		return nil, ctx.Err()
+	}
+	conn := &deafConn{closed: make(chan struct{})}
+	w.conns <- conn
+	return conn, nil
+}
+
+// A lookup that ran out of time takes its connection with it. net/http's
+// dials (Go 1.23 on) outlive the request that asked for them, the TLS
+// handshake in them too: without CloseIdleConnections every look through a
+// server that says nothing left a socket and its goroutines until the box
+// was stopped.
+func TestLookupsLeaveNoConnections(t *testing.T) {
+	lookups := map[string]func(ctx context.Context, way adapter.Outbound){
+		"exit ip": func(ctx context.Context, way adapter.Outbound) { lookupExitIP(ctx, way) },
+		"site": func(ctx context.Context, way adapter.Outbound) {
+			checkSite(ctx, way, "https://example.com/", judgeReachable)
+		},
+		"speed": func(ctx context.Context, way adapter.Outbound) { speedFlow(ctx, way, new(atomic.Int64)) },
+		"latency": func(ctx context.Context, way adapter.Outbound) {
+			probe(ctx, "https://example.com/", way, 200*time.Millisecond, false)
+		},
+	}
+	for name, look := range lookups {
+		for _, dials := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, dials %v", name, dials), func(t *testing.T) {
+				way := quietWay{dials: dials, conns: make(chan *deafConn, 100), ended: make(chan struct{}, 100)}
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer cancel()
+				look(ctx, way)
+				late := time.After(3 * time.Second)
+				if !dials {
+					select {
+					case <-way.ended:
+					case <-late:
+						t.Fatal("the dial goes on after the lookup")
+					}
+					return
+				}
+				if len(way.conns) == 0 {
+					t.Fatal("nothing was dialed")
+				}
+				for len(way.conns) > 0 {
+					select {
+					case <-(<-way.conns).closed:
+					case <-late:
+						t.Fatal("the connection stays open after the lookup")
+					}
+				}
+			})
+		}
 	}
 }

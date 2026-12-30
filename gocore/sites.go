@@ -234,6 +234,7 @@ func checkSite(ctx context.Context, outbound adapter.Outbound, url string, judge
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	defer client.CloseIdleConnections() // ends a dial still going: see lookupExitIP
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return siteState{State: "fail", Error: err.Error()}

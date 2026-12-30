@@ -183,6 +183,10 @@ func lookupExitIP(ctx context.Context, outbound adapter.Outbound) exitIPState {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	// net/http's dial, the TLS handshake in it, goes on past the request's end:
+	// through a server that says nothing it would hold its connection until the
+	// box stops. This ends it.
+	defer client.CloseIdleConnections()
 	// The first answer with an address gives the exit; one without the
 	// network's owner (ipinfo has none for some IPv6) takes it from the next
 	// source that names it for the same address, and the city with it.

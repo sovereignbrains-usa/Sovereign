@@ -2043,6 +2043,7 @@ class Worker {
       rulesRoundError_.clear();
       rulesRoundFailed_ = false;
     }
+    sovereign::tray::RuleSetRound& round = *rulesRound_;
     const auto sources = sovereign::tray::NeededRuleSets(settings_.routing);
     std::vector<std::string> due;
     std::vector<std::string> missing;  // of them, the ones not there at all
@@ -2065,14 +2066,14 @@ class Worker {
         LOG_CAUGHT_EXCEPTION_MSG("the routing's lists folder can't be used");
       }
     }
-    if (!rulesRound_->Over(due)) {
+    if (!round.Over(due)) {
       const auto stats = PollStats();
       if (model_.WantOn() && !(stats && stats->running && Settled(*stats))) {
         return;  // once the box is up, with the config as it is now
       }
-      auto tag = rulesRound_->Next(missing);
+      auto tag = round.Next(missing);
       if (!tag) {
-        tag = rulesRound_->Next(due);
+        tag = round.Next(due);
       }
       const auto source = std::find_if(sources.begin(), sources.end(), [&](const RuleSetSource& s) { return s.tag == tag; });
       try {

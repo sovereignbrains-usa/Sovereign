@@ -1,0 +1,25 @@
+name: server script
+
+# What "Свой сервер" runs on the user's server (own_flow.cpp), on a Debian 13 of its own: tests/server/stand.sh.
+# Only when it changes, or packetlab's pinned commit in it, or the sing-box it brings.
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/tray/own_flow.cpp'
+      - 'tests/server/**'
+      - 'tools/codegen/sing-box.version'
+      - '.github/workflows/server-script.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash tests/server/stand.sh

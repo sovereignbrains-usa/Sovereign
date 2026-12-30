@@ -518,7 +518,9 @@ struct ProfileChange {
     Server,      // text: a server's tag, on
     Via,         // text: the configuration to connect through; "" = directly
     PaidTill,    // text: unix seconds the user paid their server till; "" = not said
-    OwnInstallResult,  // the install went (own_flow.h): text, the client's outbounds; hours: the flow's run
+    // The install went (own_flow.h): text, the client's outbounds; hours: the flow's run. Off: it still
+    // goes, and only this config may get the client back to it (NextWay).
+    OwnInstallResult,
     OwnServer,   // on: this config is a server of the user's own (its host taken from its servers); off: not
     OwnAdd,      // text: [user@]host[:port] - a new configuration for a server of the user's own, nothing on it yet
     Config,      // text: config.json anew, typed on the Config page (checked there: CheckConfigText)
@@ -3389,6 +3391,9 @@ class Worker {
         // The client's side of what went on the server: this configuration's config from now on.
         const auto run = static_cast<std::uint64_t>(change.hours);
         const auto fail = [&](std::string why) {
+          if (!change.on) {
+            return;  // tried on the way back to an install that goes on: that one's end is still to come
+          }
           EditFlow(change.id, run, [&why](sovereign::tray::OwnFlow& flow) {
             flow.stage = sovereign::tray::OwnStage::Failed;
             flow.entering = false;
@@ -9021,6 +9026,7 @@ void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign:
   std::string_view input = st::InstallInput();
   st::SshResult result;
   int misses = 0;
+  std::optional<std::string> former;  // the config from before the new one was tried on the way back
   for (;;) {
     const auto left = std::chrono::duration_cast<std::chrono::seconds>(until - std::chrono::steady_clock::now()).count();
     follow.reached = false;
@@ -9036,12 +9042,33 @@ void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign:
     if (!cut || misses > kTries || left < 20) {
       break;
     }
-    if (!EditFlow(id, run, [misses](st::OwnFlow& flow) { st::NoteCut(flow, misses, UnixNow()); })) {
+    const st::WayBack way = st::NextWay(reader, misses);
+    if (!EditFlow(id, run, [misses, way](st::OwnFlow& flow) { st::NoteCut(flow, misses, UnixNow(), way); })) {
       break;  // started over meanwhile
     }
     ++follow.cuts;
-    log << "--- cut off: back to the run from its line " << follow.had + 1 << " ---\n";
+    log << "--- cut off: back to the run from its line " << follow.had + 1
+        << (way == st::WayBack::New   ? ", with the new config"
+            : way == st::WayBack::Old ? ", with the config from before"
+                                      : "")
+        << " ---\n";
     log.flush();
+    if (way == st::WayBack::New) {
+      if (!former) {
+        try {
+          former = st::LoadConfig(st::ProfileDir(id));
+        } catch (...) {
+          LOG_CAUGHT_EXCEPTION_MSG("own server: the config from before couldn't be read");
+        }
+      }
+      RequestProfileChange({.id = id,
+                            .what = ProfileChange::What::OwnInstallResult,
+                            .on = false,
+                            .text = reader.config,
+                            .hours = static_cast<int>(run)});
+    } else if (way == st::WayBack::Old && former) {
+      RequestProfileChange({.id = id, .what = ProfileChange::What::Config, .text = *former});
+    }
     std::this_thread::sleep_for(misses == 0 ? std::chrono::seconds(2) : std::chrono::seconds(5));
     remote = st::FollowLine(follow.run, follow.had);
     input = st::FollowInput();
@@ -9061,6 +9088,9 @@ void OwnInstallThread(const std::string& id, std::uint64_t run, const sovereign:
     EditFlow(id, run, [&](st::OwnFlow& flow) { st::FailInstall(flow, reader, problem, now); });
   }
   SecureZeroMemory(reader.config.data(), reader.config.size());
+  if (former) {
+    SecureZeroMemory(former->data(), former->size());
+  }
 }
 
 // The stop didn't get there: said while that install goes on, its button back.

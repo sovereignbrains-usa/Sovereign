@@ -27,6 +27,8 @@ pldomain=vpn.example.com
 pl=reality	up	1	443/tcp	VLESS REALITY
 pl=hy2	blocked	1	443/udp	Hysteria2
 pl=anytls-reality	off	0	8443/tcp	AnyTLS
+site=reality www.bing.com far
+site=anytls-reality b.example gone
 upgrades=0
 kernelup=1
 @@look end

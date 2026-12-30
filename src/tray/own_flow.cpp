@@ -276,6 +276,34 @@ bool ChoiceOn(const std::vector<OwnChoice>& choices, std::string_view key) {
   return choice != nullptr && choice->on && choice->can;
 }
 
+bool RealityModule(std::string_view id) { return id == "reality" || id == "anytls-reality"; }
+
+const ServerLook::Site* SiteOf(const ServerLook& look, std::string_view module) {
+  for (const ServerLook::Site& site : look.sites) {
+    if (site.module == module) {
+      return &site;
+    }
+  }
+  return nullptr;
+}
+
+// The REALITY protocols to give another site to, each with the one it has ("reality:www.bing.com"):
+// none unless asked for ("sites"), and not of a protocol that is to go.
+std::vector<std::string> SitesToChange(const std::vector<OwnChoice>& choices) {
+  std::vector<std::string> out;
+  if (!ChoiceOn(choices, "sites")) {
+    return out;
+  }
+  std::string_view rest = ChoiceOf(choices, "sites")->value;
+  while (!rest.empty()) {
+    const std::string_view pair = NextWord(rest, ',');
+    if (ChoiceOn(choices, pair.substr(0, pair.find(':')))) {
+      out.emplace_back(pair);
+    }
+  }
+  return out;
+}
+
 OwnStep* StepOf(OwnFlow& flow, std::string_view key) {
   for (OwnStep& step : flow.steps) {
     if (step.key == key) {
@@ -351,6 +379,28 @@ look() {
     echo "packetlab=1"
     python3 -c 'import json; m = json.load(open("/etc/packetlab/meta.json")); print("plref=" + str(m.get("ref") or "")); print("pldomain=" + str(m.get("domain") or ""))'
     command -v packetlab >/dev/null && packetlab state | sed 's/^/pl=/'
+    # What REALITY looks like now: "near" - its site leads into this server's network (/22), "far" - into
+    # another's, "gone" - it isn't there or has no TLS 1.3 (REALITY borrows its handshake: none without it).
+    timeout 30 python3 - <<'PY'
+import ipaddress, json, socket, ssl
+m = json.load(open("/etc/packetlab/meta.json"))
+own = ipaddress.ip_interface(str(m.get("ip")) + "/22")
+def where(name):
+    try:
+        ips = {a[4][0] for a in socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)}
+        tls = ssl.create_default_context()
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE
+        tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        with socket.create_connection((sorted(ips)[0], 443), 5) as s, tls.wrap_socket(s, server_hostname=name):
+            pass
+    except (OSError, ValueError):
+        return "gone"
+    return "near" if all(ipaddress.ip_address(i) in own.network and ipaddress.ip_address(i) != own.ip for i in ips) else "far"
+for k in ("reality", "anytls-reality"):
+    if m.get(k + "_sni"):
+        print("site=%s %s %s" % (k, m[k + "_sni"], where(m[k + "_sni"])), flush=True)
+PY
   fi
   if command -v apt-get >/dev/null; then
     timeout 60 apt-get update -qq >/dev/null
@@ -399,6 +449,8 @@ MODS="${SOV_MODS:-}"
 DROP="${SOV_DROP:-}"
 SNI="${SOV_SNI:-}"
 SNI_NET="${SOV_SNI_NET:-}"
+SITES="${SOV_SITES:-}"
+HA=/etc/haproxy/haproxy.cfg
 CORE="${SOV_CORE:-}"
 CORE_DIR=/var/lib/sovereign/core
 RAW="https://raw.githubusercontent.com/sovereignbrains-usa/packetlab/$REF"
@@ -467,7 +519,7 @@ PY
 # default stays.
 target() {
   for d in $(printf '%s' "$SNI" | tr ',' ' '); do
-    if grep -qF "req.ssl_sni -i $d " /etc/haproxy/haproxy.cfg 2>/dev/null; then
+    if grep -qF "req.ssl_sni -i $d " "$HA" 2>/dev/null; then
       echo "$d: another protocol on 443 has it" >&2
       continue
     fi
@@ -658,6 +710,189 @@ SWAP
 }
 )sh"
                                     R"sh(
+# packetlab's outbounds ($1) as the client's config ($2), the server field made the address the client
+# dials; REALITY's names changed on the way (old=new ...). Says its Hysteria2 port, its TCP ports, how many.
+client() {
+  python3 - "$ADDR" "$@" <<'PY'
+import json, sys
+addr, src, dst = sys.argv[1:4]
+names = dict(pair.split("=", 1) for pair in sys.argv[4:])
+keep = []
+with open(src, encoding="utf-8") as f:
+    every = json.load(f).get("outbounds", [])
+for o in every:
+    kind = o.get("type")
+    if kind not in ("hysteria2", "vless", "anytls") or o.get("detour"):
+        continue
+    if kind == "hysteria2" and (o.get("obfs") or {}).get("type") != "salamander":
+        print("left out %s: its obfs is not salamander" % o.get("tag"), file=sys.stderr)
+        continue
+    tls = o.get("tls") or {}
+    if tls.get("reality") and tls.get("server_name") in names:
+        tls["server_name"] = names[tls["server_name"]]
+    o["server"] = addr
+    keep.append(o)
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump({"outbounds": keep}, f, ensure_ascii=False, indent=2)
+udp = [o["server_port"] for o in keep if o["type"] == "hysteria2" and o.get("server_port")]
+tcp = sorted({int(o["server_port"]) for o in keep if o["type"] != "hysteria2" and o.get("server_port")})
+print(udp[0] if udp else 0, ",".join(map(str, tcp)) or "-", len(keep))
+PY
+}
+
+# The client's config out: twice when REALITY's site changes (sites), the last one counts.
+give() {
+  say config
+  cat "$1"
+  echo
+  say end
+}
+
+# One REALITY's site changed in the copies in $1: its inbound, its names for haproxy, packetlab's meta.
+# The keys, the ports and the users stay. Not what it should be there: nothing written, not 0.
+resite() {
+  python3 - "$@" <<'PY'
+import json, sys
+d, m, old, new = sys.argv[1:5]
+def load(name):
+    with open(d + "/" + name, encoding="utf-8") as f:
+        return json.load(f)
+def save(name, value):
+    with open(d + "/" + name, "w", encoding="utf-8") as f:
+        json.dump(value, f, indent=2, ensure_ascii=False)
+config, meta = load("config.json"), load("meta.json")
+mine = [i for i in config["inbounds"] if i.get("tag") == m + "-in"]
+if len(mine) != 1 or mine[0]["tls"].get("server_name") != old:
+    sys.exit("%s: no inbound that looks like %s" % (m, old))
+mine[0]["tls"]["server_name"] = new
+mine[0]["tls"]["reality"]["handshake"]["server"] = new
+with open(d + "/haproxy.cfg", encoding="utf-8") as f:
+    lines = f.read().split("\n")
+was, now, hits = "req.ssl_sni -i %s " % old, "req.ssl_sni -i %s " % new, 0
+for n, line in enumerate(lines):
+    if line.rstrip().endswith("# packetlab:" + m) and was in line:
+        lines[n] = line.replace(was, now)
+        hits += 1
+if not hits:
+    sys.exit("%s: haproxy has no rule for %s" % (m, old))
+meta[m + "_sni"] = meta[m + "_target"] = new
+with open(d + "/haproxy.cfg", "w", encoding="utf-8") as f:
+    f.write("\n".join(lines))
+save("config.json", config)
+save("meta.json", meta)
+PY
+}
+
+# The three files from $1 in their places, each by a rename, and both services with them.
+place() {
+  for f in sing-box/config.json haproxy/haproxy.cfg packetlab/meta.json; do
+    cp -p "$1/${f#*/}" "/etc/$f.sovereign" && mv -f "/etc/$f.sovereign" "/etc/$f" || return 1
+  done
+  systemctl reload haproxy </dev/null && systemctl restart sing-box </dev/null
+}
+
+# Does REALITY let a client in by the site it has now, and out to the internet? A real connection from
+# here to haproxy, as the client's: probe makes its config ($2) of the client's ($1), through dials by
+# one of the two ($1: vless or anytls).
+probe() {
+  python3 - "$@" <<'PY'
+import json, sys
+out = {}
+for o in json.load(open(sys.argv[1], encoding="utf-8"))["outbounds"]:
+    if (o.get("tls") or {}).get("reality") and o.get("server_port") == 443:
+        out[o["type"]] = dict(o, tag=o["type"], server="127.0.0.1")
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump({"log": {"level": "error"}, "outbounds": list(out.values())}, f)
+PY
+}
+through() {
+  i=0
+  while [ "$i" -lt 4 ]; do
+    i=$((i + 1))
+    sleep 1
+    for u in https://www.gstatic.com/generate_204 http://cp.cloudflare.com/; do
+      timeout 6 sing-box tools fetch -D "$w" -c "$w/probe.json" -o "$1" "$u" >/dev/null 2>"$w/err" </dev/null && return 0
+    done
+  done
+  echo "$1: $(tr '\n' ' ' <"$w/err" | cut -c1-200)"
+  return 1
+}
+
+# REALITY that is up already given a site next to this server (SOV_SITES: module:the site it has). One
+# that has another by now ("Повторить") is left. All of it is made in copies and checked first; the
+# client's new config goes out before the change: its ssh may come through this very REALITY, and with
+# the old name it wouldn't get back in. Then the files, the services, a connection by each new name -
+# and all of it put back when one doesn't go through. The files as they were stay in $w/old.
+sites() {
+  w=/var/lib/sovereign/sites
+  rm -rf "$w"
+  mkdir -p "$w/old" && chmod 700 "$w" &&
+    cp -p /etc/sing-box/config.json /etc/haproxy/haproxy.cfg /etc/packetlab/meta.json "$w/old/" &&
+    cp -p "$w/old/config.json" "$w/old/haproxy.cfg" "$w/old/meta.json" "$w/" ||
+    { say warn sites "копии конфигов не сделать, сайт прежний"; return 0; }
+  names=
+  kinds=
+  told=
+  had=
+  none=
+  for p in $(printf '%s' "$SITES" | tr ',' ' '); do
+    m="${p%%:*}"
+    old="${p#*:}"
+    now="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2] + "_sni") or "")' "$w/meta.json" "$m")"
+    if [ "$now" != "$old" ]; then
+      echo "$m: looks like $now, not $old"
+      had="$had${had:+, }$now"
+      continue
+    fi
+    if ! t="$(HA="$w/haproxy.cfg" && target)"; then
+      none="$none${none:+, }$old"
+      continue
+    fi
+    resite "$w" "$m" "$old" "$t" || { say warn sites "конфиг сервера не такой, как у packetlab: не трогаю"; return 0; }
+    echo "$m: $old -> $t"
+    names="$names $old=$t"
+    told="$told${told:+, }$old → $t"
+    case "$m" in reality) kinds="$kinds vless" ;; *) kinds="$kinds anytls" ;; esac
+  done
+  if [ -z "$names" ]; then
+    if [ -n "$none" ]; then
+      say warn sites "подходящего соседа не нашлось, сайт прежний: $none"
+    else
+      say skip sites "уже сменён: ${had:-нечего менять}"
+    fi
+    return 0
+  fi
+  sing-box -D /var/lib/sing-box check -c "$w/config.json" </dev/null && haproxy -c -f "$w/haproxy.cfg" </dev/null ||
+    { say warn sites "новые конфиги не прошли проверку, сайт прежний"; return 0; }
+  packetlab outbounds >"$w/all.json" </dev/null && client "$w/all.json" "$w/client.json" $names >/dev/null &&
+    probe "$w/client.json" "$w/probe.json" ||
+    { say warn sites "новую конфигурацию для клиента не собрать, сайт прежний"; return 0; }
+  give "$w/client.json"
+  echo "sing-box restarts in a moment: the VPN through this server drops for a few seconds"
+  sleep 4
+  bad=
+  if place "$w"; then
+    for k in $kinds; do
+      through "$k" || bad="$bad${bad:+, }$k"
+    done
+  else
+    bad=services
+  fi
+  # The copies hold the keys: only the ones as they were are kept.
+  rm -f "$w"/*.json "$w/haproxy.cfg" "$w/err"
+  if [ -z "$bad" ]; then
+    systemctl try-restart packetlab-sub </dev/null >/dev/null 2>&1
+    say ok sites "$told${none:+; соседа не нашлось вместо $none}"
+    return 0
+  fi
+  echo "not through ($bad): the old site back"
+  place "$w/old" || fail "сайт не сменился, и прежние конфиги не вернуть: они лежат в $w/old"
+  sleep 2
+  systemctl is-active -q sing-box && systemctl is-active -q haproxy || fail "сайт не сменился, а sing-box с прежним не поднялся"
+  say warn sites "с новым сайтом REALITY не пропускает, вернул прежний"
+}
+)sh"
+                                    R"sh(
 main() {
   go check
   [ "$(id -u)" = 0 ] || fail "Нужен вход под root"
@@ -670,6 +905,7 @@ main() {
   command -v ss >/dev/null 2>&1 || fail "Нет ss (пакет iproute2)"
   case "$MODS,$DROP" in *[!a-z0-9,-]*) fail "Список протоколов не разобрать" ;; esac
   case "$SNI$SNI_NET" in *[!a-z0-9./,-]*) fail "Список сайтов для REALITY не разобрать" ;; esac
+  case "$SITES" in *[!a-z0-9.:,-]*) fail "Прежние сайты REALITY не разобрать" ;; esac
   case "$CORE" in *[!a-z0-9.-]*) fail "Версию sing-box не разобрать" ;; esac
   [ -n "$MODS" ] || fail "Не выбран ни один протокол"
   t="$(ss -H -ltnp 'sport = :443' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx haproxy | head -n1)"
@@ -763,32 +999,16 @@ main() {
     esac
   done
 
+  if [ -n "$SITES" ]; then
+    go sites
+    sites
+  fi
+
   go verify
   systemctl is-active -q sing-box ||
     fail "sing-box не запущен: $(journalctl -u sing-box -n 3 --no-pager -o cat 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
   packetlab outbounds >"$work/all.json" </dev/null || fail "packetlab не выдал ни одного протокола для клиента"
-  got="$(python3 - "$ADDR" "$work/all.json" "$work/client.json" <<'PY'
-import json, sys
-addr, src, dst = sys.argv[1:4]
-keep = []
-with open(src, encoding="utf-8") as f:
-    every = json.load(f).get("outbounds", [])
-for o in every:
-    kind = o.get("type")
-    if kind not in ("hysteria2", "vless", "anytls") or o.get("detour"):
-        continue
-    if kind == "hysteria2" and (o.get("obfs") or {}).get("type") != "salamander":
-        print("left out %s: its obfs is not salamander" % o.get("tag"), file=sys.stderr)
-        continue
-    o["server"] = addr
-    keep.append(o)
-with open(dst, "w", encoding="utf-8") as f:
-    json.dump({"outbounds": keep}, f, ensure_ascii=False, indent=2)
-udp = [o["server_port"] for o in keep if o["type"] == "hysteria2" and o.get("server_port")]
-tcp = sorted({int(o["server_port"]) for o in keep if o["type"] != "hysteria2" and o.get("server_port")})
-print(udp[0] if udp else 0, ",".join(map(str, tcp)) or "-", len(keep))
-PY
-)" || fail "Ответ packetlab не разобрать"
+  got="$(client "$work/all.json" "$work/client.json")" || fail "Ответ packetlab не разобрать"
   set -- $got
   [ "$#" = 3 ] || fail "Ответ packetlab не разобрать"
   [ "$3" -gt 0 ] || fail "На сервере не встал ни один протокол, который понимает клиент"
@@ -806,10 +1026,7 @@ PY
     fi
   done
   go config
-  say config
-  cat "$work/client.json"
-  echo
-  say end
+  give "$work/client.json"
   say done
 }
 
@@ -1122,6 +1339,16 @@ ServerLook ParseLook(std::string_view output) {
       if (!module.id.empty() && look.modules.size() < 32) {
         look.modules.push_back(std::move(module));
       }
+    } else if (key == "site") {
+      ServerLook::Site site;
+      site.module = std::string(NextWord(value));
+      site.name = std::string(NextWord(value));
+      site.where = std::string(value);
+      // The name goes back into a command line (InstallLine): only one that is a name.
+      if (RealityModule(site.module) && UsableName(site.name) && SiteOf(look, site.module) == nullptr &&
+          (site.where == "near" || site.where == "far" || site.where == "gone")) {
+        look.sites.push_back(std::move(site));
+      }
     } else if (key == "upgrades") {
       ToNumber(value, look.upgrades);
     } else if (key == "kernelup") {
@@ -1296,6 +1523,27 @@ std::vector<OwnFact> LookFacts(const ServerLook& look, const OwnFlow& login, boo
       add(OwnMark::Info, "packetlab стоит", at + (look.packetlabRef.starts_with(ref7) ? "" : " → обновлю до " + ref7) +
                                                  " · " + has);
     }
+    // What REALITY looks like from outside: a site of its own network is the likely one there.
+    std::vector<std::string> neighbours;
+    std::vector<std::string> others;
+    std::vector<std::string> gone;
+    for (const ServerLook::Site& site : look.sites) {
+      if (const ServerLook::Module* module = ModuleOf(look, site.module); module == nullptr || module->status != "up") {
+        continue;
+      }
+      (site.where == "near" ? neighbours : site.where == "far" ? others : gone).push_back(site.name);
+    }
+    if (!gone.empty()) {
+      add(OwnMark::Warn, "Сайт REALITY не отвечает: " + Join(gone, ", "),
+          "без него REALITY не подключится: смени его на следующем шаге");
+    }
+    if (!others.empty()) {
+      add(OwnMark::Info, "REALITY выглядит как " + Join(others, ", "),
+          "сайт не из сети сервера: сменить на соседний — на следующем шаге");
+    }
+    if (!neighbours.empty()) {
+      add(OwnMark::Ok, "REALITY выглядит как " + Join(neighbours, ", "), "сайт из сети сервера");
+    }
   }
 
   // Something to install at all.
@@ -1352,6 +1600,29 @@ std::vector<OwnChoice> PlanChoices(const ServerLook& look) {
                                              : "на сервере " + look.singbox + ", не старше клиентского " + std::string(kCore);
     core.on = core.can;
     choices.push_back(std::move(core));
+  }
+
+  // REALITY put before the client looked for sites (0.6.66), or whose neighbour is gone. Asked for, not
+  // by default: the other devices' links stop working with it - unless the site is gone, and they have.
+  OwnChoice sites;
+  sites.key = "sites";
+  sites.name = "Сменить сайт REALITY на соседний";
+  sites.server = true;
+  std::vector<std::string> now;
+  std::vector<std::string> pairs;
+  for (const ServerLook::Site& site : look.sites) {
+    const ServerLook::Module* module = ModuleOf(look, site.module);
+    if (site.where == "near" || module == nullptr || module->status != "up") {
+      continue;
+    }
+    now.push_back(site.name + (site.where == "gone" ? " (не отвечает)" : ""));
+    pairs.push_back(site.module + ":" + site.name);
+    sites.on = sites.on || site.where == "gone";
+  }
+  if (!pairs.empty()) {
+    sites.detail = "сейчас " + Join(now, ", ") + " · ключи прежние, другим устройствам нужны новые ссылки";
+    sites.value = Join(pairs, ",");
+    choices.push_back(std::move(sites));
   }
 
   OwnChoice upgrade;
@@ -1432,6 +1703,11 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
   if (ChoiceOn(choices, "core")) {
     parts.push_back("sing-box перезапустится: VPN через этот сервер прервётся на несколько секунд.");
   }
+  const bool resite = !SitesToChange(choices).empty();
+  if (resite) {
+    parts.push_back("Сайт REALITY сменится: VPN прервётся на несколько секунд, а другим устройствам понадобятся новые "
+                    "ссылки со страницы «Поделиться».");
+  }
   if (!ChoiceOn(choices, "firewall") && !keep) {
     parts.push_back(look.ufw == "active" ? "В ufw добавятся SSH, 443/TCP и порты протоколов, остальное как есть."
                                          : "Firewall останется выключенным.");
@@ -1439,6 +1715,9 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
   std::int64_t seconds = keep ? 0 : look.packetlab ? 60 : 150;
   if (ChoiceOn(choices, "core")) {
     seconds += 40;
+  }
+  if (resite) {
+    seconds += 30;
   }
   if (ChoiceOn(choices, "upgrade")) {
     seconds += look.upgrades > 0 ? std::min<std::int64_t>(600, 30 + 3 * static_cast<std::int64_t>(look.upgrades)) : 120;
@@ -1456,11 +1735,12 @@ std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& lo
 }
 
 std::size_t NeedsSni(const std::vector<OwnChoice>& choices, const ServerLook& look) {
-  return static_cast<std::size_t>(std::count_if(choices.begin(), choices.end(), [&look](const OwnChoice& choice) {
+  const auto fresh = std::count_if(choices.begin(), choices.end(), [&look](const OwnChoice& choice) {
     const ServerLook::Module* module = ModuleOf(look, choice.key);
-    return (choice.key == "reality" || choice.key == "anytls-reality") && !choice.server && choice.on && choice.can &&
+    return RealityModule(choice.key) && !choice.server && choice.on && choice.can &&
            (module == nullptr || module->status != "up");
-  }));
+  });
+  return static_cast<std::size_t>(fresh) + SitesToChange(choices).size();
 }
 
 std::string WithSni(std::string_view line, const std::vector<std::string>& domains, std::string_view net) {
@@ -1510,6 +1790,9 @@ std::vector<OwnStep> PlanSteps(const std::vector<OwnChoice>& choices, const Serv
       add(choice.key, choice.name);
     }
   }
+  if (!SitesToChange(choices).empty()) {
+    add("sites", "Меняю сайт REALITY");
+  }
   add("verify", "Проверка: порты слушаются");
   add("config", "Конфигурация в клиент");
   return steps;
@@ -1539,10 +1822,12 @@ std::string InstallLine(const OwnServer& server, const std::vector<OwnChoice>& c
   if (std::none_of(mods.begin(), mods.end(), [](const std::string& id) { return ClientModule(id); })) {
     return {};
   }
-  return std::format("ADDR={} SOV_MODS={} SOV_DROP={} SOV_UPGRADE={} SOV_UFW={} SOV_TUNE={} SOV_CORE={} sh -s",
+  const std::vector<std::string> sites = SitesToChange(choices);
+  return std::format("ADDR={} SOV_MODS={} SOV_DROP={} SOV_UPGRADE={} SOV_UFW={} SOV_TUNE={} SOV_CORE={} {}sh -s",
                      server.host, Join(mods, ","), Join(drop, ","), ChoiceOn(choices, "upgrade") ? 1 : 0,
                      ChoiceOn(choices, "firewall") ? "reset" : "keep", ChoiceOn(choices, "tune") ? 1 : 0,
-                     ChoiceOn(choices, "core") ? kCore : std::string_view());
+                     ChoiceOn(choices, "core") ? kCore : std::string_view(),
+                     sites.empty() ? std::string() : "SOV_SITES=" + Join(sites, ",") + " ");
 }
 
 std::string_view InstallInput() {
@@ -1609,9 +1894,11 @@ bool ReadFollowLine(InstallFollow& follow, std::string_view line) {
   return true;
 }
 
-void NoteCut(OwnFlow& flow, int misses, std::int64_t now) {
+void NoteCut(OwnFlow& flow, int misses, std::int64_t now, WayBack way) {
   flow.lastLineAt = now;
-  flow.tail.emplace_back(misses == 0 ? "· связь с сервером прервалась (VPN через него же?): установка идёт там сама, "
+  flow.tail.emplace_back(way == WayBack::New   ? std::string("· не подключиться: пробую с новой конфигурацией, сайт REALITY уже другой")
+                         : way == WayBack::Old ? std::string("· не подключиться и с новой: возвращаю прежнюю конфигурацию")
+                         : misses == 0 ? "· связь с сервером прервалась (VPN через него же?): установка идёт там сама, "
                                        "подключаюсь снова"
                                      : std::format("· не подключиться ({}-я попытка), ещё раз через 5 с", misses));
   if (flow.tail.size() > 4) {
@@ -1624,6 +1911,24 @@ void NoteBack(OwnFlow& flow, std::int64_t now) {
   flow.tail.emplace_back("· снова на связи: читаю, что сервер сделал без меня");
   if (flow.tail.size() > 4) {
     flow.tail.erase(flow.tail.begin());
+  }
+}
+
+WayBack NextWay(const InstallReader& reader, int misses) {
+  if (reader.done || !reader.configEnded || reader.config.empty()) {
+    return WayBack::Same;
+  }
+  // The server is through with the change, or has put it back, within a minute or so; a miss is 5 to 15 s.
+  // Neither gets there: the last tries, and what stays, are with the new one - the server hardly ever
+  // puts the old site back.
+  switch (misses) {
+    case 3:
+    case 10:
+      return WayBack::New;
+    case 7:
+      return WayBack::Old;
+    default:
+      return WayBack::Same;
   }
 }
 
@@ -1704,6 +2009,7 @@ std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_vi
     return "(a tg:// link: not kept here, it holds the secret)";
   } else if (word == "config") {
     reader.inConfig = true;
+    reader.configEnded = false;  // a second one (after REALITY's site changed) counts once it's whole
     reader.config.clear();
     return "(the client's config: not kept here, it holds the keys)";
   } else if (word == "done") {
@@ -1775,6 +2081,13 @@ void FinishInstall(OwnFlow& flow, std::int64_t now) {
         flow.changes.push_back("sing-box обновлён" + (step.detail.empty() ? std::string() : ": " + step.detail));
       } else if (step.mark == OwnMark::Warn) {
         flow.changes.push_back("! sing-box не обновлён" + (step.detail.empty() ? std::string() : ": " + step.detail));
+      }
+    } else if (step.key == "sites") {
+      if (step.mark == OwnMark::Ok) {
+        flow.changes.push_back("сайт REALITY: " + step.detail);
+        flow.changes.emplace_back("! другим устройствам нужны новые ссылки: страница «Поделиться»");
+      } else if (step.mark == OwnMark::Warn) {
+        flow.changes.push_back("! сайт REALITY не сменён: " + step.detail);
       }
     } else if (step.key.starts_with("drop:")) {
       if (step.mark == OwnMark::Ok) {

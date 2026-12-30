@@ -43,7 +43,7 @@ struct OwnFact {
 
 // A thing to put on the server or a way to set it up (Choose).
 struct OwnChoice {
-  std::string key;     // a packetlab module ("reality", "hy2", "anytls-reality", "telemt") or "upgrade", "firewall", "tune"
+  std::string key;     // a packetlab module ("reality", "hy2", "anytls-reality", "telemt") or "core", "sites", "upgrade", "firewall", "tune"
   std::string name;
   std::string detail;
   bool server = false;     // a setting of the server's, not a protocol
@@ -51,10 +51,12 @@ struct OwnChoice {
   bool can = true;         // the server can take it
   bool on = false;
   std::string why;         // why it can't
+  std::string value;       // "sites": the protocols to change and the site each has, "reality:www.bing.com,..."
 };
 
 struct OwnStep {
-  std::string key;  // "sni" (the client's), "check", "fetch", "base", a module, "drop:<module>", "verify", "config"
+  // "sni" (the client's), "check", "fetch", "base", "core", "drop:<module>", a module, "sites", "verify", "config"
+  std::string key;
   std::string name;
   std::string detail;  // a skipped one's reason
   OwnMark mark = OwnMark::Wait;
@@ -102,6 +104,12 @@ struct ServerLook {
     std::string name;
   };
   std::vector<Module> modules;
+  struct Site {  // what a REALITY protocol looks like
+    std::string module;  // "reality", "anytls-reality"
+    std::string name;    // "www.bing.com"
+    std::string where;   // "near": in the server's network (/22), "far": in another's, "gone": it doesn't answer
+  };
+  std::vector<Site> sites;
   // KeyThenLookScript: "added", "had", "failed"; empty: not asked. "refused": there, and the client,
   // trying it at once, wasn't let in by it.
   std::string authorizedKey;
@@ -185,8 +193,9 @@ std::vector<OwnChoice> PlanChoices(const ServerLook& look);
 // A line about the plan: what goes away, about how long.
 std::string PlanNote(const std::vector<OwnChoice>& choices, const ServerLook& look);
 
-// How many REALITY protocols the install will put (not ones up already): each wants a site to look
-// like, found next to the server first (sni_scan.h) - the client's own step "sni", before the script.
+// How many REALITY protocols the install will put, or give another site to (the choice "sites", for ones
+// up already): each wants a site to look like, found next to the server first (sni_scan.h) - the
+// client's own step "sni", before the script.
 std::size_t NeedsSni(const std::vector<OwnChoice>& choices, const ServerLook& look);
 
 // The steps the install script will say, in order ("sni" first, the client's, when NeedsSni).
@@ -230,9 +239,11 @@ struct InstallFollow {
 // True: the line is for ReadInstallLine.
 bool ReadFollowLine(InstallFollow& follow, std::string_view line);
 
+// Which config to try to get back to the run with (NextWay).
+enum class WayBack : std::uint8_t { Same, New, Old };
 // Cut off from the run, about to go back to it (`misses`: tries in a row that didn't get there): a line
 // of the client's own under the running step.
-void NoteCut(OwnFlow& flow, int misses, std::int64_t now);
+void NoteCut(OwnFlow& flow, int misses, std::int64_t now, WayBack way = WayBack::Same);
 // Back to the run after a cut: that line taken back.
 void NoteBack(OwnFlow& flow, std::int64_t now);
 
@@ -247,6 +258,12 @@ struct InstallReader {
   std::string config;
   std::string lastNoise;
 };
+// Cut off, which config to try to get back to the run with (`misses`: tries in a row that didn't get
+// there). REALITY's site changed on the server, the config here may let nobody in: the script gives the
+// new one before the change, so after a few misses that one goes in (New) - if it doesn't get there
+// either (the server put the old site back), the one from before (Old), then the new one for good.
+// Same: the one there is.
+WayBack NextWay(const InstallReader& reader, int misses);
 // Returns the line for install.log ("" none).
 std::string ReadInstallLine(InstallReader& reader, OwnFlow& flow, std::string_view line, std::int64_t now);
 

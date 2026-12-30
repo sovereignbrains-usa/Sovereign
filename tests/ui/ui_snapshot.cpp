@@ -86,10 +86,19 @@ constexpr std::string_view kOwnLook =
     "@@look 1\nos=debian\nver=13\npretty=Debian GNU/Linux 13 (trixie)\narch=x86_64\nuid=0\n"
     "kernel=6.12.57+deb13-amd64\ncpus=1\nmem=1967\ndisk=24310\nlisten=t 22 sshd\nlisten=u 68 dhclient\n"
     "sshports=22\nufw=none\ncc=cubic\nupgrades=14\n@@look end\n";
+// And one put before the client looked for sites next to it: REALITY up with packetlab's own two (30.12.2026).
+constexpr std::string_view kOwnLookFar =
+    "@@look 1\nos=debian\nver=13\npretty=Debian GNU/Linux 13 (trixie)\narch=x86_64\nuid=0\n"
+    "kernel=6.12.57+deb13-amd64\ncpus=1\nmem=1967\ndisk=24310\nlisten=t 22 sshd\nlisten=t 443 haproxy\n"
+    "listen=u 443 sing-box\nsshports=22\nsingbox=1.14.12\nufw=active\nufwrules=8\ncc=bbr\npacketlab=1\n"
+    "plref=4212b032703a8dfab250876c7abe78af19692f1b\npl=reality\tup\t1\t443/tcp\tVLESS REALITY\n"
+    "pl=hy2\tup\t1\t443/udp\tHysteria2\npl=anytls-reality\tup\t1\t443/tcp\tAnyTLS\n"
+    "site=reality www.bing.com far\nsite=anytls-reality www.ebay.com far\nupgrades=0\n@@look end\n";
 
 // "Свой сервер" at stage, made the way main.cpp makes it: the look parsed, the plan made, the
 // install script's lines read one by one (own_flow.h).
-sovereign::tray::UiOwnFlow OwnFlowAt(sovereign::tray::OwnStage stage, bool subscription = false, bool vpnOn = true) {
+sovereign::tray::UiOwnFlow OwnFlowAt(sovereign::tray::OwnStage stage, bool subscription = false, bool vpnOn = true,
+                                     std::string_view look = kOwnLook) {
   using sovereign::tray::OwnStage;
   sovereign::tray::OwnServer server;
   server.host = "203.0.113.7";
@@ -102,7 +111,7 @@ sovereign::tray::UiOwnFlow OwnFlowAt(sovereign::tray::OwnStage stage, bool subsc
   if (stage == OwnStage::Entering) {
     flow.message = "Смотрю, что на сервере…";
   }
-  flow.look = sovereign::tray::ParseLook(kOwnLook);
+  flow.look = sovereign::tray::ParseLook(look);
   bool blocked = false;
   flow.facts = sovereign::tray::LookFacts(flow.look, flow, blocked);
   flow.blocked = blocked;
@@ -903,6 +912,15 @@ int Snapshots(const std::wstring& dir) {
       owned.profiles.front().own = OwnFlowAt(stage);
       sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
                                                 dir + L"\\own-" + name + L".png");
+      if (stage == OwnStage::Look || stage == OwnStage::Choose || stage == OwnStage::Done) {  // REALITY on far sites
+        const sovereign::tray::UiOwnFlow fresh = owned.profiles.front().own;
+        owned.profiles.front().own = OwnFlowAt(stage, false, true, kOwnLookFar);
+        sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
+                                                  dir + L"\\own-" + name + L"-far.png");
+        sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 360, 1100, 96,
+                                                  dir + L"\\own-" + name + L"-far-narrow.png");
+        owned.profiles.front().own = fresh;
+      }
       if (stage == OwnStage::Password) {  // typed in: the plate over the keys, its lock and "Пароль root"
         sovereign::tray::RenderMainWindowSnapshot(owned, UiPage::Profile, logs, 400, 1100, 96,
                                                   dir + L"\\own-password-typing.png", L"secret:");

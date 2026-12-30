@@ -361,6 +361,129 @@ void TestCore() {
   }
 }
 
+// REALITY up with a site that isn't next to the server: told, and given another when asked ("sites").
+void TestSites() {
+  const auto with = [](const std::string& sites, std::string_view anytls = "up") {
+    return ParseLook("@@look 1\nos=debian\nver=13\narch=x86_64\nuid=0\npacketlab=1\nplref=62f9410\n"
+                     "pl=reality\tup\t1\t8443/tcp\tVLESS + REALITY\npl=hy2\tup\t1\t443/udp\tHysteria2\n"
+                     "pl=anytls-reality\t" +
+                     std::string(anytls) + "\t1\t8448/tcp\tAnyTLS + REALITY\n" + sites + "@@look end\n");
+  };
+  const auto offered = [](const std::vector<OwnChoice>& choices) {
+    return std::any_of(choices.begin(), choices.end(), [](const OwnChoice& c) { return c.key == "sites"; });
+  };
+  const auto fact = [](const ServerLook& look, OwnMark mark, std::string_view title) {
+    bool blocked = true;
+    const std::vector<OwnFact> facts = LookFacts(look, OwnFlow{}, blocked);
+    return !blocked && std::any_of(facts.begin(), facts.end(),
+                                   [&](const OwnFact& f) { return f.mark == mark && f.title == title; });
+  };
+
+  // The line: a protocol of the two, a name that is one (it goes into a command line), a word known.
+  const ServerLook odd = with("site=hy2 a.example near\nsite=reality a;reboot far\nsite=reality $(x).example far\n"
+                              "site=reality www.bing.com where\nsite=reality www.bing.com\nsite=\n"
+                              "site=reality www.bing.com far\nsite=reality www.other.com near\n");
+  CHECK(odd.sites.size() == 1 && odd.sites[0].module == "reality" && odd.sites[0].name == "www.bing.com" &&
+        odd.sites[0].where == "far");
+
+  // Both next to the server, or not said (an older packetlab): nothing to change.
+  const ServerLook near2 = with("site=reality a.example near\nsite=anytls-reality b.example near\n");
+  CHECK(!offered(PlanChoices(near2)) && !offered(PlanChoices(with(""))));
+  CHECK(fact(near2, OwnMark::Ok, "REALITY выглядит как a.example, b.example"));
+
+  // Both of another network: offered, not by itself - the other devices' links stop working with it.
+  const ServerLook away = with("site=reality www.bing.com far\nsite=anytls-reality www.ebay.com far\n");
+  CHECK(fact(away, OwnMark::Info, "REALITY выглядит как www.bing.com, www.ebay.com"));
+  std::vector<OwnChoice> choices = PlanChoices(away);
+  OwnChoice& sites = Choice(choices, "sites");
+  CHECK(sites.can && !sites.on && sites.server && sites.detail.starts_with("сейчас www.bing.com, www.ebay.com · "));
+  CHECK(NeedsSni(choices, away) == 0 && !HasStep(PlanSteps(choices, away), "sites") &&
+        !HasStep(PlanSteps(choices, away), "sni"));
+  CHECK(InstallLine(Server(), choices).find("SOV_SITES") == std::string::npos);
+  CHECK(PlanNote(choices, away).find("Сайт REALITY") == std::string::npos);
+  sites.on = true;
+  CHECK(NeedsSni(choices, away) == 2);
+  CHECK(InstallLine(Server(), choices).ends_with(" SOV_SITES=reality:www.bing.com,anytls-reality:www.ebay.com sh -s"));
+  CHECK(PlanNote(choices, away).find("Сайт REALITY сменится") != std::string::npos);
+  const std::vector<std::string> steps = Keys(PlanSteps(choices, away));
+  CHECK(steps.front() == "sni" && steps.size() > 3 && steps[steps.size() - 3] == "sites" &&
+        steps[steps.size() - 2] == "verify");
+  // One of the two is to go: its site isn't looked for.
+  Choice(choices, "anytls-reality").on = false;
+  CHECK(NeedsSni(choices, away) == 1);
+  CHECK(InstallLine(Server(), choices).ends_with(" SOV_SITES=reality:www.bing.com sh -s"));
+  Choice(choices, "reality").on = false;  // both: no step at all
+  CHECK(NeedsSni(choices, away) == 0 && !HasStep(PlanSteps(choices, away), "sites") &&
+        InstallLine(Server(), choices).find("SOV_SITES") == std::string::npos);
+
+  // One next to the server already, one gone: only that one, and by default - REALITY doesn't work.
+  const ServerLook gone = with("site=reality a.example near\nsite=anytls-reality b.example gone\n");
+  CHECK(fact(gone, OwnMark::Warn, "Сайт REALITY не отвечает: b.example"));
+  const std::vector<OwnChoice> urgent = PlanChoices(gone);
+  CHECK(Choice(urgent, "sites").on && Choice(urgent, "sites").detail.starts_with("сейчас b.example (не отвечает)"));
+  CHECK(NeedsSni(urgent, gone) == 1 &&
+        InstallLine(Server(), urgent).ends_with(" SOV_SITES=anytls-reality:b.example sh -s"));
+  // A protocol that isn't up is put anew, with a site of its own then: nothing to change.
+  CHECK(!offered(PlanChoices(with("site=anytls-reality b.example gone\n", "off"))));
+
+  // What the page keeps, by how it ended.
+  const auto ended = [&](const std::string& line) {
+    OwnFlow flow;
+    flow.stage = OwnStage::Installing;
+    flow.look = away;
+    flow.choices = PlanChoices(away);
+    Choice(flow.choices, "sites").on = true;
+    flow.steps = PlanSteps(flow.choices, away);
+    InstallReader reader;
+    ReadInstallLine(reader, flow, "@@sov step sites", 1000);
+    ReadInstallLine(reader, flow, line, 1030);
+    ReadInstallLine(reader, flow, "@@sov done", 1040);
+    FinishInstall(flow, 1041);
+    return flow.changes;
+  };
+  CHECK(ended("@@sov ok sites www.bing.com → a.example, www.ebay.com → b.example") ==
+        (std::vector<std::string>{"сайт REALITY: www.bing.com → a.example, www.ebay.com → b.example",
+                                  "! другим устройствам нужны новые ссылки: страница «Поделиться»"}));
+  CHECK(ended("@@sov warn sites с новым сайтом REALITY не пропускает, вернул прежний") ==
+        std::vector<std::string>{"! сайт REALITY не сменён: с новым сайтом REALITY не пропускает, вернул прежний"});
+  CHECK(ended("@@sov skip sites уже сменён: a.example").empty());
+}
+
+// Cut off as REALITY's site changes: with which config the client tries to get back.
+void TestWayBack() {
+  OwnFlow flow;
+  InstallReader reader;
+  const auto ways = [&reader] {
+    std::vector<int> changes;  // the misses at which the config changes; the old one's as minus
+    for (int misses = 0; misses <= 12; ++misses) {
+      if (const WayBack way = NextWay(reader, misses); way != WayBack::Same) {
+        changes.push_back(way == WayBack::New ? misses : -misses);
+      }
+    }
+    return changes;
+  };
+  CHECK(ways().empty());  // none given: the one there is
+  ReadInstallLine(reader, flow, "@@sov step sites", 1000);
+  ReadInstallLine(reader, flow, "@@sov config", 1001);
+  ReadInstallLine(reader, flow, R"({"outbounds":[{"tag":"first"}]})", 1002);
+  CHECK(ways().empty());  // cut in the middle of it: half a config is none
+  ReadInstallLine(reader, flow, "@@sov end", 1003);
+  CHECK(ways() == (std::vector<int>{3, -7, 10}));  // the last tries, and what stays, are with the new one
+  // The install's own at its end: from its first line to its last the first one doesn't count, nor stay.
+  ReadInstallLine(reader, flow, "@@sov config", 1010);
+  CHECK(!reader.configEnded && reader.config.empty() && ways().empty());
+  ReadInstallLine(reader, flow, R"({"outbounds":[{"tag":"second"}]})", 1011);
+  ReadInstallLine(reader, flow, "@@sov end", 1012);
+  CHECK(ServerNames(reader.config) == "second");
+  ReadInstallLine(reader, flow, "@@sov done", 1013);
+  CHECK(ways().empty());  // over: nothing to get back to
+
+  NoteCut(flow, 3, 1100, WayBack::New);
+  CHECK(flow.tail.back().find("с новой конфигурацией") != std::string::npos);
+  NoteCut(flow, 7, 1101, WayBack::Old);
+  CHECK(flow.tail.back().find("возвращаю прежнюю") != std::string::npos);
+}
+
 OwnFlow Planned() {
   OwnFlow flow;
   flow.stage = OwnStage::Installing;
@@ -643,6 +766,11 @@ void TestScripts() {
   CHECK(install.find("systemd-run --quiet --unit=sovereign-core") != std::string_view::npos);
   CHECK(install.find("case \"$CORE\" in *[!a-z0-9.-]*)") != std::string_view::npos);
   CHECK(look.find("sbcustom=mieru") != std::string_view::npos);
+  // REALITY's sites: held to names before they go anywhere, the client's config out before the change.
+  CHECK(install.find("case \"$SITES\" in *[!a-z0-9.:,-]*)") != std::string_view::npos);
+  const std::size_t given = install.find("  give \"$w/client.json\"");
+  CHECK(given != std::string_view::npos && install.find("if place \"$w\"; then", given) != std::string_view::npos &&
+        install.find("if place \"$w\"; then") > given);
 }
 
 // The install on the server by itself, ssh following it: the lines, the counting, the way back.
@@ -831,6 +959,8 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestLookFacts();
     TestPlan();
     TestCore();
+    TestSites();
+    TestWayBack();
     TestInstallLines();
     TestInstallEnds();
     TestAuthLog();

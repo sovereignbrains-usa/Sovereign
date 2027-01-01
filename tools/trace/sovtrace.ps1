@@ -19,7 +19,7 @@
   Keywords (trace.h): 0x1 lifecycle, 0x2 control commands, 0x4 power, 0x8 sing-box
   warn/error lines, 0x10 sing-box info/debug lines (name every domain - off unless
   asked for), 0x20 failures reported by WIL, 0x40 the tray's polls with nothing to
-   say (several a second). "default" = 0x2F, "all" = everything.
+  say (several a second). "default" = 0x2F, "all" = everything.
 
 .EXAMPLE
   pwsh tools/trace/sovtrace.ps1 start -Path C:\temp\sov.etl -Keywords all

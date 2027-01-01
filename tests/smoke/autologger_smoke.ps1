@@ -55,7 +55,8 @@ if ($LASTEXITCODE -ne 0) { throw "can't start the old session: $LASTEXITCODE" }
 
 Write-Host '== --install'
 $started = Get-Date
-Core '--install'$auto = logman query 'autosession\Sovereign-Core' 2>&1 | Out-String
+Core '--install'
+$auto = logman query 'autosession\Sovereign-Core' 2>&1 | Out-String
 Expect ($LASTEXITCODE -eq 0 -and $auto -match '356e995a-3c2d-5ae3-fad1-410ee24d609d') 'Windows parses the AutoLogger key (provider enabled in it)'
 $live = logman query 'Sovereign-Core' -ets 2>&1 | Out-String
 Expect ($LASTEXITCODE -eq 0 -and $live -match 'sovereign\.etl') 'the session runs right after install, writing sovereign.etl'

@@ -52,7 +52,7 @@ void TestFailures() {
 
 }  // namespace
 
-int main() {
+int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
   try {
     TestCommands();
     TestSlow();

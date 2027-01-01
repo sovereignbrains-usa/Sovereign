@@ -145,6 +145,39 @@ void TestParsesSites() {
   CHECK(!ParseSitesResponse("not json"));
 }
 
+// A server's place and sites in a box that stays up for weeks: a few tries in a row, then a rest.
+void TestLookupTries() {
+  using namespace std::chrono_literals;
+  const sovereign::tray::LookupTries::Clock::time_point start{};
+  sovereign::tray::LookupTries dead;
+  CHECK(!dead.Any() && !dead.Resting(3, false, start));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(!dead.Resting(3, false, start));  // not measured yet: asked all the same
+    dead.Started(start);
+  }
+  CHECK(dead.Any() && dead.Resting(3, true, start + 59min));
+  CHECK(!dead.Resting(3, true, start + 1h));
+  CHECK(dead.Resting(3, false, start + 100h));  // down: nothing to ask through
+  dead.Started(start + 1h);
+  CHECK(dead.Resting(3, true, start + 1h + 1min));  // one an hour, not three
+
+  sovereign::tray::LookupTries known;
+  known.Started(start);
+  CHECK(!known.Again());
+  known.Answered();
+  CHECK(known.Again() && known.Resting(3, true, start + 23h) && !known.Resting(3, true, start + 24h));
+  known.Started(start + 24h);
+  CHECK(known.Again());                              // the last answer is shown meanwhile
+  CHECK(!known.Resting(3, true, start + 24h));       // it failed: once more at once
+  known.Started(start + 24h);
+  CHECK(known.Resting(3, true, start + 24h + 1min) && !known.Resting(3, true, start + 25h));
+
+  sovereign::tray::LookupTries cant;
+  cant.Started(start);
+  cant.GivenUp();
+  CHECK(cant.Resting(2, true, start + 1min) && !cant.Again() && !cant.Resting(2, true, start + 1h));
+}
+
 // UDP through a server and what it carried for real (gocore/udpprobe.go, seen.go).
 void TestParsesUdpAndSeen() {
   const auto delays = ParseDelaysResponse(
@@ -569,6 +602,7 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestNextWarpServer();
     TestLocalNetwork();
     TestParsesSites();
+    TestLookupTries();
     TestParsesUdpAndSeen();
     TestParsesAutoState();
     TestDelayWords();

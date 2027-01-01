@@ -214,10 +214,10 @@ constexpr auto kProtectionRecheck = std::chrono::minutes(30);
 // The speed run's name for the line without the VPN: the core takes it for
 // the config's direct outbound, whatever that one's tag (gocore/speed.go).
 constexpr const char* kDirectSpeedTag = "sov-direct";
-// Where each server is: lookups a box makes for one before giving up on it
-// (QUIC-based servers drop a first connection now and then).
+// Where each server is, and which sites open through it: lookups in a row before a rest
+// (LookupTries; QUIC-based servers drop a first connection now and then).
 constexpr int kServerExitTries = 3;
-constexpr int kServerSitesTries = 2;  // reached by a server whose site check is answered or can't be asked
+constexpr int kServerSitesTries = 2;
 // Of either, under way in the core at a time (it does three or four at once): each is a request to the
 // service every kExitIpPoll, and a subscription may have hundreds of servers.
 constexpr std::ptrdiff_t kServerLookups = 16;
@@ -1965,12 +1965,13 @@ class Worker {
     if (file == ruleFiles_.end()) {
       return;  // the configuration's own, not ours
     }
+    const std::filesystem::path path(Widen(file->second));
+    brokenLists_.Failed(*tag, FileHash(path), TrayModel::Clock::now());
     std::error_code ec;
-    std::filesystem::remove(std::filesystem::path(Widen(file->second)), ec);
+    std::filesystem::remove(path, ec);
     ruleFiles_.erase(file);
-    // Broken again as fetched: the source's own fault - left out till the tray starts again,
-    // not fetched and failed every few seconds.
-    if (++brokenLists_[*tag] > 1) {
+    // Broken again as fetched: the source's own fault (BrokenLists).
+    if (brokenLists_.Shunned(*tag)) {
       rulesError_ = "список " + *tag + " не читается ядром — пропущен";
       return;
     }
@@ -1978,10 +1979,11 @@ class Worker {
     rulesError_ = "список " + *tag + " не прочитался ядром — скачается заново";
   }
 
-  // A list that failed a start twice (DropBrokenRuleSet): not fetched nor given to the box.
-  bool Shunned(const std::string& tag) const {
-    const auto broken = brokenLists_.find(tag);
-    return broken != brokenLists_.end() && broken->second > 1;
+  // A file's content, hashed as a download's is (UpdateRuleSets); empty if it can't be read.
+  static std::string FileHash(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    return bytes.empty() ? std::string() : sovereign::Sha256Hex(bytes);
   }
 
   static std::string_view ListExtension(const sovereign::tray::RuleSetSource& source) {
@@ -1995,7 +1997,7 @@ class Worker {
   void TakeRuleFiles() {
     std::map<std::string, std::string> files;
     for (const sovereign::tray::RuleSetSource& source : sovereign::tray::NeededRuleSets(settings_.routing)) {
-      if (Shunned(source.tag)) {
+      if (brokenLists_.Shunned(source.tag)) {
         continue;
       }
       try {
@@ -2066,8 +2068,10 @@ class Worker {
     if (const auto fetched = listFetch_.Take()) {
       try {
         if (fetched->list) {
-          sovereign::tray::SaveRuleSet(fetched->tag, *fetched->list, fetched->extension);
-          rulesUpdated_ = std::time(nullptr);
+          if (brokenLists_.Take(fetched->tag, sovereign::Sha256Hex(*fetched->list), TrayModel::Clock::now())) {
+            sovereign::tray::SaveRuleSet(fetched->tag, *fetched->list, fetched->extension);
+            rulesUpdated_ = std::time(nullptr);
+          }
         } else {
           rulesRoundError_ = fetched->error;
           rulesRoundFailed_ = true;
@@ -2095,9 +2099,9 @@ class Worker {
     std::vector<std::string> due;
     std::vector<std::string> missing;  // of them, the ones not there at all
     for (const RuleSetSource& source : sources) {
-      if (Shunned(source.tag)) {
-        if (rulesRoundError_.empty()) {
-          rulesRoundError_ = "список " + source.tag + " не читается ядром — пропущен";
+      if (brokenLists_.Shunned(source.tag)) {
+        if (brokenLists_.Due(source.tag, now)) {
+          due.push_back(source.tag);
         }
         continue;
       }
@@ -2131,6 +2135,10 @@ class Worker {
       return;
     }
     TakeRuleFiles();
+    const auto shunned = std::ranges::find_if(sources, [&](const RuleSetSource& s) { return brokenLists_.Shunned(s.tag); });
+    if (rulesRoundError_.empty() && shunned != sources.end()) {
+      rulesRoundError_ = "список " + shunned->tag + " не читается ядром — пропущен";
+    }
     rulesFailures_ = rulesRoundFailed_ ? rulesFailures_ + 1 : 0;
     // The first failure says nothing yet: the next try is half a minute away.
     rulesError_ = rulesFailures_ == 1 ? std::string() : rulesRoundError_;
@@ -4184,8 +4192,9 @@ class Worker {
   }
 
   // Where each server is: its exit looked up through it once a box (the core
-  // runs a few at a time), polled until known. What's known stays across
-  // boxes until a new answer - a server rarely moves.
+  // runs a few at a time), polled until known, and again now and then in a box
+  // that stays up (LookupTries). What's known stays across boxes until a new
+  // answer - a server rarely moves.
   void UpdateServerExits(const std::optional<sovereign::tray::Stats>& stats) {
     if (!stats || !stats->running || model_.GetDisplay() != Display::On) {
       return;
@@ -4200,18 +4209,18 @@ class Worker {
     serverExitsPolled_ = now;
     const auto [choices, current] = Choices();
     auto running = std::ranges::count_if(choices.options, [&](const std::string& tag) {
-      return serverExitsTries_[tag] > 0 && serverExits_[tag].pending;
+      return serverExitsTries_[tag].Any() && serverExits_[tag].pending;
     });
     for (const std::string& tag : choices.options) {
       if (choices.groups.contains(tag)) {
         continue;  // auto: it's wherever its server is
       }
-      int& tries = serverExitsTries_[tag];
+      sovereign::tray::LookupTries& tries = serverExitsTries_[tag];
       sovereign::tray::ExitIp& known = serverExits_[tag];
-      if (!known.pending && tries >= kServerExitTries) {
+      if (!known.pending && tries.Resting(kServerExitTries, Answers(tag), now)) {
         continue;
       }
-      const bool refresh = !known.pending || tries == 0;  // else: polling the lookup this box runs
+      const bool refresh = !known.pending || !tries.Any();  // else: polling the lookup this box runs
       if (refresh && running >= kServerLookups) {
         continue;  // in its turn, once one of those is over
       }
@@ -4221,20 +4230,29 @@ class Worker {
       if (!parsed) {
         continue;  // the service didn't answer: asked again at the next poll
       }
-      tries += refresh ? 1 : 0;
+      if (refresh) {
+        tries.Started(now);
+      }
       running += (parsed->pending ? 1 : 0) - (refresh ? 0 : 1);
       if (parsed->pending || parsed->ip.empty()) {
         known.pending = parsed->pending;  // a failure keeps what was known, and is tried again
       } else {
         known = *parsed;
-        tries = kServerExitTries;  // known: done for this box
+        tries.Answered();
       }
     }
   }
 
+  // Whether the last latency test got through server `tag`.
+  bool Answers(const std::string& tag) const {
+    const auto delay = delays_.find(tag);
+    return delay != delays_.end() && delay->second.state == sovereign::tray::Delay::State::Ok;
+  }
+
   // Which sites open through each server that answered the latency test:
   // checked once a box (the core runs two servers at a time, the rest wait),
-  // polled until done. A core that can't tell (an older DLL) is asked once.
+  // polled until done, and again a day later in the same box (LookupTries). A
+  // core that can't tell (an older DLL) isn't asked again at once.
   void UpdateServerSites(const std::optional<sovereign::tray::Stats>& stats) {
     if (!stats || !stats->running || model_.GetDisplay() != Display::On) {
       return;
@@ -4251,17 +4269,18 @@ class Worker {
     const auto [choices, current] = Choices();
     auto running = std::ranges::count_if(serverSites_, [](const auto& checks) { return checks.second.pending; });
     for (const std::string& tag : choices.options) {
-      const auto delay = delays_.find(tag);
-      if (choices.groups.contains(tag) || delay == delays_.end() ||
-          delay->second.state != sovereign::tray::Delay::State::Ok) {
-        continue;  // auto is wherever its server is; one that doesn't answer opens nothing
+      if (choices.groups.contains(tag)) {
+        continue;  // auto is wherever its server is
       }
-      int& tries = serverSitesTries_[tag];
+      sovereign::tray::LookupTries& tries = serverSitesTries_[tag];
       sovereign::tray::SiteChecks& known = serverSites_[tag];
-      if (!known.pending && tries >= kServerSitesTries) {
+      if (!known.pending && !Answers(tag)) {
+        continue;  // it opens nothing; a check under way is polled on, or it'd hold its place in the core for good
+      }
+      if (!known.pending && tries.Resting(kServerSitesTries, true, now)) {
         continue;
       }
-      const bool refresh = !known.pending || tries == 0;  // else: polling the check this box runs
+      const bool refresh = !known.pending || !tries.Any();  // else: polling the check this box runs
       if (refresh && running >= kServerLookups) {
         continue;  // in its turn, once one of those is over
       }
@@ -4271,16 +4290,20 @@ class Worker {
       if (!parsed) {
         continue;  // the service didn't answer: asked again at the next poll
       }
-      tries += refresh ? 1 : 0;
-      running += (parsed->pending ? 1 : 0) - (refresh ? 0 : 1);
-      if (!parsed->error.empty() && parsed->sites.empty()) {
-        known = {};
-        tries = kServerSitesTries;  // can't tell (an older core, a box going down): not asked again this box
-        continue;
+      if (refresh) {
+        tries.Started(now);
       }
-      known = *parsed;
-      if (!parsed->pending) {
-        tries = kServerSitesTries;  // answered: done for this box
+      running += (parsed->pending ? 1 : 0) - (refresh ? 0 : 1);
+      const bool cantTell = !parsed->error.empty() && parsed->sites.empty();
+      if (tries.Again() && (parsed->pending || cantTell)) {
+        known.pending = parsed->pending && !cantTell;  // looked at again: the last answer till the new one is whole
+      } else {
+        known = cantTell ? sovereign::tray::SiteChecks{} : *parsed;
+      }
+      if (cantTell) {
+        tries.GivenUp();  // an older core, a box going down
+      } else if (!parsed->pending) {
+        tries.Answered();
       }
     }
   }
@@ -5609,7 +5632,7 @@ class Worker {
   int rulesFailures_ = 0;          // the checks in a row one failed in
   std::string rulesError_;      // the last check's download failed with this
   std::string brokenChecked_;   // the start error DropBrokenRuleSet looked at last
-  std::map<std::string, int> brokenLists_;  // tag -> the starts it failed (DropBrokenRuleSet)
+  sovereign::tray::BrokenLists brokenLists_;  // the ones a start failed on (DropBrokenRuleSet)
   std::int64_t rulesUpdated_ = 0;  // unix seconds of the last list downloaded
   // The list being downloaded (UpdateRuleSets); over, it wakes the worker.
   sovereign::tray::Errand<FetchedList> listFetch_{WakeForErrand};
@@ -5727,11 +5750,11 @@ class Worker {
   std::int64_t exitGeneration_ = -1;  // and the box
   std::optional<TrayModel::Clock::time_point> exitAsked_;
   std::map<std::string, sovereign::tray::ExitIp> serverExits_;  // where each server is, by tag
-  std::map<std::string, int> serverExitsTries_;  // lookups started in this box, per tag
+  std::map<std::string, sovereign::tray::LookupTries> serverExitsTries_;  // in this box, per tag
   std::int64_t serverExitsGeneration_ = -1;   // which box
   std::optional<TrayModel::Clock::time_point> serverExitsPolled_;
   std::map<std::string, sovereign::tray::SiteChecks> serverSites_;  // which sites open through each server, by tag
-  std::map<std::string, int> serverSitesTries_;  // checks started in this box, per tag
+  std::map<std::string, sovereign::tray::LookupTries> serverSitesTries_;  // in this box, per tag
   std::int64_t serverSitesGeneration_ = -1;      // which box
   std::optional<TrayModel::Clock::time_point> serverSitesPolled_;
   std::map<std::string, sovereign::tray::SpeedRun> serverSpeeds_;  // the user's speed runs, by tag

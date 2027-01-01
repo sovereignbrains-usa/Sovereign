@@ -68,6 +68,35 @@ struct SiteChecks {
 // lowercase word are dropped; an unknown state reads as a failure.
 std::optional<SiteChecks> ParseSitesResponse(std::string_view response);
 
+// The lookups of one thing about a server - its place, its sites - in one box: a few in a row till
+// one is answered, then a rest. The client runs for weeks in one box: what wasn't known by the
+// first minute stayed unknown till the VPN was switched off, and what was known was never looked
+// at again (audit #19, 01.01.2027).
+class LookupTries {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::hours kKnownRest{24};  // a server rarely moves
+  static constexpr std::chrono::hours kUnknownRest{1};
+
+  void Started(Clock::time_point now);
+  void Answered();  // the one started last: what was asked is known
+  void GivenUp() { givenUp_ = true; }  // it can't be: no more in a row
+
+  bool Any() const { return started_ > 0; }
+  // Answered before: what's shown is that, till this one is over.
+  bool Again() const { return answeredOnce_; }
+  // No new one now: `most` in a row were made, or one was answered - till the rest is over, and
+  // then only through a server that `answers`: one that's down says nothing of where it is.
+  bool Resting(int most, bool answers, Clock::time_point now) const;
+
+ private:
+  int started_ = 0;
+  Clock::time_point last_;
+  bool answered_ = false;
+  bool answeredOnce_ = false;
+  bool givenUp_ = false;
+};
+
 // A speed run through one way, by the user's click, as the service's box_speed reports it
 // (gocore/speed.go): running, done with a figure, or why not.
 struct SpeedRun {

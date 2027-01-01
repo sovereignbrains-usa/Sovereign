@@ -2186,6 +2186,38 @@ std::chrono::seconds RuleSetRest(int failures) {
   }
 }
 
+void BrokenLists::Failed(const std::string& tag, std::string sha256, Clock::time_point now) {
+  Broken& broken = lists_[tag];
+  if (broken.failures > 0 && now - broken.at >= kRest) {
+    broken.failures = 0;  // another day's, of another list
+  }
+  ++broken.failures;
+  broken.sha256 = std::move(sha256);
+  broken.at = now;
+}
+
+bool BrokenLists::Shunned(const std::string& tag) const {
+  const auto broken = lists_.find(tag);
+  return broken != lists_.end() && broken->second.failures > 1;
+}
+
+bool BrokenLists::Due(const std::string& tag, Clock::time_point now) const {
+  return Shunned(tag) && now - lists_.at(tag).at >= kRest;
+}
+
+bool BrokenLists::Take(const std::string& tag, std::string_view sha256, Clock::time_point now) {
+  if (!Shunned(tag)) {
+    return true;
+  }
+  Broken& broken = lists_.at(tag);
+  broken.at = now;
+  if (broken.sha256 == sha256) {
+    return false;
+  }
+  broken.failures = 1;  // tried once: failing too, it's left out at once
+  return true;
+}
+
 std::optional<std::string> RuleSetRound::Next(std::span<const std::string> due) {
   for (const std::string& tag : due) {
     if (tried_.insert(tag).second) {

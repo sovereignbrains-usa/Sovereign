@@ -2380,6 +2380,31 @@ void TestRuleSetRound() {
   }
 }
 
+// A list a start failed on: once more at once, then a day apart, and the very same one never again.
+void TestBrokenLists() {
+  using namespace std::chrono_literals;
+  sovereign::tray::BrokenLists lists;
+  const sovereign::tray::BrokenLists::Clock::time_point start{};
+  CHECK(!lists.Shunned("ads") && !lists.Due("ads", start) && lists.Take("ads", "one", start));
+  lists.Failed("ads", "one", start);
+  CHECK(!lists.Shunned("ads"));             // the file's fault, maybe
+  CHECK(lists.Take("ads", "one", start));   // the same one: the file was cut short, or the core choked on another
+  lists.Failed("ads", "one", start + 1min);
+  CHECK(lists.Shunned("ads") && !lists.Shunned("geoip-ru"));
+  CHECK(!lists.Due("ads", start + 24h));
+  CHECK(lists.Due("ads", start + 24h + 1min));
+  CHECK(!lists.Take("ads", "one", start + 25h));  // the source hasn't put it right
+  CHECK(lists.Shunned("ads") && !lists.Due("ads", start + 48h) && lists.Due("ads", start + 49h));
+  CHECK(lists.Take("ads", "two", start + 49h));
+  CHECK(!lists.Shunned("ads"));
+  lists.Failed("ads", "two", start + 49h + 1min);  // no better: one start a day, not two
+  CHECK(lists.Shunned("ads"));
+  CHECK(lists.Take("ads", "three", start + 74h) && !lists.Shunned("ads"));
+  // Months on: a failure of its own, not the second of a pair.
+  lists.Failed("ads", "nine", start + 2000h);
+  CHECK(!lists.Shunned("ads"));
+}
+
 // Whose lists are missing, as the user knows them.
 void TestListUsers() {
   using Users = std::vector<std::string>;
@@ -2450,6 +2475,7 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
     TestDnsProbes();
     TestWarpWatch();
     TestRuleSetRound();
+    TestBrokenLists();
     TestListUsers();
     TestQuic();
     TestOrder();

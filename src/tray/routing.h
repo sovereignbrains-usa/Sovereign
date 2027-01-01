@@ -408,6 +408,33 @@ class RuleSetRound {
 // How long the lists rest till the next check, after `failures` checks in a row with a download that
 // failed: soon after the first (a network that was just restarting), ten minutes with none or many.
 std::chrono::seconds RuleSetRest(int failures);
+// The lists that downloaded fine but failed a start (FailedRuleSet). The first failure may be the
+// file's: it's fetched again. Another within a day is the source's own fault: the list is left
+// out, or the box would fail every few seconds - but not for good: the client runs for weeks, and
+// a source put right the next day was never looked at again. Once a day it's fetched, and taken
+// only if it isn't the very one that failed: the same one would cost a start a day.
+class BrokenLists {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::hours kRest{24};
+
+  // `tag` failed a start with the content hashed `sha256` (empty: couldn't be read).
+  void Failed(const std::string& tag, std::string sha256, Clock::time_point now);
+  // Left out: not given to the box, nor fetched unless Due.
+  bool Shunned(const std::string& tag) const;
+  // One left out, to be looked at again.
+  bool Due(const std::string& tag, Clock::time_point now) const;
+  // Fetched: whether to take it.
+  bool Take(const std::string& tag, std::string_view sha256, Clock::time_point now);
+
+ private:
+  struct Broken {
+    int failures = 0;
+    std::string sha256;
+    Clock::time_point at;  // the last failure, or the last look at it
+  };
+  std::map<std::string, Broken> lists_;
+};
 // What a download must start with to be a list (sing-box's "SRS" magic) -
 // not a captive portal's page or an error text.
 inline bool IsRuleSetFile(std::string_view bytes) { return bytes.starts_with("SRS"); }

@@ -107,6 +107,25 @@ std::optional<SiteChecks> ParseSitesResponse(std::string_view response) {
   return checks;
 }
 
+void LookupTries::Started(Clock::time_point now) {
+  ++started_;
+  last_ = now;
+  answered_ = false;
+  givenUp_ = false;
+}
+
+void LookupTries::Answered() {
+  answered_ = true;
+  answeredOnce_ = true;
+}
+
+bool LookupTries::Resting(int most, bool answers, Clock::time_point now) const {
+  if (!answered_ && !givenUp_ && started_ < most) {
+    return false;
+  }
+  return !answers || now - last_ < (answered_ ? kKnownRest : kUnknownRest);
+}
+
 std::optional<SpeedRun> ParseSpeedResponse(std::string_view response) {
   const auto json = nlohmann::json::parse(response, nullptr, /*allow_exceptions=*/false);
   if (Field<std::string>(json, "cmd", {}) != "box_speed") {

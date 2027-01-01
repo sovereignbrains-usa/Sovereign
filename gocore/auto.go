@@ -400,14 +400,7 @@ func (a *autoOutbound) reported(network string) func(adapter.Outbound, error) {
 		}
 		was, known := down[way.Tag()]
 		why := failure(err)
-		strikes := 1
-		if known {
-			strikes = was.strikes
-			if !fresh(was.at, now, autoStrikeGap) {
-				strikes++
-			}
-		}
-		record := autoDown{at: now, why: why, strikes: strikes}
+		record := autoDown{at: now, why: why, strikes: autoStrikes(was, known, now)}
 		down[way.Tag()] = record
 		a.mu.Unlock()
 		autoMemo.note(net, way.Tag(), record, false)

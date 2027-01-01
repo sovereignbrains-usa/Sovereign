@@ -141,7 +141,25 @@ func addSeen(deltas map[string][2]int64, elapsed time.Duration, now time.Time) {
 		}
 		peak.up = max(peak.up, rateUp)
 		peak.down = max(peak.down, rateDown)
+		if state.silent() {
+			delete(seenTags, tag) // for an hour, or renamed since: the next byte starts it anew
+		}
 	}
+}
+
+// silent: nothing in the window nor in any peak kept.
+func (s *seenTagState) silent() bool {
+	for _, step := range s.window {
+		if step.bytes != [2]int64{} {
+			return false
+		}
+	}
+	for _, peak := range s.peaks {
+		if peak.up != 0 || peak.down != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // SeenDeltas: each connection's bytes since `last`, summed by the server it

@@ -109,6 +109,7 @@ func (m *smartMemory) switchNet(key string, now time.Time) {
 			}
 		}
 	}
+	m.usedLocked(now) // the one left: in use till now, not only when it was come to
 	net.Used = now
 	m.cur = key
 	m.items = net.Items
@@ -123,6 +124,15 @@ func (m *smartMemory) switchNet(key string, now time.Time) {
 		}
 	}
 	m.touchLocked()
+}
+
+// usedLocked: the network the machine is on is in use now. Home, come to weeks
+// ago and never left, was the least recently used of all, and the first to go
+// once there were enough cafes. The lock is held.
+func (m *smartMemory) usedLocked(now time.Time) {
+	if net := m.nets[m.cur]; net != nil {
+		net.Used = now
+	}
 }
 
 // open: the file the memory is kept in; what it holds is loaded. Without it
@@ -179,6 +189,7 @@ func (m *smartMemory) flush() {
 	path := m.path
 	file := smartFile{Version: 1, Nets: map[string]*smartNet{}}
 	now := time.Now()
+	m.usedLocked(now)
 	for key, net := range m.nets {
 		kept := map[string]smartVerdict{}
 		for name, v := range net.Items {

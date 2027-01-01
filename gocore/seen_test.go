@@ -74,6 +74,17 @@ func TestSeenRate(t *testing.T) {
 	if down, _ := rate("nl-hy2", at.Add(61*time.Minute)); down != 0 {
 		t.Fatal("an hour on, the peak is gone")
 	}
+	// The state goes with the peak: servers come and go by name while the service runs.
+	for minute := 0; minute < 59; minute += 5 {
+		if seenTags["nl-hy2"] == nil {
+			t.Fatalf("forgotten after %d minutes", minute)
+		}
+		at = at.Add(5 * time.Minute)
+		tick(nil)
+	}
+	if len(seenTags) != 0 {
+		t.Fatalf("still there: %d", len(seenTags))
+	}
 	if down, _ := rate("other", at); down != 0 {
 		t.Fatal("a server nothing went through")
 	}

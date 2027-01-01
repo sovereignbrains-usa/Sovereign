@@ -18,6 +18,42 @@ func TestAutoHold(t *testing.T) {
 	}
 }
 
+// Failures in a row: a burst is one, one of days ago is none of them.
+func TestAutoStrikes(t *testing.T) {
+	now := time.Now()
+	was := func(ago time.Duration) autoDown { return autoDown{at: now.Add(-ago), strikes: 5} }
+	for _, c := range []struct {
+		what  string
+		was   autoDown
+		known bool
+		want  int
+	}{
+		{"the first", autoDown{}, false, 1},
+		{"the same burst", was(time.Second), true, 5},
+		{"the next", was(time.Minute), true, 6},
+		{"right after the longest hold", was(autoDownMax + time.Minute), true, 6},
+		{"days on", was(72 * time.Hour), true, 1},
+	} {
+		if got := autoStrikes(c.was, c.known, now); got != c.want {
+			t.Errorf("%s: %d, want %d", c.what, got, c.want)
+		}
+	}
+}
+
+// What no longer counts leaves the memory, too, not the file alone: the service runs for weeks.
+func TestAutoMemoryForgets(t *testing.T) {
+	now := time.Now()
+	m := &autoMemory{}
+	m.open(filepath.Join(t.TempDir(), autoMemoFileName), now)
+	m.note("cafe", "hy2", autoDown{at: now.Add(-2 * autoForget), strikes: 3}, false)
+	m.note("home", "hy2", autoDown{at: now.Add(-2 * autoForget), strikes: 3}, false)
+	m.note("home", "tuic", autoDown{at: now.Add(-time.Hour), strikes: 2}, false) // its hold is over, the row isn't
+	m.flush()
+	if len(m.nets) != 1 || len(m.nets["home"]) != 1 || m.recall("home")["tuic"].strikes != 2 {
+		t.Fatalf("kept: %+v", m.nets)
+	}
+}
+
 // A way that keeps failing on a network is remembered across a restart; a
 // success, a single failure and an expired hold are not.
 func TestAutoMemoryOnDisk(t *testing.T) {

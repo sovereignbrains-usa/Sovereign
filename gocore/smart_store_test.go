@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -48,6 +49,28 @@ func TestSmartMemoryByNetwork(t *testing.T) {
 	m.switchNet("home", now)
 	if way, ok := m.verdict("site.example", now); !ok || way != "proxy" {
 		t.Fatal("back home, home's verdicts are back")
+	}
+}
+
+// The network the machine has been on for weeks isn't the one to forget.
+func TestSmartMemoryKeepsTheNetworkInUse(t *testing.T) {
+	m := &smartMemory{items: map[string]smartVerdict{}}
+	now := time.Now()
+	for i := range smartNets - 1 {
+		m.switchNet(fmt.Sprintf("cafe%d", i), now.Add(time.Duration(i)*time.Hour))
+	}
+	came := now.Add(-24 * time.Hour) // before every one of them by the clock, in use ever since
+	m.switchNet("home", came)
+	m.remember("site.example", "proxy", "cut", now)
+	left := now.Add(30 * 24 * time.Hour)
+	m.switchNet("hotel", left)
+	m.switchNet("airport", left.Add(time.Hour)) // one too many
+	if len(m.nets) != smartNets {
+		t.Fatalf("%d networks", len(m.nets))
+	}
+	m.switchNet("home", left.Add(2*time.Hour))
+	if way, ok := m.verdict("site.example", now); !ok || way != "proxy" {
+		t.Fatal("home's verdicts went with the cafes'")
 	}
 }
 

@@ -24,6 +24,7 @@ const (
 	autoDownMax      = 30 * time.Minute // the longest hold
 	autoKeepStrikes  = 2                // failures in a row before a way is written to disk
 	autoStrikeGap    = 10 * time.Second // failures closer than this are one (a burst of connections)
+	autoForget       = 6 * time.Hour    // a failure older than this is no part of a row
 	autoMemoFileName = "auto-memory.json"
 )
 
@@ -37,6 +38,21 @@ func autoHold(strikes int) time.Duration {
 		hold *= 2
 	}
 	return min(hold, autoDownMax)
+}
+
+// autoStrikes: how many failures in a row one at `now` makes, after `was`.
+// One of days ago says nothing of today: a server that failed a few times on
+// Monday and wasn't needed since went last for half an hour over a single
+// failure on Friday (the client runs for weeks).
+func autoStrikes(was autoDown, known bool, now time.Time) int {
+	switch {
+	case !known || !fresh(was.at, now, autoForget):
+		return 1
+	case fresh(was.at, now, autoStrikeGap):
+		return was.strikes
+	default:
+		return was.strikes + 1
+	}
 }
 
 type autoStored struct {
@@ -140,12 +156,20 @@ func (m *autoMemory) flush() {
 	now := time.Now()
 	for key, ways := range m.nets {
 		for tag, record := range ways {
-			if fresh(time.Unix(record.At, 0), now, autoHold(record.Strikes)) {
+			at := time.Unix(record.At, 0)
+			if !fresh(at, now, autoForget) {
+				delete(ways, tag) // counts for nothing any more (autoStrikes)
+				continue
+			}
+			if fresh(at, now, autoHold(record.Strikes)) {
 				if file.Nets[key] == nil {
 					file.Nets[key] = map[string]autoStored{}
 				}
 				file.Nets[key][tag] = record
 			}
+		}
+		if len(ways) == 0 {
+			delete(m.nets, key)
 		}
 	}
 	path := m.path

@@ -191,6 +191,27 @@ func TestBlockerThroughBox(t *testing.T) {
 	}
 }
 
+// More programs than are kept: the least refused one makes room for the new one.
+func TestBlockedAppsFull(t *testing.T) {
+	w := newBlockedWatch()
+	now := time.Unix(1_800_000_000, 0)
+	w.mu.Lock()
+	for i := range appsKeep {
+		app := fmt.Sprintf(`C:\Apps\%d\app.exe`, i)
+		w.count("ads", fmt.Sprintf("a%d.test", i), app, false, now) // a name counts once in a while
+		w.count("ads", fmt.Sprintf("b%d.test", i), app, false, now)
+	}
+	w.count("ads", "once.test", `C:\Setup\once.exe`, false, now)
+	w.count("ads", "new.test", `C:\New\new.exe`, false, now)
+	_, once := w.apps[`C:\Setup\once.exe`]
+	_, fresh := w.apps[`C:\New\new.exe`]
+	kept, names := len(w.apps), len(w.appNames)
+	w.mu.Unlock()
+	if once || !fresh || kept != appsKeep || names != appsKeep {
+		t.Fatalf("once %v new %v, %d programs, names of %d", once, fresh, kept, names)
+	}
+}
+
 // The programs: counted by path, most first, named by the file.
 func TestBlockedApps(t *testing.T) {
 	w := newBlockedWatch()

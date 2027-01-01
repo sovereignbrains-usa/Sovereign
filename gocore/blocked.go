@@ -223,13 +223,28 @@ func (w *blockedWatch) count(cat, name, app string, cloaked bool, now time.Time)
 		w.cloaked++
 	}
 	if app != "" {
-		if _, known := w.apps[app]; known || len(w.apps) < appsKeep {
-			w.apps[app]++
-			if name != "" {
-				w.appNames[app] = recentFirst(w.appNames[app], name, appNamesKeep)
-			}
+		if _, known := w.apps[app]; !known && len(w.apps) >= appsKeep {
+			w.dropApp()
+		}
+		w.apps[app]++
+		if name != "" {
+			w.appNames[app] = recentFirst(w.appNames[app], name, appNamesKeep)
 		}
 	}
+}
+
+// dropApp: room for a program not seen yet - the one refused the least goes.
+// A program's path changes with its updates, and in a service that runs for
+// months the new ones weren't counted once there were appsKeep. w.mu is held.
+func (w *blockedWatch) dropApp() {
+	least, count := "", uint64(0)
+	for app, n := range w.apps {
+		if least == "" || n < count {
+			least, count = app, n
+		}
+	}
+	delete(w.apps, least)
+	delete(w.appNames, least)
 }
 
 // refusedBy: the category that refused one of `names` last, unless a connection went out `after` it.

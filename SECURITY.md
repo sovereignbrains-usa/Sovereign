@@ -21,6 +21,21 @@ Only the latest release is fixed; the tray updates itself to it. Please say whic
 on (the bottom of the settings, «Sovereign 0.x.y») and how to reproduce it, and give a reasonable
 time for a fix before publishing.
 
+## How the tray and the service trust each other
+
+The service answers on its pipe only to the tray installed beside it, or to an administrator. The
+tray sends nothing to a pipe that isn't an administrator's or the system's: while the service is
+stopped, any program of the user's can take the pipe's name, and it would get the configs and their
+keys (`src/tray/pipe_client.cpp`).
+
+What the service runs comes out of subscriptions, so it takes a config for somebody else's words. One
+that names a file to read or write, or a program to start, is refused (`gocore/limits.go`): keys and
+certificates go into a config as text. Exceptions are a rule-set by its full path on this computer's
+disk, Windows' own hosts file and the service's own cache. A log file, a web panel's folder, the
+debug listener, sing-box's `services` and `certificate_providers` are left out, and the log says so.
+Every text field sing-box's options have is listed in `gocore/testdata/text_fields.txt` with what
+happens to it, and a sing-box update that adds one fails the tests until somebody has looked at it.
+
 ## How a release is trusted
 
 The installers aren't Authenticode-signed, so Windows SmartScreen may warn about one downloaded by

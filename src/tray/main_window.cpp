@@ -1598,6 +1598,11 @@ bool FirstDownloads(const UiContent& c) {
 std::wstring StateDetailBase(const UiContent& c) {
   switch (c.display) {
     case Display::ServiceDown:
+      if (c.pipeStranger) {
+        return L"Вместо службы Sovereign отвечает другая программа" +
+               (c.pipeStranger->empty() ? std::wstring() : L": " + *c.pipeStranger) +
+               L". Ей ничего не отправлено. Закрой её, и служба ответит сама в течение минуты.";
+      }
       return L"sovereign-core не отвечает. Установи службу от администратора: sovereign-core.exe --install";
     case Display::Off:
       // Nothing to run: why (no configuration at all - the first screen says it).
@@ -1623,7 +1628,8 @@ struct Issue {
 std::vector<Issue> Issues(const UiContent& c) {
   std::vector<Issue> issues;
   if (c.display == Display::ServiceDown) {
-    issues.push_back({L"Служба Sovereign не отвечает", StateDetail(c)});
+    issues.push_back({c.pipeStranger ? L"Вместо службы отвечает другая программа" : L"Служба Sovereign не отвечает",
+                      StateDetail(c)});
   } else if (c.display == Display::Error) {
     issues.push_back({L"Не удалось подключиться", StateDetail(c)});
   }

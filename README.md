@@ -190,7 +190,7 @@ ctest --test-dir build/ci --output-on-failure
 sovereign-core.exe --install     (админ) зарегистрировать и запустить службу и её запись ETW
 sovereign-core.exe --uninstall   (админ) удалить и то и другое, Kill switch и конфиг загрузки
 sovereign-core.exe --unblock     (админ) снять Kill switch вручную, если служба не может
-sovereign-core.exe --run         запустить вместо этого в консоли, для отладки
+sovereign-core.exe --run         (админ) запустить вместо этого в консоли, для отладки; без прав администратора трей ей не поверит
 sovereign-tray.exe               трей и его окно; скопируй ссылку на подписку и нажми «+»
 ```
 

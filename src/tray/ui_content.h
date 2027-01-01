@@ -501,6 +501,8 @@ struct UiContent {
   std::vector<std::wstring> blockedLately;
   bool lidUp = false;            // the kill switch's lid lifted for a second click (the window's own)
   std::wstring error;            // why the box doesn't run; empty if it does or is off
+  // The service is down and another program is on its pipe (pipe_client.h): its file's name, empty: not known.
+  std::optional<std::wstring> pipeStranger;
   // A subscription in trouble (support_report.h SubscriptionTrouble), said on
   // the main screen with its report a click away: "«name»: не отвечает ни один
   // сервер"; empty while all is fine. troubleProfile: its index in profiles.

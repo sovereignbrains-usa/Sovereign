@@ -184,5 +184,5 @@ target_compile_definitions(sovereign_tray_lib PRIVATE "SOVEREIGN_SINGBOX_VERSION
 if(MSVC)
   set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS -bigobj)
 endif()
-target_link_libraries(sovereign-tray PRIVATE sovereign_tray_ui sovereign_tray_capture sovereign_tray_settings sovereign_tray_net sovereign_tray_lib sovereign_common shell32 user32 gdi32 winhttp iphlpapi ole32 uuid ws2_32 dnsapi)
+target_link_libraries(sovereign-tray PRIVATE sovereign_tray_ui sovereign_tray_capture sovereign_tray_settings sovereign_tray_net sovereign_tray_lib sovereign_common shell32 user32 gdi32 winhttp iphlpapi ole32 uuid ws2_32 dnsapi advapi32)
 sovereign_copy_asan_runtime(sovereign-tray)

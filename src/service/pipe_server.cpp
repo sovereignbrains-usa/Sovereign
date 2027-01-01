@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <format>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,13 +33,15 @@ namespace {
 // Administrators/Interactive (those signed in at this computer - the tray's
 // users; not network logons, service accounts and scheduled tasks, which
 // "Authenticated Users" let in too). Read and write, not "all": a client
-// has no business changing the pipe's own DACL. Who of those may actually
-// give commands is IsAllowedPipeClient's call (pipe_access.h).
+// has no business changing the pipe's own DACL, nor making an instance of the
+// pipe (protocol.h kPipeClientAccess). Who of those may actually give commands
+// is IsAllowedPipeClient's call (pipe_access.h).
 wil::unique_hlocal_ptr<SECURITY_DESCRIPTOR> CreatePipeSecurityDescriptor() {
+  const std::wstring sddl = std::format(L"D:P(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;{:#x};;;IU)",
+                                        static_cast<unsigned long>(sovereign::ipc::kPipeClientAccess));
   PSECURITY_DESCRIPTOR rawDescriptor = nullptr;
-  THROW_IF_WIN32_BOOL_FALSE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-      L"D:P(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &rawDescriptor,
-      nullptr));
+  THROW_IF_WIN32_BOOL_FALSE(
+      ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &rawDescriptor, nullptr));
   return wil::unique_hlocal_ptr<SECURITY_DESCRIPTOR>(
       static_cast<SECURITY_DESCRIPTOR*>(rawDescriptor));
 }

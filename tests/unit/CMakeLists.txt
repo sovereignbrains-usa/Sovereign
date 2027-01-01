@@ -48,6 +48,14 @@ target_link_libraries(unit-pipe-access PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-pipe-access)
 add_test(NAME unit-pipe-access COMMAND unit-pipe-access)
 
+# The other way round: the tray sends nothing to a pipe that isn't the service's.
+add_executable(unit-pipe-client pipe_client_test.cpp check.h "${CMAKE_SOURCE_DIR}/src/tray/pipe_client.cpp"
+  "${CMAKE_SOURCE_DIR}/src/service/pipe_server.cpp")
+target_include_directories(unit-pipe-client PRIVATE "${CMAKE_SOURCE_DIR}/src/tray")
+target_link_libraries(unit-pipe-client PRIVATE sovereign_service_lib advapi32)
+sovereign_copy_asan_runtime(unit-pipe-client)
+add_test(NAME unit-pipe-client COMMAND unit-pipe-client)
+
 # The local network's lock with the VPN off, and the kill switch's filters, on
 # the real filtering engine: with an administrator's rights (CI) all of it,
 # without only the refusal. Alone:

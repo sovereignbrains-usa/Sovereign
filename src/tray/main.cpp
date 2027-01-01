@@ -370,6 +370,7 @@ struct View {
   double up = 0;
   std::int64_t connections = 0;
   std::string error;
+  std::optional<std::wstring> pipeStranger;  // the service is down and another program is on its pipe (pipe_client.h)
   bool hasConfig = false;          // the configurations that are on make a config
   std::string combineError;        // why they don't
   std::vector<std::string> combineNotes;  // what was left out of it
@@ -5587,6 +5588,7 @@ class Worker {
     v.onSince = onSince_;
     v.wantOn = model_.WantOn();
     v.error = model_.LastError();
+    v.pipeStranger = v.display == Display::ServiceDown ? sovereign::tray::PipeStranger() : std::nullopt;
     // A click made meanwhile stays shown: this round began before it.
     if (const auto& asked = State().pendingWant; asked && *asked != (*asked ? v.wantOn : ShownOn(v))) {
       ShowAsked(v, *asked);
@@ -7896,6 +7898,7 @@ UiContent ContentFrom(const View& v) {
     c.blockedLately.push_back(ShownHosts(name));
   }
   c.error = v.display == Display::Error ? Widen(v.error) : std::wstring();
+  c.pipeStranger = v.pipeStranger;
   c.hasConfig = v.hasConfig;
   c.combineError = Widen(v.combineError);
   for (const std::string& note : v.combineNotes) {

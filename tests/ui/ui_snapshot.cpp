@@ -3899,6 +3899,7 @@ int LayoutTest(const std::wstring& dir) {
   troubled = installing;
   troubled.update = sovereign::tray::UiUpdate::Available;
   troubled.display = sovereign::tray::Display::ServiceDown;
+  troubled.pipeStranger = L"some-other-program.exe";
   troubled.killSwitch = true;
   troubled.killSwitchError = L"не удалось добавить фильтр WFP";
   troubled.localNetwork = L"Тормозит твоя сеть, а не VPN: напрямую до интернета 900 мс.";

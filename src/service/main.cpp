@@ -25,6 +25,7 @@
 #include "kill_switch_wfp.h"
 #include "log_ring.h"
 #include "pipe_server.h"
+#include "poll_filter.h"
 #include "protocol.h"
 #include "seal.h"
 #include "self_update_win.h"
@@ -85,6 +86,7 @@ class ServiceState {
   std::optional<sovereign::service::WfpKillSwitch> killSwitch;  // the handler's; holds only a path
   std::optional<sovereign::service::FileBootStore> bootStore;   // the handler's: the config started at boot
   std::optional<sovereign::service::SelfUpdate> selfUpdate;     // the handler's: update_install
+  sovereign::service::PollFilter pollFilter;                    // the handler's: what the flight recorder leaves out
   sovereign::service::DpapiSealer sealer;                       // the handler's: seal/unseal
   sovereign::service::WfpLanGuard lanGuard;                     // the handler's: the local network's lock with the VPN off
   std::optional<sovereign::service::WfpLanGuard> restartHold;   // the handler's: the internet's over a restart of the box
@@ -196,7 +198,10 @@ sovereign::service::ControlHandler& CreateHandler(ServiceState& state) {
   auto& restartHold = state.restartHold.emplace(OwnPath());
   auto& handler = state.handler.emplace(
       state.core.get(), state.coreLog, state.lastConfig,
-      [](const sovereign::service::CommandRecord& record) { trace::Command(record); }, &killSwitch, &bootStore,
+      [&filter = state.pollFilter](const sovereign::service::CommandRecord& record) {
+        trace::Command(record, filter.Routine(record));
+      },
+      &killSwitch, &bootStore,
       &selfUpdate, &state.sealer, &state.lanGuard, &restartHold);
   return handler;
 }

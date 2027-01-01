@@ -30,13 +30,14 @@ inline constexpr GUID kProviderId{0x356e995a, 0x3c2d, 0x5ae3, {0xfa, 0xd1, 0x41,
 // Keywords (bit mask a session enables). Values are part of the tooling
 // contract: sovtrace.ps1 and the AutoLogger registry key use them.
 inline constexpr std::uint64_t kLifecycle = 0x1;     // service/console start and stop, core load
-inline constexpr std::uint64_t kControl = 0x2;       // one event per control-pipe request
+inline constexpr std::uint64_t kControl = 0x2;       // one event per control-pipe request, but for kPolls'
 inline constexpr std::uint64_t kPower = 0x4;         // suspend/resume and the box restart after it
 inline constexpr std::uint64_t kCoreProblems = 0x8;  // sing-box's own warn/error/fatal/panic lines
 inline constexpr std::uint64_t kCoreVerbose = 0x10;  // sing-box's info/debug/trace lines (domains!)
 inline constexpr std::uint64_t kFailures = 0x20;     // every failure WIL reports (THROW_*, LOG_CAUGHT_*...)
+inline constexpr std::uint64_t kPolls = 0x40;        // the tray's polls with nothing to say (poll_filter.h)
 // What the AutoLogger records by default: everything except kCoreVerbose,
-// which names every domain the user visits.
+// which names every domain the user visits, and kPolls, which push the rest out.
 inline constexpr std::uint64_t kDefaultKeywords =
     kLifecycle | kControl | kPower | kCoreProblems | kFailures;
 
@@ -59,7 +60,8 @@ void ProcessState(std::string_view mode, std::string_view state) noexcept;
 void CoreLoaded() noexcept;
 void CoreLoadFailed(HRESULT hr, std::string_view message) noexcept;
 
-void Command(const CommandRecord& record) noexcept;
+// `routine`: one of the tray's polls with nothing to say (poll_filter.h).
+void Command(const CommandRecord& record, bool routine) noexcept;
 
 // action: "suspend", "resume", "restart_stop", "restart_start",
 // "restart_again" (after one that failed), "restart_over", "restart_skipped",

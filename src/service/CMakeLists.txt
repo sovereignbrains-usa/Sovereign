@@ -82,6 +82,8 @@ add_library(sovereign_service_lib STATIC
   log_ring.h
   pipe_access.cpp
   pipe_access.h
+  poll_filter.cpp
+  poll_filter.h
   seal.cpp
   seal.h
   self_update.h

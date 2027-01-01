@@ -31,6 +31,10 @@ constexpr GUID kSessionId{0x879e2fa9, 0x8859, 0x4f74, {0xbb, 0x52, 0x6e, 0xbb, 0
 constexpr DWORD kMaxFileSizeMb = 16;
 constexpr DWORD kFileMax = 4;       // sovereign.etl.0001..0004, one per boot
 constexpr DWORD kFlushSeconds = 1;  // what a crash or power loss can cost at most
+// What one flush writes, however little is in it. Windows picks 64 KB when it
+// isn't told, and the history shrinks sixteenfold; an event has to fit in one
+// (kMostText in trace.cpp).
+constexpr DWORD kBufferKb = 4;
 constexpr UCHAR kLevel = TRACE_LEVEL_INFORMATION;
 
 std::wstring GuidString(const GUID& g) {
@@ -100,6 +104,7 @@ class SessionProperties {
     p->Wnode.Guid = kSessionId;
     p->Wnode.ClientContext = 1;  // QPC timestamps
     p->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    p->BufferSize = kBufferKb;
     p->LogFileMode = EVENT_TRACE_FILE_MODE_CIRCULAR;
     p->MaximumFileSize = kMaxFileSizeMb;
     p->FlushTimer = kFlushSeconds;
@@ -119,15 +124,24 @@ class SessionProperties {
 
 // The AutoLogger registry key takes effect at the next boot; this starts the
 // same session now. Already running (a previous install, or this boot's
-// AutoLogger) is fine: the provider is (re-)enabled on it either way.
+// AutoLogger) is fine: the provider is (re-)enabled on it either way. But one
+// with buffers of another size is an older version's, and a session's buffers
+// don't change while it runs: started anew, or it stays till the next boot.
 void StartSessionNow(const std::wstring& logFile) {
   SessionProperties props(logFile);
   TRACEHANDLE session = 0;
-  const ULONG started = StartTraceW(&session, kAutoLoggerName, props.Get());
+  ULONG started = StartTraceW(&session, kAutoLoggerName, props.Get());
   if (started == ERROR_ALREADY_EXISTS) {
     SessionProperties query;
     THROW_IF_WIN32_ERROR(ControlTraceW(0, kAutoLoggerName, query.Get(), EVENT_TRACE_CONTROL_QUERY));
     session = query.Get()->Wnode.HistoricalContext;
+    if (query.Get()->BufferSize != kBufferKb) {
+      SessionProperties stop;
+      THROW_IF_WIN32_ERROR(ControlTraceW(session, nullptr, stop.Get(), EVENT_TRACE_CONTROL_STOP));
+      SessionProperties again(logFile);  // the first one holds what the failed start left in it
+      started = StartTraceW(&session, kAutoLoggerName, again.Get());
+      THROW_IF_WIN32_ERROR(started);
+    }
   } else {
     THROW_IF_WIN32_ERROR(started);
   }
@@ -145,6 +159,7 @@ void InstallAutoLogger() {
                                        KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &session, nullptr));
   SetString(session.get(), L"Guid", GuidString(kSessionId));
   SetString(session.get(), L"FileName", logFile);
+  SetDword(session.get(), L"BufferSize", kBufferKb);
   SetDword(session.get(), L"FileMax", kFileMax);
   SetDword(session.get(), L"MaxFileSize", kMaxFileSizeMb);
   SetDword(session.get(), L"LogFileMode", EVENT_TRACE_FILE_MODE_CIRCULAR);

@@ -135,9 +135,23 @@ void CoreLoadFailed(HRESULT hr, std::string_view message) noexcept {
                     TraceLoggingCountedUtf8String(Counted::Of(message).data, Counted::Of(message).size, "Message"));
 }
 
-void Command(const CommandRecord& record) noexcept {
-  // The level is compile-time metadata in TraceLogging, hence two writes.
-  if (record.error.empty()) {
+void Command(const CommandRecord& record, bool routine) noexcept {
+  // The level and the keyword are compile-time metadata in TraceLogging, hence
+  // a write for each.
+  if (routine && record.error.empty()) {
+    TraceLoggingWrite(g_sovereignProvider, "Command", TraceLoggingLevel(WINEVENT_LEVEL_INFO),
+                      TraceLoggingKeyword(kPolls),
+                      TraceLoggingCountedUtf8String(Counted::Of(record.cmd, kMostName).data, Counted::Of(record.cmd, kMostName).size, "Cmd"),
+                      TraceLoggingUInt64(record.requestBytes, "RequestBytes"),
+                      TraceLoggingInt64(record.duration.count(), "DurationUs"));
+  } else if (routine) {
+    TraceLoggingWrite(g_sovereignProvider, "CommandFailed", TraceLoggingLevel(WINEVENT_LEVEL_WARNING),
+                      TraceLoggingKeyword(kPolls),
+                      TraceLoggingCountedUtf8String(Counted::Of(record.cmd, kMostName).data, Counted::Of(record.cmd, kMostName).size, "Cmd"),
+                      TraceLoggingUInt64(record.requestBytes, "RequestBytes"),
+                      TraceLoggingInt64(record.duration.count(), "DurationUs"),
+                      TraceLoggingCountedUtf8String(Counted::Of(record.error).data, Counted::Of(record.error).size, "Error"));
+  } else if (record.error.empty()) {
     TraceLoggingWrite(g_sovereignProvider, "Command", TraceLoggingLevel(WINEVENT_LEVEL_INFO),
                       TraceLoggingKeyword(kControl),
                       TraceLoggingCountedUtf8String(Counted::Of(record.cmd, kMostName).data, Counted::Of(record.cmd, kMostName).size, "Cmd"),

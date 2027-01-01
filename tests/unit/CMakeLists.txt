@@ -37,6 +37,12 @@ target_link_libraries(unit-control PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-control)
 add_test(NAME unit-control COMMAND unit-control)
 
+# What the flight recorder leaves out (poll_filter.h).
+add_executable(unit-poll-filter poll_filter_test.cpp check.h)
+target_link_libraries(unit-poll-filter PRIVATE sovereign_service_lib)
+sovereign_copy_asan_runtime(unit-poll-filter)
+add_test(NAME unit-poll-filter COMMAND unit-poll-filter)
+
 add_executable(unit-pipe-access pipe_access_test.cpp check.h "${CMAKE_SOURCE_DIR}/src/service/pipe_server.cpp")
 target_link_libraries(unit-pipe-access PRIVATE sovereign_service_lib)
 sovereign_copy_asan_runtime(unit-pipe-access)

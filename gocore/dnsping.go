@@ -187,6 +187,9 @@ func dnsTimeOf(ctx context.Context, server []byte) (time.Duration, error) {
 	if err := singjson.UnmarshalContext(ctx, server, &options); err != nil {
 		return 0, fmt.Errorf("parse server: %w", err)
 	}
+	if _, err := limitOptions(&options); err != nil {
+		return 0, fmt.Errorf("parse server: %w", err)
+	}
 	if !slices.Contains(dnsKinds, options.Type) {
 		return 0, fmt.Errorf("not a server to ask: %s", options.Type)
 	}

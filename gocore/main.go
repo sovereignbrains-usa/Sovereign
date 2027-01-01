@@ -95,6 +95,14 @@ func startCore(config []byte) string {
 	if err := singjson.UnmarshalContext(ctx, prepareBlocker(config), &options); err != nil {
 		return fmt.Sprintf("parse config: %s", err)
 	}
+	// Nothing of this process's files and programs is the configuration's (limits.go).
+	notes, err := limitConfig(&options)
+	if err != nil {
+		return fmt.Sprintf("parse config: %s", err)
+	}
+	for _, note := range notes {
+		sayToHost(log.LevelInfo, note)
+	}
 	// Source rule-sets read as compiled binaries (ruleset_cache.go).
 	compileSourceRuleSets(&options)
 

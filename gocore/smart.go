@@ -91,7 +91,8 @@ func registerSmart(registry *outbound.Registry) {
 // coreContext is include.Context with three outbound types more, "sov-smart",
 // "sov-auto" (auto.go) and "sov-via" (via.go), the DNS guard, and a WireGuard
 // behind a detour that doesn't hold the start (warpstart.go):
-// a config without it parses and runs exactly as `sing-box run` would.
+// a config without it parses and runs exactly as `sing-box run` would - but for
+// what a service that is SYSTEM does for nobody's configuration (limits.go).
 func coreContext(ctx context.Context) context.Context {
 	forgetLive() // a new box: the old one's are gone
 	outbounds := include.OutboundRegistry()
@@ -102,6 +103,7 @@ func coreContext(ctx context.Context) context.Context {
 	registerGuard(transports)
 	endpoints := include.EndpointRegistry()
 	registerLateWireGuard(endpoints)
+	ctx = service.ContextWith[adapter.SecurityPolicy](ctx, noSystemFeatures{})
 	return box.Context(ctx, include.InboundRegistry(), outbounds, endpoints,
 		transports, include.ServiceRegistry(), include.CertificateProviderRegistry())
 }

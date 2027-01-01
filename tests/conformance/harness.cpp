@@ -1187,11 +1187,17 @@ Options Parse(const std::vector<std::string>& args) {
   return o;
 }
 
+// This run's own %ProgramData%.
+fs::path OwnProgramData() {
+  return fs::temp_directory_path() / std::format("sovereign-conformance-{}", GetCurrentProcessId());
+}
+
 int Run(const Options& o) {
   const Case& c = *o.testCase;
   const Winsock winsock;
 
-  const fs::path cacheFile = fs::temp_directory_path() / std::format("sovereign-conformance-{}.db", GetCurrentProcessId());
+  // Where the tray points it: the core takes no other place (gocore/limits.go).
+  const fs::path cacheFile = OwnProgramData() / "Sovereign" / "cache.db";
   std::unique_ptr<Driver> driver;
   ConfigFor configFor;
   WarpConfigFor warpConfigFor = PlainWarpConfig;
@@ -1211,8 +1217,6 @@ int Run(const Options& o) {
   const std::string_view what = warp ? "handshake" : "ClientHello";
   const std::vector<Flight> flights =
       warp ? CaptureWarpRuns(*driver, warpConfigFor, o.runs) : Capture(*driver, configFor, c, o.runs);
-  std::error_code ignored;
-  fs::remove(cacheFile, ignored);
   std::cout << std::format("{} ({}): {} {}s captured\n", c.name, driver->Name(), flights.size(), what);
 
   // The captures agree with each other first: otherwise the canonical form is
@@ -1263,7 +1267,13 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape) - see th
   try {
     // The core keeps what it learns, and its compiled rule-sets, there: run on a computer with
     // Sovereign installed, the cases wiped the lists of the one in use (30.12.2026).
-    SetEnvironmentVariableW(L"ProgramData", L"");
+    const fs::path programData = OwnProgramData();
+    fs::create_directories(programData / "Sovereign");
+    const auto removed = wil::scope_exit([&programData] {
+      std::error_code ignored;
+      fs::remove_all(programData, ignored);
+    });
+    SetEnvironmentVariableW(L"ProgramData", programData.c_str());
     const Options options = Parse(std::vector<std::string>(argv + 1, argv + argc));
     return Run(options);
   } catch (const std::invalid_argument& e) {

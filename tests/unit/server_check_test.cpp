@@ -390,6 +390,11 @@ void TestFailedServer() {
   const std::string keys = "start box: post-start endpoint/wireguard[WG]: setup wireguard: \nprivate_key=0123\npeer";
   CHECK(tag(keys) == "WG");
   CHECK(why(keys) == "setup wireguard");
+  // sing-box 1.14.13 starts endpoints along with outbounds: one more layer before the name.
+  const std::string layered =
+      "start box: start service: post-start outbound: post-start endpoint/wireguard[WG]: listen udp4 :51820: in use";
+  CHECK(tag(layered) == "WG");
+  CHECK(why(layered) == "listen udp4 :51820: in use");
   // Nobody's fault among the servers.
   for (const char* error : {"", "core didn't start", "create box: initialize inbound[0]: listen tcp: in use",
                             "create box: initialize outbound[9]: x", "create box: initialize outbound[3]: no tag",

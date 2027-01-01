@@ -2904,7 +2904,9 @@ int RestTest(HINSTANCE instance) {
     SendMessageW(hwnd, WM_TIMER, kRestTimer, 0);
     expect(!window.HoldsDevice(), "the video card is still held");
     const double hidden = megabytes();
+#ifndef __SANITIZE_ADDRESS__  // ASan keeps what was freed (its quarantine), the process is hardly smaller
     expect(hidden < shown, "given back, it frees no memory");
+#endif
     const auto from = std::chrono::steady_clock::now();
     window.Show(page);
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);

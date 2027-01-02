@@ -52,6 +52,7 @@ ImportItems RecognizeImport(std::string_view text);
 // What an import would add, said to the user before they add it - the first
 // screen offers what's on the clipboard: "подписку с packetlab.tech", "2
 // подписки", "ключ VLESS", "3 ключа", "конфиг sing-box"; empty if nothing.
+// Of keys with links beside them, the keys: they're what is taken unasked.
 // Only a link's host: never its path or token.
 std::string DescribeImport(const ImportItems& items);
 

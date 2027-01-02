@@ -223,6 +223,9 @@ void TestDescribeImport() {
   const std::string five = std::string(kVless) + "\n" + std::string(kTrojan) + "\n" + std::string(kSs) + "\n" +
                            std::string(kHy2) + "\n" + std::string(kTuic);
   CHECK(DescribeImport(RecognizeImport(five)) == "5 ключей");
+  // A link beside the keys: the keys are what the button brings, the link is asked about.
+  CHECK(DescribeImport(RecognizeImport("https://site.example.com/free\n" + std::string(kVless))) == "ключ VLESS");
+  CHECK(DescribeImport(RecognizeImport(five + "\nhttps://site.example.com/free")) == "5 ключей");
 }
 
 void TestBuildConfig() {

@@ -49,6 +49,7 @@ Action TrayModel::SetWantOn(bool on, Clock::time_point now) {
   lastError_.clear();
   stopping_ = false;
   if (!on) {
+    ForgetReconnect();
     // Stop once; a box nobody runs is fine to stop again (box_stop succeeds).
     // Nobody to tell it to: owed to whatever runs when the service is back.
     stopping_ = serviceUp_;
@@ -57,6 +58,27 @@ Action TrayModel::SetWantOn(bool on, Clock::time_point now) {
   }
   offOwed_ = false;
   return Decide(now);
+}
+
+Action TrayModel::Reconnect(Clock::time_point now) {
+  ForgetReconnect();
+  if (!wantOn_) {
+    return Action::None;
+  }
+  if (last_ && !last_->running) {
+    // Nothing to stop: started at the next poll, not when the failed start's time comes.
+    retryAt_.reset();
+    lastError_.clear();
+    return Action::None;
+  }
+  reconnect_ = true;
+  return Decide(now);
+}
+
+void TrayModel::ForgetReconnect() {
+  reconnect_ = false;
+  reconnectRetryAt_.reset();
+  reconnectError_.clear();
 }
 
 Action TrayModel::OnPoll(const std::optional<Stats>& stats, Clock::time_point now) {
@@ -101,6 +123,7 @@ Action TrayModel::OnPoll(const std::optional<Stats>& stats, Clock::time_point no
   lastAt_ = now;
   if (!stats->running) {
     offOwed_ = false;  // nothing to stop; what runs after this isn't what was turned off
+    ForgetReconnect();  // ...and it's started anew
   }
 
   if (wantOn_ && stats->running) {
@@ -142,8 +165,13 @@ void TrayModel::OnStopResult(const std::string& error, Clock::time_point now) {
       restartedFor_.clear();  // the restart for the new config didn't happen: owed still
       restartRetryAt_ = now + kRetryAfter;
     }
+    if (reconnect_) {
+      reconnectRetryAt_ = now + kRetryAfter;
+      reconnectError_ = error;
+    }
     return;
   }
+  ForgetReconnect();
   offOwed_ = false;
   restartRetryAt_.reset();
   lastError_.clear();
@@ -193,6 +221,10 @@ Action TrayModel::Decide(Clock::time_point now) {
       return Action::Start;
     }
     return Action::None;
+  }
+  // (With nothing to start it with, what runs isn't given up.)
+  if (reconnect_ && !expectedConfig_.empty() && (!reconnectRetryAt_ || now >= *reconnectRetryAt_)) {
+    return Action::Stop;
   }
   if (!expectedConfig_.empty() && last_->configSha256 != expectedConfig_ && restartedFor_ != expectedConfig_ &&
       (!restartRetryAt_ || now >= *restartRetryAt_)) {

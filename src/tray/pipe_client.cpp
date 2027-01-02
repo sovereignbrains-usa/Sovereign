@@ -5,9 +5,13 @@
 #include <aclapi.h>
 #include <wil/resource.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <span>
+#include <string_view>
 #include <utility>
 
 #include "protocol.h"
@@ -69,6 +73,50 @@ void SetStranger(std::optional<std::wstring> program) {
   last.program = std::move(program);
 }
 
+using Clock = std::chrono::steady_clock;
+
+// One read or write on the pipe, over by `until`. The kernel writes to the
+// OVERLAPPED and to the buffer for as long as it goes on: one given up on is
+// cancelled and waited for before either goes.
+class PipeIo {
+ public:
+  PipeIo(HANDLE pipe, Clock::time_point until)
+      : pipe_(pipe), until_(until), done_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+    overlapped_.hEvent = done_.get();
+  }
+
+  // The operation's error. ERROR_TIMEOUT: `until` has come.
+  DWORD Write(std::string_view bytes, DWORD* written) {
+    return Finish(WriteFile(pipe_, bytes.data(), static_cast<DWORD>(bytes.size()), nullptr, &overlapped_), written);
+  }
+  // ERROR_MORE_DATA: read, and the message goes on.
+  DWORD Read(std::span<char> into, DWORD* read) {
+    return Finish(ReadFile(pipe_, into.data(), static_cast<DWORD>(into.size()), nullptr, &overlapped_), read);
+  }
+
+ private:
+  // `ended`: what the call that began it returned.
+  DWORD Finish(BOOL ended, DWORD* transferred) {
+    const DWORD error = ended ? ERROR_SUCCESS : GetLastError();
+    if (error != ERROR_SUCCESS && error != ERROR_IO_PENDING && error != ERROR_MORE_DATA) {
+      return error;
+    }
+    const std::int64_t left = std::chrono::ceil<std::chrono::milliseconds>(until_ - Clock::now()).count();
+    const auto wait = static_cast<DWORD>(std::clamp<std::int64_t>(left, 0, std::int64_t{INFINITE} - 1));
+    if (WaitForSingleObject(done_.get(), wait) != WAIT_OBJECT_0) {
+      CancelIoEx(pipe_, &overlapped_);
+      GetOverlappedResult(pipe_, &overlapped_, transferred, TRUE);
+      return ERROR_TIMEOUT;
+    }
+    return GetOverlappedResult(pipe_, &overlapped_, transferred, TRUE) ? ERROR_SUCCESS : GetLastError();
+  }
+
+  HANDLE pipe_;
+  Clock::time_point until_;
+  OVERLAPPED overlapped_{};
+  wil::unique_handle done_;
+};
+
 }  // namespace
 
 std::optional<std::wstring> PipeStranger() {
@@ -77,7 +125,13 @@ std::optional<std::wstring> PipeStranger() {
   return last.program;
 }
 
-std::optional<std::string> RequestService(const std::string& json, const wchar_t* pipeName) {
+std::optional<std::string> RequestService(const std::string& json, std::chrono::milliseconds limit,
+                                          const wchar_t* pipeName) {
+  if (json.size() > ipc::kMaxMessageBytes) {
+    return std::nullopt;  // the service would only drop the connection
+  }
+  const Clock::time_point until = Clock::now() + limit;
+
   // A busy instance means the service is mid-request with another client;
   // wait briefly for the next one rather than report the service as down.
   constexpr DWORD kBusyWaitMs = 2000;
@@ -87,7 +141,7 @@ std::optional<std::string> RequestService(const std::string& json, const wchar_t
     // IDENTIFICATION: whoever serves the pipe may see whose request it is, not
     // act as that user - without it CreateFileW allows both.
     pipe.reset(CreateFileW(pipeName, ipc::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
-                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+                           FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
     if (pipe || GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(pipeName, kBusyWaitMs)) {
       break;
     }
@@ -110,8 +164,7 @@ std::optional<std::string> RequestService(const std::string& json, const wchar_t
   }
 
   DWORD written = 0;
-  if (!WriteFile(pipe.get(), json.data(), static_cast<DWORD>(json.size()), &written, nullptr) ||
-      written != json.size()) {
+  if (PipeIo(pipe.get(), until).Write(json, &written) != ERROR_SUCCESS || written != json.size()) {
     return std::nullopt;
   }
 
@@ -119,12 +172,12 @@ std::optional<std::string> RequestService(const std::string& json, const wchar_t
   std::array<char, ipc::kPipeBufferSize> chunk{};
   for (;;) {
     DWORD read = 0;
-    const BOOL ok = ReadFile(pipe.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &read, nullptr);
+    const DWORD error = PipeIo(pipe.get(), until).Read(chunk, &read);
     response.append(chunk.data(), read);
-    if (ok) {
+    if (error == ERROR_SUCCESS) {
       return response;
     }
-    if (GetLastError() != ERROR_MORE_DATA || response.size() > ipc::kMaxMessageBytes) {
+    if (error != ERROR_MORE_DATA || response.size() > ipc::kMaxMessageBytes) {
       return std::nullopt;
     }
   }

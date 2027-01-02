@@ -201,6 +201,95 @@ void TestFailedConfigRestartTriedAgain() {
   CHECK(!m.SelectionWaits());
 }
 
+// "Переподключить": stopped once, started at the next poll.
+void TestReconnect() {
+  TrayModel m(true);
+  m.SetExpectedConfig("same");
+  m.OnPoll(RunningWith("same"), t0);
+  CHECK(m.Reconnect(t0 + 1s) == Action::Stop);
+  m.OnStopResult("", t0 + 1s);
+  CHECK(m.GetDisplay() == Display::Starting);
+  CHECK(m.ReconnectError().empty());
+  CHECK(m.OnPoll(Stopped(), t0 + 2s) == Action::Start);
+  m.OnStartResult("", t0 + 2s);
+  CHECK(m.OnPoll(RunningWith("same"), t0 + 3s) == Action::None);
+
+  // After a start that failed: at the next poll, not when its time comes.
+  TrayModel failed(true);
+  failed.SetExpectedConfig("same");
+  CHECK(failed.OnPoll(Stopped(), t0) == Action::Start);
+  failed.OnStartResult("no such host", t0);
+  CHECK(failed.GetDisplay() == Display::Error);
+  CHECK(failed.Reconnect(t0 + 1s) == Action::None);
+  CHECK(failed.GetDisplay() == Display::Starting);
+  CHECK(failed.OnPoll(Stopped(), t0 + 2s) == Action::Start);
+
+  // Turned off: nothing to reconnect.
+  TrayModel off(false);
+  off.SetExpectedConfig("same");
+  off.OnPoll(Stopped(), t0);
+  CHECK(off.Reconnect(t0 + 1s) == Action::None);
+  CHECK(off.OnPoll(RunningWith("same"), t0 + 2s) == Action::None);
+}
+
+// Its stop failed: tried again after kRetryAfter, and why is there to be said - the box ran on as it
+// was, and nothing told the user (02.01.2027).
+void TestFailedReconnectIsRetried() {
+  const auto later = t0 + 1s + TrayModel::kRetryAfter;
+  TrayModel m(true);
+  m.SetExpectedConfig("same");
+  m.OnPoll(RunningWith("same"), t0);
+  CHECK(m.Reconnect(t0 + 1s) == Action::Stop);
+  m.OnStopResult("pipe busy", t0 + 1s);
+  CHECK(m.ReconnectError() == "pipe busy");
+  CHECK(m.OnPoll(RunningWith("same"), t0 + 2s) == Action::None);  // not every poll
+  CHECK(m.ReconnectError() == "pipe busy");  // the box found running doesn't make it done
+  CHECK(m.OnPoll(RunningWith("same"), later) == Action::Stop);
+  m.OnStopResult("", later);
+  CHECK(m.ReconnectError().empty());
+  CHECK(m.OnPoll(Stopped(), later + 1s) == Action::Start);
+  m.OnStartResult("", later + 1s);
+  CHECK(m.OnPoll(RunningWith("same"), later + 2s) == Action::None);
+  CHECK(m.OnPoll(RunningWith("same"), later + 60s) == Action::None);
+
+  // The stop said it failed, and there's no box all the same: started, nothing left to say.
+  TrayModel gone(true);
+  gone.SetExpectedConfig("same");
+  gone.OnPoll(RunningWith("same"), t0);
+  CHECK(gone.Reconnect(t0 + 1s) == Action::Stop);
+  gone.OnStopResult("close: timeout", t0 + 1s);
+  CHECK(gone.OnPoll(Stopped(), t0 + 2s) == Action::Start);
+  CHECK(gone.ReconnectError().empty());
+
+  // Turned off meanwhile: that's the last word.
+  TrayModel off(true);
+  off.SetExpectedConfig("same");
+  off.OnPoll(RunningWith("same"), t0);
+  CHECK(off.Reconnect(t0 + 1s) == Action::Stop);
+  off.OnStopResult("pipe busy", t0 + 1s);
+  CHECK(off.SetWantOn(false, t0 + 2s) == Action::Stop);
+  CHECK(off.ReconnectError().empty());
+}
+
+// Asked for while it can't be done: owed till it can.
+void TestReconnectWaits() {
+  TrayModel m(true);
+  m.SetExpectedConfig("same");
+  m.OnPoll(RunningWith("same"), t0);
+  m.OnPoll(std::nullopt, t0 + 1s);
+  CHECK(m.Reconnect(t0 + 2s) == Action::None);  // nobody to tell
+  CHECK(m.OnPoll(std::nullopt, t0 + 3s) == Action::None);
+  CHECK(m.OnPoll(RunningWith("same"), t0 + 4s) == Action::Stop);
+
+  // Nothing to start after the stop: what runs isn't given up till there is.
+  TrayModel bare(true);
+  bare.OnPoll(RunningWith("same"), t0);
+  CHECK(bare.Reconnect(t0 + 1s) == Action::None);
+  CHECK(bare.OnPoll(RunningWith("same"), t0 + 2s) == Action::None);
+  bare.SetExpectedConfig("same");
+  CHECK(bare.OnPoll(RunningWith("same"), t0 + 3s) == Action::Stop);
+}
+
 void TestMatchingOrUnknownConfigLeftAlone() {
   TrayModel m(true);
   m.SetExpectedConfig("same");
@@ -391,6 +480,9 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestCutHostStart();
     TestRestartsOnConfigMismatchOnce();
     TestFailedConfigRestartTriedAgain();
+    TestReconnect();
+    TestFailedReconnectIsRetried();
+    TestReconnectWaits();
     TestMatchingOrUnknownConfigLeftAlone();
   } catch (const std::exception& e) {
     std::cerr << "unexpected exception: " << e.what() << "\n";

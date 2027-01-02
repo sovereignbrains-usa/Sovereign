@@ -1658,22 +1658,6 @@ std::string DescribeImport(const ImportItems& items) {
     const char* word = tens >= 11 && tens <= 14 ? many : units == 1 ? one : units >= 2 && units <= 4 ? few : many;
     return std::format("{} {}", n, word);
   };
-  if (items.urls.size() == 1) {
-    // The host only: from "https://user@host:port/path?token" -> "host".
-    std::string_view rest = items.urls[0];
-    rest.remove_prefix(std::min(rest.size(), rest.find("://") == std::string_view::npos ? 0 : rest.find("://") + 3));
-    rest = rest.substr(0, rest.find_first_of("/?#"));
-    if (const std::size_t at = rest.rfind('@'); at != std::string_view::npos) {
-      rest.remove_prefix(at + 1);
-    }
-    if (!rest.starts_with('[')) {
-      rest = rest.substr(0, rest.find(':'));
-    }
-    return rest.empty() ? std::string("подписку") : "подписку с " + LowerCopy(rest);
-  }
-  if (items.urls.size() > 1) {
-    return count(items.urls.size(), "подписку", "подписки", "подписок");
-  }
   if (items.json) {
     return "конфиг sing-box";
   }
@@ -1692,6 +1676,24 @@ std::string DescribeImport(const ImportItems& items) {
   }
   if (const std::size_t servers = links.size() + items.outbounds.size(); servers > 0) {
     return count(servers, "ключ", "ключа", "ключей");
+  }
+  // After the servers, as they're taken: links beside them are only asked about (main.cpp ImportText). The
+  // button promised a subscription and brought the keys (02.01.2027).
+  if (items.urls.size() == 1) {
+    // The host only: from "https://user@host:port/path?token" -> "host".
+    std::string_view rest = items.urls[0];
+    rest.remove_prefix(std::min(rest.size(), rest.find("://") == std::string_view::npos ? 0 : rest.find("://") + 3));
+    rest = rest.substr(0, rest.find_first_of("/?#"));
+    if (const std::size_t at = rest.rfind('@'); at != std::string_view::npos) {
+      rest.remove_prefix(at + 1);
+    }
+    if (!rest.starts_with('[')) {
+      rest = rest.substr(0, rest.find(':'));
+    }
+    return rest.empty() ? std::string("подписку") : "подписку с " + LowerCopy(rest);
+  }
+  if (items.urls.size() > 1) {
+    return count(items.urls.size(), "подписку", "подписки", "подписок");
   }
   return {};
 }

@@ -125,6 +125,15 @@ class TrayModel {
   void OnStartWaits();
   void OnStopResult(const std::string& error, Clock::time_point now);
 
+  // "Переподключить": the box stopped, and started at the next poll with the
+  // config as it is then. Returns the action to carry out right away. A stop
+  // that can't be made - the service doesn't answer, there's no config to
+  // start with after it - is owed until it can, and one that failed is tried
+  // again after kRetryAfter: it was lost, and nothing said so (02.01.2027).
+  Action Reconnect(Clock::time_point now);
+  // Why the stop Reconnect asked for failed, for as long as it's owed; else empty.
+  const std::string& ReconnectError() const { return reconnectError_; }
+
   // Whether a switch of the box's selector waits: no box running (a stop
   // just made), or it runs another config than the expected one and the
   // restart for that is still owed - a server of the new config isn't in it
@@ -149,6 +158,7 @@ class TrayModel {
 
  private:
   Action Decide(Clock::time_point now);
+  void ForgetReconnect();
 
   bool wantOn_;
   bool serviceUp_ = false;
@@ -171,6 +181,9 @@ class TrayModel {
   std::string expectedConfig_;
   std::string restartedFor_;  // the expected config a mismatch restart was made for
   std::optional<Clock::time_point> restartRetryAt_;  // its stop failed: tried again from then
+  bool reconnect_ = false;  // Reconnect was asked for and the box hasn't stopped yet
+  std::optional<Clock::time_point> reconnectRetryAt_;  // its stop failed: tried again from then
+  std::string reconnectError_;                         // ...with this
 };
 
 }  // namespace sovereign::tray

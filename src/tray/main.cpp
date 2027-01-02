@@ -951,8 +951,14 @@ OwnShare ShareOf(const std::string& id) {
 }
 
 // "" on success, otherwise why not - from the service's error response or ours.
-std::string ServiceCall(const nlohmann::json& request, const char* successCmd) {
-  const auto response = sovereign::tray::RequestService(request.dump());
+std::string ServiceCall(const nlohmann::json& request, const char* successCmd,
+                        std::chrono::milliseconds limit = sovereign::tray::kAnswerLimit) {
+  const std::string text = request.dump();
+  if (text.size() > sovereign::ipc::kMaxMessageBytes) {
+    // Only a box_start gets there, by its config. It was "служба не ответила": nothing to go by (02.01.2027).
+    return "конфиг больше 4 МБ, столько служба не принимает — выключи часть подписок";
+  }
+  const auto response = sovereign::tray::RequestService(text, limit);
   if (!response) {
     return "служба не ответила";
   }
@@ -1059,7 +1065,7 @@ std::string StartBox(const std::optional<std::string>& config, bool atBoot) {
   request["cmd"] = "box_start";
   request["config"] = std::move(parsed);
   request["at_boot"] = atBoot;
-  return ServiceCall(request, "box_started");
+  return ServiceCall(request, "box_started", sovereign::tray::kLongAnswerLimit);
 }
 
 // The hash box_stats reports for the effective config, were it running: the
@@ -1076,7 +1082,8 @@ std::string ExpectedConfigHash(const std::optional<std::string>& config) {
 
 // `restart`: a start follows at once - the service holds the internet between the two (control.h).
 std::string StopBox(bool restart) {
-  return ServiceCall(nlohmann::json{{"cmd", "box_stop"}, {"restart", restart}}, "box_stopped");
+  return ServiceCall(nlohmann::json{{"cmd", "box_stop"}, {"restart", restart}}, "box_stopped",
+                     sovereign::tray::kLongAnswerLimit);
 }
 
 std::optional<sovereign::tray::Stats> PollStats() {
@@ -1517,6 +1524,14 @@ class Worker {
       killSwitchDone = killSwitchError_.empty();
     }
     Act(action, config, AtBoot());
+    // "Переподключить" whose stop failed, and it isn't being tried again this very round: said once a click.
+    if (action == Action::None && stats && !reconnectTold_ && !model_.ReconnectError().empty()) {
+      reconnectTold_ = true;
+      Notify(L"Sovereign: не удалось переподключить",
+             L"Причина: " + Widen(model_.ReconnectError()) +
+                 L". VPN работает по-прежнему, Sovereign скоро попробует ещё раз сам.",
+             true, UiPage::Overview);
+    }
     if (nothingHeld_ && !nothingTold_ && stats) {
       nothingTold_ = true;
       Notify(L"Sovereign: нет серверов для VPN",
@@ -1593,7 +1608,8 @@ class Worker {
       nothingTold_ = false;  // nothing to start it with: what runs isn't given up, and why is said again
     } else if (reconnect && model_.WantOn()) {
       refused_.clear();
-      Act(Action::Stop, std::nullopt, false);
+      reconnectTold_ = false;
+      Act(model_.Reconnect(TrayModel::Clock::now()), std::nullopt, false);
     } else if (recheck) {
       // No restart to start the check after (ScheduleProtectionCheck): the
       // kill switch just switched - looked at again once it has taken hold.
@@ -5647,6 +5663,7 @@ class Worker {
   bool touched_ = false;      // the user changed what there is to run since it was last looked at (Round)
   bool nothingHeld_ = false;  // nothing to run, and not by the user: the VPN stays wanted (TurnsOffWithNothing)
   bool nothingTold_ = false;  // ...and the user knows
+  bool reconnectTold_ = false;  // the user knows "Переподключить" failed (TrayModel::ReconnectError)
   TrayModel::Clock::time_point nextUnlock_{};   // KeepSealed asks for tray.json's sealed fields then
   TrayModel::Clock::time_point nextSealTry_{};  // and seals what's in the clear then
   static constexpr auto kSaveRetry = std::chrono::seconds(10);
@@ -6022,6 +6039,46 @@ constexpr const wchar_t* kNothingToImport =
 // Subscriptions taken from one text: more links than this is a page, not a list of one's own.
 constexpr std::size_t kMaxSubscriptionsAtOnce = 10;
 
+void TakeSubscriptions(std::vector<std::string> urls) {
+  if (urls.size() > kMaxSubscriptionsAtOnce) {
+    ImportBalloon(std::format(L"Ссылок {}: беру первые {}, остальные вставь отдельно.", urls.size(),
+                              kMaxSubscriptionsAtOnce));
+    urls.resize(kMaxSubscriptionsAtOnce);
+  }
+  RequestSubscriptions(urls);
+}
+
+// Links that came in one text with servers. They were dropped and nothing said so (02.01.2027). Asked about, not
+// just taken: as likely the site the keys were copied from as a subscription, and its server sees who asks.
+void AskLinksBeside(const std::vector<std::string>& urls) {
+  std::vector<std::wstring> hosts;
+  for (const std::string& url : urls) {
+    if (std::wstring host = sovereign::tray::UrlHost(Widen(url)); std::ranges::find(hosts, host) == hosts.end()) {
+      hosts.push_back(std::move(host));
+    }
+  }
+  constexpr std::size_t kNamed = 3;
+  std::wstring named;
+  for (std::size_t i = 0; i < std::min(hosts.size(), kNamed); ++i) {
+    named += (i == 0 ? L"" : L", ") + hosts[i];
+  }
+  if (hosts.size() > kNamed) {
+    named += std::format(L" и ещё {}", hosts.size() - kNamed);
+  }
+  const bool several = urls.size() > 1;
+  Ask(nullptr,
+      {.title = several ? std::format(L"Добавить и ссылки ({}) как подписки?", urls.size())
+                        : std::wstring(L"Добавить и ссылку как подписку?"),
+       .text = several ? L"Вместе с серверами там есть ссылки: " + named +
+                             L". Если это подписки, добавь их. Если просто сайты, не нужно."
+                       : L"Вместе с серверами там есть ссылка на " + named +
+                             L". Если это подписка, добавь её. Если просто сайт, не нужно.",
+       .yes = L"Добавить",
+       .no = L"Не добавлять",
+       .glyph = L"\xE896"},  // Download
+      [urls = std::vector(urls)] { TakeSubscriptions(urls); });
+}
+
 // What was pasted, read from a file or from QR codes, whatever it is
 // (share_links.h): a subscription link, a whole config, servers in any of
 // the shapes and formats it knows - made into a config. False when nothing
@@ -6053,28 +6110,26 @@ bool ImportText(const std::string& text, bool quiet = false, const std::string& 
     RequestLocalConfig(*items.json, source.empty() ? std::string("Конфиг sing-box") : source);
     return true;
   }
+  std::vector<std::string> subscriptions = items.urls;
+  std::erase_if(subscriptions, [](const std::string& url) { return !sovereign::tray::IsHttpsUrl(Widen(url)); });
   if (items.Servers() || !items.skipped.empty()) {
     const auto built = sovereign::tray::BuildConfig(items);
     const std::wstring why = Widen(built.errors.empty() ? std::string() : built.errors.front());
     if (!built.config) {
       ImportBalloon(L"Ни один сервер не подошёл: " + why);
-      return true;
+    } else {
+      if (!built.errors.empty()) {
+        ImportBalloon(std::format(L"Взято серверов: {} из {}. {}", built.servers, built.found, why));
+      }
+      RequestLocalConfig(*built.config, source.empty() ? ServersName(built) : source);
     }
-    if (!built.errors.empty()) {
-      ImportBalloon(std::format(L"Взято серверов: {} из {}. {}", built.servers, built.found, why));
+    if (!subscriptions.empty()) {
+      AskLinksBeside(subscriptions);
     }
-    RequestLocalConfig(*built.config, source.empty() ? ServersName(built) : source);
     return true;
   }
-  std::vector<std::string> subscriptions = items.urls;
-  std::erase_if(subscriptions, [](const std::string& url) { return !sovereign::tray::IsHttpsUrl(Widen(url)); });
-  if (subscriptions.size() > kMaxSubscriptionsAtOnce) {
-    ImportBalloon(std::format(L"Ссылок {}: беру первые {}, остальные вставь отдельно.", subscriptions.size(),
-                              kMaxSubscriptionsAtOnce));
-    subscriptions.resize(kMaxSubscriptionsAtOnce);
-  }
   if (!subscriptions.empty()) {
-    RequestSubscriptions(subscriptions);
+    TakeSubscriptions(std::move(subscriptions));
     return true;
   }
   if (!items.urls.empty()) {
@@ -11360,7 +11415,7 @@ void LaunchUpdate(HWND trayWindow, const sovereign::tray::Updater::State& update
   sovereign::tray::RememberTried(TriedUpdatePath(), update.latest);  // the answer may come too late to write it
   g_updateLaunch = std::jthread([trayWindow, request = request.dump()] {
     std::optional<std::string> error;
-    if (const auto response = sovereign::tray::RequestService(request)) {
+    if (const auto response = sovereign::tray::RequestService(request, sovereign::tray::kLongAnswerLimit)) {
       const auto json = nlohmann::json::parse(*response, nullptr, false);
       const auto cmd = sovereign::tray::Field<std::string>(json, "cmd", {});
       if (cmd == "update_install") {

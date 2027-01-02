@@ -1,7 +1,8 @@
 // Whom the tray talks to on the service's control pipe (src/tray/pipe_client.h):
 // a pipe made with an administrator's rights, as the service's is, gets the
 // request; one a program of the user's made in its place gets not a byte of it,
-// and is named. Run elevated (CI) it sees both sides, otherwise the refusals.
+// and is named. And for how long: a service that hangs doesn't hold the tray.
+// Run elevated (CI) it sees both sides, otherwise the refusals.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -12,6 +13,7 @@
 #include <wil/resource.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -21,6 +23,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -31,8 +34,10 @@ namespace {
 
 using sovereign::service::PipeClient;
 using sovereign::service::PipeServer;
+using sovereign::tray::kAnswerLimit;
 using sovereign::tray::PipeStranger;
 using sovereign::tray::RequestService;
+using namespace std::chrono_literals;
 
 // Something of this process's token that begins with a SID's pointer (TOKEN_USER, TOKEN_OWNER).
 std::vector<std::byte> TokenInformation(TOKEN_INFORMATION_CLASS what) {
@@ -72,17 +77,24 @@ std::wstring OwnProgram() {
   return std::filesystem::path(path).filename().wstring();
 }
 
-// The service's server (pipe_server.h), answering "served".
+// The service's server (pipe_server.h), answering "served", or `answer`.
 struct Served {
   std::atomic<int> calls{0};
+  std::atomic<std::size_t> received{0};  // bytes of the last request
+  std::atomic<bool> hangs{false};        // it takes a request and doesn't answer while this is so
   std::jthread thread;
-  explicit Served(const std::wstring& pipeName) {
-    thread = std::jthread([this, pipeName](const std::stop_token& stop) {  // NOLINT(bugprone-exception-escape)
+  explicit Served(const std::wstring& pipeName, std::string answer = "served") {
+    // NOLINTNEXTLINE(bugprone-exception-escape)
+    thread = std::jthread([this, pipeName, answer = std::move(answer)](const std::stop_token& stop) {
       PipeServer server(
           pipeName,
-          [this](const std::string&, const PipeClient&) {
+          [this, &answer, &stop](const std::string& request, const PipeClient&) {
             ++calls;
-            return std::string("served");
+            received = request.size();
+            while (hangs && !stop.stop_requested()) {
+              Sleep(5);
+            }
+            return answer;
           },
           std::nullopt);
       server.Run(stop);
@@ -114,7 +126,7 @@ wil::unique_hfile UsersPipe(const std::wstring& pipeName) {
 
 void TestService(const std::wstring& name, bool administrators) {
   const Served served(name);
-  const auto answer = RequestService(R"({"cmd":"ping"})", name.c_str());
+  const auto answer = RequestService(R"({"cmd":"ping"})", kAnswerLimit, name.c_str());
   if (administrators) {
     CHECK(answer == "served");
     CHECK(served.calls == 1);
@@ -130,7 +142,7 @@ void TestStranger(const std::wstring& name) {
   {
     const wil::unique_hfile pipe = UsersPipe(name);
     CHECK(pipe.is_valid());
-    CHECK(!RequestService(R"({"cmd":"seal","data":"c2VjcmV0"})", name.c_str()));
+    CHECK(!RequestService(R"({"cmd":"seal","data":"c2VjcmV0"})", kAnswerLimit, name.c_str()));
     CHECK(PipeStranger() == OwnProgram());
     // It came and went, and left nothing to read.
     CHECK(!ConnectNamedPipe(pipe.get(), nullptr) && GetLastError() == ERROR_NO_DATA);
@@ -150,8 +162,43 @@ void TestStranger(const std::wstring& name) {
     CHECK(older.is_valid());
   }
   // Nobody there at all: no stranger either.
-  CHECK(!RequestService("{}", name.c_str()));
+  CHECK(!RequestService("{}", kAnswerLimit, name.c_str()));
   CHECK(!PipeStranger());
+}
+
+// A service that took the request and hung: given up on in time, and asked again once it's itself.
+void TestHungService(const std::wstring& name) {
+  Served served(name);
+  served.hangs = true;
+  const auto begun = std::chrono::steady_clock::now();
+  CHECK(!RequestService("{}", 200ms, name.c_str()));
+  const auto took = std::chrono::steady_clock::now() - begun;
+  CHECK(took >= 190ms && took < 20s);
+  CHECK(served.calls == 1);
+  served.hangs = false;
+  CHECK(RequestService("{}", kAnswerLimit, name.c_str()) == "served");
+}
+
+// Nobody reads the pipe: a request that doesn't fit its buffer can't even be written.
+void TestUnreadRequest(const std::wstring& name) {
+  const wil::unique_hfile pipe(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
+                                                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
+                                                nullptr));
+  CHECK(pipe.is_valid());
+  const auto begun = std::chrono::steady_clock::now();
+  CHECK(!RequestService(std::string(std::size_t{1} << 20U, 'x'), 200ms, name.c_str()));
+  CHECK(std::chrono::steady_clock::now() - begun < 20s);
+  CHECK(!PipeStranger());  // it was the service's, by its owner
+}
+
+// As big as a message may be, both ways; one byte more isn't sent at all.
+void TestBigMessages(const std::wstring& name) {
+  const std::string most(sovereign::ipc::kMaxMessageBytes, 'x');
+  const Served served(name, most);
+  CHECK(RequestService(most, kAnswerLimit, name.c_str()) == most);
+  CHECK(served.calls == 1 && served.received == most.size());
+  CHECK(!RequestService(most + "x", kAnswerLimit, name.c_str()));
+  CHECK(served.calls == 1);
 }
 
 }  // namespace
@@ -163,6 +210,11 @@ int main() {  // NOLINT(bugprone-exception-escape) - see the catch below
     TestService(base + L"-service", administrators);
     TestStranger(base + L"-stranger");
     TestService(base + L"-after", administrators);
+    if (administrators) {  // nothing is sent to a server of a user's
+      TestHungService(base + L"-hung");
+      TestUnreadRequest(base + L"-unread");
+      TestBigMessages(base + L"-big");
+    }
     std::cout << "pipe client tested " << (administrators ? "as an administrator" : "as a user") << "\n";
   } catch (const std::exception& e) {
     std::cerr << "exception: " << e.what() << "\n";

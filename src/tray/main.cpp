@@ -6059,7 +6059,7 @@ void AskLinksBeside(const std::vector<std::string>& urls) {
   }
   constexpr std::size_t kNamed = 3;
   std::wstring named;
-  for (std::size_t i = 0; i < std::min(hosts.size(), kNamed); ++i) {
+  for (std::size_t i = 0; i < (std::min)(hosts.size(), kNamed); ++i) {  // in parentheses: windows.h's macro
     named += (i == 0 ? L"" : L", ") + hosts[i];
   }
   if (hosts.size() > kNamed) {

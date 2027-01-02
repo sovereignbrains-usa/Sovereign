@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Sovereign: клиент VPN для Windows</title>
+<meta name="description" content="Бесплатный клиент VPN для Windows 10 и 11 с открытым кодом. Каждому сайту своя дорога: через VPN, напрямую, через WARP или никуда.">
+<meta name="theme-color" content="#0e0e0f">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:title" content="Sovereign: каждому сайту своя дорога">
+<meta property="og:description" content="Бесплатный клиент VPN для Windows 10 и 11 с открытым кодом.">
+<!-- Messengers want this address whole: put the domain before it, and og:url and a canonical link beside it, once there is one. -->
+<meta property="og:image" content="img/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="img/icon-180.png">
+<link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top" id="top"><div class="wrap">
+  <a class="brand" href="#top"><img src="img/icon-64.png" width="64" height="64" alt="">Sovereign</a>
+  <nav>
+    <a href="#road">Дорога</a><a href="#kill">Обрыв</a><a href="#look">Окно</a><a href="#server">Свой сервер</a>
+    <a class="keep" href="https://github.com/sovereignbrains-usa/Sovereign">GitHub</a>
+  </nav>
+  <a class="btn lit small" href="https://github.com/sovereignbrains-usa/Sovereign/releases/latest">Скачать</a>
+</div></header>
+
+<main>
+<section class="hero"><div class="wrap">
+  <div class="pitch">
+    <h1>Каждому сайту своя дорога</h1>
+    <p class="sub">Sovereign — клиент VPN для Windows. Вставил подписку, щёлкнул по стеклу и забыл: YouTube идёт через сервер, банк напрямую, реклама никуда.</p>
+    <div class="acts">
+      <a class="btn lit" href="https://github.com/sovereignbrains-usa/Sovereign/releases/latest"><svg viewBox="0 0 16 16" aria-hidden="true"><g class="drop"><path d="M8 2v8M4.8 7 8 10.2 11.2 7"/></g><path d="M2.5 13.5h11"/></svg>Скачать для Windows</a>
+      <a class="btn line" href="https://github.com/sovereignbrains-usa/Sovereign">Код на GitHub</a>
+    </div>
+    <p class="fine">Windows 10 и 11, x64. Бесплатно, лицензия MIT. Подписка или сервер нужны свои.</p>
+    <div class="feed" aria-hidden="true">
+      <p><span>Куда идут соединения</span><span>пример</span></p>
+      <ul id="feed"></ul>
+    </div>
+  </div>
+  <div class="show">
+    <button class="stage" id="stage" type="button" aria-pressed="false" aria-label="Включить VPN на витрине"><canvas id="vitrine"></canvas></button>
+    <p class="says" role="status"><b id="sayState">Отключён</b><span id="sayHint">Щёлкни по стеклу</span></p>
+  </div>
+</div></section>
+
+<section id="road"><div class="wrap">
+  <div class="head">
+    <h2>Спроси, куда поедет сайт</h2>
+    <p class="sub">Настройки клиента — одна дорога из шести станций. Сайт проезжает её до своего пути или до станции, которая его остановила, и клиент говорит почему.</p>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="board" id="board">
+    <svg aria-hidden="true"><g id="rails"></g><path class="trail" id="trail"/></svg>
+    <span class="ride" id="ride" aria-hidden="true"><img alt=""></span>
+  </div>
+  <p class="answer" id="answer" aria-live="polite"><b></b><span></span></p>
+</div></section>
+
+<section id="kill"><div class="wrap">
+  <div class="head">
+    <h2>Что утечёт, если ядро упадёт</h2>
+    <p class="sub">Ядро VPN убивали на ходу и считали запросы, ушедшие мимо него, с домашнего адреса. Три клиента из четырёх в это время стояли в трее как подключённые.</p>
+  </div>
+  <table class="kill">
+    <thead><tr><th>Клиент</th><th>Запросы после падения ядра</th><th>Вернулся сам</th><th>Память</th><th>В покое</th></tr></thead>
+    <tbody id="killRows">
+      <tr><th scope="row">Sovereign</th><td class="d"><span class="num">Мимо VPN не ушёл ни один из 27</span><span class="dots held" data-n="27" aria-hidden="true"></span></td><td class="n num" data-l="Вернулся сам">за 7 с</td><td class="r num dim" data-l="Память">186 МБ</td><td class="r num dim" data-l="В покое">0,73 %</td></tr>
+      <tr><th scope="row">Hiddify</th><td class="d"><span class="num">Мимо VPN ушли все 50</span><span class="dots" data-n="50" aria-hidden="true"></span></td><td class="n num" data-l="Вернулся сам">нет</td><td class="r num dim" data-l="Память">240 МБ</td><td class="r num dim" data-l="В покое">0,86 %</td></tr>
+      <tr><th scope="row">v2rayN</th><td class="d"><span class="num">Мимо VPN ушли все 77</span><span class="dots" data-n="77" aria-hidden="true"></span></td><td class="n num" data-l="Вернулся сам">нет</td><td class="r num dim" data-l="Память">274 МБ</td><td class="r num dim" data-l="В покое">1,51 %</td></tr>
+      <tr><th scope="row">Happ</th><td class="d"><span class="num">Мимо VPN ушли все 76</span><span class="dots" data-n="76" aria-hidden="true"></span></td><td class="n num" data-l="Вернулся сам">нет</td><td class="r num dim" data-l="Память">231 МБ</td><td class="r num dim" data-l="В покое">1,09 %</td></tr>
+    </tbody>
+  </table>
+  <div class="legend">
+    <span><i class="dots"><i></i></i>ушёл мимо VPN</span>
+    <span><i class="dots held"><i></i></i>не ушёл никуда</span>
+    <button class="btn line small" id="again" type="button">Убить ядро ещё раз</button>
+  </div>
+  <p class="note">Один грубый прогон 17.10.2026, по одному замеру на клиент: Sovereign 0.5.22, Hiddify 4.1.1, v2rayN 7.25.6, Happ 4.5.4, все в режиме TUN на одном сервере VLESS + REALITY. Если пропадает сам сервер, мимо VPN не уходит ничего у всех четверых.</p>
+</div></section>
+
+<section id="look"><div class="wrap">
+  <div class="head"><h2>Одно окно у часов</h2><p class="sub">Открывается щелчком по значку и помещается в угол экрана. Рисуется самой Windows, браузера внутри нет.</p></div>
+  <div class="look">
+    <div class="tabs" role="tablist" aria-label="Страницы окна" aria-orientation="vertical" id="tabs">
+      <button class="tab" type="button" role="tab" id="tab-overview" aria-controls="pane" aria-selected="true" data-shot="overview" data-h="620"><b>Главный экран</b><span class="more"><span>Витрина, сервер с флагом и подписки с датой оплаты. Если проверка защиты что-то нашла, здесь появится плашка с кнопкой, которая это чинит.</span></span></button>
+      <button class="tab" type="button" role="tab" id="tab-servers" aria-controls="pane" aria-selected="false" data-shot="servers" data-h="620"><b>Серверы</b><span class="more"><span>Карточка на каждую машину, под ней способы подключения. Порядок по тому, сколько новый сайт ждёт первого байта.</span></span></button>
+      <button class="tab" type="button" role="tab" id="tab-routing" aria-controls="pane" aria-selected="false" data-shot="routing" data-h="1120" data-from="249"><b>Маршруты</b><span class="more"><span>Четыре пути и 31 сервис на них. Программу можно перетащить прямо из Проводника.</span></span></button>
+      <button class="tab" type="button" role="tab" id="tab-road" aria-controls="pane" aria-selected="false" data-shot="road" data-h="1060"><b>Дорога</b><span class="more"><span>Та же, что выше на странице: сайт доехал, ответ и причина под ней.</span></span></button>
+      <button class="tab" type="button" role="tab" id="tab-logs" aria-controls="pane" aria-selected="false" data-shot="logs" data-h="620"><b>Журнал</b><span class="more"><span>Строки ядра по-русски, повторы свёрнуты, у каждой беды написано, что случилось.</span></span></button>
+    </div>
+    <div class="pane" id="pane" tabindex="0" role="tabpanel" aria-labelledby="tab-overview"><img src="img/overview.png" width="800" height="1240" loading="lazy" alt="Окно Sovereign: Главный экран"></div>
+  </div>
+</div></section>
+
+<section id="takes"><div class="wrap two">
+  <div><h2>Вставить можно почти всё</h2><p class="sub">Скопировал, нажал «+», готово. Конфигураций может быть сколько угодно: их серверы складываются в один список, и «Авто» выбирает из всех сразу.</p></div>
+  <ul class="takes">
+    <li>Ссылка на подписку<span>https://, в том числе внутри ссылки другого приложения</span></li>
+    <li>Ключи серверов<code>vless vmess trojan ss hysteria2 hysteria tuic anytls socks naive wireguard ssh snell</code></li>
+    <li>Конфиг другого клиента<span>sing-box, Clash и Mihomo, Xray, v2rayN, SIP008, WireGuard</span></li>
+    <li>QR-код<span>картинкой или прямо с экрана</span></li>
+  </ul>
+</div></section>
+
+<section id="server"><div class="wrap">
+  <div class="head"><h2>Нет подписки, есть свой сервер</h2><p class="sub">Клиент поставит VPN на чистую машину с Debian 12 или новее. Нужен её адрес и вход под root.</p></div>
+  <ol class="steps">
+    <li class="calm"><h3>Вход</h3><p>Пароль вводится один раз и нигде не хранится. Дальше клиент ходит по своему ключу.</p></li>
+    <li class="calm"><h3>Осмотр</h3><p>Система, память, занятые порты. Что мешает установке, названо прямо.</p></li>
+    <li class="calm"><h3>Выбор</h3><p>VLESS и AnyTLS с REALITY, Hysteria 2, MTProxy для Telegram.</p></li>
+    <li><h3>Установка</h3><p>Только здесь сервер начинает меняться. Остановить можно после любого шага.</p></li>
+    <li><h3>Итог</h3><p>Какие протоколы работают, на каких портах и что изменилось.</p></li>
+  </ol>
+</div></section>
+
+<section id="before"><div class="wrap">
+  <div class="head"><h2>Перед тем как скачать</h2></div>
+  <div class="ask">
+    <div><h3>Windows предупредит об установщике</h3><p>Он пока без подписи, поэтому появится «Система Windows защитила ваш компьютер». Нажми «Подробнее», потом «Выполнить в любом случае». Рядом с каждым выпуском лежит .sha256 для сверки.</p></div>
+    <div><h3>Версия ранняя</h3><p>Клиентом пользуются каждый день, но интерфейс ещё меняется. О поломке можно сообщить прямо из окна: отчёт не говорит, куда ты ходишь.</p></div>
+    <div><h3>Чего Kill switch не закрывает</h3><p>WSL 2, виртуальные машины Hyper-V и телефоны на раздаче с ПК идут мимо фильтров программ. Пока VPN включён, они едут через него, пока его нет, напрямую.</p></div>
+    <div><h3>Что останется после удаления</h3><p>Ничего. Служба, фильтры, журналы и кэш уходят всегда, ключи и подписки тоже, если не попросишь их сохранить. Системный DNS клиент не трогает совсем.</p></div>
+    <div><h3>Кто увидит твой адрес</h3><p>Сервер подписки видит адрес VPN. Пока подключения нет, подписку скачивает пересыльщик: автора клиента или твой собственный.</p></div>
+    <div><h3>Как проверить, что ядро настоящее</h3><p>Каждую сборку сверяют с официальным sing-box: первое сообщение TLS должно совпасть байт в байт. Код и проверки открыты.</p></div>
+  </div>
+  <div class="last">
+    <img src="img/icon-64.png" width="64" height="64" alt="">
+    <div><b>Sovereign для Windows</b><span>Windows 10 и 11, x64, установщик около 25 МБ</span></div>
+    <a class="btn lit" href="https://github.com/sovereignbrains-usa/Sovereign/releases/latest">Скачать</a>
+  </div>
+</div></section>
+</main>
+
+<footer><div class="wrap">
+  <span>Sovereign, лицензия MIT, на ядре sing-box. На этой странице нет счётчиков и чужих скриптов. Логотипы сервисов принадлежат их владельцам.</span>
+  <a href="https://github.com/sovereignbrains-usa/Sovereign/releases">Все выпуски</a>
+  <a href="https://github.com/sovereignbrains-usa/Sovereign/blob/main/CHANGELOG.md">Что изменилось</a>
+  <a href="https://github.com/sovereignbrains-usa/Sovereign/issues/new/choose">Сообщить о проблеме</a>
+</div></footer>
+
+<script src="site.js"></script>
+</body>
+</html>

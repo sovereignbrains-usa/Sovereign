@@ -120,6 +120,7 @@ tests/tsan/       the control plane's and the tray's threads raced under ThreadS
 tests/ui/         ui-snapshot: the window's pages drawn into PNGs and laid out as text, no desktop needed
 tests/smoke/      service smoke tests run by CI (GoCore, ETW, flight recorder)
 bench/            comparison with other clients: the scripts, the server setup, the results
+site/             the client's website: one page, nothing loaded from elsewhere; ui-snapshot.exe --site site/img draws its pictures of the window
 docs/             roadmap.md (phases, gates, decisions), design/ (window and server notes)
 CHANGELOG.md      what changed per release; the release notes are taken from it
 SECURITY.md       how to report a vulnerability privately

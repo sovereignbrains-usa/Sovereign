@@ -5,6 +5,7 @@
 //   ui-snapshot.exe <out dir>     every page, at 100% and the overview at 150%
 //   ui-snapshot.exe --window      the real window with the same content, to click through
 //                                 (--window servers, --window settings: opened on that page)
+//   ui-snapshot.exe --site <dir>  the website's pictures (site/img), at twice their size
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -801,6 +802,211 @@ void ExpectClick(const UiContent& c, UiPage page, std::wstring_view tip, int opt
                   option);
     THROW_HR(E_UNEXPECTED);
   }
+}
+
+// --- The website's pictures (site/), from a story of its own: one German server with six ways, all of it working,
+// every address and name a made-up one (RFC 5737) - nothing of anyone's goes up.
+
+constexpr const wchar_t* kSiteHost = L"203.0.113.40";
+constexpr const wchar_t* kSiteSub = L"vpn.example.net";
+
+// The configurations: a subscription with its traffic and its date, one's own server by it.
+std::vector<sovereign::tray::UiProfile> SiteProfiles() {
+  using sovereign::tray::UiServer;
+  sovereign::tray::UiProfile sub;
+  sub.id = "sub";
+  sub.name = kSiteSub;
+  sub.subscription = true;
+  sub.host = kSiteSub;
+  sub.detail = L"6 серверов · обновлена сегодня в 19:20";
+  sub.trafficUsed = L"38,4 ГБ";
+  sub.trafficTotal = L"300,0 ГБ";
+  sub.trafficShare = 0.128f;
+  sub.paidTill = L"14.06.2027";
+  sub.daysLeft = 163;
+  sub.usage = L"трафик 38,4 ГБ из 300,0 ГБ · оплачено до 14.06.2027 (ещё 163 дн.)";
+  sub.serverCount = 6;
+  sub.updated = L"сегодня в 19:20";
+  sub.period = L"каждые 12 ч";
+  sub.servers = {UiServer{L"Hysteria 2", L"UDP\u00A0443", true},          UiServer{L"TUIC", L"UDP\u00A08443", true},
+                 UiServer{L"AnyTLS", L"TCP\u00A02053", true},              UiServer{L"VLESS REALITY", L"TCP\u00A0443", true},
+                 UiServer{L"Shadowsocks + ShadowTLS", L"TCP\u00A08388", true}, UiServer{L"Trojan", L"TCP\u00A08444", true}};
+  return {sub};
+}
+
+// The server's ways in the order of their opening, the sites that open through each.
+void SiteServers(UiContent& c) {
+  using State = sovereign::tray::UiDelay::State;
+  using Site = sovereign::tray::SiteCheck::State;
+  c.protocols = {L"auto",
+                 L"Hysteria 2 · Франкфурт",
+                 L"TUIC · Франкфурт",
+                 L"VLESS REALITY · Франкфурт",
+                 L"Trojan · Франкфурт",
+                 L"AnyTLS · Франкфурт",
+                 L"Shadowsocks · Франкфурт"};
+  c.protocolTitles = {L"", L"Hysteria 2", L"TUIC", L"VLESS REALITY", L"Trojan", L"AnyTLS", L"Shadowsocks + ShadowTLS"};
+  c.protocolAddresses = {sovereign::tray::UiWayAddress{},
+                         {.host = kSiteHost, .port = L"443", .udp = true},
+                         {.host = kSiteHost, .port = L"8443", .udp = true},
+                         {.host = kSiteHost, .port = L"443", .udp = false},
+                         {.host = kSiteHost, .port = L"8444", .udp = false},
+                         {.host = kSiteHost, .port = L"2053", .udp = false},
+                         {.host = kSiteHost, .port = L"8388", .udp = false}};
+  c.protocolOwnNotes.assign(c.protocols.size(), L"");
+  c.protocolSources.assign(c.protocols.size(), L"sub");
+  c.protocolSources[0].clear();
+  c.locations.assign(c.protocols.size(), {.country = L"DE",
+                                          .isp = L"Example Hosting",
+                                          .ip = kSiteHost,
+                                          .countryName = L"Германия",
+                                          .city = L"Frankfurt am Main",
+                                          .cityName = L"Франкфурт-на-Майне",
+                                          .hoster = {}});
+  c.locations[0] = {};
+  c.protocol = 0;
+  c.autoOption = 0;
+  c.autoOneHost = true;
+  c.autoServer = L"Hysteria 2 · Франкфурт";
+  c.autoIsBest = true;
+  c.delays = {
+      {},
+      {.state = State::Ok, .ms = 41, .jitter = 2, .samples = 7, .connect = 126, .udpMs = 40, .udpJitter = 2,
+       .udpWay = true, .measuredKbps = 312'000},
+      {.state = State::Ok, .ms = 42, .jitter = 2, .samples = 7, .connect = 171, .udpMs = 41, .udpJitter = 3},
+      {.state = State::Ok, .ms = 44, .jitter = 3, .samples = 7, .connect = 238, .udpMs = 46, .udpJitter = 6,
+       .udpInTcp = true},
+      {.state = State::Ok, .ms = 45, .jitter = 3, .samples = 7, .connect = 264, .udpMs = 47, .udpJitter = 7,
+       .udpInTcp = true},
+      {.state = State::Ok, .ms = 45, .jitter = 4, .samples = 7, .connect = 281, .udpMs = 48, .udpJitter = 7,
+       .udpInTcp = true},
+      {.state = State::Ok, .ms = 48, .jitter = 4, .samples = 7, .connect = 307, .udpError = L"no udp"},
+  };
+  const std::vector<sovereign::tray::UiSite> sites = {{L"YT", Site::Ok, L"YouTube", "youtube"},
+                                                      {L"TG", Site::Ok, L"Telegram", "telegram"},
+                                                      {L"GPT", Site::Ok, L"ChatGPT", "chatgpt"},
+                                                      {L"IG", Site::Ok, L"Instagram", "instagram"}};
+  c.sites.assign(c.protocols.size(), sites);
+  c.sites[0].clear();
+  c.canTestDelays = true;
+  c.delaysDetailed = true;
+  c.directSpeed = {.state = State::Ok, .ms = 9, .jitter = 2, .samples = 7, .connect = 58, .udpMs = 10,
+                   .udpJitter = 2};
+  c.exitIp = kSiteHost;
+  c.exitCountry = L"DE";
+  c.exitCountryName = L"Германия";
+}
+
+// The routing everyone begins with after a few drags: the Russian sites and Steam directly, two services
+// through WARP, a site in the block.
+void SiteRouting(sovereign::tray::UiRouting& r) {
+  using sovereign::tray::UiChip;
+  r.finalDirect = true;
+  r.smart = true;
+  r.cookieWindows = true;
+  r.warp = true;
+  r.warpRegistered = true;
+  r.warpState = L"поверх VPN, работает";
+  r.warpTone = 1;
+  r.lists = L"списки обновлены сегодня в 19:20";
+  const auto chip = [](UiChip::Kind kind, int index, int bucket, const wchar_t* text, const char* logo) {
+    UiChip made;
+    made.kind = kind;
+    made.index = index;
+    made.bucket = bucket;
+    made.text = text;
+    made.logo = logo;
+    return made;
+  };
+  using Kind = UiChip::Kind;
+  using sovereign::tray::kBucketBlock;
+  using sovereign::tray::kBucketDirect;
+  using sovereign::tray::kBucketProxy;
+  using sovereign::tray::kBucketWarp;
+  r.board = {chip(Kind::Russia, 0, kBucketDirect, L"Российские сайты", "russia"),
+             chip(Kind::Service, 0, kBucketDirect, L"Steam", "steam"),
+             chip(Kind::Rule, 0, kBucketProxy, L"youtube.com", ""),
+             chip(Kind::Rule, 1, kBucketProxy, L"github.com", ""),
+             chip(Kind::Service, 1, kBucketWarp, L"ChatGPT", "chatgpt"),
+             chip(Kind::Service, 2, kBucketWarp, L"Netflix", "netflix"),
+             chip(Kind::Rule, 2, kBucketBlock, L"casino.com", "")};
+  r.smartVpn = {{"telegram", L"Telegram"}, {"tiktok", L"TikTok"},         {"x", L"X"},
+                {"discord", L"Discord"},   {"linkedin", L"LinkedIn"},     {"gemini", L"Gemini"},
+                {"claude", L"Claude"},     {"perplexity", L"Perplexity"}, {"spotify", L"Spotify"},
+                {"disney", L"Disney+"}};
+}
+
+UiContent SiteContent() {
+  UiContent c;
+  c.display = sovereign::tray::Display::On;
+  c.on = true;
+  c.hasConfig = true;
+  c.down = 1'900'000;
+  c.up = 60'000;
+  c.flowVpn = 1'600'000;
+  c.flowDirect = 240'000;
+  c.flowWarp = 120'000;
+  c.blockedCount = 2;
+  c.profiles = SiteProfiles();
+  SiteServers(c);
+  CalmSettings(c);
+  c.checks.at(sovereign::tray::kCheckExit).summary = L"203.0.113.40 · DE";
+  c.checks.at(sovereign::tray::kCheckExit).fix = sovereign::tray::UiCheck::Fix::None;
+  c.checks.at(sovereign::tray::kCheckLeaks).summary = L"нет";
+  c.checks.at(sovereign::tray::kCheckLeaks).detail.clear();
+  c.checks.at(sovereign::tray::kCheckLeaks).fix = sovereign::tray::UiCheck::Fix::None;
+  c.checks.at(sovereign::tray::kCheckExposure).summary = L"закрыт";
+  c.checks.at(sovereign::tray::kCheckExposure).detail.clear();
+  c.protectionMinutes = 4;
+  SiteRouting(c.routing);
+  c.blockedSince = L"9:12";
+  c.autostart = true;
+  c.version = L"0.6.128";
+  c.boxVersion = L"1.14.13";
+  c.boxIsLatest = true;
+  c.updateCheckedAt = L"19:20";
+  return c;
+}
+
+// The core's own lines of an evening, the log page reading them as events (log_events.h).
+std::vector<std::wstring> SiteLogs() {
+  return {
+      L"19:20:01  INFO   sing-box started (0.31s)",
+      L"19:20:01  INFO   inbound/tun[tun-in]: started at sovereign-tun",
+      L"19:20:02  INFO   network: updated default interface Wi-Fi, index 12",
+      L"19:20:09  INFO   [12 0ms] outbound/hysteria2[Hysteria 2 · Франкфурт]: outbound connection to youtube.com:443",
+      L"19:20:14  INFO   [13 0ms] outbound/direct[direct]: outbound connection to gosuslugi.ru:443",
+      L"19:20:15  INFO   ads: blocked mc.yandex.ru",
+      L"19:20:19  INFO   ads: blocked mc.yandex.ru",
+      L"19:20:31  INFO   ads: blocked mc.yandex.ru",
+      L"19:22:08  INFO   smart: wiki.example.org did not connect on direct (silent), now via proxy",
+      L"19:22:40  INFO   [14 0ms] endpoint/wireguard[warp]: outbound connection to chatgpt.com:443",
+      L"19:24:17  INFO   [15 0ms] outbound/direct[direct]: outbound connection to steampowered.com:443",
+      L"19:25:03  ERROR  dns: exchange failed for old-forum.example. IN A: context deadline exceeded",
+      L"19:26:52  INFO   [16 0ms] outbound/hysteria2[Hysteria 2 · Франкфурт]: outbound connection to discord.com:443",
+      L"19:27:10  INFO   ads: blocked doubleclick.net",
+  };
+}
+
+// Each page at twice its size - the site shows it in half.
+int SitePictures(const std::wstring& dir) {
+  CreateDirectoryW(dir.c_str(), nullptr);
+  UiContent c = SiteContent();
+  const std::vector<std::wstring> logs = SiteLogs();
+  const auto draw = [&](UiPage page, UINT height, const wchar_t* name) {
+    sovereign::tray::RenderMainWindowSnapshot(c, page, logs, 800, height * 2, 192, dir + L"\\" + name + L".png");
+  };
+  draw(UiPage::Overview, 620, L"overview");
+  draw(UiPage::Servers, 620, L"servers");
+  draw(UiPage::Logs, 620, L"logs");
+  c.settingsStop = UiStop::Internet;
+  c.smartOpen = true;
+  draw(UiPage::Settings, 1120, L"routing");
+  c.smartOpen = false;
+  AskSite(c, L"youtube.com", sovereign::tray::UiCheck::End::Went, 1, L" пойдёт через VPN",
+          L"По твоему правилу «youtube.com». Сервер — Hysteria 2 · Франкфурт.");
+  draw(UiPage::Settings, 1060, L"road");
+  return 0;
 }
 
 int Snapshots(const std::wstring& dir) {
@@ -4232,6 +4438,7 @@ int wmain(int argc, wchar_t** argv) {  // NOLINT(bugprone-exception-escape) - se
              : arg == L"--drop-test" ? DropTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--config-test" ? ConfigTest(GetModuleHandleW(nullptr), argc > 2 ? argv[2] : nullptr)
              : arg == L"--layout-test" ? LayoutTest(argc > 2 ? argv[2] : L"ui-layout")
+             : arg == L"--site" ? SitePictures(argc > 2 ? argv[2] : L"site-pictures")
                                      : Snapshots(arg);
   } catch (const wil::ResultException& e) {
     // what(): where it was thrown, the file and line.
